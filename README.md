@@ -105,6 +105,9 @@ bin/flh start && bin/flh status    # 로컬 라우터(127.0.0.1:3001)와 모델�
 | `ZIG`, `FLOAT_JOBS`, `FLOATTERM_SIGN_IDENTITY` | 빌드 |
 | `FLOATTERM_ALERT_BIN` | 알림 중계 실행 파일(`send` 인자, 본문은 표준입력). 텔레그램 봇 스크립트 등 |
 | 중계 답장 서명 (`mac`) | Owner replies in `~/.claude/channels/floaterm/inbox.jsonl` count only when the relay adds `mac` = HMAC-SHA256(key, `floaterm-reply-v1\n<reply_to>\n<message_id>\n<text>`) and the inbox is mode 0600. Unsigned replies are ignored. The key is a login Keychain generic password (service `do.float.term.owner-reply`, account `floaterm-reply-v1`) that only FloatTerm may read. The relay must be its own compiled/signed executable that reads the item with the Keychain API; approve its one-time Keychain prompt with "Always Allow". Never allow `security`, `node`, `python3`, a shell or a terminal, or panes could read the key. The old `owner-reply.key` file is no longer used. |
+| `~/.config/floaterm/work-roots` | 홈 밖 작업 폴더(외장 드라이브 등). 절대경로 한 줄에 하나, `#` 주석, 두 단계 이상(`/`·`/Volumes` 통째는 안 됨). 기본은 비어 있음. 적은 폴더와 그 아래만 신뢰 창 자동 처리 대상. Extra work folders outside home; only listed folders and their subfolders count, none by default. |
+| `~/.config/floaterm/owner-reply-relays` | 답장 키를 읽어도 되는 중계 실행 파일의 절대경로(한 줄에 하나). 키체인 항목 접근 목록에 FloatTerm과 여기 적은 중계 말고 다른 프로그램이 있으면 키를 거부해요. Relay executables allowed in the reply key's Keychain access list. |
+| 목록 변경 확인 / list change confirmation | 위 두 파일은 본인만 쓸 수 있는 파일이어야 하고(0600 권장), 새로 만들거나 항목을 추가하면 Floaterm이 추가된 항목을 보여 주는 확인 창을 한 번 띄워요(「새 신뢰 경로/중계가 추가됐어요. 허용할까요?」). 허용 전과 거부 뒤엔 이전에 허용한 내용만 쓰고, 거부한 내용은 다시 묻지 않으며, 항목을 지우는 건 확인 없이 반영돼요. New or added entries in either file take effect only after the in-app confirmation; the confirmed state is kept in the login Keychain. |
 | `MEM_DB`, `MEM_TAGGER_URL`, `MEM_TAGGER_KEY_FILE`, `MEM_DREAM_KEY_FILE`, `MEM_TIERS` | 기억 엔진 |
 | `FLH_ALERTS`, `FLH_REDACT` | 무료 파이프라인 |
 
