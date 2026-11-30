@@ -96,40 +96,92 @@ enum FloatAssistantTools {
     }
 }
 
-/// The click guard for assistant panes: reads what the target says and refuses guarded kinds without an
-/// approval (FloatAssistant.decide). Other panes pass straight through. Main thread only.
+/// The action guard for assistant panes (FloatAssistant.guardPlan / decide): browser_eval is refused; clicks,
+/// drags, selects, accepted dialogs and submitting types are refused when the target reads like a guarded kind
+/// without an approval, or when the target cannot be read or is inside an iframe (fail closed).
+/// Other panes pass straight through. Main thread only.
 enum FloatAssistantGuard {
     /// Calls `then(nil)` to go ahead or `then(message)` to refuse.
     static func check(tool: String, model: FloatBrowserModel, args: [String: Any], then: @escaping (String?) -> Void) {
         let paneID = model.paneID
         let role = FloatPaneRoleStore.shared.role(of: paneID)
-        guard FloatAssistant.isAssistantRole(role) else { return then(nil) }
-        if tool == "browser_type", args["submit"] as? Bool != true { return then(nil) }
-        label(tool: tool, model: model, args: args) { label in
-            // Unreadable target: the tool itself reports it (not found, off page).
-            guard let label else { return then(nil) }
-            let decision = FloatAssistant.decide(role: role, label: label, config: FloatAssistant.configured(),
-                                                 approvals: &FloatAssistantTools.approvals, pane: paneID, now: Date())
-            guard case .refuse(let kind, let mode) = decision else { return then(nil) }
-            FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": kind.rawValue, "mode": mode.rawValue])
-            then(FloatAssistant.refusalMessage(kind: kind, mode: mode))
+        switch FloatAssistant.guardPlan(tool: tool, role: role, args: args) {
+        case .pass:
+            then(nil)
+        case .refuse(let message):
+            FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": "eval", "mode": "refused"])
+            then(message)
+        case .check:
+            read(tool: tool, model: model, args: args) { read in
+                let decision = FloatAssistant.decide(role: role, read: read, config: FloatAssistant.configured(),
+                                                     approvals: &FloatAssistantTools.approvals, pane: paneID, now: Date())
+                switch decision {
+                case .allow:
+                    then(nil)
+                case .refuse(let kind, let mode):
+                    FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": kind.rawValue, "mode": mode.rawValue])
+                    then(FloatAssistant.refusalMessage(kind: kind, mode: mode))
+                case .unclassified(let message):
+                    FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": "unclassified", "mode": "refused"])
+                    then(message)
+                }
+            }
         }
     }
 
-    private static func label(tool: String, model: FloatBrowserModel, args: [String: Any], done: @escaping (String?) -> Void) {
+    /// Reads the target in the tools-only JS world (.defaultClient), never the page's own world.
+    private static func read(tool: String, model: FloatBrowserModel, args: [String: Any],
+                             done: @escaping (FloatAssistant.TargetRead) -> Void) {
         let webView = model.toolWebView
-        if tool == "browser_click_at" {
-            guard let view = webView as? FloatWebView, view.bounds.width > 0,
-                  let x = (args["x"] as? NSNumber)?.doubleValue, let y = (args["y"] as? NSNumber)?.doubleValue,
-                  let point = view.viewPoint(screenshotX: x, y: y) else { return done(nil) }
-            let params: [String: Any] = ["px": point.x, "py": point.y, "viewWidth": view.bounds.width]
-            return FloatBrowserControl.evaluate(webView, Scripts.helpers + Scripts.atPoint, params) { done(try? $0.get().text) }
+        switch tool {
+        case "browser_dialog":
+            // No pending dialog: the tool only reports that there is none.
+            return done(.label(model.pendingDialog?.shown ?? ""))
+        case "browser_click_at":
+            return readPoint(webView, args["x"], args["y"], done: done)
+        case "browser_drag":
+            return readPoint(webView, args["from_x"], args["from_y"]) { from in
+                readPoint(webView, args["to_x"], args["to_y"]) { to in done(combine(from, to)) }
+            }
+        default:
+            break
         }
-        guard case .success(let frame) = FloatBrowserControl.frameTarget(webView, args) else { return done(nil) }
+        let frame: WKFrameInfo?
+        switch FloatBrowserControl.frameTarget(webView, args) {
+        case .success(let found): frame = found
+        case .failure(let error): return done(.unreadable(error.message))
+        }
         var params = FloatBrowserControl.target(args)
         params["submitting"] = tool == "browser_type"
-        FloatBrowserControl.evaluate(webView, FloatBrowserControl.Scripts.locate + Scripts.helpers + Scripts.ofTarget,
-                                     params, frame: frame) { done(try? $0.get().text) }
+        params["agChoice"] = tool == "browser_select" ? (args["value"] as? String ?? "") : NSNull()
+        run(webView, FloatBrowserControl.Scripts.locate + Scripts.helpers + Scripts.ofTarget, params, frame: frame, done: done)
+    }
+
+    private static func readPoint(_ webView: WKWebView, _ rawX: Any?, _ rawY: Any?, done: @escaping (FloatAssistant.TargetRead) -> Void) {
+        guard let view = webView as? FloatWebView, view.bounds.width > 0,
+              let x = (rawX as? NSNumber)?.doubleValue, let y = (rawY as? NSNumber)?.doubleValue,
+              let point = view.viewPoint(screenshotX: x, y: y) else { return done(.unreadable("point is off the page")) }
+        let params: [String: Any] = ["px": point.x, "py": point.y, "viewWidth": view.bounds.width]
+        run(webView, Scripts.helpers + Scripts.atPoint, params, frame: nil, done: done)
+    }
+
+    /// Both ends of a drag: refused if either is a frame or unreadable, else both labels.
+    private static func combine(_ a: FloatAssistant.TargetRead, _ b: FloatAssistant.TargetRead) -> FloatAssistant.TargetRead {
+        switch (a, b) {
+        case (.label(let x), .label(let y)): return .label(x + " " + y)
+        case (.frame, _), (_, .frame): return .frame
+        case (.unreadable(let reason), _), (_, .unreadable(let reason)): return .unreadable(reason)
+        }
+    }
+
+    private static func run(_ webView: WKWebView, _ body: String, _ params: [String: Any], frame: WKFrameInfo?,
+                            done: @escaping (FloatAssistant.TargetRead) -> Void) {
+        webView.callAsyncJavaScript(body, arguments: params, in: frame, in: .defaultClient) { result in
+            switch result {
+            case .success(let value): done(FloatAssistant.TargetRead(scriptValue: value))
+            case .failure(let error): done(.unreadable(FloatBrowserControl.jsErrorText(error)))
+            }
+        }
     }
 
     enum Scripts {
@@ -147,20 +199,38 @@ enum FloatAssistantGuard {
 
         """
 
-        /// The target found by `locate` (`el`); with `submitting`, also its form's submit buttons.
+        /// The target found by `locate` (`el`); with `submitting`, also its form's submit buttons; for a select
+        /// (`agChoice`), its name and the chosen option instead of every option's text.
         static let ofTarget = """
-        let agLabel = agText(agControl(el));
+        let agLabel;
+        if (agChoice !== null && el.tagName === 'SELECT') {
+          const option = [...el.options].find(o => o.value === agChoice || o.text.trim() === agChoice);
+          agLabel = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('name'),
+                     option ? option.text : agChoice].filter(Boolean).join(' ');
+        } else {
+          agLabel = agText(agControl(el));
+        }
         if (submitting) {
           const form = el.form || (el.closest && el.closest('form'));
           if (form) for (const b of form.querySelectorAll('button:not([type=button]):not([type=reset]),input[type=submit]')) agLabel += ' ' + agText(b);
         }
-        return agLabel.slice(0, 1000);
+        return { kind: 'label', label: agLabel.slice(0, 1000) };
         """
 
-        /// The control under a view point (px, py) of a view `viewWidth` points wide.
+        /// The control under a view point (px, py) of a view `viewWidth` points wide, looking into open shadow
+        /// roots. A frame there is another document (maybe another site): reported as `frame`, not read.
         static let atPoint = """
         const s = window.innerWidth / viewWidth;
-        return agText(agControl(document.elementFromPoint(px * s, py * s))).slice(0, 1000);
+        const x = px * s, y = py * s;
+        let n = document.elementFromPoint(x, y);
+        while (n && n.shadowRoot) {
+          const inner = n.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === n) break;
+          n = inner;
+        }
+        if (!n) return { kind: 'none' };
+        if (['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(n.tagName)) return { kind: 'frame' };
+        return { kind: 'label', label: agText(agControl(n)).slice(0, 1000) };
         """
     }
 }

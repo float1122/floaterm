@@ -64,7 +64,9 @@ chmod 600 ~/.config/floaterm/assistant
 ### 클릭 가드
 
 - role 이 `assistant`(또는 `assistant-…`)인 칸에서만 동작해요. 다른 칸은 그대로예요.
-- `browser_click`, `browser_click_at`, `browser_type`(submit=true 일 때 폼의 제출 버튼까지)의 대상 글자(본문·aria-label·value·title·placeholder·`tel:` 링크)를 봐요.
+- `browser_click`, `browser_click_at`, `browser_drag`(시작·끝 두 곳), `browser_select`(고른 항목), `browser_dialog`(확인으로 답할 때 대화상자 글), `browser_type`(submit=true 이거나 글에 줄바꿈·Enter 가 있을 때 폼의 제출 버튼까지)의 대상 글자(본문·aria-label·value·title·placeholder·`tel:` 링크)를 봐요.
+- **`browser_eval` 은 비서 칸에서 승인과 상관없이 항상 거부해요.** click·type·select 로 하세요. `assistant_confirm` 승인은 위 가드 동작에만 써져요.
+- 대상을 못 찾거나 글자를 못 읽으면 통과시키지 않고 거부해요. `browser_click_at`·`browser_drag` 좌표가 iframe(다른 프레임) 위면 거부해요. 그 프레임 안 요소는 `browser_snapshot` 의 frame·ref 로 누르세요.
 - 결제·구매·주문·구독·Pay·Buy·Checkout·Place order·Subscribe, 보내기·전송·Send, 게시·올리기·Post·Publish·Tweet, 가입·회원가입·Sign up·Create account, 전화·Call, 삭제·Delete 같은 말이면, 그 기능이 `ask` 일 때 승인 없이는 클릭을 거부하고 「assistant_confirm 먼저」라고 돌려줘요. `off` 면 승인이 있어도 거부해요.
 - 대소문자·띄어쓰기는 상관없어요. 영어는 낱말 단위로 맞춰요(`Display` 는 `pay` 로 안 쳐요).
 - `assistant_confirm(kind, summary)` 에 허락하면 그 칸·그 기능에 **5분짜리 1회용** 승인이 생기고, 다음 가드 클릭 한 번에 써져요.
@@ -96,7 +98,10 @@ chmod 700 ~/.config/floaterm/assistant-call
 
 - **카드 번호는 저장하지도 입력하지도 않아요.** 사이트에 저장된 결제수단만 쓰고, 없으면 사용자에게 넘겨요.
 - 비밀번호는 `browser_fill_secret` 으로만(0600 파일 또는 키체인). 채팅에 비밀값을 붙이지 마세요.
-- 가드는 버튼 글자를 보는 안전망이에요. 글자가 없는 아이콘 버튼, 다른 사이트 프레임 안 버튼은 못 알아볼 수 있어요. 큰 돈이 걸린 일은 `purchase = ask` 그대로 두세요.
+- 가드는 버튼 글자를 보는 안전망이에요. 큰 돈이 걸린 일은 `purchase = ask` 그대로 두세요.
+- 글자·aria-label 이 없는 아이콘 버튼은 무슨 동작인지 알 수 없어서 그냥 통과할 수 있어요.
+- 다른 사이트 프레임 안 버튼을 frame 인자로 누르면 그 프레임의 글자로 판정해요. 좌표 클릭은 iframe 이면 막지만, 글자를 읽은 뒤 실제로 누르기 전 사이에 페이지가 바뀌면(아주 짧은 틈) 다른 것이 눌릴 수 있어요.
+- `browser_navigate` 로 결제·삭제 주소를 바로 여는 것, `browser_upload_file` 은 가드가 보지 않아요.
 - 승인은 앱이 켜져 있는 동안만 기억해요.
 
 ---
@@ -146,7 +151,9 @@ One `kind = ask|auto|off` per line, `#` starts a comment. It must be your own re
 ### Click guard
 
 - Only in panes whose role is `assistant` (or `assistant-…`); other panes are unchanged.
-- Checks the target of `browser_click`, `browser_click_at` and `browser_type` with submit=true (plus the form's submit buttons): its text, aria-label, value, title, placeholder and `tel:` links.
+- Checks the target of `browser_click`, `browser_click_at`, `browser_drag` (both ends), `browser_select` (the chosen option), `browser_dialog` (the dialog text, when accepting) and `browser_type` when it submits (submit=true, or a newline/Enter in the text; plus the form's submit buttons): its text, aria-label, value, title, placeholder and `tel:` links.
+- **`browser_eval` is always refused in assistant panes, approval or not.** Use click, type or select. `assistant_confirm` approvals only cover the guarded actions above.
+- A target that is not found or cannot be read is refused, not passed. A `browser_click_at` / `browser_drag` point on an iframe (another frame) is refused; click elements in that frame by frame and ref from `browser_snapshot`.
 - Words like 결제·구매·주문·구독·Pay·Buy·Checkout·Place order·Subscribe, 보내기·전송·Send, 게시·올리기·Post·Publish·Tweet, 가입·회원가입·Sign up·Create account, 전화·Call, 삭제·Delete: when that kind is `ask`, the click is refused without an approval with "call assistant_confirm first"; when `off`, it is always refused.
 - Case and spacing do not matter; English matches whole words (`Display` is not `pay`).
 - Saying yes to `assistant_confirm(kind, summary)` leaves a **one-time approval valid 5 minutes** for that pane and kind, used by the next guarded click.
@@ -159,5 +166,8 @@ Floaterm has no telephony. Put your own executable at `~/.config/floaterm/assist
 
 - **Never store or type card numbers.** Use the payment method saved on the site, or hand over to the user.
 - Passwords only through `browser_fill_secret` (0600 file or Keychain). Never paste secrets into the chat.
-- The guard reads button text; icon-only buttons and buttons inside another site's frame may not be recognised. Keep `purchase = ask` for anything that matters.
+- The guard is a safety net that reads button text. Keep `purchase = ask` for anything that matters.
+- Icon-only buttons with no text or aria-label cannot be classified and may pass.
+- A button in another site's frame clicked with the frame argument is judged by that frame's text. Point clicks on an iframe are refused, but if the page changes in the short gap between reading the target and the real click, something else may be clicked.
+- Opening a checkout or delete URL directly with `browser_navigate`, and `browser_upload_file`, are not checked by the guard.
 - Approvals live only while the app runs.

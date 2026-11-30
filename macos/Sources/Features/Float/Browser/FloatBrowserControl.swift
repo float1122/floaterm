@@ -126,22 +126,20 @@ enum FloatBrowserControl {
 
     private static func runPageTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
         // While a held alert/confirm waits, the page's scripts are paused: answer it first.
-        if let dialog = model.pendingDialog {
-            guard tool == "browser_dialog" else {
-                return completion(.failure(.init(message: "페이지 대화상자가 답을 기다리고 있어 (\(dialog.shown)). browser_dialog 로 먼저 답해.")))
+        if let dialog = model.pendingDialog, tool != "browser_dialog" {
+            return completion(.failure(.init(message: "페이지 대화상자가 답을 기다리고 있어 (\(dialog.shown)). browser_dialog 로 먼저 답해.")))
+        }
+        // Assistant panes: eval is refused; clicks, drags, selects, accepted dialogs and submits that read like a
+        // purchase, send, post, sign-up, call or delete need the user's approval first, and targets that cannot
+        // be read are refused (FloatAssistant.guardPlan). Other panes pass straight through.
+        FloatAssistantGuard.check(tool: tool, model: model, args: args) { refusal in
+            if let refusal { return completion(.failure(.init(message: refusal))) }
+            guard tool == "browser_dialog", let dialog = model.pendingDialog else {
+                return performPageTool(tool, model: model, args: args, completion: completion)
             }
             let accept = args["accept"] as? Bool ?? true
             model.answerDialog(accept: accept, text: args["text"] as? String)
-            return afterAction(model, .success(.init(text: "\(dialog.kind) 에 \(accept ? "확인" : "취소")로 답했어")), args, completion)
-        }
-        // Assistant panes: clicks (and Enter-submits) that read like a purchase, send, post, sign-up, call or
-        // delete need the user's approval first (FloatAssistant). Other panes pass straight through.
-        guard ["browser_click", "browser_click_at", "browser_type"].contains(tool) else {
-            return performPageTool(tool, model: model, args: args, completion: completion)
-        }
-        FloatAssistantGuard.check(tool: tool, model: model, args: args) { refusal in
-            if let refusal { return completion(.failure(.init(message: refusal))) }
-            performPageTool(tool, model: model, args: args, completion: completion)
+            afterAction(model, .success(.init(text: "\(dialog.kind) 에 \(accept ? "확인" : "취소")로 답했어")), args, completion)
         }
     }
 

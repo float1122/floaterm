@@ -157,6 +157,81 @@ struct FloatAssistantTests {
         #expect(A.decide(role: "assistant", label: "다음", config: .defaults, approvals: &approvals, pane: "P", now: now) == .allow)
     }
 
+    // MARK: Which tools the guard covers
+
+    @Test func evalIsRefusedOutrightInAssistantPanes() {
+        guard case .refuse(let message) = A.guardPlan(tool: "browser_eval", role: "assistant-2", args: ["script": "1"]) else {
+            Issue.record("eval must be refused in assistant panes"); return
+        }
+        #expect(message.contains("browser_click"))
+        #expect(message.contains("browser_type"))
+    }
+
+    @Test func guardChecksClicksDragsSelectsDialogsAndSubmits() {
+        for tool in ["browser_click", "browser_click_at", "browser_drag", "browser_select", "browser_dialog"] {
+            #expect(A.guardPlan(tool: tool, role: "assistant", args: [:]) == .check, "\(tool)")
+        }
+        #expect(A.guardPlan(tool: "browser_dialog", role: "assistant", args: ["accept": false]) == .pass)
+        #expect(A.guardPlan(tool: "browser_type", role: "assistant", args: ["text": "hello"]) == .pass)
+        #expect(A.guardPlan(tool: "browser_type", role: "assistant", args: ["text": "hi", "submit": true]) == .check)
+        #expect(A.guardPlan(tool: "browser_type", role: "assistant", args: ["text": "hi\n"]) == .check)
+        #expect(A.guardPlan(tool: "browser_type", role: "assistant", args: ["text": "hi\rthere"]) == .check)
+        #expect(A.guardPlan(tool: "browser_snapshot", role: "assistant", args: [:]) == .pass)
+    }
+
+    @Test func otherPanesPassEveryToolUnchanged() {
+        let tools = ["browser_eval", "browser_click", "browser_click_at", "browser_drag", "browser_select",
+                     "browser_dialog", "browser_type", "browser_snapshot"]
+        for role in [nil, "control-room", "assistants", "worker"] as [String?] {
+            for tool in tools {
+                #expect(A.guardPlan(tool: tool, role: role, args: ["text": "x\n", "submit": true]) == .pass, "\(tool) \(role ?? "nil")")
+            }
+        }
+        var approvals = A.Approvals()
+        #expect(A.decide(role: "control-room", read: .frame, config: .defaults, approvals: &approvals, pane: "P", now: Date()) == .allow)
+        #expect(A.decide(role: nil, read: .unreadable("not found"), config: .defaults, approvals: &approvals, pane: "P", now: Date()) == .allow)
+    }
+
+    // MARK: Targets that cannot be classified
+
+    @Test func unreadableAndFrameTargetsFailClosed() {
+        var approvals = A.Approvals()
+        let now = Date()
+        guard case .unclassified(let frame) = A.decide(role: "assistant", read: .frame, config: .defaults,
+                                                       approvals: &approvals, pane: "P", now: now) else {
+            Issue.record("a frame hit must be refused"); return
+        }
+        #expect(frame.contains("iframe"))
+        guard case .unclassified(let missing) = A.decide(role: "assistant", read: .unreadable("not found: x"), config: .defaults,
+                                                         approvals: &approvals, pane: "P", now: now) else {
+            Issue.record("an unreadable target must be refused"); return
+        }
+        #expect(missing.contains("not found: x"))
+        #expect(A.decide(role: "assistant", read: .label("다음"), config: .defaults, approvals: &approvals, pane: "P", now: now) == .allow)
+        #expect(A.decide(role: "assistant", read: .label("Pay"), config: .defaults, approvals: &approvals, pane: "P", now: now) == .refuse(.purchase, .ask))
+    }
+
+    @Test func targetReadParsesTheGuardScriptResult() {
+        #expect(A.TargetRead(scriptValue: ["kind": "label", "label": "Buy"]) == .label("Buy"))
+        #expect(A.TargetRead(scriptValue: ["kind": "frame"]) == .frame)
+        #expect(A.TargetRead(scriptValue: ["kind": "none"]) == .unreadable("no element there"))
+        #expect(A.TargetRead(scriptValue: nil) == .unreadable("no result"))
+        #expect(A.TargetRead(scriptValue: "Buy") == .unreadable("no result"))
+        #expect(A.TargetRead(scriptValue: ["kind": "label"]) == .unreadable("no result"))
+    }
+
+    @Test func dialogTextIsCheckedLikeAButton() {
+        var approvals = A.Approvals()
+        let read = A.TargetRead.label("confirm: 결제하시겠습니까?")
+        #expect(A.decide(role: "assistant", read: read, config: .defaults, approvals: &approvals, pane: "P", now: Date()) == .refuse(.purchase, .ask))
+    }
+
+    @Test func pointScriptRefusesFramesAndLooksIntoShadowRoots() {
+        let script = FloatAssistantGuard.Scripts.atPoint
+        #expect(script.contains("IFRAME"))
+        #expect(script.contains("shadowRoot"))
+    }
+
     // MARK: assistant_confirm
 
     @Test func confirmPlanFollowsTheMode() {

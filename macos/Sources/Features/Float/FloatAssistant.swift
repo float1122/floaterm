@@ -10,8 +10,10 @@ import Foundation
 /// - `auto`: go ahead without asking.
 /// - `off`: never do it; hand it over to the user.
 ///
-/// Clicks in assistant panes are checked in code (`decide`): a click whose target reads like a guarded kind
-/// is refused unless that kind is `auto` or the user granted a one-time approval through assistant_confirm.
+/// Page actions in assistant panes are checked in code (`guardPlan`, `decide`): browser_eval is refused outright;
+/// a click, drag, select, accepted dialog or submitting type whose target reads like a guarded kind is refused
+/// unless that kind is `auto` or the user granted a one-time approval through assistant_confirm; a target that
+/// cannot be read, or a point inside an iframe, is refused (fail closed).
 ///
 /// Foundation only: also compiled into the floatterm-mcp helper (float/build.sh), whose server instructions
 /// append `instructions(config: configured(), callHook: callHook())`.
@@ -180,6 +182,84 @@ enum FloatAssistant {
     enum Decision: Equatable {
         case allow
         case refuse(Kind, Mode)
+        /// The target could not be read or sits in another frame: refused (fail closed), with this message.
+        case unclassified(String)
+    }
+
+    // MARK: Which tools the guard covers
+
+    enum GuardPlan: Equatable {
+        /// Run the tool as is.
+        case pass
+        /// Read the target first and `decide`.
+        case check
+        /// Refuse with this message.
+        case refuse(String)
+    }
+
+    /// Tools that act on what is under a target and so go through the guard in assistant panes.
+    static let checkedTools: Set<String> = ["browser_click", "browser_click_at", "browser_drag", "browser_select"]
+
+    static let evalRefusal = "비서 가드: 비서 칸에서는 browser_eval 을 쓸 수 없어. browser_click / browser_type / browser_select 로 해. "
+        + "/ Assistant guard: browser_eval is not available in assistant panes; use browser_click, browser_type or browser_select."
+
+    /// Pure: what the guard does with `tool` in a pane with `role`. Panes that are not assistant panes always pass.
+    /// In assistant panes browser_eval is refused outright (no approval covers it), clicks, drags, selects and
+    /// accepted dialogs are checked, and browser_type is checked when it submits (submit=true or Enter in the text).
+    static func guardPlan(tool: String, role: String?, args: [String: Any]) -> GuardPlan {
+        guard isAssistantRole(role) else { return .pass }
+        switch tool {
+        case "browser_eval":
+            return .refuse(evalRefusal)
+        case "browser_dialog":
+            return args["accept"] as? Bool ?? true ? .check : .pass
+        case "browser_type":
+            let text = args["text"] as? String ?? ""
+            let submits = args["submit"] as? Bool == true || text.contains("\n") || text.contains("\r")
+            return submits ? .check : .pass
+        default:
+            return checkedTools.contains(tool) ? .check : .pass
+        }
+    }
+
+    /// What the guard script read at the target.
+    enum TargetRead: Equatable {
+        case label(String)
+        /// The point lands on an iframe/frame (another document; possibly another site).
+        case frame
+        /// Not found, off the page, or the script failed (the reason).
+        case unreadable(String)
+
+        /// Pure: the guard script's `{kind: 'label'|'frame'|'none', label}` result.
+        init(scriptValue value: Any?) {
+            let info = value as? [String: Any]
+            switch info?["kind"] as? String {
+            case "frame": self = .frame
+            case "none": self = .unreadable("no element there")
+            case "label":
+                if let label = info?["label"] as? String { self = .label(label) } else { self = .unreadable("no result") }
+            default: self = .unreadable("no result")
+            }
+        }
+    }
+
+    /// Pure: `decide` for what the guard script read. In assistant panes a target that cannot be read, or a
+    /// point inside another frame, is refused (fail closed); other panes always pass.
+    static func decide(role: String?, read: TargetRead, config: Config, approvals: inout Approvals,
+                       pane: String, now: Date) -> Decision {
+        guard isAssistantRole(role) else { return .allow }
+        switch read {
+        case .label(let label):
+            return decide(role: role, label: label, config: config, approvals: &approvals, pane: pane, now: now)
+        case .frame:
+            return .unclassified("비서 가드: 그 좌표는 다른 프레임(iframe) 안이라 무엇을 누르는지 확인할 수 없어서 막았어. "
+                + "browser_snapshot 으로 그 프레임의 요소를 찾아 frame·ref 로 눌러. "
+                + "/ Assistant guard: that point is inside an iframe, so the target cannot be checked; "
+                + "click the element by frame and ref from browser_snapshot instead.")
+        case .unreadable(let reason):
+            return .unclassified("비서 가드: 대상을 읽지 못해서 막았어 (\(reason)). browser_snapshot 으로 다시 확인하고 ref 로 해. "
+                + "/ Assistant guard: could not read the target, so it was refused (\(reason)); snapshot again and use a ref.")
+        }
     }
 
     /// Pure: may a click on an element reading `label` go ahead in a pane with `role`? Panes that are not
@@ -254,7 +334,7 @@ enum FloatAssistant {
             + "\(config.summary). Before any action whose kind is ask, call assistant_confirm(kind, summary) with what, "
             + "to whom and how much, and go on only after it grants; off means don't do it, hand it to the user. "
             + "Floaterm refuses guarded clicks (결제·구매·Pay·Buy, 보내기·Send, 게시·Post, 가입·Sign up, 전화·Call, 삭제·Delete) "
-            + "in assistant panes without that approval. 비서 칸에서는 돈·보내기·게시·가입·전화·삭제 전에 assistant_confirm 을 먼저 불러. "
+            + "in assistant panes without that approval, refuses targets it cannot read, and refuses browser_eval there. 비서 칸에서는 돈·보내기·게시·가입·전화·삭제 전에 assistant_confirm 을 먼저 불러. "
             + "Never store or type card numbers: use the payment method saved on the site, or hand over to the user. "
             + "Passwords only via browser_fill_secret; 2FA codes and CAPTCHAs via browser_ask_owner. "
             + "Mail tidying only reads, labels and archives (deleting is the delete kind). " + phone
