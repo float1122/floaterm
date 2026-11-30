@@ -5288,18 +5288,15 @@ private extension Result {
         return (cats, find("CPU"), find("RAM"))
     }
 
-    @Test func pingkoSitsBeforeCpuAndAkaBeforeRamAfterTheQuota() throws {
-        let quota = NSAttributedString(string: "남은 한도  work 90/97")
+    @Test func pingkoSitsBeforeCpuAndAkaBeforeRam() throws {
         let pingko = FloatStatusItem.catSegment(NSTextAttachment(), image: FloatCatArt.image(frame: 0, fur: FloatCatArt.pingkoFur))
         let aka = FloatStatusItem.catSegment(NSTextAttachment(), image: FloatCatArt.image(frame: nil, fur: FloatCatArt.akaFur))
-        let title = FloatStatusItem.composeTitle(
-            quota: quota,
-            monitor: FloatStatusItem.monitorTitle(reading(), disk: nil, pingko: pingko, aka: aka))
+        let title = FloatStatusItem.bandTitle(reading(), disk: nil, pingko: pingko, aka: aka, mode: .full)
         let found = positions(title)
         try #require(found.cats.count == 2)
         let cpu = try #require(found.cpu)
         let ram = try #require(found.ram)
-        #expect(found.cats[0] > quota.length)
+        #expect(found.cats[0] == 0)
         #expect(found.cats[0] < cpu)
         #expect(found.cats[1] > cpu)
         #expect(found.cats[1] < ram)
@@ -5307,7 +5304,7 @@ private extension Result {
 
     @Test func catsOffLeavesNoAttachmentAndTheTitleIsTheReadingsAlone() {
         let monitor = FloatStatusItem.monitorTitle(reading(), disk: nil)
-        let title = FloatStatusItem.composeTitle(quota: nil, monitor: monitor)
+        let title = FloatStatusItem.bandTitle(reading(), disk: nil, pingko: nil, aka: nil, mode: .full)
         #expect(positions(title).cats.isEmpty)
         #expect(title.string == monitor.string)
         #expect(title.string.hasPrefix("CPU 37%"))

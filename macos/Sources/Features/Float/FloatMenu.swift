@@ -442,52 +442,44 @@ final class FloatUpgradeMenu: NSObject, NSMenuDelegate {
     }
 }
 
-/// Menu bar extra that shows the remaining Claude plan usage at a glance.
+/// Menu bar band: the cats with CPU, RAM and disk readings. When macOS hides it for lack of room
+/// (e.g. right of the notch) it shrinks to the cats alone; see FloatBandLayout.
+/// Claude plan usage lives in the click popover and the right-click menu, not in the band.
 final class FloatStatusItem: NSObject {
     static let shared = FloatStatusItem()
 
     private var item: NSStatusItem?
-    private var cancellable: AnyCancellable?
+    private var layout = FloatBandLayout()
+    private var screenObserver: NSObjectProtocol?
 
     func start() {
-        cancellable = FloatUsageMonitor.shared.$accounts.map { _ in () }
-            .merge(with: FloatLimitStore.shared.$entries.map { _ in () },
-                   FloatProfileStore.shared.$accounts.map { _ in () }, FloatProfileStore.shared.$custom.map { _ in () })
-            .receive(on: RunLoop.main)
-            .sink { [weak self] in self?.refresh() }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.layout.screenChanged()
+            self?.refresh()
+        }
         refresh()
         startSampling()
     }
 
     func refresh() {
-        let rows = FloatUsageMonitor.shared.allAccountRows().filter { $0.quota != nil }
-        let reading = FloatSystemModel.shared.reading
-        guard !rows.isEmpty || reading != nil else {
+        guard let reading = FloatSystemModel.shared.reading else {
             if let item { NSStatusBar.system.removeStatusItem(item) }
             item = nil
             return
         }
         let item = self.item ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.item = item
-        var tooltip: [String] = []
-        let quota: NSAttributedString? = rows.isEmpty ? nil : Self.title(for: rows)
-        if !rows.isEmpty {
-            tooltip.append("Claude 남은 한도 (계정별 5시간 / 주간, %)")
+        var pingko: NSAttributedString?
+        var aka: NSAttributedString?
+        if !Self.catsOff {
+            pingko = Self.catSegment(pingkoAttachment, image: pingkoImage)
+            aka = Self.catSegment(akaAttachment, image: akaImage)
         }
-        var monitor: NSAttributedString?
-        if let reading {
-            var pingko: NSAttributedString?
-            var aka: NSAttributedString?
-            if !Self.catsOff {
-                pingko = Self.catSegment(pingkoAttachment, image: pingkoImage)
-                aka = Self.catSegment(akaAttachment, image: akaImage)
-            }
-            monitor = Self.monitorTitle(reading, disk: FloatSystemModel.shared.disk, pingko: pingko, aka: aka)
-            tooltip.append(Self.monitorTooltip(reading))
-        }
-        lastTitle = Self.composeTitle(quota: quota, monitor: monitor)
+        lastTitle = Self.bandTitle(reading, disk: FloatSystemModel.shared.disk, pingko: pingko, aka: aka, mode: layout.mode)
         item.button?.attributedTitle = lastTitle
-        item.button?.toolTip = tooltip.joined(separator: "\n")
+        item.button?.toolTip = Self.monitorTooltip(reading)
         item.button?.imagePosition = .noImage
         item.button?.target = self
         item.button?.action = #selector(buttonClicked(_:))
@@ -505,14 +497,18 @@ final class FloatStatusItem: NSObject {
         button.needsDisplay = true
     }
 
-    /// Quota, then the CPU/RAM/swap/disk reading (cats included). Empty parts are skipped.
-    static func composeTitle(quota: NSAttributedString?, monitor: NSAttributedString?) -> NSAttributedString {
-        let result = NSMutableAttributedString()
-        for part in [quota, monitor] {
-            guard let part, part.length > 0 else { continue }
-            if result.length > 0 { result.append(NSAttributedString(string: "   ")) }
-            result.append(part)
+    /// Full: cats with the CPU/RAM/swap/disk readings. Compact: the two cats alone, no numbers.
+    /// With the cats off there is nothing to shrink to, so the readings stay.
+    static func bandTitle(_ reading: FloatSystemReading, disk: (available: Int64, total: Int64)?,
+                          pingko: NSAttributedString?, aka: NSAttributedString?,
+                          mode: FloatBandLayout.Mode) -> NSAttributedString {
+        guard mode == .compact, let pingko, let aka else {
+            return monitorTitle(reading, disk: disk, pingko: pingko, aka: aka)
         }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        let result = NSMutableAttributedString(attributedString: pingko)
+        result.append(NSAttributedString(string: "\u{2009}", attributes: [.font: font]))
+        result.append(aka)
         return result
     }
 
@@ -570,12 +566,26 @@ final class FloatStatusItem: NSObject {
         }
         cats.setLoads(cpu: reading.cpuPercent, ram: reading.ramPressure)
         refresh()
+        updateLayout()
         updateCats()
+    }
+
+    private var bandVisible: Bool {
+        item?.button?.window?.occlusionState.contains(.visible) ?? false
+    }
+
+    /// Too little room (hidden band) drops the numbers; FloatBandLayout retries them later.
+    private func updateLayout() {
+        guard !Self.catsOff, item != nil else { return }
+        let before = layout.mode
+        if layout.observe(visible: bandVisible, now: Date()) != before {
+            refresh()
+        }
     }
 
     /// Cats run only while the bar is on screen and the cat switch is on. Off: they leave the bar.
     private func updateCats() {
-        let onScreen = item?.button?.window?.occlusionState.contains(.visible) ?? false
+        let onScreen = bandVisible
         if Self.catsOff {
             cats.stop()
         } else if onScreen {
@@ -674,22 +684,6 @@ final class FloatStatusItem: NSObject {
                 isController: false)
         }
         return roots
-    }
-
-    /// "남은 한도  contact 58/82  work 90/97" — remaining 5h/7d per account.
-    private static func title(for rows: [FloatUsageMonitor.AccountRow]) -> NSAttributedString {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-        let dim: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
-        let result = NSMutableAttributedString(string: "남은 한도", attributes: dim)
-        for row in rows {
-            guard let quota = row.quota else { continue }
-            result.append(NSAttributedString(string: "  \(row.short) ", attributes: dim))
-            let windows = [quota.fiveHour, quota.sevenDay]
-            let lowest = windows.compactMap { $0.map(FloatUsageStyle.remaining) }.min() ?? 100
-            let numbers = windows.map { $0.map { String(FloatUsageStyle.remaining($0)) } ?? "–" }.joined(separator: "/")
-            result.append(NSAttributedString(string: numbers, attributes: [.font: font, .foregroundColor: FloatUsageStyle.nsColor(remaining: lowest)]))
-        }
-        return result
     }
 
     private func menu() -> NSMenu {
