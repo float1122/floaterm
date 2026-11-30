@@ -1,0 +1,223 @@
+{
+  "_comment": "Fallback role table for panes without a preset and for backfill (session-name / cwd patterns, aliases). Preset -> scope lives in scopes.json (Floaterm support folder), seeded from scopes.default.json.",
+  "roles": [
+    {
+      "key": "controller",
+      "label": "컨트롤러",
+      "aliases": [
+        "controller",
+        "컨트롤러",
+        "control-room",
+        "컨트롤러세션",
+        "control-room세션"
+      ],
+      "session_patterns": [
+        "^control-room(-[0-9a-z]+)?$",
+        "^Claude 프리셋 멀티 터미널 앱$",
+        "^control-room 폴더"
+      ],
+      "cwd_patterns": [
+        "/control-room(/|$)"
+      ],
+      "keywords": [
+        "floatterm",
+        "플로트텀",
+        "플로트 텀",
+        "컨트롤러",
+        "control-room"
+      ]
+    },
+    {
+      "key": "appa",
+      "label": "앱A",
+      "aliases": [
+        "appa",
+        "앱A",
+        "앱A세션",
+        "appa-main"
+      ],
+      "session_patterns": [
+        "^appa-main(-[0-9a-z]+)?$",
+        "^앱A 지표 조사$"
+      ],
+      "cwd_patterns": [
+        "/appa-main(/|$)",
+        "/appa-(?!academy)[a-z0-9-]+(/|$)"
+      ],
+      "keywords": [
+        "앱A",
+        "appa",
+        "회원가입",
+        "프로필",
+        "featureX"
+      ]
+    },
+    {
+      "key": "appb",
+      "label": "앱B",
+      "aliases": [
+        "appb",
+        "앱B",
+        "앱B세션"
+      ],
+      "session_patterns": [
+        "^appb(-[0-9a-z]+)?$",
+        "^앱B 결제 작업$"
+      ],
+      "cwd_patterns": [
+        "/appb[a-z0-9-]*(/|$)",
+        "/acad-appb-api(/|$)"
+      ],
+      "keywords": [
+        "앱B",
+        "appb",
+        "파트너 api",
+        "셀러 지급"
+      ]
+    },
+    {
+      "key": "appe",
+      "label": "앱E공부",
+      "aliases": [
+        "appe",
+        "앱E공부",
+        "앱E공부세션",
+        "academy"
+      ],
+      "session_patterns": [
+        "^appe(-[0-9a-z]+)?$",
+        "^앱E 공부 정리$"
+      ],
+      "cwd_patterns": [
+        "/appa-academy[a-z0-9-]*(/|$)",
+        "/academy-[a-z0-9-]+(/|$)",
+        "/acad-[a-z0-9-]+(/|$)"
+      ],
+      "keywords": [
+        "앱E공부",
+        "appe",
+        "강의",
+        "아카데미",
+        "academy"
+      ]
+    },
+    {
+      "key": "homepage",
+      "label": "homepage",
+      "aliases": [
+        "homepage",
+        "홈페이지",
+        "홈페이지세션"
+      ],
+      "session_patterns": [
+        "^appe\\.com 홈페이지",
+        "^homepage"
+      ],
+      "cwd_patterns": [
+        "/homepage[^/]*(/|$)"
+      ],
+      "keywords": [
+        "홈페이지",
+        "example.com",
+        "랜딩",
+        "homepage"
+      ]
+    },
+    {
+      "key": "ad",
+      "label": "광고",
+      "aliases": [
+        "ad",
+        "광고",
+        "광고세션",
+        "ad-studio"
+      ],
+      "session_patterns": [
+        "^ad-studio(-[0-9a-z]+)?$",
+        "^광고 카드뉴스$"
+      ],
+      "cwd_patterns": [
+        "/ad-studio(/|$)",
+        "/ad-studio(/|$)"
+      ],
+      "keywords": [
+        "광고",
+        "카드뉴스",
+        "캠페인",
+        "배너",
+        "campaign"
+      ]
+    },
+    {
+      "key": "shop",
+      "label": "스마트스토어",
+      "aliases": [
+        "shop",
+        "스마트스토어",
+        "스마트스토어세션",
+        "온라인 스토어"
+      ],
+      "session_patterns": [
+        "^shop"
+      ],
+      "cwd_patterns": [
+        "/shop[^/]*(/|$)"
+      ],
+      "keywords": [
+        "스마트스토어",
+        "네이버스토어",
+        "상품 등록",
+        "shop"
+      ]
+    },
+    {
+      "key": "gamea",
+      "label": "게임A",
+      "aliases": [
+        "gamea",
+        "게임A",
+        "게임A세션",
+        "게임A게임"
+      ],
+      "session_patterns": [
+        "^game-a"
+      ],
+      "cwd_patterns": [
+        "/game-a(/|$)"
+      ],
+      "keywords": [
+        "게임A",
+        "스테이지",
+        "game-a",
+        "레벨 디자인",
+        "unity"
+      ]
+    },
+    {
+      "key": "owner",
+      "label": "오너",
+      "aliases": [
+        "owner",
+        "오너",
+        "오너",
+        "오너채널",
+        "오너님"
+      ],
+      "session_patterns": [],
+      "cwd_patterns": [],
+      "keywords": []
+    },
+    {
+      "key": "peer",
+      "label": "다른 세션",
+      "aliases": [
+        "peer",
+        "다른 세션",
+        "unknown"
+      ],
+      "session_patterns": [],
+      "cwd_patterns": [],
+      "keywords": []
+    }
+  ]
+}

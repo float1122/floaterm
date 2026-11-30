@@ -1,0 +1,26 @@
+{
+  "_comment": "UI noise only. 'tool'/'status' lines are dropped. 'progress' = a one-line assistant block that only announces an action (no facts); dropped. Prose with facts is always kept. Add new patterns here.",
+  "tool": [
+    "^\\s*Ran \\d+ (shell )?commands?\\b",
+    "^\\s*(Read|Wrote|Edited|Updated|Searched( for)?|Listed|Fetched|Created) \\d+ ",
+    "^\\s*Message queued for delivery\\b",
+    "→ sent to .*another Claude session",
+    "^\\s*[⏺●]?\\s*(Bash|Read|Write|Edit|Grep|Glob|Agent|Task|WebFetch|Skill)\\(",
+    "^\\s*⎿",
+    "^\\s*Agent (launched|started|finished)\\b"
+  ],
+  "status": [
+    "^\\s*[✻✽✶✳✢·*]\\s+\\S.*(…|\\.\\.\\.|\\bto finish\\b|\\(esc to interrupt\\)|tokens)",
+    "^\\s*[✻✽✶✳✢]\\s",
+    "Waiting for \\d+ background agents? to finish",
+    "^\\s*\\(esc to interrupt\\)",
+    "^\\s*⏵⏵",
+    "^\\s*\\? for shortcuts",
+    "^\\s*[─━]{8,}\\s*$",
+    "^\\s*ctrl\\+[a-z] to "
+  ],
+  "progress": [
+    "^(지금|이제|먼저|바로)?\\s?[^.!?\\n]{0,30}(할게|볼게|하는 중(이야)?|중이야|돌려볼게|확인할게|살펴볼게|시작할게|옮길게|찾아볼게)[.!…~]*$",
+    "^(Let me|I'll|I will|Now I'll|Checking|Looking)\\b[^.\\n]{0,60}[.…:]?$"
+  ]
+}

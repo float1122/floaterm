@@ -1,0 +1,298 @@
+import AppKit
+import OSLog
+
+/// Answers a Claude Code permission dialog in another pane (the controller
+/// reviews and presses; what really needs the owner goes to the owner on Telegram).
+/// Every answer names the dialog by its hash, so a dialog that changed in between is never
+/// answered, and every answer is logged as `permission_answered`. Main thread only.
+enum FloatPromptAnswer {
+    private static let logger = Logger(subsystem: "do.float.term", category: "prompt")
+
+    enum Answerer: String {
+        case controller
+        case owner
+    }
+
+    /// Commands the controller may not approve by itself, whatever its own rules say; only the
+    /// owner's Telegram reply can (force pushes, database writes, keys and permissions, payments,
+    /// deleting a root or home folder, editing secrets or CI, interpreter one-liners, pipes into a
+    /// shell or interpreter, copies to another host, AppleScript). A floor, not the whole policy: the
+    /// owner chose the controller to review and press the rest, so this is a denylist
+    /// on top of the controller's own rules rather than an allowlist that would send nearly
+    /// every dialog back to the owner.
+    static let ownerOnly: [(reason: String, pattern: NSRegularExpression)] = [
+        ("강제 푸시", #"(?i)\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(\s--force(-with-lease)?\b|\s-[a-z]*f[a-z]*\b|\s\+[^\s]+)"#),
+        ("DB 쓰기·삭제", #"(?i)\b(drop|truncate)\s+(table|database|schema)\b|\bdelete\s+from\b|\bupdate\s+[\w."]+\s+set\b|\balter\s+table\b|\binsert\s+into\b"#),
+        ("DB 마이그레이션", #"(?i)\bmigrate\s+(deploy|reset)\b|\bdb\s+push\b|--accept-data-loss"#),
+        ("키·권한", #"(?i)\bsudo\b|\bchmod\b|\bchown\b|\bgh\s+(secret|auth)\b|\bsecurity\s+(add|delete)-\w+-password\b|\bssh-keygen\b|\bkeychain\b"#),
+        ("결제", #"(?i)\b(payout|refund|billing|payment|charge)s?\b"#),
+        ("루트·홈 삭제", #"\brm\b[^\n;&|]*\s(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b[^\n;&|]*\s(/|/\*|~|~/\*?|\$HOME|\$\{HOME\})(\s|$)"#),
+        ("간접 실행", #"(?i)\b(bash|sh|zsh)\s+-[a-z]*c\b|\beval\b|\bxargs\b|\$\(|`"#),
+        ("민감 파일", #"(?i)(^|[\s/])(\.env\b|\.ssh/|id_(rsa|ed25519)|\.pem\b|\.p12\b|\.aws/|\.github/workflows/|\.netrc\b|credentials|\.claude/|\.mcp\.json|\.git/hooks|\.(zshrc|bashrc|bash_profile|zprofile|profile)\b|CLAUDE\.md|owner-reply\.key\b|do\.float\.term\.plist\b)"#),
+        // Code handed to an interpreter inline (`python3 -c`, `node -e`, `perl -pe`, `python3 - <<EOF`,
+        // `php -r`, `deno eval`): whatever the command line shows, the code it runs is not reviewed.
+        ("인터프리터 한 줄 실행", #"(?i)(^|[\s;&|(/])(python[0-9.]*|pypy[0-9.]*|node|nodejs|perl[0-9.]*|ruby|lua|tclsh|pwsh|powershell)((\s+-[^\s<]+)*\s+(-[a-z]*[ce]\b|--eval\b|--command\b|-(?=\s|$))|(\s+-[^\s<]+)*\s*<<)|(^|[\s;&|(/])php(\s+-\S+)*\s+-r\b|\b(deno|bun)\s+(eval|-e)\b"#),
+        // Anything piped or substituted into a shell or interpreter runs unseen code (`curl … | sh`).
+        ("파이프로 실행", #"\|\s*(sudo\s+)?(env\s+)?(\S*/)?((ba|z|da|k|c|tc|fi)?sh|python[0-9.]*|pypy[0-9.]*|node|nodejs|perl[0-9.]*|ruby|php|lua|deno|bun|osascript|pwsh)\b|(^|[\s;&|(/])((ba|z)?sh|source|\.)\s+<\("#),
+        // Copying files or data to another host.
+        ("네트워크 복사·전송", #"(^|[\s;&|(/])(scp|sftp|nc|ncat|netcat|socat)(\s|$)|\brsync\b[^\n;&|]*\s[\w.@-]+:|\bcurl\b[^\n;&|]*\s(-T|--upload-file|-F|--form|-d\s*@|--data(-binary|-raw|-urlencode)?[\s=]+@)|\bwget\b[^\n;&|]*\s--(post|body)-file\b|\|\s*(ssh|nc|ncat|socat)\b"#),
+        // AppleScript/JXA drives other apps with the user's rights (mail, keychain prompts, Finder).
+        ("AppleScript", #"(^|[\s;&|(/])osascript\b"#),
+        // FloatTerm's own settings (e.g. the agent browser's shared-store opt-in) are the owner's.
+        ("FloatTerm 설정", #"\bdefaults\s+(write|delete|import)\s+do\.float\.term\b"#),
+    ].map { ($0.0, try! NSRegularExpression(pattern: $0.1)) }
+
+    /// Why the controller alone may not approve this dialog, or nil. Reads the dialog's raw text
+    /// (also with screen line breaks removed, so a wrapped command still matches) and, when given,
+    /// the pending tool call the pane's PreToolUse hook recorded; any of them can make it owner-only.
+    /// `cwd` is the pane's folder; file paths (the dialog's and the tool call's file_path) must
+    /// resolve inside it.
+    static func ownerOnlyReason(_ prompt: FloatPermissionPrompt, toolInput: String? = nil,
+                                toolFilePath: String? = nil, cwd: String? = nil) -> String? {
+        var paths: [String] = []
+        if isFileDialog(prompt), let path = prompt.policyText.split(separator: "\n").dropFirst().first { paths.append(String(path)) }
+        if let toolFilePath { paths.append(toolFilePath) }
+        if toolInput == unreadableToolInput { return "도구 입력 확인 불가" }
+        if paths.contains(where: { outsideProject($0, cwd: cwd) }) { return "프로젝트 밖 파일" }
+        let texts = [prompt.policyText, prompt.policyText.replacingOccurrences(of: "\n", with: ""), toolInput ?? ""]
+        for text in texts where !text.isEmpty {
+            if let hit = ownerOnly.first(where: { $0.pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }) {
+                return hit.reason
+            }
+        }
+        return nil
+    }
+
+    /// True unless `path` resolves (symlinks too) inside `cwd`. No folder known, or a ".." part,
+    /// counts as outside. `cwd` only counts as a project when it lies inside the home folder,
+    /// below its top-level dot folders and Library; "/", /Users, home itself, system folders and
+    /// other spellings of home (/System/Volumes/Data/...) are no boundary. Compared without case
+    /// only when the home volume is case-insensitive (`homeIsCaseSensitive`).
+    static func outsideProject(_ path: String, cwd: String?, home: String = NSHomeDirectory(),
+                               caseSensitive: Bool = homeIsCaseSensitive) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespaces)
+        guard let cwd, !cwd.isEmpty, !trimmed.isEmpty,
+              !trimmed.split(separator: "/").contains("..") else { return true }
+        func canonical(_ url: URL) -> String {
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            return caseSensitive ? path : path.lowercased()
+        }
+        let root = canonical(URL(fileURLWithPath: cwd))
+        let homeRoot = canonical(URL(fileURLWithPath: home))
+        guard root.hasPrefix(homeRoot + "/"),
+              let top = root.dropFirst(homeRoot.count + 1).split(separator: "/").first,
+              !top.hasPrefix("."), top.lowercased() != "library" else { return true }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let resolved = canonical(URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)))
+        return !(resolved == root || resolved.hasPrefix(root + "/"))
+    }
+
+    /// Whether the home folder's volume tells names apart by case. Unknown counts as case-sensitive,
+    /// so a path is never folded into the project by a case it may not share.
+    static let homeIsCaseSensitive: Bool = {
+        let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        return values?.volumeSupportsCaseSensitiveNames ?? true
+    }()
+
+    /// file_path (or notebook_path) of the pane's pending tool call, if recent.
+    static func pendingToolFilePath(paneID: String, now: Date = Date()) -> String? {
+        let url = FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tool")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date, now.timeIntervalSince(modified) < 600,
+              let data = try? Data(contentsOf: url),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let input = json["tool_input"] as? [String: Any] else { return nil }
+        return (input["file_path"] ?? input["notebook_path"]) as? String
+    }
+
+    static func isFileDialog(_ prompt: FloatPermissionPrompt) -> Bool {
+        ["edit", "create", "write", "update"].contains { prompt.title.lowercased().hasPrefix($0) }
+    }
+
+    /// Marks a recent tool record that cannot be read (cut at 64 KB, or not JSON): owner-only.
+    static let unreadableToolInput = "\u{0}unreadable-tool-input"
+
+    /// The tool call the pane's PreToolUse hook recorded (name and input values), if recent.
+    static func pendingToolInput(paneID: String, now: Date = Date()) -> String? {
+        let url = FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tool")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date, now.timeIntervalSince(modified) < 600 else { return nil }
+        guard let data = try? Data(contentsOf: url) else { return unreadableToolInput }
+        return toolInputText(data) ?? unreadableToolInput
+    }
+
+    /// "tool_name" plus every string in "tool_input", one per line (pure, tested).
+    static func toolInputText(_ data: Data) -> String? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        var lines = [json["tool_name"] as? String ?? ""]
+        func collect(_ value: Any) {
+            if let s = value as? String { lines.append(s) }
+            else if let d = value as? [String: Any] { d.keys.sorted().forEach { collect(d[$0]!) } }
+            else if let a = value as? [Any] { a.forEach(collect) }
+        }
+        if let input = json["tool_input"] { collect(input) }
+        return lines.joined(separator: "\n")
+    }
+
+    /// A choice that lets the command run ("Yes …"), as opposed to "No …".
+    static func approves(_ option: FloatPermissionPrompt.Option) -> Bool {
+        option.label.lowercased().hasPrefix("yes")
+    }
+
+    /// A choice that keeps allowing beyond this one dialog ("don't ask again", "allow all").
+    static func widens(_ option: FloatPermissionPrompt.Option) -> Bool {
+        let label = option.label.lowercased()
+        return label.contains("don't ask again") || label.contains("dont ask again") || label.contains("allow all")
+            || label.contains("always") || label.contains("during this session")
+    }
+
+    /// nil when `choice` may be pressed on `current` for `hash` by `by`; otherwise why not.
+    /// The policy reads `current.policyText`, the raw full command.
+    static func refusal(current: FloatPermissionPrompt?, hash: String, choice: Int, by: Answerer,
+                        toolInput: String? = nil, toolFilePath: String? = nil, cwd: String? = nil) -> String? {
+        guard let current else { return "지금 그 패널에 권한 확인 창이 없어" }
+        guard current.hash == hash else { return "그사이 창이 바뀌었어 (지금 hash \(current.hash)). events_since 로 새 창을 보고 다시 판단해" }
+        guard let option = current.options.first(where: { $0.number == choice }) else {
+            return "그 창에 \(choice)번 선택지가 없어"
+        }
+        if by == .controller, approves(option), !current.complete {
+            return "창 위쪽까지 다 읽지 못해서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
+        }
+        if by == .controller, approves(option), widens(option) {
+            return "「다시 묻지 않기」처럼 앞으로도 허용하는 선택지는 오너만 고를 수 있어. 1번(이번만) 또는 pane_prompt_ask_owner"
+        }
+        if by == .controller, approves(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath, cwd: cwd) {
+            return "\(reason) 명령은 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
+        }
+        return nil
+    }
+
+    /// Presses `choice` on the pane's dialog named `hash`. Returns the tool text.
+    static func answer(paneID: String, choice: Int, hash: String, by: Answerer) -> Result<String, FloatBrowserControl.ControlError> {
+        let current = FloatPermissionWatch.current(paneID: paneID)
+        if let refusal = refusal(current: current, hash: hash, choice: choice, by: by,
+                                 toolInput: pendingToolInput(paneID: paneID), toolFilePath: pendingToolFilePath(paneID: paneID),
+                                 cwd: FloatUsageMonitor.shared.byPane[paneID]?.cwd) {
+            record(paneID: paneID, prompt: current, choice: choice, by: by, outcome: "refused")
+            return .failure(.init(message: refusal))
+        }
+        guard let pane = FloatControllerTools.surface(paneID), let prompt = current else {
+            return .failure(.init(message: "패널을 찾을 수 없어 (paneID 확인)"))
+        }
+        // A real key press picks the option; if the menu only moved to it, Enter confirms.
+        FloatAccountSwitcher.pressDigit(choice, to: pane)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            if FloatPermissionWatch.current(paneID: paneID)?.hash == hash { FloatAccountSwitcher.pressEnter(to: pane) }
+        }
+        record(paneID: paneID, prompt: prompt, choice: choice, by: by, outcome: "pressed")
+        let label = prompt.options.first { $0.number == choice }?.label ?? ""
+        return .success("\(choice). \(FloatRedact.redact(label)) 을 눌렀어 (\(by.rawValue))")
+    }
+
+    private static func record(paneID: String, prompt: FloatPermissionPrompt?, choice: Int, by: Answerer, outcome: String) {
+        var fields: [String: Any] = ["choice": choice, "by": by.rawValue, "outcome": outcome]
+        if let prompt {
+            let shown = prompt.eventFields()
+            fields["hash"] = prompt.hash
+            fields["title"] = shown["title"]
+            fields["detail"] = shown["detail"]
+        }
+        logger.notice("permission \(outcome, privacy: .public) pane=\(paneID, privacy: .public) choice=\(choice, privacy: .public) by=\(by.rawValue, privacy: .public)")
+        FloatEvents.record("permission_answered", paneID: paneID, fields: fields)
+    }
+
+    // MARK: Asking the owner
+
+    struct Pending {
+        let hash: String
+        let messageIDs: [Int]
+        let sentAt: Date
+    }
+
+    private(set) static var pending: [String: Pending] = [:]
+    private static var timer: Timer?
+    static let ownerWait: TimeInterval = 60 * 60
+
+    /// The owner's answer in a reply: exactly one option number ("1", "1번") or one yes/no word.
+    /// Anything else is unclear and nothing is pressed.
+    static func choice(fromReply text: String, options: [FloatPermissionPrompt.Option]) -> Int? {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+        if trimmed.hasSuffix("번") { trimmed.removeLast() }
+        if let number = Int(trimmed), options.contains(where: { $0.number == number }) { return number }
+        let yes: Set<String> = ["예", "네", "응", "ㅇㅇ", "yes", "y", "ok", "허용"]
+        let no: Set<String> = ["아니", "아니요", "아뇨", "ㄴㄴ", "no", "n", "거부"]
+        if no.contains(trimmed) { return options.first { !approves($0) }?.number }
+        if yes.contains(trimmed) { return options.first { approves($0) && !widens($0) }?.number }
+        return nil
+    }
+
+    static func telegramText(prompt: FloatPermissionPrompt, pane: String, note: String?) -> String {
+        let shown = prompt.eventFields()
+        var lines = ["[Floaterm 권한 확인] \(pane)", shown["title"] as? String ?? ""]
+        if let detail = shown["detail"] as? String, !detail.isEmpty { lines.append(detail) }
+        lines.append(shown["question"] as? String ?? "")
+        lines += (shown["options"] as? [String] ?? [])
+        if let note, !note.isEmpty { lines.append("컨트롤러 메모: \(FloatRedact.redact(note))") }
+        lines.append("이 메시지에 번호로 답장해 줘 (예: 1). 그사이 창이 바뀌면 누르지 않아.")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Sends the pane's dialog to the owner; the reply is pressed when it comes (hash checked again).
+    static func askOwner(paneID: String, hash: String, note: String?, completion: @escaping FloatBrowserControl.Completion) {
+        guard let prompt = FloatPermissionWatch.current(paneID: paneID), prompt.hash == hash else {
+            return completion(.failure(.init(message: "그 창이 지금 없거나 바뀌었어 (hash 확인)")))
+        }
+        let binary = FloatTelegramAlert.shared.binary
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            return completion(.failure(.init(message: "floaterm-alert 이 없어서 오너에게 보낼 수 없어")))
+        }
+        // The reply is only trusted when the relay signs it with this key (FloatOwnerReplyAuth).
+        guard FloatOwnerReplyAuth.loadOrCreateKey() != nil else {
+            return completion(.failure(.init(message: "답장 확인 키(owner-reply.key)를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
+        }
+        let name = FloatUsageMonitor.shared.byPane[paneID]?.sessionName ?? paneID
+        let text = telegramText(prompt: prompt, pane: name, note: note)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let output = FloatOwnerAsk.send(binary: binary, message: text, file: nil) ?? ""
+            DispatchQueue.main.async {
+                let ids = FloatOwnerAsk.messageIDs(fromSendOutput: output)
+                guard !ids.isEmpty else { return completion(.failure(.init(message: "텔레그램 전송 실패"))) }
+                pending[paneID] = Pending(hash: hash, messageIDs: ids, sentAt: Date())
+                FloatEvents.record("permission_owner_asked", paneID: paneID, fields: ["hash": hash, "messages": ids.map(String.init).joined(separator: ",")])
+                startWatching()
+                completion(.success(.init(text: "오너 텔레그램으로 물었어. 답장이 오면 Floaterm이 hash 를 다시 확인하고 눌러 (결과는 permission_answered 이벤트).")))
+            }
+        }
+    }
+
+    private static func startWatching() {
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in checkReplies() }
+    }
+
+    private static func checkReplies() {
+        let now = Date()
+        for (paneID, ask) in pending where now.timeIntervalSince(ask.sentAt) > ownerWait {
+            pending[paneID] = nil
+            FloatEvents.record("permission_owner_expired", paneID: paneID, fields: ["hash": ask.hash])
+        }
+        guard !pending.isEmpty else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        // Only relay-signed replies from a private inbox count; anything else is ignored.
+        let inbox = FloatOwnerReplyAuth.readInbox()
+        let key = FloatOwnerReplyAuth.loadOrCreateKey()
+        for (paneID, ask) in pending {
+            guard let reply = FloatOwnerAsk.reply(inInbox: inbox, to: ask.messageIDs, key: key) else { continue }
+            pending[paneID] = nil
+            let current = FloatPermissionWatch.current(paneID: paneID)
+            guard let choice = choice(fromReply: reply, options: current?.options ?? []) else {
+                FloatEvents.record("permission_owner_unclear", paneID: paneID, fields: ["hash": ask.hash])
+                continue
+            }
+            _ = answer(paneID: paneID, choice: choice, hash: ask.hash, by: .owner)
+        }
+    }
+}

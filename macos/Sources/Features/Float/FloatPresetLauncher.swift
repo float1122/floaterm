@@ -1,0 +1,184 @@
+import AppKit
+
+/// Opens terminals from presets. The command is sent as initial shell input
+/// (not as the surface command) so the login shell stays alive after the
+/// command exits and the pane never closes unexpectedly.
+enum FloatPresetLauncher {
+    enum Target {
+        case tab
+        case window
+        case split(SplitTree<Ghostty.SurfaceView>.NewDirection)
+    }
+
+    static func surfaceConfiguration(for preset: FloatPreset,
+                                     tokenStore: FloatClaudeTokenStore = .shared,
+                                     profileStore: FloatProfileStore = .shared,
+                                     autoMemoryOff: Bool = FloatAutoMemory.isOff(),
+                                     hasLogin: @escaping (FloatProfile) -> Bool = { FloatClaudeLoginCache.shared.hasLogin($0) }) -> Ghostty.SurfaceConfiguration {
+        configuration(for: preset, tokenStore: tokenStore, profileStore: profileStore,
+                      autoMemoryOff: autoMemoryOff, hasLogin: hasLogin).config
+    }
+
+    /// The surface for a preset, and whether its claude line types the stored token (recorded on the launch).
+    static func configuration(for preset: FloatPreset,
+                              tokenStore: FloatClaudeTokenStore = .shared,
+                              profileStore: FloatProfileStore = .shared,
+                              autoMemoryOff: Bool = FloatAutoMemory.isOff(),
+                              hasLogin: @escaping (FloatProfile) -> Bool = { FloatClaudeLoginCache.shared.hasLogin($0) })
+        -> (config: Ghostty.SurfaceConfiguration, tokenInjected: Bool) {
+        var config = Ghostty.SurfaceConfiguration()
+        config.workingDirectory = preset.resolvedFolder
+        let profile = profileStore.profile(id: preset.profileID)
+        let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile, store: tokenStore, hasLogin: hasLogin)
+        config.initialInput = initialInput(for: preset.command, profile: profile, designated: profileStore.designated,
+                                           tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
+        applyProfile(preset.profileID, store: profileStore, to: &config)
+        trustFolder(command: preset.command, folder: config.workingDirectory, profile: profile)
+        return (config, typesToken(command: preset.command, tokenFile: tokenFile))
+    }
+
+    /// Restore path: re-run a saved launch command in the restored surface.
+    static func surfaceConfiguration(restoring launch: FloatLaunch, workingDirectory: String?,
+                                     autoMemoryOff: Bool = FloatAutoMemory.isOff()) -> Ghostty.SurfaceConfiguration {
+        restoration(of: launch, workingDirectory: workingDirectory, autoMemoryOff: autoMemoryOff).config
+    }
+
+    /// Restore path: the saved launch is re-run with today's login decision, so its token flag is re-decided too.
+    static func restoration(of launch: FloatLaunch, workingDirectory: String?,
+                            autoMemoryOff: Bool = FloatAutoMemory.isOff())
+        -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch) {
+        var config = Ghostty.SurfaceConfiguration()
+        config.workingDirectory = workingDirectory
+        let store = FloatProfileStore.shared
+        let profile = store.profile(id: launch.profileID)
+        let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile)
+        config.initialInput = initialInput(for: launch.command, profile: profile, designated: store.designated,
+                                           tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
+        applyProfile(launch.profileID, to: &config)
+        trustFolder(command: launch.command, folder: workingDirectory, profile: profile)
+        var restored = launch
+        restored.tokenInjected = typesToken(command: launch.command, tokenFile: tokenFile)
+        // A saved fallback flag says nothing about this launch: re-decided like the injected one.
+        restored.tokenCarried = restored.tokenInjected
+        return (config, restored)
+    }
+
+    /// A Claude launch in one of our work folders must not stop at the trust dialog (FloatTrustCarryOver.ensure).
+    private static func trustFolder(command: String, folder: String?, profile: FloatProfile) {
+        guard FloatClaudeCommand.isClaude(command.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        FloatTrustCarryOver.ensure(cwd: folder.map { ($0 as NSString).expandingTildeInPath }, accountFile: profile.accountFile)
+    }
+
+    /// The launch line types the stored token only into a claude command.
+    static func typesToken(command: String, tokenFile: URL?) -> Bool {
+        FloatClaudeCommand.isClaude(command.trimmingCharacters(in: .whitespacesAndNewlines)) && tokenFile != nil
+    }
+
+    /// Points Claude Code at the profile's own login via CLAUDE_CONFIG_DIR, and gives it that
+    /// login's long-lived token (if any) through the environment.
+    /// A nil profile ID resolves to the designated default at launch time.
+    static func applyProfile(_ profileID: String?, store: FloatProfileStore = .shared, to config: inout Ghostty.SurfaceConfiguration) {
+        let profile = store.profile(id: profileID)
+        if let dir = profile.configDirectory {
+            try? store.prepare(profile)
+            config.environmentVariables["CLAUDE_CONFIG_DIR"] = dir.path
+        }
+        FloatClaudeToken.applyEnvironment(for: profile, to: &config.environmentVariables)
+    }
+
+    /// Plain panes (no preset, no explicit login) run on the designated login.
+    /// Called for every new surface; an explicit CLAUDE_CONFIG_DIR is never overwritten.
+    /// The token always follows the config dir that is actually used.
+    static func addDesignatedLogin(to environment: inout [String: String]) {
+        guard environment["CLAUDE_CONFIG_DIR"] == nil else { return }
+        let store = FloatProfileStore.shared
+        let designated = store.designated
+        if let dir = designated.configDirectory {
+            try? store.prepare(designated)
+            environment["CLAUDE_CONFIG_DIR"] = dir.path
+        }
+        FloatClaudeToken.applyEnvironment(for: designated, to: &environment)
+    }
+
+    /// Typed before a command that must run on the built-in login while another login is designated
+    /// (the surface inherits the designated CLAUDE_CONFIG_DIR and token otherwise).
+    static func loginPrefix(profile: FloatProfile, designated: FloatProfile, store: FloatClaudeTokenStore = .shared) -> String {
+        guard profile.isDefault && !designated.isDefault else { return "" }
+        return "unset CLAUDE_CONFIG_DIR; "
+    }
+
+    static func initialInput(for command: String) -> String? {
+        initialInput(for: command, profileID: FloatProfile.defaultID)
+    }
+
+    static func initialInput(for command: String, profileID: String?,
+                             store: FloatProfileStore = .shared,
+                             tokenStore: FloatClaudeTokenStore = .shared,
+                             autoMemoryOff: Bool = FloatAutoMemory.isOff(),
+                             hasLogin: @escaping (FloatProfile) -> Bool = { FloatClaudeLoginCache.shared.hasLogin($0) }) -> String? {
+        let profile = store.profile(id: profileID)
+        let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile, store: tokenStore, hasLogin: hasLogin)
+        return initialInput(for: command, profile: profile, designated: store.designated, tokenFile: tokenFile,
+                            autoMemoryOff: autoMemoryOff)
+    }
+
+    /// The token goes only to the claude command itself (`VAR=… claude …`), never into the shell.
+    static func initialInput(for command: String, profile: FloatProfile, designated: FloatProfile, tokenFile: URL?,
+                             autoMemoryOff: Bool = FloatAutoMemory.isOff()) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let prefix = loginPrefix(profile: profile, designated: designated)
+        let token = FloatClaudeCommand.isClaude(trimmed) && tokenFile != nil ? FloatClaudeToken.assignment(tokenFile: tokenFile) : ""
+        let memory = FloatAutoMemory.prefix(for: trimmed, off: autoMemoryOff)
+        return prefix + token + memory + trimmed + "\n"
+    }
+
+    /// - Parameter pane: split next to this pane instead of the focused one.
+    /// - Returns: the surface the preset started in, or nil when none could be created.
+    @discardableResult
+    static func launch(_ preset: FloatPreset, target: Target, at pane: Ghostty.SurfaceView? = nil) -> Ghostty.SurfaceView? {
+        guard let appDelegate = NSApp.delegate as? AppDelegate else { return nil }
+        let ghostty = appDelegate.ghostty
+        let built = configuration(for: preset)
+        let config = built.config
+        let launch = FloatLaunch(
+            presetName: preset.name,
+            command: preset.command,
+            profileID: preset.profileID,
+            homeProfileID: FloatProfileStore.shared.profile(id: preset.profileID).id,
+            tokenInjected: built.tokenInjected,
+            tokenCarried: built.tokenInjected)
+        let keyController = pane?.window?.windowController as? BaseTerminalController
+            ?? NSApp.keyWindow?.windowController as? BaseTerminalController
+            ?? NSApp.mainWindow?.windowController as? BaseTerminalController
+
+        switch target {
+        case .split(let direction):
+            if let controller = keyController,
+               let focused = pane ?? controller.focusedSurface ?? controller.surfaceTree.root?.leftmostLeaf(),
+               let view = controller.newSplit(at: focused, direction: direction, baseConfig: config) {
+                view.floatLaunch = launch
+                return view
+            }
+            return openInNewWindow(config, launch, ghostty)
+
+        case .window:
+            return openInNewWindow(config, launch, ghostty)
+
+        case .tab:
+            let parent = keyController?.window
+            guard let controller = TerminalController.newTab(ghostty, from: parent, withBaseConfig: config) else { return nil }
+            let leaf = controller.surfaceTree.root?.leftmostLeaf()
+            leaf?.floatLaunch = launch
+            return leaf
+        }
+    }
+
+    /// Fresh window for `.window`, and for a split with no terminal to split.
+    private static func openInNewWindow(_ config: Ghostty.SurfaceConfiguration, _ launch: FloatLaunch, _ ghostty: Ghostty.App) -> Ghostty.SurfaceView? {
+        let controller = TerminalController.newWindow(ghostty, withBaseConfig: config)
+        let leaf = controller.surfaceTree.root?.leftmostLeaf()
+        leaf?.floatLaunch = launch
+        return leaf
+    }
+}

@@ -1,0 +1,24 @@
+#!/bin/bash
+# free-llm-harness entry point.
+#   flh start|stop|restart     router (FreeLLMAPI on 127.0.0.1:3001)
+#   flh status [--json]        free quota left per provider/model, resets, current order, optional extra lane
+#   flh tooltest [MODEL...]    Claude Code tool-calling test per model
+#   flh claude [REPO] [...]    free Claude Code (same as ./start-free-claude.sh)
+#   flh scorecard [--repo R]   per model x task type: success, false claims, median turns, hand-off
+#   flh review REPO STEP "why" record that the controller sent a step back
+#   flh relay start|stop|status  watch free sessions' to-controller.md -> controller alerts
+#   flh reply REPO F-nnn|new "text"  post a controller entry to REPO from-controller.md
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+case "${1:-status}" in
+  start|stop|restart) exec bin/router.sh "$1" ;;
+  status) shift || true; exec .venv/bin/python -m harness.status "$@" ;;
+  tooltest) shift; exec .venv/bin/python -m harness.tool_test "$@" ;;
+  claude) shift; exec ./start-free-claude.sh "$@" ;;
+  scorecard) shift; exec .venv/bin/python -m harness.scorecard "$@" ;;
+  review) shift; exec .venv/bin/python -m harness.scorecard review "$@" ;;
+  relay) shift; exec .venv/bin/python -m harness.relay "$@" ;;
+  reply) shift; exec .venv/bin/python -m harness.relay reply "$@" ;;
+  *) grep -E '^#   ' "$0" | cut -c2-; exit 2 ;;
+esac

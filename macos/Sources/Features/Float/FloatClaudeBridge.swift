@@ -1,0 +1,394 @@
+import Foundation
+import OSLog
+
+/// Installs/removes the opt-in Claude Code bridge in ~/.claude/settings.json:
+/// - statusLine: saves the status-line JSON per pane (usage, context), then
+///   runs the user's previous status-line command so their line is kept.
+/// - hooks: record each pane's state (running / question / done) for the
+///   status light and notifications. Existing hooks are left untouched.
+/// Profiles share settings.json via symlink, so one install covers all logins.
+enum FloatClaudeBridge {
+    private static let logger = Logger(subsystem: "do.float.term", category: "bridge")
+
+    static var settingsURL: URL {
+        FloatProfileStore.sharedClaudeDirectory.appendingPathComponent("settings.json")
+    }
+    static var scriptURL: URL { FloatPaths.supportDirectory.appendingPathComponent("claude-statusline.sh") }
+    static var hookScriptURL: URL { FloatPaths.supportDirectory.appendingPathComponent("claude-hook.sh") }
+    static var previousCommandURL: URL { FloatPaths.supportDirectory.appendingPathComponent("statusline-previous") }
+    static var backupURL: URL { settingsURL.deletingLastPathComponent().appendingPathComponent("settings.json.floatterm.bak") }
+
+    /// Hook events we register, with the tool matcher where one applies.
+    static let hookEvents: [(event: String, matcher: String?)] = [
+        ("UserPromptSubmit", nil),
+        // Every call marks a tool in flight (FloatQuietRunning). The script itself picks out AskUserQuestion
+        // (a question).
+        ("PreToolUse", "*"),
+        ("PostToolUse", "*"),
+        ("PostToolUseFailure", "*"),
+        ("Notification", nil),
+        ("Stop", nil),
+        ("StopFailure", nil),
+        ("SessionStart", nil),
+        ("SessionEnd", nil),
+        ("SubagentStart", nil),
+        ("SubagentStop", nil),
+    ]
+
+    enum BridgeError: LocalizedError {
+        case unreadableSettings(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadableSettings(let reason): "~/.claude/settings.json을 읽을 수 없어: \(reason)"
+            }
+        }
+    }
+
+    static var isInstalled: Bool {
+        guard let settings = try? readSettings() else { return false }
+        return statusLineIsOurs(settings)
+    }
+
+    static let script = """
+    #!/bin/sh
+    # FloatTerm Claude Code status-line bridge. Remove via FloatTerm settings.
+    dir="$HOME/Library/Application Support/FloatTerm/usage"
+    mkdir -p "$dir"
+    id="${FLOATTERM_PANE_ID:-external}"
+    case "$id" in *[!A-Za-z0-9-]*|"") id=external ;; esac
+    input=$(cat)
+    printf '%s' "$input" > "$dir/$id.json.tmp" && mv -f "$dir/$id.json.tmp" "$dir/$id.json"
+    printf '%s' "${CLAUDE_CONFIG_DIR:-}" > "$dir/$id.cfg.tmp" && mv -f "$dir/$id.cfg.tmp" "$dir/$id.cfg"
+    prev="$HOME/Library/Application Support/FloatTerm/statusline-previous"
+    if [ -s "$prev" ]; then printf '%s' "$input" | /bin/sh -c "$(cat "$prev")"; fi
+
+    """
+
+    /// Silent on stdout (UserPromptSubmit output is added to the prompt) except a pending tidy-up notice
+    /// (FloatPreNotice: plain on UserPromptSubmit, as additionalContext JSON on PostToolUse). Exits 0, except
+    /// exit 2 when the dream-haiku agent reaches outside its packet folder.
+    static let hookScript = """
+    #!/bin/sh
+    # FloatTerm Claude Code hook bridge: records each pane's state and running subagents.
+    ev="$1"
+    input=$(cat)
+    if [ "$ev" = PreToolUse ]; then
+      case "$input" in
+        *dream-haiku*)
+          # 꿈 (FloatDreamAgent): the dream-haiku agent (hook field agent_type, verified in Claude Code 2.1.327;
+          # FloatDreamVersion keeps dreams off older builds) may only Read packet-<n>-<nonce>.txt and Write a new
+          # reply-<n>-<nonce>.json (128-bit nonce: only the agent that read the packet knows the name) directly inside the mem dream-packets folder, symlinks and .. resolved. Any other tool,
+          # path or an existing reply file, or no verdict at all: denied.
+          packets="$HOME/Library/Application Support/FloatTerm/mem/dream-packets"
+          verdict=$(printf '%s' "$input" | /usr/bin/python3 -I -c '
+    import json, os, re, sys
+    d = json.load(sys.stdin)
+    if d.get("agent_type") != "dream-haiku":
+        print("allow")
+        sys.exit(0)
+    base = os.path.realpath(sys.argv[1])
+    tool = d.get("tool_name")
+    p = (d.get("tool_input") or {}).get("file_path")
+    ok = False
+    if isinstance(p, str) and os.path.isabs(p):
+        name = os.path.basename(p)
+        if tool == "Read" and re.fullmatch(r"packet-[0-9]+-[0-9a-f]{32}[.]txt", name):
+            real = os.path.realpath(p)
+            ok = os.path.dirname(real) == base and os.path.basename(real) == name
+        elif tool == "Write" and re.fullmatch(r"reply-[0-9]+-[0-9a-f]{32}[.]json", name):
+            ok = os.path.realpath(os.path.dirname(p)) == base and not os.path.lexists(p)
+    print("allow" if ok else "deny")' "$packets" 2>/dev/null)
+          if [ "$verdict" != allow ]; then
+            echo "[Floaterm] dream-haiku는 mem/dream-packets/ 의 꾸러미 읽기와 새 reply 쓰기만 돼." >&2
+            exit 2
+          fi ;;
+      esac
+    fi
+    id="${FLOATTERM_PANE_ID:-}"
+    case "$id" in ""|*[!A-Za-z0-9-]*) exit 0 ;; esac
+    dir="$HOME/Library/Application Support/FloatTerm/usage"
+    mkdir -p "$dir"
+    # Tools in flight "<open calls> <epoch of the last PreToolUse> <epoch>" (FloatQuietRunning). Parallel calls
+    # each add one and their PostToolUse takes one off; a turn or session boundary clears the count.
+    flight() {
+      fl="$dir/$id.toolflight"; flock="$dir/$id.flightlock"; tries=0
+      if [ -n "$(find "$flock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$flock" 2>/dev/null; fi
+      until mkdir "$flock" 2>/dev/null; do
+        tries=$((tries + 1)); [ "$tries" -gt 20 ] && break
+        sleep 0.1
+      done
+      open=0; last=0; now=$(date +%s)
+      if [ -s "$fl" ]; then read -r open last _ < "$fl" || true; fi
+      case "$open" in ""|*[!0-9]*) open=0 ;; esac
+      case "$last" in ""|*[!0-9]*) last=0 ;; esac
+      case "$1" in
+        start) open=$((open + 1)); last=$now ;;
+        end) if [ "$open" -gt 0 ]; then open=$((open - 1)); fi ;;
+        clear) open=0 ;;
+      esac
+      printf '%s %s %s\n' "$open" "$last" "$now" > "$fl.tmp" && mv -f "$fl.tmp" "$fl"
+      rmdir "$flock" 2>/dev/null
+    }
+    # Subagents still counted although Claude Code marked them done (stopped ones used to stay in the count).
+    # SubagentStart keeps "<agent id> <meta path>" in .subids; an agent whose meta.json says finished or
+    # stoppedByUser without a SubagentStop is dropped from the count here.
+    prune_subids() {
+      ids="$dir/$id.subids"
+      [ -s "$ids" ] || return 0
+      gone=0; : > "$ids.tmp"
+      while read -r a m; do
+        case "$a" in ""|*[!A-Za-z0-9_-]*) continue ;; esac
+        if [ -n "$m" ] && [ -f "$m" ] && grep -qE '"(finished|stoppedByUser)" *: *true' "$m" 2>/dev/null; then
+          gone=$((gone + 1))
+        else
+          printf '%s %s\\n' "$a" "$m" >> "$ids.tmp"
+        fi
+      done < "$ids"
+      mv -f "$ids.tmp" "$ids"
+      [ "$gone" -gt 0 ] || return 0
+      c=0; t=0
+      if [ -s "$dir/$id.subagents" ]; then read -r c t < "$dir/$id.subagents" || true; fi
+      case "$c" in ""|*[!0-9]*) c=0 ;; esac
+      c=$((c - gone)); if [ "$c" -lt 0 ]; then c=0; fi
+      printf '%s %s\\n' "$c" "$(date +%s)" > "$dir/$id.subagents.tmp" && mv -f "$dir/$id.subagents.tmp" "$dir/$id.subagents"
+    }
+    case "$ev" in
+      PostToolUse|PostToolUseFailure) flight end ;;
+      UserPromptSubmit|Stop|StopFailure|SessionStart|SessionEnd) flight clear ;;
+    esac
+    if [ "$ev" = PreToolUse ]; then
+      tool=$(printf '%s' "$input" | grep -o '"tool_name" *: *"[A-Za-z_]*"' | head -n 1 | tr -d '" ' | cut -d: -f2)
+      flight start
+      case "$tool" in
+        AskUserQuestion) ;;
+        # Any other tool only marks the flight: no state change, no pending-call record.
+        *) exit 0 ;;
+      esac
+    fi
+    notice_file="$dir/$id.notice"
+    if [ -s "$notice_file" ] && { [ "$ev" = UserPromptSubmit ] || [ "$ev" = PostToolUse ]; }; then
+      # A tidy-up notice before an update restart (FloatPreNotice), once, within the hour.
+      read -r nseq nkind < "$notice_file" || true
+      case "$nseq" in
+        ""|*[!0-9]*) ;;
+        *)
+          if [ "$nseq" != "$(cat "$notice_file.seen" 2>/dev/null)" ] && [ "$(($(date +%s) - nseq))" -lt 3600 ]; then
+            printf '%s' "$nseq" > "$notice_file.seen"
+            text=$(sed -n 2p "$notice_file")
+            if [ "$ev" = PostToolUse ]; then
+              printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}' "$text"
+            else
+              echo "$text"
+            fi
+          fi ;;
+      esac
+    fi
+    case "$ev" in
+      SubagentStart|SubagentStop|SessionStart|SessionEnd|Stop|StopFailure)
+        # Running-subagent count: "<count> <epoch of last change>". Missed
+        # SubagentStop events are cleared at session boundaries and when a
+        # stale count sees the main turn stop (30 min).
+        now=$(date +%s); count=0; at=$now
+        if [ -s "$dir/$id.subagents" ]; then read -r count at < "$dir/$id.subagents" || true; fi
+        case "$count" in ""|*[!0-9]*) count=0 ;; esac
+        case "$at" in ""|*[!0-9]*) at=$now ;; esac
+        aid=$(printf '%s' "$input" | grep -o '"agent_id" *: *"[A-Za-z0-9_-]*"' | head -n 1 | sed 's/.*"\\([A-Za-z0-9_-]*\\)"$/\\1/')
+        case "$ev" in
+          SubagentStart)
+            count=$((count + 1)); at=$now
+            tp=$(printf '%s' "$input" | grep -o '"transcript_path" *: *"[^"]*"' | head -n 1 | sed 's/^"transcript_path" *: *"//; s/"$//')
+            case "$tp" in
+              *.jsonl) if [ -n "$aid" ]; then printf '%s %s\\n' "$aid" "${tp%.jsonl}/subagents/agent-$aid.meta.json" >> "$dir/$id.subids"; fi ;;
+            esac ;;
+          SubagentStop)
+            if [ "$count" -gt 0 ]; then count=$((count - 1)); fi; at=$now
+            if [ -n "$aid" ] && [ -s "$dir/$id.subids" ]; then
+              grep -v "^$aid " "$dir/$id.subids" > "$dir/$id.subids.tmp"; mv -f "$dir/$id.subids.tmp" "$dir/$id.subids"
+            fi ;;
+          SessionStart|SessionEnd) count=0; at=$now; rm -f "$dir/$id.subids" ;;
+          Stop|StopFailure) if [ "$((now - at))" -gt 1800 ]; then count=0; fi ;;
+        esac
+        printf '%s %s\n' "$count" "$at" > "$dir/$id.subagents.tmp" && mv -f "$dir/$id.subagents.tmp" "$dir/$id.subagents"
+        prune_subids
+        ;;
+    esac
+    if [ "$ev" = PreToolUse ]; then
+      # The pending tool call (name and input) for FloatTerm's permission-answer policy.
+      ( umask 077; printf '%s' "$input" | head -c 65536 > "$dir/$id.tool.tmp" ) && mv -f "$dir/$id.tool.tmp" "$dir/$id.tool"
+    fi
+    case "$ev" in
+      UserPromptSubmit|PostToolUse|PostToolUseFailure) state=running ;;
+      PreToolUse) state=question ;;
+      Notification)
+        if printf '%s' "$input" | grep -Eq '"notification_type" *: *"idle_prompt"|waiting for your input'; then
+          state=idle
+        else
+          state=question
+        fi ;;
+      Stop) state=done ;;
+      StopFailure) state=stopfail ;;
+      SessionStart) state=idle ;;
+      SessionEnd) state=off ;;
+      *) exit 0 ;;
+    esac
+    msg=$(printf '%s' "$input" | tr '\\n' ' ' | sed -n 's/.*"message" *: *"\\([^"]*\\)".*/\\1/p' | cut -c1-200)
+    if [ "$ev" = StopFailure ]; then
+      # For StopFailure the message is the error code (e.g. authentication_failed).
+      msg=$(printf '%s' "$input" | tr '\\n' ' ' | sed -n 's/.*"error" *: *"\\([a-z_]*\\)".*/\\1/p' | cut -c1-80)
+    fi
+    printf '%s %s %s\\n%s\\n' "$state" "$(date +%s)" "$ev" "$msg" > "$dir/$id.state.tmp" && mv -f "$dir/$id.state.tmp" "$dir/$id.state"
+    exit 0
+
+    """
+
+    static func install() throws {
+        try FloatPaths.ensureSupportDirectory()
+        try FileManager.default.createDirectory(at: FloatPaths.usageDirectory, withIntermediateDirectories: true)
+        try writeExecutable(script, to: scriptURL)
+        try writeExecutable(hookScript, to: hookScriptURL)
+
+        var settings = try readSettings() ?? [:]
+        try backupSettingsOnce()
+
+        var statusLine = settings["statusLine"] as? [String: Any] ?? [:]
+        if !statusLineIsOurs(settings) {
+            // Keep the user's existing status line by chaining it.
+            let previous = statusLine["command"] as? String ?? ""
+            try previous.write(to: previousCommandURL, atomically: true, encoding: .utf8)
+        }
+        // Only replace type/command; keep other keys such as padding.
+        statusLine["type"] = "command"
+        statusLine["command"] = shellQuoted(scriptURL.path)
+        settings["statusLine"] = statusLine
+
+        settings["hooks"] = addingOurHooks(to: removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:]))
+        try writeSettings(settings)
+    }
+
+    static func uninstall() throws {
+        guard var settings = try readSettings() else { return }
+
+        // Only touch statusLine if it is still ours; never clobber a newer one.
+        if statusLineIsOurs(settings) {
+            let previous = (try? String(contentsOf: previousCommandURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if previous.isEmpty {
+                settings.removeValue(forKey: "statusLine")
+            } else {
+                var statusLine = settings["statusLine"] as? [String: Any] ?? [:]
+                statusLine["command"] = previous
+                settings["statusLine"] = statusLine
+            }
+            try? FileManager.default.removeItem(at: previousCommandURL)
+        }
+
+        let hooks = removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:])
+        if hooks.isEmpty { settings.removeValue(forKey: "hooks") } else { settings["hooks"] = hooks }
+        try writeSettings(settings)
+    }
+
+    /// Re-writes the scripts and hooks when an older bridge is installed, so
+    /// hooks added later (e.g. StopFailure) reach existing users without a toggle.
+    static func upgradeIfInstalled() {
+        guard let settings = try? readSettings(), statusLineIsOurs(settings) else { return }
+        let scriptCurrent = (try? String(contentsOf: hookScriptURL, encoding: .utf8)) == hookScript
+        if scriptCurrent, !hooksNeedUpgrade(settings["hooks"] as? [String: Any] ?? [:]) { return }
+        do {
+            try install()
+            logger.notice("bridge upgraded to the current hook set")
+        } catch {
+            logger.error("bridge upgrade failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// True when one of our hook events is missing from settings.json.
+    static func hooksNeedUpgrade(_ hooks: [String: Any]) -> Bool {
+        hookEvents.contains { event, _ in
+            let command = "\(shellQuoted(hookScriptURL.path)) \(event)"
+            let groups = hooks[event] as? [[String: Any]] ?? []
+            return !groups.contains { group in
+                let commands = (group["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String }
+                return commands.contains(command)
+            }
+        }
+    }
+
+    // MARK: Hooks merge
+
+    static func addingOurHooks(to hooks: [String: Any]) -> [String: Any] {
+        var result = hooks
+        for (event, matcher) in hookEvents {
+            var groups = result[event] as? [[String: Any]] ?? []
+            var group: [String: Any] = [
+                "hooks": [["type": "command", "command": "\(shellQuoted(hookScriptURL.path)) \(event)", "timeout": 5]],
+            ]
+            if let matcher { group["matcher"] = matcher }
+            groups.append(group)
+            result[event] = groups
+        }
+        return result
+    }
+
+    static func removingOurHooks(from hooks: [String: Any]) -> [String: Any] {
+        let marker = hookScriptURL.lastPathComponent
+        var result: [String: Any] = [:]
+        for (event, value) in hooks {
+            guard let groups = value as? [[String: Any]] else {
+                result[event] = value
+                continue
+            }
+            let kept = groups.filter { group in
+                let commands = (group["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String }
+                return !commands.contains { $0.contains(marker) }
+            }
+            if !kept.isEmpty { result[event] = kept }
+        }
+        return result
+    }
+
+    // MARK: Helpers
+
+    private static func statusLineIsOurs(_ settings: [String: Any]) -> Bool {
+        let command = (settings["statusLine"] as? [String: Any])?["command"] as? String
+        return command?.contains(scriptURL.lastPathComponent) == true
+    }
+
+    private static func writeExecutable(_ text: String, to url: URL) throws {
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    static func readSettings() throws -> [String: Any]? {
+        guard FileManager.default.fileExists(atPath: settingsURL.path) else { return nil }
+        let data = try Data(contentsOf: settingsURL)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw BridgeError.unreadableSettings("JSON 객체가 아님")
+        }
+        return object
+    }
+
+    static func writeSettings(_ settings: [String: Any]) throws {
+        try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        // Resolve a symlinked settings.json so the link itself is preserved,
+        // and keep the file's permissions (an atomic write would reset them).
+        let target = settingsURL.resolvingSymlinksInPath()
+        let permissions = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
+        try data.write(to: target, options: .atomic)
+        if let permissions {
+            try? FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: target.path)
+        }
+    }
+
+    /// Keep the very first original; never overwrite it on reinstall.
+    static func backupSettingsOnce() throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: settingsURL.path), !fm.fileExists(atPath: backupURL.path) else { return }
+        try fm.copyItem(at: settingsURL.resolvingSymlinksInPath(), to: backupURL)
+    }
+
+    static func shellQuoted(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}

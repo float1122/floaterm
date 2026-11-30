@@ -1,0 +1,6 @@
+# Test commands the harness reruns itself after every free-session step (harness/joblog.py).
+# Keyed by repo path. Harness-owned: the model cannot edit this file (outside the sandbox).
+~/sample-game:
+  - node --test tests
+~/floaterm/free-pipeline/sandbox/calc:
+  - python3 -m pytest -q -p no:cacheprovider

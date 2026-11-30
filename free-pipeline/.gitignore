@@ -1,0 +1,13 @@
+# secrets never live here (they are in ~/.config/free-llm), but be safe
+*.env
+.env*
+keys*
+# local state
+.venv/
+.venv-aider/
+vendor/
+sandbox/
+logs/
+mailbox/
+__pycache__/
+.pytest_cache/

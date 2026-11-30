@@ -1,0 +1,3 @@
+# FreeLLMAPI (MIT) is the router. bin/setup.sh clones and builds exactly this commit.
+repo=https://github.com/tashfeenahmed/freellmapi.git
+commit=8b4c7a36e3e147bb5add2a5ba4fd95dd6f5120d3

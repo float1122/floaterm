@@ -1,0 +1,349 @@
+# Free LLM pool for the free Claude Code session.
+# - providers: one account per provider. Keys live in ~/.config/free-llm/keys.env (600);
+#   only variable NAMES appear here. `reset` is when the provider's daily window rolls over.
+# - chain: fallback order, best first. Order rule: models that PASSED the Claude Code
+#   tool-calling test (harness/tool_test.py -> logs/tool-test.json) first, ranked by coding
+#   score; untested models last. Scores: Artificial Analysis Intelligence Index v5.0.1
+#   (https://artificialanalysis.ai/leaderboards/models, read 2026-11-10).
+# - limits are the documented free-tier caps (Google: AI Studio rate-limit page of the
+#   your own project, read 2026-11-10). Metadata only; nothing is excluded for training.
+
+providers:
+  google:
+    key_template: "{GEMINI_API_KEY}"
+    label: my-account
+    account: your account (AI Studio, free tier, no billing)
+    key_status: signed up 2026-11-10
+    trains_on_prompts: "yes (unpaid quota is used to improve Google products; human review possible)"
+    reset: pacific-midnight
+    limits_source: https://aistudio.google.com/rate-limit (your project, free tier)
+  kilo:
+    key_template: "{KILO_API_KEY}"
+    label: my-account
+    account: your account (Kilo, Sign in with Google, no card, $0 credits)
+    key_status: signed up 2026-11-10
+    trains_on_prompts: "yes (catalog mayTrainOnYourPrompts=true on every free model)"
+    reset: rolling-hour
+    shared_limit: {rph: 200}   # anonymous per-IP cap; account cap not documented, only :free / $0 models are used
+    limits_source: https://kilo.ai/docs/gateway/authentication
+  groq:
+    key_template: "{GROQ_API_KEY}"
+    label: my-account
+    account: your account (GroqCloud, Sign in with Google, free plan, no card)
+    key_status: signed up 2026-11-10
+    trains_on_prompts: "no by default (Groq does not train on API data)"
+    reset: rolling-minute-and-utc-day
+    limits_source: https://console.groq.com/docs/rate-limits
+  openrouter:
+    key_template: "{OPENROUTER_API_KEY}"
+    label: my-account
+    account: your account (OpenRouter, email sign-up, no credit bought)
+    key_status: signed up 2026-11-10
+    trains_on_prompts: "yes on most :free models (provider-dependent); data policy not restricted"
+    reset: utc-midnight
+    shared_limit: {rpm: 20, rpd: 50}   # :free models, accounts with no credit
+    limits_source: https://openrouter.ai/docs/api-reference/limits
+  llm7:
+    key_template: "{LLM7_API_KEY}"
+    label: my-account
+    account: your account (LLM7 dash, Sign in with Google, free plan, $0 balance, no card)
+    key_status: signed up 2026-11-10 (token free-llm-harness, expires 2027-11-10)
+    trains_on_prompts: "unknown (not stated on the free plan)"
+    reset: rolling-hour-and-24h
+    shared_limit: {rps: 1, rpm: 60, rph: 250, tokens_per_24h: 100000}   # free token; only Turbo models are $0
+    limits_source: https://docs.llm7.io/limits.md
+  ovh:
+    keyless: true
+    label: anonymous
+    account: none (OVHcloud AI Endpoints anonymous access; an API key needs a Public Cloud project with a card)
+    key_status: keyless 2026-11-10
+    trains_on_prompts: "unknown"
+    reset: rolling-minute
+    shared_limit: {rpm_per_model: 2}   # documented anonymous cap, per IP per model
+    limits_source: https://endpoints.ai.cloud.ovh.net/
+  zhipu:
+    key_template: "{ZHIPU_API_KEY}"
+    label: my-account
+    account: your account (Z.ai global console, Sign in with Google, $0 balance, no card)
+    key_status: signed up 2026-11-10 (key free-llm-harness-2; the router finds the global host on first validation)
+    trains_on_prompts: "unknown"
+    reset: provider-managed
+    limits_source: https://docs.z.ai/guides/overview/pricing (flash models free; concurrency-limited, 429 code 1305 when busy)
+  siliconflow:
+    key_template: "{SILICONFLOW_API_KEY}"
+    label: my-account
+    account: your account (SiliconFlow intl, Sign in with Google after a Turnstile check, $0 balance, no card, no coupons)
+    key_status: signed up 2026-11-10 (key free-llm-harness-2)
+    trains_on_prompts: "unknown"
+    reset: provider-managed
+    limits_source: https://docs.siliconflow.com (free models have fixed rate limits shown only in the console)
+  routeway:
+    key_template: "{ROUTEWAY_API_KEY}"
+    label: my-account
+    account: your account (Routeway, Sign in with Google after an hCaptcha solved by hand, $0 balance, no card)
+    key_status: signed up 2026-11-10 (key free-llm-harness, no credit limit set; balance is $0 so only :free models can run)
+    trains_on_prompts: "unknown"
+    reset: utc-midnight
+    shared_limit: {rpd: 200}   # dashboard: 200 requests/day quota, 400K tokens/day on free Gemma models
+    limits_source: https://routeway.ai/dashboard (Daily Quota Usage)
+  cloudflare:
+    key_template: "{CLOUDFLARE_ACCOUNT_ID}:{CLOUDFLARE_API_TOKEN}"
+    label: my-account
+    account: existing Cloudflare account; token "free-llm-harness workers-ai" (Workers AI read/edit only)
+    key_status: have (new scoped token 2026-11-10)
+    trains_on_prompts: "no (Cloudflare does not use Workers AI content to train)"
+    reset: utc-midnight
+    shared_limit: {neurons_per_day: 10000}
+    limits_source: https://developers.cloudflare.com/workers-ai/platform/pricing/
+
+# Not configured (see README "needs a person"): openrouter, groq, nvidia, mistral, cohere, zai,
+# sambanova. Retired or no free tier: github-models (retired 2026-07-30), cerebras (card + $5
+# trial), ollama-cloud (pay per token). exaone: kept out of this pool.
+
+chain:
+  - platform: google
+    model: gemini-3.6-flash
+    limits: {rpm: 5, tpm: 250000, rpd: 20}
+    tool_test: pass
+    score: "not on AA; ranked by generation between 3.8 Flash (30.8) and 3.5 Flash-Lite (11.7)"
+  - platform: kilo
+    model: nvidia/nemotron-3.5-super-vl:free
+    tool_test: pass
+    score: "AA II 13.6"
+  - platform: kilo
+    model: nvidia/nemotron-3-ultra-550b-a55b:free
+    tool_test: pass
+    score: "AA II 11.8"
+  - platform: google
+    model: gemini-3.5-flash-lite
+    limits: {rpm: 15, tpm: 250000, rpd: 500}
+    tool_test: pass
+    score: "AA II 11.7"
+  - platform: google
+    model: gemini-3.1-flash-lite
+    limits: {rpm: 15, tpm: 250000, rpd: 500}
+    tool_test: pass
+    score: "not on AA"
+  - platform: cloudflare
+    model: "@cf/zai-org/glm-4.7-flash"
+    tool_test: pass
+    score: "not on AA"
+    neurons_per_m: {in: 5500, out: 36400}
+  - platform: kilo
+    model: cohere/north-mini-code:free
+    tool_test: pass
+    score: "AA II 3.4"
+  - platform: cloudflare
+    model: "@cf/openai/gpt-oss-120b"
+    tool_test: pass
+    score: "AA II 3.8"
+    neurons_per_m: {in: 31818, out: 68182}
+  # untested: Kilo's upstream daily cap for this model was used up during the test window
+  - platform: kilo
+    model: thinkingmachines/inkling-2-small:free
+    tool_test: untested
+    score: "AA II 30.6"
+  - platform: kilo
+    model: kilo-auto/free
+    tool_test: pass
+    score: "not on AA (free auto router)"
+  - platform: kilo
+    model: stealth/glyph-cluster
+    tool_test: pass
+    score: "not on AA ($0 stealth model)"
+  # off: failed the Claude Code tool test (1.7B model)
+  - platform: kilo
+    model: liquid/lfm-3-1.7b:free
+    tool_test: fail
+    score: "not on AA (1.7B)"
+    enabled: false
+  - platform: kilo
+    model: dots-studio/dots-3-note-preview:free
+    tool_test: pass
+    score: "not on AA (preview)"
+  - platform: kilo
+    model: nvidia/nemotron-3.5-lightning:free
+    tool_test: pass
+    score: "not on AA (lightning)"
+  - platform: kilo
+    model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+    tool_test: pass
+    score: "not on AA (nano omni)"
+  - platform: kilo
+    model: openrouter/free
+    tool_test: pass
+    score: "not on AA (free router)"
+  # on, small requests only: free 8,000 TPM (console.groq.com/settings/limits 2026-11-10). The router
+  # already skips a model per request when the estimate (input + output reserve) exceeds its tpm, so
+  # requests above ~8K tokens fall through to the next model and small ones (titles, short calls) land here.
+  - platform: groq
+    model: openai/gpt-oss-120b
+    limits: {rpm: 30, rpd: 1000, tpm: 8000, tpd: 200000}
+    tool_test: small-only
+    score: "AA II 3.8 (same weights as the Cloudflare entry)"
+  - platform: groq
+    model: qwen/qwen3.8-27b
+    limits: {rpm: 30, rpd: 1000, tpm: 8000, tpd: 200000}
+    tool_test: small-only
+    score: "not on AA"
+  - platform: groq
+    model: openai/gpt-oss-20b
+    limits: {rpm: 30, rpd: 1000, tpm: 8000, tpd: 200000}
+    tool_test: small-only
+    score: "not on AA"
+  - platform: openrouter
+    model: recursive/flint-v1.0:free
+    limits: {rpm: 20, rpd: 50}
+    tool_test: pass
+    score: "not on AA (OpenRouter :free)"
+  # LLM7 free token: only Turbo models are $0 (pro models answer 402 insufficient_balance)
+  - platform: llm7
+    model: "gpt-oss:20b"
+    limits: {rpm: 60}
+    tool_test: pass
+    score: "not on AA (gpt-oss-20b)"
+  # off: failed the Claude Code tool test (2 turns, no Read/Edit, answered in text)
+  - platform: llm7
+    model: codestral-latest
+    limits: {rpm: 60}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # OVH anonymous: 2 req/min per model per IP
+  # off: failed the tool test: every hop an empty completion (no content, no tool calls)
+  - platform: ovh
+    model: Qwen3.5-397B-A17B
+    limits: {rpm: 2}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: failed the tool test: every hop an empty completion (no content, no tool calls)
+  - platform: ovh
+    model: Qwen3.8-27B
+    limits: {rpm: 2}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  - platform: ovh
+    model: gpt-oss-120b
+    limits: {rpm: 2}
+    tool_test: pass
+    score: "AA II 3.8"
+  # off: failed the tool test (edited without reading, tests did not pass)
+  - platform: ovh
+    model: Meta-Llama-3_3-70B-Instruct
+    limits: {rpm: 2}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: failed the tool test (edited without reading, tests did not pass)
+  - platform: ovh
+    model: Mistral-Small-3.2-24B-Instruct-2506
+    limits: {rpm: 2}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # Z.ai free flash models (glm-5.3-flash answers 1113 insufficient balance, not used)
+  # off: tool test could not run: every hop 429 code 1305 (model busy on the free tier); retest later
+  - platform: zhipu
+    model: glm-4.7-flash
+    tool_test: fail
+    score: "not on AA (same weights as the Cloudflare entry)"
+    enabled: false
+  - platform: zhipu
+    model: glm-4.5-flash
+    tool_test: pass
+    score: "not on AA"
+  # off: tool test could not run: every hop 429 code 1305 (model busy on the free tier); retest later
+  - platform: zhipu
+    model: glm-4.6v-flash
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # SiliconFlow: a few small calls answered, then every call 402 (balance insufficient); not free for chat
+  # off: 402 balance insufficient on a $0 account after a few small calls; chat is not free here
+  - platform: siliconflow
+    model: zai-org/GLM-5.3-Flash
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: 402 balance insufficient on a $0 account after a few small calls; chat is not free here
+  - platform: siliconflow
+    model: zai-org/GLM-4.5-Air
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: 402 balance insufficient on a $0 account after a few small calls; chat is not free here
+  - platform: siliconflow
+    model: Qwen/Qwen3.5-9B
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: 402 balance insufficient on a $0 account after a few small calls; chat is not free here
+  - platform: siliconflow
+    model: Qwen/Qwen3-8B
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: 402 balance insufficient on a $0 account after a few small calls; chat is not free here
+  - platform: siliconflow
+    model: Qwen/Qwen2.5-7B-Instruct
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # Routeway :free models
+  # off: tool test: never served by routeway (direct call timed out, pinned requests fell to the chain)
+  - platform: routeway
+    model: "deepseek-v4.1-flash:free"
+    limits: {rpm: 5, rpd: 200}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: tool test: never served by routeway (direct call 502, pinned requests fell to the chain)
+  - platform: routeway
+    model: "minimax-m3.1-flash:free"
+    limits: {rpm: 5, rpd: 200}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: tool test timed out at 600 s (slow free queue, 5 rpm)
+  - platform: routeway
+    model: "muse-glimmer-30b:free"
+    limits: {rpm: 5, rpd: 200}
+    tool_test: fail
+    score: "not on AA"
+    enabled: false
+  # off: failed the Claude Code tool test (196 s, upstream errors)
+  - platform: openrouter
+    model: xingchen-agi/xing4.0-29b-a4b:free
+    limits: {rpm: 20, rpd: 50}
+    tool_test: fail
+    score: "not on AA (OpenRouter :free)"
+    enabled: false
+  # off: failed the Claude Code tool test (upstream errors on every hop, 187 s)
+  - platform: openrouter
+    model: google/gemma-4-31b-it:free
+    limits: {rpm: 20, rpd: 50}
+    tool_test: fail
+    score: "not on AA (OpenRouter :free)"
+    enabled: false
+  # off: failed the Claude Code tool test (248 s, upstream errors)
+  - platform: openrouter
+    model: google/gemma-4-26b-a4b-it:free
+    limits: {rpm: 20, rpd: 50}
+    tool_test: fail
+    score: "not on AA (OpenRouter :free)"
+    enabled: false
+  # off: 503 "high demand" / >120 s timeouts on the free tier during the test
+  - platform: google
+    model: gemini-3.8-flash
+    limits: {rpm: 5, tpm: 250000, rpd: 20}
+    tool_test: untested
+    score: "AA II 30.8"
+    enabled: false
+  # off: failed the test (added the test but not the function, then reported success)
+  - platform: google
+    model: gemini-3-flash-preview
+    limits: {rpm: 5, tpm: 250000, rpd: 20}
+    tool_test: fail
+    enabled: false

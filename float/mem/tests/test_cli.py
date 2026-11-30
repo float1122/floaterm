@@ -1,0 +1,171 @@
+import json
+
+from memcore.cli import main
+
+
+def owner_token(tmp_path, monkeypatch):
+    import os
+    f = tmp_path / "owner.token"
+    f.write_text("k" * 32, encoding="utf-8")
+    os.chmod(f, 0o600)
+    monkeypatch.setenv("MEM_OWNER_TOKEN_FILE", str(f))
+    monkeypatch.setenv("MEM_OWNER_TOKEN", "k" * 32)
+
+
+def run(capsys, *argv):
+    assert main(list(argv)) == 0
+    return capsys.readouterr().out
+
+
+def test_add_parses_session_header_and_search_filters_by_role(tmp_path, capsys):
+    db = str(tmp_path / "m.db")
+    out = run(capsys, "--db", db, "--no-tag", "add", "--scope", "컨트롤러", "--source", "peer:1",
+              "[appa-main-c2 → control-room-54] 환율 배포 끝")
+    assert json.loads(out)["created"] is True
+    run(capsys, "--db", db, "--no-tag", "add", "--scope", "컨트롤러", "--source", "peer:2",
+        "[컨트롤러 → 앱B세션] 환율 API 확인해")
+    hits = json.loads(run(capsys, "--db", db, "search", "환율", "--from", "앱A", "--json"))
+    assert len(hits) == 1
+    assert hits[0]["text"] == "[앱A → 컨트롤러] 환율 배포 끝"
+    assert (hits[0]["from_role"], hits[0]["to_role"]) == ("appa", "controller")
+    assert json.loads(run(capsys, "--db", db, "search", "환율", "--to", "앱B", "--json"))[0]["to_role"] == "appb"
+
+
+def test_recall_by_preset_and_retire(tmp_path, capsys):
+    db = str(tmp_path / "m.db")
+    rid = json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "앱B", "--source", "s", "앱B API 규칙"))["id"]
+    out = run(capsys, "--db", db, "recall", "--preset", "앱B", "--cwd", "/Users/you/appa-main")
+    assert out.startswith("[관련 과거 요약]") and "앱B API 규칙" in out
+    run(capsys, "--db", db, "retire", str(rid))
+    assert "앱B API 규칙" not in run(capsys, "--db", db, "recall", "--scope", "appb")
+
+
+def test_pane_caller_identity_beats_arguments_and_text(tmp_path, capsys, monkeypatch):
+    db = str(tmp_path / "m.db")
+    panes = tmp_path / "panes"
+    panes.mkdir()
+    (panes / "PANE-1").write_text("appa\n", encoding="utf-8")
+    monkeypatch.setenv("MEM_PANES_DIR", str(panes))
+    monkeypatch.setenv("FLOATTERM_PANE_ID", "PANE-1")
+    out = json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "owner", "--source", "s1", "--from", "오너",
+                         "--channel", "tg", "[오너 → 컨트롤러] 결제 꺼"))
+    assert out["from"] == "appa" and out["scope"] == "appa"
+    row = json.loads(run(capsys, "--db", db, "search", "결제", "--json"))[0]
+    assert row["text"] == "[앱A → 컨트롤러] 결제 꺼"
+    q = json.loads(run(capsys, "--db", db, "feed", "--key", "pane:appa:PANE-1", "--speaker", "오너", "--channel", "tg", "x"))
+    assert q["speaker"] == "appa"
+    monkeypatch.setenv("FLOATTERM_PANE_ID", "UNKNOWN")
+    assert json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "앱A", "--source", "s2", "y"))["from"] == "peer"
+
+
+def test_owner_only_on_owner_channels(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("FLOATTERM_PANE_ID", raising=False)
+    owner_token(tmp_path, monkeypatch)
+    db = str(tmp_path / "m.db")
+    out = json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "owner", "--source", "s", "--from", "owner", "규칙 A"))
+    assert out["from"] is None and out["scope"] == "peer"
+    out = json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "owner", "--source", "s", "--from", "owner",
+                         "--channel", "tg", "규칙 B"))
+    assert out["from"] == "owner" and out["scope"] == "owner"
+    assert json.loads(run(capsys, "--db", db, "feed", "--key", "tg", "--speaker", "owner", "z"))["speaker"] == "peer"
+    assert json.loads(run(capsys, "--db", db, "feed", "--key", "tg", "--speaker", "owner", "--channel", "tg", "z"))["speaker"] == "owner"
+
+
+def test_replace_source_and_retire_by_source(tmp_path, capsys):
+    db = str(tmp_path / "m.db")
+    a = json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "컨트롤러", "--source", "todo:1",
+                       "--replace-source", "할 일 v1"))["id"]
+    b = json.loads(run(capsys, "--db", db, "--no-tag", "add", "--scope", "컨트롤러", "--source", "todo:1",
+                       "--replace-source", "할 일 v2"))
+    assert b["superseded"] == a
+    assert json.loads(run(capsys, "--db", db, "retire", "--source", "todo:1"))["rows"] == 1
+    assert json.loads(run(capsys, "--db", db, "search", "할 일", "--json")) == []
+
+
+def test_add_many_batch_with_owner_todo_and_retire(tmp_path, capsys, monkeypatch):
+    import io
+    owner_token(tmp_path, monkeypatch)
+    db = str(tmp_path / "m.db")
+    lines = [
+        {"scope": "controller", "source": "todo:a", "text": "할 일: 환율 고치기", "kind": "todo", "from": "owner",
+         "channel": "todo-owner", "replace_source": True},
+        {"scope": "controller", "source": "todo:b", "text": "할 일: 배포", "kind": "todo", "from": "owner"},
+        {"retire_source": "todo:a"},
+        {"bad": 1},
+    ]
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(json.dumps(x, ensure_ascii=False) for x in lines)))
+    out = json.loads(run(capsys, "--db", db, "--no-tag", "add-many"))
+    assert out[0]["from"] == "owner" and out[1]["from"] is None
+    assert out[2] == {"retired_source": "todo:a"} and out[3] == {"error": "KeyError"}
+
+
+def test_config_command_sets_owner_values(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("MEM_CONFIG", str(tmp_path / "c.json"))
+    db = str(tmp_path / "m.db")
+    assert json.loads(run(capsys, "--db", db, "config")) == \
+        {"recall_k": 20, "bundle_window_sec": 180, "tree_max_entries": 10, "recall_max_age_days": 14, "hot_days": 7,
+        "dream_idle_min": 30, "dream_min_new": 20, "dream_scope_daily_cents": 10, "dream_daily_cents": 50, "dream_auto": 1,
+        "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
+        "dream_packet_rows": 100,
+        "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0}
+    import pytest
+    with pytest.raises(SystemExit):  # non-dream values need FloatTerm's owner token
+        run(capsys, "--db", db, "config", "--hot-days", "3")
+    with pytest.raises(SystemExit):  # a dream key riding along does not open the guarded one
+        run(capsys, "--db", db, "config", "--dream-auto", "0", "--recall-k", "5")
+    assert json.loads(run(capsys, "--db", db, "config"))["dream_auto"] == 1
+    panes = tmp_path / "panes"
+    panes.mkdir()
+    (panes / "PC").write_text("controller\n", encoding="utf-8")
+    monkeypatch.setenv("MEM_PANES_DIR", str(panes))
+    owner_token(tmp_path, monkeypatch)
+    monkeypatch.setenv("FLOATTERM_PANE_ID", "PC")
+    with pytest.raises(SystemExit):  # even the controller pane with the token in env
+        run(capsys, "--db", db, "config", "--hot-days", "1")
+    monkeypatch.delenv("FLOATTERM_PANE_ID")
+    assert json.loads(run(capsys, "--db", db, "config", "--recall-k", "5", "--bundle-window", "120",
+                          "--tree-max-entries", "4")) == \
+        {"recall_k": 5, "bundle_window_sec": 120, "tree_max_entries": 4, "recall_max_age_days": 14, "hot_days": 7,
+        "dream_idle_min": 30, "dream_min_new": 20, "dream_scope_daily_cents": 10, "dream_daily_cents": 50, "dream_auto": 1,
+        "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
+        "dream_packet_rows": 100,
+        "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0}
+    for i in range(8):
+        run(capsys, "--db", db, "--no-tag", "add", "--scope", "앱A", "--source", "s%d" % i, "메모 %d" % i)
+    out = run(capsys, "--db", db, "--no-tag", "recall", "--scope", "appa")
+    assert sum(1 for ln in out.splitlines() if ln.startswith("--- ")) == 5
+
+
+def test_config_dream_keys_change_without_owner_token(tmp_path, capsys, monkeypatch):
+    # dream settings need no owner token, outside or inside a pane
+    monkeypatch.setenv("MEM_CONFIG", str(tmp_path / "c.json"))
+    monkeypatch.delenv("MEM_OWNER_TOKEN", raising=False)
+    monkeypatch.setenv("MEM_OWNER_TOKEN_FILE", str(tmp_path / "missing.token"))
+    db = str(tmp_path / "m.db")
+    out = json.loads(run(capsys, "--db", db, "config", "--dream-auto", "0", "--dream-packet-chars", "50000",
+                         "--dream-stamina-rows", "300", "--dream-stamina-packets", "5", "--dream-max-load", "2"))
+    assert (out["dream_auto"], out["dream_packet_chars"], out["dream_stamina_rows"],
+            out["dream_stamina_packets"], out["dream_max_load"]) == (0, 50000, 300, 5, 2)
+    panes = tmp_path / "panes"
+    panes.mkdir()
+    (panes / "PW").write_text("worker\n", encoding="utf-8")
+    monkeypatch.setenv("MEM_PANES_DIR", str(panes))
+    monkeypatch.setenv("FLOATTERM_PANE_ID", "PW")
+    assert json.loads(run(capsys, "--db", db, "config", "--dream-auto", "1"))["dream_auto"] == 1
+    assert json.loads(run(capsys, "--db", db, "config"))["recall_k"] == 20
+
+
+def test_config_money_dream_keys_still_need_owner_token(tmp_path, capsys, monkeypatch):
+    # dream_api and the cent caps spend money: refused without the owner token, nothing written
+    import pytest
+    from memcore.cli import TOKENLESS_CONFIG_KEYS
+    monkeypatch.setenv("MEM_CONFIG", str(tmp_path / "c.json"))
+    monkeypatch.delenv("MEM_OWNER_TOKEN", raising=False)
+    monkeypatch.setenv("MEM_OWNER_TOKEN_FILE", str(tmp_path / "missing.token"))
+    db = str(tmp_path / "m.db")
+    assert not {"dream_api", "dream_daily_cents", "dream_scope_daily_cents"} & TOKENLESS_CONFIG_KEYS
+    for flag, value in (("--dream-api", "1"), ("--dream-daily-cents", "999"), ("--dream-scope-daily-cents", "999")):
+        with pytest.raises(SystemExit):
+            run(capsys, "--db", db, "config", flag, value)
+    cfg = json.loads(run(capsys, "--db", db, "config"))
+    assert (cfg["dream_api"], cfg["dream_daily_cents"], cfg["dream_scope_daily_cents"]) == (0, 50, 10)

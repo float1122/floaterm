@@ -1,0 +1,71 @@
+{
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "allow": [
+      "Bash(python:*)",
+      "Bash(python3:*)",
+      "Bash(pytest:*)",
+      "Bash(ls:*)",
+      "Bash(head:*)",
+      "Bash(wc:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(mkdir:*)",
+      "Bash(grep:*)",
+      "Bash(unzip:*)",
+      "Bash(file:*)",
+      "Bash(iconv:*)",
+      "Bash(tail:*)",
+      "Bash(sort:*)",
+      "Bash(git init:*)",
+      "Bash(git rev-parse:*)",
+      "Bash(node --test:*)",
+      "Bash(npm test:*)",
+      "Bash(npm run test:*)",
+      "Bash(npm run build:*)",
+      "Bash(npx vitest run:*)",
+      "Bash(cd:*)",
+      "Bash(python3 __HOME__/.local/share/free-llm/ro/wait-mail.py:*)",
+      "Bash(python3 __HOME__/.local/share/free-llm/ro/mail-hook.py:*)",
+      "Bash(python3 __HOME__/.local/share/free-llm/ro/qa-browser.py:*)"
+    ],
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Bash(pip:*)",
+      "Bash(pip3:*)",
+      "Bash(uv:*)",
+      "Bash(ssh:*)",
+      "Bash(scp:*)",
+      "Bash(nc:*)",
+      "Bash(npm install:*)",
+      "Bash(npm i:*)",
+      "Bash(npm ci:*)",
+      "Bash(npm publish:*)"
+    ]
+  },
+  "includeCoAuthoredBy": false,
+  "claudeMdExcludes": [
+    "__HOME__/.claude/CLAUDE.md",
+    "__HOME__/.claude/rules/**",
+    "__HOME__/CLAUDE.md"
+  ],
+  "skipDangerousModePermissionPrompt": true,
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 __HOME__/.local/share/free-llm/ro/mail-hook.py"
+          }
+        ]
+      }
+    ]
+  }
+}

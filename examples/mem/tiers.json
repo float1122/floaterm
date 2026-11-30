@@ -1,0 +1,6 @@
+{
+  "_comment": "Optional cold tier: old memories kept on another machine over ssh (MEM_TIERS overrides this file's path). Leave it disabled to keep everything local.",
+  "tiers": [
+    { "name": "cold", "kind": "ssh", "host": "my-nas", "root": "~/floaterm-mem-cold", "enabled": false }
+  ]
+}

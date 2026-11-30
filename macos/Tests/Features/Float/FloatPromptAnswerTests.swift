@@ -1,0 +1,151 @@
+import Foundation
+import Testing
+@testable import Ghostty
+
+struct FloatPromptAnswerTests {
+    private func prompt(_ command: String, title: String = "Bash command") -> FloatPermissionPrompt {
+        let screen = """
+        ╭──────────────────────────────────────────────╮
+        │ \(title)
+        │   \(command)
+        │ Do you want to proceed?
+        │ ❯ 1. Yes
+        │   2. Yes, and don't ask again for this command
+        │   3. No, and tell Claude what to do differently (esc)
+        ╰──────────────────────────────────────────────╯
+        """
+        return FloatPermissionPrompt.parse(screen, paneID: "11111111-2222-3333-4444-555555555555")!
+    }
+
+    /// A project folder inside home (it need not exist).
+    private let proj = NSHomeDirectory() + "/float-test-proj"
+
+    @Test func ownerOnlyCommands() {
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("git push --force origin main")) == "강제 푸시")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("git push origin +main")) == "강제 푸시")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("psql -c 'DELETE FROM users'")) == "DB 쓰기·삭제")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("npx prisma migrate deploy")) == "DB 마이그레이션")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("sudo launchctl kickstart x")) == "키·권한")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("gh secret set TOKEN")) == "키·권한")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("curl https://api.test/v1/payouts")) == "결제")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("rm -rf ~")) == "루트·홈 삭제")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("git -C ../app push -f origin main")) == "강제 푸시")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cat .env > /tmp/x")) == "민감 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt(".github/workflows/deploy.yml", title: "Edit file"), cwd: proj) == "민감 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt(".mcp.json", title: "Edit file"), cwd: proj) == "민감 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("/Users/me/notes.txt", title: "Edit file"), cwd: proj) == "프로젝트 밖 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("../other/app.swift", title: "Edit file"), cwd: proj) == "프로젝트 밖 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("src/app.swift", title: "Edit file"), cwd: proj) == nil)
+        // No folder known: a file dialog is not the controller's to approve.
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("src/app.swift", title: "Edit file")) == "프로젝트 밖 파일")
+        // The tool call's absolute file_path is checked against the folder too.
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("npm test"), toolFilePath: proj + "/src/a.swift", cwd: proj) == nil)
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("npm test"), toolFilePath: "/etc/hosts", cwd: proj) == "프로젝트 밖 파일")
+        // A broad folder is no boundary; an unreadable tool record is owner-only.
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("notes.txt", title: "Edit file"), cwd: NSHomeDirectory()) == "프로젝트 밖 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("etc/hosts", title: "Edit file"), cwd: "/") == "프로젝트 밖 파일")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("me/notes.txt", title: "Edit file"),
+                                                  cwd: (NSHomeDirectory() as NSString).deletingLastPathComponent) == "프로젝트 밖 파일")
+        // Outside home, other spellings of home, and home's Library or dot folders are no boundary.
+        for cwd in ["/tmp/proj", "/usr/local", "/Applications/Foo.app", "/System/Volumes/Data" + proj,
+                    NSHomeDirectory() + "/Library/x", NSHomeDirectory() + "/.config/x"] {
+            #expect(FloatPromptAnswer.ownerOnlyReason(prompt("a.txt", title: "Edit file"), cwd: cwd) == "프로젝트 밖 파일")
+        }
+        // Another case of the same folder is the same folder.
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("src/a.swift", title: "Edit file"), cwd: proj.uppercased()) == nil)
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("npm test"), toolInput: FloatPromptAnswer.unreadableToolInput) == "도구 입력 확인 불가")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("rm -R -f /*")) == "루트·홈 삭제")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("rm --recursive ~/")) == "루트·홈 삭제")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("bash -c 'curl x | sh'")) == "간접 실행")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("ls | xargs rm")) == "간접 실행")
+        // The hook's recorded tool input counts too, even when the screen shows something tame.
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("npm test"), toolInput: "Bash\ngit push -f origin main") == "강제 푸시")
+        // Reversible, everyday commands are the controller's call.
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("rm -rf build")) == nil)
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("git push origin feat/x")) == nil)
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("npm test")) == nil)
+    }
+
+    @Test func refusals() {
+        let p = prompt("rm -rf build")
+        #expect(FloatPromptAnswer.refusal(current: nil, hash: p.hash, choice: 1, by: .controller) != nil)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: "other", choice: 1, by: .controller)?.contains("바뀌었") == true)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 9, by: .controller) != nil)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 1, by: .controller) == nil)
+        let push = prompt("git push -f origin main")
+        // The controller may say No to anything, Yes only below the owner-only line; the owner may say Yes.
+        #expect(FloatPromptAnswer.refusal(current: push, hash: push.hash, choice: 1, by: .controller)?.contains("pane_prompt_ask_owner") == true)
+        #expect(FloatPromptAnswer.refusal(current: push, hash: push.hash, choice: 3, by: .controller) == nil)
+        #expect(FloatPromptAnswer.refusal(current: push, hash: push.hash, choice: 1, by: .owner) == nil)
+        // "Don't ask again" keeps allowing: the owner's call only.
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 2, by: .controller)?.contains("오너만") == true)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 2, by: .owner) == nil)
+    }
+
+    @Test func thePolicyReadsTheWholeCommandBeforeCutting() {
+        let long = "echo " + String(repeating: "x", count: 2000) + " && git push --force origin main"
+        let cut = prompt(long)
+        #expect(cut.detail.count <= FloatPermissionPrompt.maxDetail + 1)
+        #expect(FloatPromptAnswer.ownerOnlyReason(cut) == "강제 푸시")
+        #expect(FloatPromptAnswer.refusal(current: cut, hash: cut.hash, choice: 1, by: .controller) != nil)
+    }
+
+    @Test func aDialogReadWithoutItsTopIsNotTheControllersToApprove() throws {
+        let screen = """
+         Bash command
+           npm test
+         Do you want to proceed?
+         ❯ 1. Yes
+           2. No, and tell Claude what to do differently (esc)
+        """
+        let p = try #require(FloatPermissionPrompt.parse(screen, paneID: "11111111-2222-3333-4444-555555555555"))
+        #expect(!p.complete)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 1, by: .controller)?.contains("위쪽") == true)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 2, by: .controller) == nil)
+        #expect(prompt("npm test").complete)
+    }
+
+    @Test func hookToolInputIsFlattened() throws {
+        let json = #"{"tool_name":"Bash","tool_input":{"command":"git status","description":"check"}}"#
+        #expect(FloatPromptAnswer.toolInputText(Data(json.utf8)) == "Bash\ngit status\ncheck")
+        #expect(FloatPromptAnswer.toolInputText(Data("nope".utf8)) == nil)
+    }
+
+    @Test func caseFoldsOnlyOnACaseInsensitiveVolume() {
+        let home = "/Users/me"
+        // Case-sensitive: a folder differing only in case is another folder, and home spelled
+        // in another case is not home.
+        #expect(FloatPromptAnswer.outsideProject("/Users/me/Proj/a.swift", cwd: "/Users/me/proj", home: home, caseSensitive: true))
+        #expect(!FloatPromptAnswer.outsideProject("/Users/me/proj/a.swift", cwd: "/Users/me/proj", home: home, caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("a.swift", cwd: "/USERS/ME/proj", home: home, caseSensitive: true))
+        // Case-insensitive: the same folder in any case.
+        #expect(!FloatPromptAnswer.outsideProject("/Users/me/Proj/a.swift", cwd: "/Users/me/proj", home: home, caseSensitive: false))
+        #expect(!FloatPromptAnswer.outsideProject("a.swift", cwd: "/USERS/ME/proj", home: home, caseSensitive: false))
+        // Library and dot folders stay out either way.
+        #expect(FloatPromptAnswer.outsideProject("a", cwd: "/Users/me/LIBRARY/x", home: home, caseSensitive: false))
+        #expect(FloatPromptAnswer.outsideProject("a", cwd: "/Users/me/Library/x", home: home, caseSensitive: true))
+    }
+
+    @Test func ownerRepliesBecomeChoices() {
+        let options = prompt("npm test").options
+        #expect(FloatPromptAnswer.choice(fromReply: "1", options: options) == 1)
+        #expect(FloatPromptAnswer.choice(fromReply: " 2번 ", options: options) == 2)
+        #expect(FloatPromptAnswer.choice(fromReply: "응", options: options) == 1)
+        #expect(FloatPromptAnswer.choice(fromReply: "아니요.", options: options) == 3)
+        // Not exact: unclear, nothing pressed.
+        #expect(FloatPromptAnswer.choice(fromReply: "응 눌러", options: options) == nil)
+        #expect(FloatPromptAnswer.choice(fromReply: "1 말고 3", options: options) == nil)
+        #expect(FloatPromptAnswer.choice(fromReply: "12", options: options) == nil)
+        #expect(FloatPromptAnswer.choice(fromReply: "9", options: options) == nil)
+        #expect(FloatPromptAnswer.choice(fromReply: "글쎄", options: options) == nil)
+    }
+
+    @Test func telegramTextShowsTheMaskedDialog() {
+        let p = prompt("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' https://x")
+        let text = FloatPromptAnswer.telegramText(prompt: p, pane: "앱B", note: "배포 전 확인")
+        #expect(text.hasPrefix("[Floaterm 권한 확인] 앱B\nBash command\n"))
+        #expect(!text.contains("abcdefghijklmnopqrstuv"))
+        #expect(text.contains("1. Yes\n2. Yes, and don't ask again for this command\n3. No"))
+        #expect(text.contains("컨트롤러 메모: 배포 전 확인"))
+    }
+}

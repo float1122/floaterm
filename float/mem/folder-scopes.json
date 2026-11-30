@@ -1,0 +1,12 @@
+{
+  "_comment": "Transcript folder (~/.claude/projects/<folder>) -> mem scope. First match wins. split-appa = folder shared by 앱A/앱B/앱E공부: scope from session title or owner content, else unknown-appa. Folders not listed fall back to roles.json cwd rules, then unknown.",
+  "folders": [
+    {"regex": "^-Users-you-control-room$", "scope": "controller"},
+    {"regex": "^-Users-you-ad-studio$", "scope": "ad"},
+    {"regex": "^-Users-you-game-a$", "scope": "gamea"},
+    {"regex": "^-Users-you-shop(--|$)", "scope": "shop"},
+    {"regex": "^-Users-you-homepage(-main)?$", "scope": "homepage"},
+    {"regex": "^-Users-you-appa-main(-|$)", "scope": "split-appa"},
+    {"regex": "^-private-tmp-claude-501--Users-you-appa-main-", "scope": "split-appa"}
+  ]
+}

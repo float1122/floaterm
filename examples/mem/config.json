@@ -1,0 +1,5 @@
+{
+  "recall_k": 20,
+  "bundle_window_sec": 180,
+  "dream_auto": 0
+}

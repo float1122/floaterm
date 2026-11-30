@@ -1,0 +1,26 @@
+{
+  "_comment": "What Floaterm adds to ~/.claude/settings.json when you turn on the Claude bridge (Settings > Usage) and the memory engine (Memory window). Floaterm writes these itself; this copy is for review. <SUPPORT> = ~/Library/Application Support/FloatTerm (quoted, the path has a space).",
+  "statusLine": { "type": "command", "command": "'<SUPPORT>/claude-statusline.sh'" },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' SessionStart" } ] },
+      { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-mem-hook.sh' SessionStart", "timeout": 10 } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' UserPromptSubmit" } ] },
+      { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-mem-hook.sh' UserPromptSubmit", "timeout": 8 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' Stop" } ] },
+      { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-mem-hook.sh' Stop", "timeout": 5 } ] }
+    ],
+    "PreToolUse":         [ { "matcher": "*", "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' PreToolUse" } ] } ],
+    "PostToolUse":        [ { "matcher": "*", "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' PostToolUse" } ] } ],
+    "PostToolUseFailure": [ { "matcher": "*", "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' PostToolUseFailure" } ] } ],
+    "Notification":  [ { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' Notification" } ] } ],
+    "StopFailure":   [ { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' StopFailure" } ] } ],
+    "SessionEnd":    [ { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' SessionEnd" } ] } ],
+    "SubagentStart": [ { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' SubagentStart" } ] } ],
+    "SubagentStop":  [ { "hooks": [ { "type": "command", "command": "'<SUPPORT>/claude-hook.sh' SubagentStop" } ] } ]
+  }
+}

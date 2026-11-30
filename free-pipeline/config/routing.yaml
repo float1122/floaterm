@@ -1,0 +1,4 @@
+# Routing hook for the scorecard (harness/scorecard.py). OFF: routing stays best-first.
+# When true, harness.joblog pins the step to the best "ok to hand off" model for its task type
+# (via start-free-claude.sh --model); with no such model it falls back to the normal chain.
+prefer_scorecard_model_by_task_type: false

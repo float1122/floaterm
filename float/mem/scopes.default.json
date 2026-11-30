@@ -1,0 +1,13 @@
+{
+  "_comment": "Preset name -> memory scope key. The one place for this mapping. Floaterm copies this file to ~/Library/Application Support/FloatTerm/mem/scopes.json once and adds a scope for every new preset there.",
+  "presets": {
+    "control-room": "controller",
+    "앱A": "appa",
+    "앱B": "appb",
+    "앱E공부": "appe",
+    "홈페이지": "homepage",
+    "광고": "ad",
+    "온라인 스토어": "shop",
+    "게임A게임": "gamea"
+  }
+}

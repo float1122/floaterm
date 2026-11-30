@@ -1,0 +1,13 @@
+{
+  "_comment": "Who gets owner-wide memories (scope 'owner') in recall. Other scopes get only their own rows. Default: control-room (controller) only.",
+  "owner_recipients": [
+    "controller"
+  ],
+  "shared_scopes": {
+    "appafamily": [
+      "appa",
+      "appb",
+      "appe"
+    ]
+  }
+}

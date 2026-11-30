@@ -1,0 +1,35 @@
+[
+  {
+    "id": "0B6C3A1E-6F0D-4C8B-9A61-1D2B6E3F4A01",
+    "name": "control-room",
+    "command": "claude --model opus",
+    "folder": "~/control-room",
+    "profileID": "default"
+  },
+  {
+    "id": "0B6C3A1E-6F0D-4C8B-9A61-1D2B6E3F4A02",
+    "name": "web-app",
+    "command": "claude --resume 'REPLACE-WITH-SESSION-ID'",
+    "folder": "~/work/web-app",
+    "profileID": "work"
+  },
+  {
+    "id": "0B6C3A1E-6F0D-4C8B-9A61-1D2B6E3F4A03",
+    "name": "qa-browser",
+    "command": "claude 'browser_open 으로 http://localhost:3000 을 열고 회원가입·로그인 흐름을 browser_snapshot 으로 따라가며 깨지는 곳을 적어줘. 다 쓰면 browser_close.'",
+    "folder": "~/work/web-app",
+    "profileID": "work"
+  },
+  {
+    "id": "0B6C3A1E-6F0D-4C8B-9A61-1D2B6E3F4A04",
+    "name": "free-dev",
+    "command": "~/floaterm/free-pipeline/start-free-claude.sh ~/work/side-project",
+    "folder": "~/work/side-project"
+  },
+  {
+    "id": "0B6C3A1E-6F0D-4C8B-9A61-1D2B6E3F4A05",
+    "name": "free-dev (screen)",
+    "command": "~/floaterm/free-pipeline/bin/free-session.sh start ~/work/side-project && ~/floaterm/free-pipeline/bin/free-session.sh attach ~/work/side-project",
+    "folder": "~/work/side-project"
+  }
+]

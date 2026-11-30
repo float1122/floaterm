@@ -1,0 +1,5 @@
+# Repos the free Claude Code session must never start in (e.g. your main production services).
+# One path per line; a path blocks itself and everything under it. ~ is expanded.
+# Examples (edit to your own):
+~/work/production-api
+~/work/payments

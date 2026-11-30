@@ -1,0 +1,63 @@
+;; macOS sandbox profile for the free Claude Code session (sandbox-exec -f).
+;; @HOME@, @REPO@, @FAKE_HOME@, @DATA@, @RO@, @PORT@, @PYBASE@ are filled in by harness/sandbox.py.
+;; Deny by default; last matching rule wins.
+(version 1)
+(deny default)
+
+;; --- processes: only the shells/tools in the system dirs, claude, and the shared Python env
+(allow process-fork)
+(allow process-exec
+       (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/libexec") (subpath "/usr/sbin")
+       (subpath "/Library/Developer/CommandLineTools") (subpath "/Applications/Xcode.app/Contents/Developer")
+       (literal "@HOME@/.local/bin/claude") (subpath "@HOME@/.local/share/claude")
+       (subpath "@DATA@/py") (subpath "@PYBASE@")
+       ;; node for tests/builds only (npm/npx are node scripts); the network rule still applies
+       (literal "/opt/homebrew/bin/node") (literal "/opt/homebrew/bin/npm") (literal "/opt/homebrew/bin/npx")
+       (subpath "/opt/homebrew/Cellar/node@22") (subpath "/opt/homebrew/opt/node@22"))
+(deny process-exec
+      (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/security")
+      (literal "/usr/bin/sudo") (literal "/usr/bin/scp") (literal "/usr/bin/nc")
+      (regex #"^/usr/bin/s{1}sh$"))
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow ipc-posix-shm ipc-posix-sem)
+(allow pseudo-tty)
+
+;; --- mach services: allowed in general, minus the ones that escape the sandbox
+(allow mach-lookup)
+(deny mach-lookup
+      (global-name "com.apple.coreservices.launchservicesd")
+      (global-name "com.apple.coreservices.appleevents")
+      (global-name "com.apple.securityd")
+      (global-name "com.apple.securityd.xpc")
+      (global-name "com.apple.SecurityServer")
+      (global-name "com.apple.lsd.mapdb")
+      (global-name "com.apple.lsd.modifydb")
+      (global-name "com.apple.lsd.open"))
+(deny appleevent-send)
+(deny lsopen)
+
+;; --- files: system libraries/tools read-only; metadata for path lookups
+(allow file-read-metadata)
+(allow file-read*
+       (literal "/") (subpath "/System") (subpath "/usr") (subpath "/bin") (subpath "/sbin")
+       (subpath "/Library/Developer/CommandLineTools") (subpath "/Applications/Xcode.app/Contents/Developer") (subpath "/Library/Preferences")
+       (subpath "/private/etc") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld")
+       (subpath "/dev") (literal "/etc") (literal "/tmp") (literal "/var")
+       (literal "@HOME@") (literal "@HOME@/.local/bin/claude") (subpath "@HOME@/.local/share/claude")
+       (subpath "@DATA@/py") (subpath "@PYBASE@")
+       (subpath "/opt/homebrew/bin") (subpath "/opt/homebrew/Cellar/node@22") (subpath "/opt/homebrew/opt/node@22")
+       (subpath "/opt/homebrew/lib") (subpath "/opt/homebrew/etc")
+       (subpath "/opt/homebrew/opt") (subpath "/opt/homebrew/Cellar"))   ; shared libraries node links against
+(allow file-write* (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$") (literal "/dev/dtracehelper"))
+(allow file-ioctl (subpath "/dev"))
+;; shared temp dirs and external volumes are off limits ...
+(deny file-read* file-write* (subpath "/private/var/folders") (subpath "/private/tmp") (subpath "/Volumes"))
+;; ... the work repo and the session's own HOME (TMPDIR lives inside it) are the only writable places
+(allow file-read* file-write* (subpath "@REPO@") (subpath "@FAKE_HOME@"))
+;; harness-owned gate and watcher: read only (the launcher refreshes them outside the sandbox)
+(allow file-read* (subpath "@RO@"))
+(deny file-write* (subpath "@RO@"))
+
+;; --- network: the local router port only (no DNS needed: the base URL is the literal 127.0.0.1)
+(allow network-outbound (remote ip "localhost:@PORT@"))

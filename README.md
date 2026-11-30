@@ -1,0 +1,129 @@
+# Floaterm (플로텀)
+
+Claude Code 여러 세션을 조율하는 macOS 터미널. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만든 앱이에요. (Vim 플러그인 vim-floaterm과는 다른 프로젝트예요.)
+
+> **먼저 읽어 주세요 — 면책**
+>
+> - 여러 계정·프로필을 쓰는 것과 각 AI 제공자(무료 파이프라인이 쓰는 LLM 제공자 포함)의 약관을 지키는 것은 **전적으로 사용자 책임**이에요. 한 사람이 여러 계정을 쓰는 것은 제공자 약관에 어긋날 수 있어요.
+> - 계정 정지·이용 제한·약관 위반 판정·데이터 손실·비용 등 **어떤 불이익에도 개발자·기여자는 책임지지 않아요.** 소프트웨어는 MIT 라이선스대로 "있는 그대로" 제공돼요.
+> - Floaterm은 **공식 제품이 아니고 Anthropic과 제휴 관계가 없어요.** Claude, Claude Code, Anthropic은 각 소유자의 상표예요.
+> - 무료 등급 중엔 입력을 학습에 쓰는 곳이 있어요. 비밀값·고객 데이터는 무료 모델에 보내지 마세요.
+>
+> 전문: [DISCLAIMER.md](DISCLAIMER.md)
+
+## 강점
+
+- **기억 엔진(memory engine)** — 세션 사이 메시지, 할 일, 끝난 턴(사람이 한 말 + 최종 답)을 3분 단위로 묶어 역할별로 저장해요. 저장 전에 비밀값은 가려요. 세션이 시작·압축될 때 그 패널의 할 일·가져갈 메모가 자동으로 다시 들어가고(역할 기억 자동 주입은 설정에서 켜는 선택 기능), 프롬프트를 칠 때마다 관련 기억이 짧게 붙어요. 세션은 필요할 때 `mem search`로 더 찾아요. 쉬는 세션은 작은 모델이 기억을 정리(꿈, dream)해 「전제 + 타임라인」 주제 기억으로 합쳐요.
+- **무료 파이프라인** — 무료 LLM 등급들을 하나의 로컬 라우터로 묶고, 그 위에서 Claude Code를 macOS 샌드박스(가짜 HOME)로 돌려요. 새 사이드 프로젝트·작은 수정은 무료 모델 패널에 맡기고 컨트롤러가 메일함으로 일을 넘겨요.
+- **컨트롤러 패널로 조율** — 한 패널을 컨트롤러로 지정하면 모든 패널 목록·상태 보기, 쉬는 패널에 한 줄 보내기, 죽은 세션 되살리기, 권한 창 대신 답하기, 이벤트 피드 이어 읽기, 프리셋으로 새 패널 열기를 MCP 도구로 할 수 있어요.
+- **패널별 계정·프로필 설정** — 패널(세션)마다 어느 Claude Code 로그인·프로필을 쓸지 사람이 직접 골라요. 프로필마다 CLAUDE_CONFIG_DIR가 따로라 로그인은 분리되고, 기록은 공유돼서 `--resume`이 프로필을 넘어 이어져요.
+- **할 일 · 기억 칸** — 컨트롤러가 받은 요청을 할 일로 등록하고 담당 세션에 맡기면, 세션이 시작·진행·완료·막힘을 직접 갱신해요. 세션마다 `task`(지금 일의 남은 단계)·`carry`(다음 세션에 넘길 사실) 메모 칸이 있어 압축·재시작 뒤에도 다시 보여요.
+- **패널마다 붙는 브라우저** — 터미널 옆에 브라우저가 붙고 Claude Code가 스냅샷·클릭·입력으로 직접 다뤄요. `browser_fill_secret`은 비밀번호를 모델에 보여 주지 않고 앱이 직접 채우고, 정해진 사이트(origin)에서만 채워요.
+- **예약 알림** — 재시작해도 안 사라지는 예약. 때가 되면 그 패널의 Claude가 쉴 때 한 줄을 쳐 줘요.
+
+## 빌드
+
+필요한 것: Apple silicon Mac, Xcode 26(26.3에서 확인), Zig 0.16.0, Python 3.
+
+```sh
+git clone <this repo> ~/floaterm
+cd ~/floaterm
+# Zig 기본 위치: ~/.local/zig/zig-aarch64-macos-0.16.0/zig (다르면 ZIG=/path/to/zig)
+float/build.sh             # libghostty(zig) → FloatTerm.app(xcodebuild Release) → mem CLI 복사 → MCP 도우미 컴파일 → 서명
+float/build.sh --test      # 단위 테스트 + mem 테스트 먼저
+float/build.sh --install   # /Applications/FloatTerm.app 로 복사
+```
+
+- 결과물: `macos/build/Release/FloatTerm.app` (번들 파일·내부 식별자는 아직 `FloatTerm`/`do.float.term`, 앱에 보이는 이름은 Floaterm).
+- 서명: 키체인의 첫 Apple Development / Developer ID 인증서를 써요. 고르려면 `FLOATTERM_SIGN_IDENTITY`. 없으면 ad-hoc 서명이라 손쉬운 사용 등 권한이 빌드마다 풀려요.
+- `FLOAT_JOBS`(기본 4)로 병렬 수 제한. 홈 볼륨 여유가 15GB 미만이면 멈춰요(`FLOAT_MIN_FREE_GB`, 강행은 `FLOAT_FORCE_BUILD=1`).
+
+## 첫 설정
+
+1. 설정 ▸ 사용량 탭에서 **「Claude Code 연동」 켜기**: `~/.claude/settings.json`에 상태줄과 훅을 넣고(기존 훅은 그대로, 내용은 [examples/claude-settings.hooks.json](examples/claude-settings.hooks.json)), 로그인마다 `claude mcp add --scope user floatterm-browser …`로 MCP 서버를 붙여요.
+2. 설정 ▸ 계정 탭에서 프로필(로그인)을 추가하고 각각 로그인. 패널마다 어떤 프로필을 쓸지는 프리셋의 `profileID`나 패널 ⋯ 메뉴에서 직접 골라요.
+3. 패널 ⋯ 메뉴 ▸ **이 창을 컨트롤러로 지정**.
+4. 설정 ▸ 기억 탭에서 **「공유 기억 켜기」**(기억 엔진, SessionStart / UserPromptSubmit / Stop 훅). 세션 시작 때 관련 기억까지 넣으려면 「세션 시작·compact 때 관련 기억 자동으로 넣기」도. DB는 처음 쓸 때 빈 채로 만들어져요(직접 만들려면 `mem init`).
+
+데이터 폴더: `~/Library/Application Support/FloatTerm/` (presets.json, profiles.json, todos.json, schedules.json, events.jsonl, pane-roles.json, mem/). 이 폴더는 절대 커밋하지 마세요.
+
+## 프리셋 예시
+
+`~/Library/Application Support/FloatTerm/presets.json` — 앱의 프리셋 관리 창이나 MCP 도구(`preset_save_session`, `preset_create`)가 써요. 전체 파일: [examples/presets.json](examples/presets.json).
+
+```json
+[
+  { "id": "…-4A01", "name": "control-room", "command": "claude --model opus", "folder": "~/control-room", "profileID": "default" },
+  { "id": "…-4A02", "name": "web-app", "command": "claude --resume 'REPLACE-WITH-SESSION-ID'", "folder": "~/work/web-app", "profileID": "work" },
+  { "id": "…-4A03", "name": "qa-browser", "command": "claude 'browser_open 으로 http://localhost:3000 을 열고 … 다 쓰면 browser_close.'", "folder": "~/work/web-app", "profileID": "work" },
+  { "id": "…-4A04", "name": "free-dev", "command": "~/floaterm/free-pipeline/start-free-claude.sh ~/work/side-project", "folder": "~/work/side-project" },
+  { "id": "…-4A05", "name": "free-dev (screen)", "command": "~/floaterm/free-pipeline/bin/free-session.sh start ~/work/side-project && ~/floaterm/free-pipeline/bin/free-session.sh attach ~/work/side-project", "folder": "~/work/side-project" }
+]
+```
+
+- **control-room** — 컨트롤러 세션. 이 패널을 컨트롤러로 지정해 두면 나머지를 지휘해요.
+- **web-app** — 하던 작업 세션을 그대로 이어 붙이기. `preset_save_session`이 이 꼴로 저장해요.
+- **qa-browser** — 시작하자마자 패널 브라우저로 로컬 서버를 점검하는 QA 패널.
+- **free-dev** — 무료 모델로 도는 Claude Code(샌드박스). 사이드 프로젝트·작은 수정용.
+- **free-dev (screen)** — 무료 세션을 screen 안에서 띄워 컨트롤러가 `free-session.sh send`로 한 줄씩 보낼 수 있게.
+
+`profileID`는 [examples/profiles.json](examples/profiles.json) 같은 프로필 id(`~/.claude-profiles/<id>`), 빼면 기본 로그인이에요.
+
+## 무료 파이프라인
+
+```sh
+cd ~/floaterm/free-pipeline
+bin/setup.sh                       # FreeLLMAPI(고정 커밋) 받아 빌드 + 파이썬 환경
+cp ../examples/free-llm-keys.env.example ~/.config/free-llm/keys.env && chmod 600 ~/.config/free-llm/keys.env
+bin/flh start && bin/flh status    # 로컬 라우터(127.0.0.1:3001)와 모델별 남은 무료 한도
+./start-free-claude.sh ~/work/side-project
+```
+
+구성·격리·메일함 규칙은 [free-pipeline/README.md](free-pipeline/README.md).
+
+## 실제로 많이 쓰는 법
+
+겉기능 말고 매일 쓰는 흐름 위주로 정리했어요: 기억 칸 → 내 할 일 → 패널 브라우저(+fill_secret) → 컨트롤러 조율 → 예약 → 프리셋 이어 붙이기 → 무료 모델 패널 → 업데이트 적용. 자세히: [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md).
+
+## 환경 변수
+
+| 변수 | 쓰임 |
+|---|---|
+| `ZIG`, `FLOAT_JOBS`, `FLOATTERM_SIGN_IDENTITY` | 빌드 |
+| `FLOATTERM_ALERT_BIN` | 알림 중계 실행 파일(`send` 인자, 본문은 표준입력). 텔레그램 봇 스크립트 등 |
+| 중계 답장 서명 (`mac`) | Owner replies in `~/.claude/channels/floaterm/inbox.jsonl` count only when the relay adds `mac` = HMAC-SHA256(key in `~/Library/Application Support/FloatTerm/owner-reply.key`, `floaterm-reply-v1\n<reply_to>\n<message_id>\n<text>`) and the inbox is mode 0600. Unsigned replies are ignored. |
+| `MEM_DB`, `MEM_TAGGER_URL`, `MEM_TAGGER_KEY_FILE`, `MEM_DREAM_KEY_FILE`, `MEM_TIERS` | 기억 엔진 |
+| `FLH_ALERTS`, `FLH_REDACT` | 무료 파이프라인 |
+
+## 라이선스
+
+MIT — [LICENSE](LICENSE) (Ghostty 저작권 + Floaterm contributors). Ghostty 원래 README: [README.ghostty.md](README.ghostty.md).
+Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Anthropic과 관계없는 독립 프로젝트예요.
+
+---
+
+## English
+
+**Floaterm** is a macOS terminal for coordinating many Claude Code sessions. It is a fork of Ghostty where every pane runs a Claude Code session and one controller pane directs the rest. (Not related to the vim-floaterm plugin.)
+
+> **Disclaimer.** Using several accounts or profiles, and complying with each AI provider's terms (including the LLM providers used by the free pipeline), is entirely your responsibility; one person using several accounts may violate a provider's terms. The developers and contributors accept no liability for account suspension or restriction, terms-violation findings, data loss, costs or any other harm. Provided "as is" under the MIT License. Floaterm is not an official product and is not affiliated with or endorsed by Anthropic; Claude, Claude Code and Anthropic are trademarks of their owners. Do not send secrets to free models. Full text: [DISCLAIMER.md](DISCLAIMER.md).
+
+**Highlights**
+
+- **Memory engine** — stores peer messages, to-dos and finished turns per role in 3-minute bundles (secrets redacted), re-injects a pane's notes on session start/compaction (role-memory injection is opt-in), adds matching memories on each prompt, and lets a small model tidy resting sessions' memories ("dream") into topic timelines.
+- **Free pipeline** — one local router over free LLM tiers, with Claude Code running on it inside a macOS sandbox (fake HOME). The controller hands jobs through a repo mailbox.
+- **Controller pane** — list all panes and their state, send one line to an idle pane, resume crashed sessions, answer permission prompts, follow the event feed, open presets, all as MCP tools.
+- **Per-pane account/profile** — you choose which Claude Code login or profile each pane uses (each profile is its own `CLAUDE_CONFIG_DIR`; history is shared so `--resume` works across profiles).
+- **To-dos and note slots** — controller-assigned to-dos that sessions update themselves; per-session `task`/`carry` notes that come back after compaction or restart.
+- **Per-pane browser** — snapshot/click/type driven by Claude Code; `browser_fill_secret` fills passwords without the model ever seeing them, only on the secret's own origin.
+- **Schedules** — reminders that survive restarts and are typed into the pane when its Claude is idle.
+
+**Build:** Apple silicon, Xcode 26, Zig 0.16.0, Python 3. `float/build.sh [--test] [--install]`; output `macos/build/Release/FloatTerm.app`.
+
+**Setup:** Settings ▸ Usage: turn on the Claude Code integration (status line + hooks, MCP server registration); Settings ▸ Accounts: add profiles and log in; pane ⋯ menu ▸ designate the controller; Settings ▸ Memory: turn on shared memory (memory engine).
+
+**Presets:** see [examples/presets.json](examples/presets.json) (controller, resumed work session, browser QA pane, free-model dev pane, free session in screen).
+
+**Free pipeline:** [free-pipeline/README.md](free-pipeline/README.md). **Daily workflows:** [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md).
+
+License: MIT ([LICENSE](LICENSE)).

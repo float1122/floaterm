@@ -1,0 +1,780 @@
+import AppKit
+import Foundation
+
+/// The controller pane: the one Claude session allowed to drive the other FloatTerm
+/// panes through the controller tools. Persisted as UserDefaults "controllerPaneID".
+enum FloatController {
+    static let defaultsKey = "controllerPaneID"
+    /// The controller's Claude session. Pane IDs change on every relaunch, so this is what finds the pane again.
+    static let sessionDefaultsKey = "controllerSessionID"
+    static let notDesignated = "이 패널은 컨트롤러가 아니야. ⋯ 메뉴 ▸ 이 창을 컨트롤러로 지정을 먼저 해줘."
+
+    static var paneID: String? {
+        UserDefaults.standard.string(forKey: defaultsKey).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Canonical lowercase session ID of the controller's Claude, when known.
+    static var sessionID: String? {
+        UserDefaults.standard.string(forKey: sessionDefaultsKey).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Designates `id` as controller, or clears the designation when `id` already is.
+    static func toggle(paneID id: String) {
+        if isController(id) {
+            clear()
+        } else {
+            designate(paneID: id, sessionID: FloatUsageMonitor.shared.byPane[id]?.sessionID.flatMap(FloatPaneResume.sessionID))
+        }
+    }
+
+    /// Makes `id` the controller, remembering the Claude session it runs (nil = none known yet).
+    static func designate(paneID id: String, sessionID session: String?) {
+        UserDefaults.standard.set(id, forKey: defaultsKey)
+        storeSessionID(session)
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: defaultsKey)
+        UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+    }
+
+    /// Stores the controller's session ID; nil removes it.
+    static func storeSessionID(_ session: String?) {
+        guard let session, !session.isEmpty else {
+            return UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+        }
+        UserDefaults.standard.set(session, forKey: sessionDefaultsKey)
+    }
+
+    static func isController(_ id: String) -> Bool {
+        isAuthorized(caller: id, controller: paneID)
+    }
+
+    /// Pure rule (unit-tested): only the designated controller pane may use the controller tools.
+    static func isAuthorized(caller: String, controller: String?) -> Bool {
+        guard let controller, !caller.isEmpty else { return false }
+        return caller.caseInsensitiveCompare(controller) == .orderedSame
+    }
+}
+
+/// Pure gates for pane_send_text. A nudge is typed into a shell prompt and executed on Enter,
+/// so it may only go where Claude is provably waiting for input right now.
+enum FloatNudgeGate {
+    static let maxLength = 500
+
+    static func allows(_ phase: FloatPaneState.Phase?) -> Bool {
+        phase == .done || phase == .idle
+    }
+
+    /// nil when the pane may take input now; otherwise the reason in Korean.
+    /// `claudeStartedAt` is the start of the pane's live top-level Claude process (nil when none runs).
+    /// The hook state must be idle/done and written after that process started, so a state file
+    /// left by an earlier session never licenses a send.
+    static func refusal(state: FloatPaneState?, claudeStartedAt: Date?, subagents: Int, backgroundBusy: Bool) -> String? {
+        guard let claudeStartedAt else { return "이 패널에서 Claude가 지금 안 돌고 있어서 안 보냈어" }
+        guard let state else { return "Claude 상태를 아직 못 읽어서 안 보냈어" }
+        guard state.phase != .off else {
+            return "Claude 프로세스는 떠 있는데 상태가 off 야 (아직 시작 중이거나 상태 기록이 끊겼어). 잠시 뒤 다시 해 봐"
+        }
+        guard allows(state.phase) else {
+            return "Claude가 아직 작업 중이거나 답을 기다리는 중이라 안 보냈어 (state: \(state.phase.rawValue))"
+        }
+        guard state.at > claudeStartedAt else {
+            return "상태 기록이 이 Claude 실행보다 오래돼서 (이전 세션 것일 수 있어) 안 보냈어"
+        }
+        guard subagents == 0 else { return "서브에이전트가 돌고 있어서 안 보냈어" }
+        guard !backgroundBusy else { return "백그라운드 작업이 돌고 있어서 안 보냈어" }
+        return nil
+    }
+
+    /// nil when the text may be sent; otherwise the reason in Korean.
+    /// Plain printable text on one line only: no C0/C1 controls (ESC, CR, LF, TAB, CSI, ...),
+    /// no zero-width or bidi controls. Ghostty only frames bracketed paste when the app enabled it,
+    /// so the text itself must never carry control bytes.
+    static func validate(_ text: String) -> String? {
+        if text.allSatisfy({ $0 == " " }) { return "보낼 내용이 비어 있어" }
+        if text.unicodeScalars.count > maxLength { return "\(maxLength)자를 넘으면 안 돼" }
+        if text.unicodeScalars.contains(where: isUnsafe) {
+            return "제어 문자, 줄바꿈, 보이지 않는 문자나 방향 제어 문자는 못 보내. 평문 한 줄만 보내줘"
+        }
+        return nil
+    }
+
+    /// Scalars that can change terminal or shell behaviour or hide what is typed.
+    static func isUnsafe(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x00...0x1F, 0x7F...0x9F: true       // C0 (ESC, CR, LF, TAB, ^C ...), DEL, C1 (U+009B CSI ...)
+        case 0x061C, 0x180E: true                 // Arabic letter mark, Mongolian vowel separator
+        case 0x200B...0x200F: true                // zero-width space/joiners, LRM, RLM
+        case 0x2028...0x202E: true                // line/paragraph separators, bidi embeddings and overrides (U+202A-202E)
+        case 0x2060...0x206F: true                // word joiner, invisible operators, bidi isolates (U+2066-2069)
+        case 0xFEFF, 0xFFF9...0xFFFB: true        // BOM, interlinear annotation marks
+        case 0xE0000...0xE007F: true              // tag characters (invisible ASCII smuggling)
+        default: false
+        }
+    }
+}
+
+/// Where a controller-launched preset opens. Parsed from the `target` argument of preset_launch.
+enum FloatControllerLaunchTarget: String, Equatable {
+    case tab
+    case window
+    case splitRight = "split_right"
+    case splitDown = "split_down"
+
+    /// A missing or null value means `tab`. Returns nil for anything else that is not a known target.
+    static func parse(_ value: Any?) -> FloatControllerLaunchTarget? {
+        guard let value, !(value is NSNull) else { return .tab }
+        guard let text = value as? String else { return nil }
+        return FloatControllerLaunchTarget(rawValue: text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    var launcherTarget: FloatPresetLauncher.Target {
+        switch self {
+        case .tab: .tab
+        case .window: .window
+        case .splitRight: .split(.right)
+        case .splitDown: .split(.down)
+        }
+    }
+}
+
+/// Pure argument rules for preset_launch and the preset rows for presets_list.
+enum FloatControllerPresets {
+    struct LaunchRequest: Equatable {
+        let preset: FloatPreset
+        let target: FloatControllerLaunchTarget
+    }
+
+    /// Why a preset_launch request was refused. The message is shown to the controller as-is.
+    struct Refusal: Error, Equatable {
+        let message: String
+    }
+
+    /// Validates `preset` (id or exact name) and `target`, and resolves the preset.
+    static func parseLaunch(_ args: [String: Any], presets: [FloatPreset]) -> Result<LaunchRequest, Refusal> {
+        let key = (args["preset"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return .failure(.init(message: "preset 이 필요해 (프리셋 id 또는 정확한 이름)")) }
+        guard let target = FloatControllerLaunchTarget.parse(args["target"]) else {
+            return .failure(.init(message: "target 은 tab, window, split_right, split_down 중 하나야"))
+        }
+        switch resolve(key, in: presets) {
+        case .success(let preset):
+            return .success(.init(preset: preset, target: target))
+        case .failure(.notFound):
+            return .failure(.init(message: "그 이름/id 의 프리셋이 없어 (presets_list 로 확인)"))
+        case .failure(.ambiguous):
+            return .failure(.init(message: "같은 이름의 프리셋이 여러 개라 id 로 지정해줘 (presets_list)"))
+        }
+    }
+
+    enum ResolveFailure: Error, Equatable {
+        case notFound
+        case ambiguous
+    }
+
+    /// An id (case-insensitive UUID) wins; otherwise the name must match exactly and uniquely.
+    static func resolve(_ key: String, in presets: [FloatPreset]) -> Result<FloatPreset, ResolveFailure> {
+        if let byID = presets.first(where: { $0.id.uuidString.caseInsensitiveCompare(key) == .orderedSame }) {
+            return .success(byID)
+        }
+        let named = presets.filter { $0.name == key }
+        switch named.count {
+        case 0: return .failure(.notFound)
+        case 1: return .success(named[0])
+        default: return .failure(.ambiguous)
+        }
+    }
+
+    /// presets_list rows. `profile` maps a profile ID (nil = designated login) to its id and name.
+    static func rows(_ presets: [FloatPreset], profile: (String?) -> FloatProfile) -> [[String: Any]] {
+        presets.map { preset -> [String: Any] in
+            let owner = profile(preset.profileID)
+            return [
+                "id": preset.id.uuidString,
+                "name": preset.name,
+                "command": preset.command,
+                "folder": preset.resolvedFolder,
+                "profileID": owner.id,
+                "profileName": owner.name,
+            ]
+        }
+    }
+}
+
+/// How a resume attempt ended. `refused` means nothing was typed.
+enum FloatResumeOutcome: Equatable {
+    case resumed(pid: Int32)
+    case launched
+    case refused(String)
+}
+
+/// A scheduled update apply that finds panes busy (busy panes used to end it for good). It tries again
+/// every minute; from `forceAfterMinutes` past the set time it applies anyway, and without one it gives up after two
+/// hours. Pure rule, unit-tested.
+enum FloatScheduledApply {
+    static let retryInterval: TimeInterval = 60
+    static let giveUpAfter: TimeInterval = 2 * 3600
+
+    enum Step: Equatable {
+        case apply(force: Bool)
+        case retry
+        case giveUp
+    }
+
+    /// `held`: the controller marked a moment that must not be cut (app_apply_update hold, e.g. a live deploy):
+    /// nothing is forced then, and an idle moment still applies.
+    static func step(busy: Bool, force: Bool, scheduledAt: Date, forceAfterMinutes: Int?, held: Bool = false, now: Date) -> Step {
+        if !busy { return .apply(force: false) }
+        let late = now.timeIntervalSince(scheduledAt)
+        if !held {
+            if force { return .apply(force: true) }
+            if let forceAfterMinutes, late >= TimeInterval(forceAfterMinutes) * 60 { return .apply(force: true) }
+        }
+        return late >= giveUpAfter ? .giveUp : .retry
+    }
+}
+
+/// Controller-only tools. Dispatched by FloatBrowserControl with the caller's pane ID.
+enum FloatControllerTools {
+    static let names: Set<String> = Set(["panes_list", "events_since", "pane_send_text", "presets_list", "preset_launch", "sessions_restore_all", "pane_resume", "app_apply_update", "pane_answer_prompt", "pane_prompt_ask_owner"])
+        .union(FloatTodoTools.names)
+        .union(FloatPaneOpenTools.names)
+        .union(FloatPaneCloseTools.names)
+        .union(FloatPaneRoleTools.names)
+
+    static func handles(_ tool: String) -> Bool {
+        names.contains(tool)
+    }
+
+    static func run(tool: String, callerPaneID: String, args: [String: Any], completion: @escaping FloatBrowserControl.Completion) {
+        guard FloatController.isAuthorized(caller: callerPaneID, controller: FloatController.paneID) else {
+            FloatEvents.record("controller_denied", paneID: callerPaneID, fields: ["tool": tool, "reason": "not_controller"])
+            return completion(.failure(.init(message: FloatController.notDesignated)))
+        }
+        switch tool {
+        case "panes_list":
+            completion(.success(.init(text: json(panesList()))))
+        case "events_since":
+            completion(.success(.init(text: eventsSince(args))))
+        case "pane_send_text":
+            completion(sendText(args, callerPaneID: callerPaneID))
+        case "presets_list":
+            let store = FloatProfileStore.shared
+            let rows = FloatControllerPresets.rows(FloatPresetStore.shared.presets) { store.profile(id: $0) }
+            completion(.success(.init(text: json(rows))))
+        case "preset_launch":
+            completion(launchPreset(args, callerPaneID: callerPaneID))
+        case "pane_open", "preset_create", "presets_reload":
+            completion(FloatPaneOpenTools.run(tool: tool, callerPaneID: callerPaneID, args: args))
+        case "pane_close":
+            completion(FloatPaneCloseTools.run(args, callerPaneID: callerPaneID))
+        case "pane_set_role":
+            completion(FloatPaneRoleTools.run(args, callerPaneID: callerPaneID))
+        case "sessions_restore_all":
+            completion(.success(.init(text: FloatSessionsRestoreTool.run())))
+        case "pane_resume":
+            resumePane(args, completion: completion)
+        case "pane_answer_prompt", "pane_prompt_ask_owner":
+            guard let paneID = args["paneID"] as? String, let hash = args["hash"] as? String, !hash.isEmpty else {
+                return completion(.failure(.init(message: "paneID 와 hash (permission_prompt 이벤트의 값) 가 필요해")))
+            }
+            // Never the controller's own dialog, and only a pane Claude Code says is asking.
+            guard paneID.caseInsensitiveCompare(callerPaneID) != .orderedSame else {
+                return completion(.failure(.init(message: "컨트롤러 자기 패널의 권한 창은 대신 답할 수 없어")))
+            }
+            guard let state = FloatUsageMonitor.shared.states[paneID], FloatPermissionWatch.isPermissionWait(state) else {
+                return completion(.failure(.init(message: "그 패널은 지금 권한 확인을 기다리는 상태가 아니야")))
+            }
+            if tool == "pane_prompt_ask_owner" {
+                return FloatPromptAnswer.askOwner(paneID: paneID, hash: hash, note: args["note"] as? String, completion: completion)
+            }
+            guard let choice = (args["choice"] as? NSNumber)?.intValue else { return completion(.failure(.init(message: "choice (번호) 필요"))) }
+            completion(FloatPromptAnswer.answer(paneID: paneID, choice: choice, hash: hash, by: .controller).map { .init(text: $0) })
+        case "app_apply_update":
+            completion(.success(.init(text: applyUpdate(callerPaneID: callerPaneID, args: args))))
+        case "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore":
+            completion(FloatTodoTools.run(tool: tool, args: args).map { FloatBrowserControl.Output(text: $0) })
+        default:
+            completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
+        }
+    }
+
+    // MARK: Tools
+
+    static func panesList(now: Date = Date()) -> [[String: Any]] {
+        let monitor = FloatUsageMonitor.shared
+        let store = FloatProfileStore.shared
+        let health = FloatAuthHealthStore.shared
+        let panes = allPanes()
+        let live = FloatClaudeLiveness.livePIDs(
+            FloatClaudeLiveness.roots(for: panes.map { $0.pane.id.uuidString }),
+            trusted: FloatPeerAuth.trustedClaudeExecutables(),
+            candidates: FloatProcessTable.candidates())
+        return panes.map { entry -> [String: Any] in
+            let pane = entry.pane
+            let window = entry.window
+            let id = pane.id.uuidString
+            let status = monitor.byPane[id]
+            let profile = status.map { store.profile(configDirectory: $0.configDirectory) }
+                ?? store.profile(id: pane.floatLaunch?.profileID)
+            let quota = store.quota(for: profile, paneLive: status, now: now)
+            let subagents = monitor.runningSubagents(paneID: id, now: now)
+            return [
+                "paneID": id,
+                "windowTitle": window.window?.title ?? "",
+                "title": pane.title,
+                "isController": FloatController.isController(id),
+                "role": FloatPaneRoleStore.shared.role(of: id).map { $0 as Any } ?? NSNull(),
+                "sessionID": status?.sessionID ?? NSNull(),
+                "session_id": status?.sessionID ?? NSNull(),
+                "claude_running": live[id] != nil,
+                "crashed": monitor.states[id]?.phase == .crashed,
+                "sessionName": status?.sessionName ?? NSNull(),
+                "cwd": status?.cwd ?? pane.pwd ?? NSNull(),
+                "profileID": profile.id,
+                "profileName": profile.name,
+                "email": store.accounts[profile.id]?.email ?? NSNull(),
+                "quota": quota.map { FloatEvents.quotaFields($0, now: now) as Any } ?? NSNull(),
+                "state": monitor.states[id]?.phase.rawValue ?? "unknown",
+                "subagents": subagents,
+                "busy": subagents > 0 || FloatBackgroundWork.paneHasBackgroundShells(paneID: id),
+                "authFailing": health.isFailing(profileID: profile.id),
+                "tokens1h": FloatTokenBurnMonitor.shared.tokens1h[id].map { $0 as Any } ?? NSNull(),
+            ]
+        }
+    }
+
+    /// Restarts into a staged update without the confirmation dialog.
+    /// Status: applying | none | busy (paneIDs listed) | refused.
+    /// An apply scheduled with inMinutes (after the tidy-up notices went out). Main thread only.
+    private static var scheduledApply: (work: DispatchWorkItem, at: Date)?
+    /// Until when a scheduled apply must not force (app_apply_update hold). Main thread only.
+    private static var applyHeldUntil: Date?
+    /// The quiet-pane check in flight (allowQuietRunning); cleared by a cancel or a new schedule. Main thread only.
+    private static var quietCheck: UUID?
+
+    static func applyUpdate(callerPaneID: String, args: [String: Any], now: Date = Date()) -> String {
+        if let hold = args["hold"] as? Bool {
+            let minutes = min(max((args["holdMinutes"] as? NSNumber)?.intValue ?? 60, 1), 240)
+            applyHeldUntil = hold ? now.addingTimeInterval(TimeInterval(minutes) * 60) : nil
+            FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: [
+                "outcome": hold ? "held" : "released",
+                "until": applyHeldUntil.map { ISO8601DateFormatter().string(from: $0) as Any } ?? NSNull(),
+            ], now: now)
+            return json(["status": hold ? "held" : "released",
+                         "until": applyHeldUntil.map { ISO8601DateFormatter().string(from: $0) as Any } ?? NSNull(),
+                         "note": hold ? "이 시각까지 예약 적용은 force 없이 쉬는 틈만 기다려" : "보류 풀림"])
+        }
+        if args["cancel"] as? Bool == true {
+            guard scheduledApply != nil || quietCheck != nil else { return json(["status": "none"]) }
+            scheduledApply?.work.cancel()
+            scheduledApply = nil
+            quietCheck = nil
+            FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "cancelled"])
+            return json(["status": "cancelled"])
+        }
+        guard FloatUpdater.shared.hasStagedUpdate() else { return json(["status": "none"]) }
+        if let minutes = (args["inMinutes"] as? NSNumber)?.intValue, minutes > 0 {
+            let forceAfter = (args["forceAfterMinutes"] as? NSNumber).map { min(max($0.intValue, 0), 120) }
+            return scheduleApply(callerPaneID: callerPaneID, minutes: min(minutes, 120), force: args["force"] as? Bool == true,
+                                 forceAfterMinutes: forceAfter, allowQuiet: args["allowQuietRunning"] as? Bool == true, now: now)
+        }
+        let busy = FloatUpdateBusyRules.busyPanes(phases: openPanePhases(except: callerPaneID), callerPaneID: callerPaneID)
+        guard FloatUpdateBusyRules.mayRestart(busy: busy, force: args["force"] as? Bool == true) else {
+            FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "busy", "count": busy.count])
+            return json(["status": "busy", "paneIDs": busy,
+                         "reason": "다른 패널이 작업 중이거나 질문을 기다리고 있어서 재시작 안 했어. 끝난 뒤 다시 부르거나 force=true 로 강행해 (돌고 있는 작업은 중단돼)"])
+        }
+        switch FloatUpdater.shared.applyStagedUnattended() {
+        case .applying:
+            FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "applying"])
+            return json(["status": "applying"])
+        case .nothingStaged:
+            return json(["status": "none"])
+        case .failed(let reason):
+            FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "failed"])
+            return verdict("refused", reason)
+        }
+    }
+
+    /// Sends every other open Claude pane a tidy-up notice now (FloatPreNotice .update) and applies after `minutes`.
+    /// At that point it applies like a direct call: busy panes refuse it unless force.
+    private static func scheduleApply(callerPaneID: String, minutes: Int, force: Bool, forceAfterMinutes: Int?, allowQuiet: Bool,
+                                      now: Date) -> String {
+        scheduledApply?.work.cancel()
+        quietCheck = nil
+        let at = now.addingTimeInterval(TimeInterval(minutes) * 60)
+        let key = "update-\(Int(at.timeIntervalSince1970))"
+        let text = FloatPreNotice.text(.update, at: at, name: "")
+        var noticed: [String] = []
+        for entry in allPanes() {
+            let id = entry.pane.id.uuidString
+            guard id.caseInsensitiveCompare(callerPaneID) != .orderedSame,
+                  FloatUsageMonitor.shared.byPane[id]?.sessionID != nil else { continue }
+            if FloatPreNotice.deliver(paneID: id, kind: .update, key: key, text: text, now: now) { noticed.append(id) }
+        }
+        scheduleAttempt(callerPaneID: callerPaneID, at: at, force: force, forceAfterMinutes: forceAfterMinutes,
+                        allowQuiet: allowQuiet, delay: TimeInterval(minutes) * 60)
+        FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: [
+            "outcome": "scheduled", "at": ISO8601DateFormatter().string(from: at), "noticed": noticed.count,
+            "allowQuietRunning": allowQuiet,
+        ], now: now)
+        var after = forceAfterMinutes.map { "그 뒤 \($0)분이 지나면 작업 중이어도 force 로 적용해" } ?? "force 없이 최대 2시간 기다려"
+        if allowQuiet {
+            after += ". \(Int(FloatQuietRunning.waitBeforeQuiet / 60))분 기다린 뒤에는 조용한 작업 중 패널(서브에이전트·도구 호출·새 자식 프로세스 없음)은 끊고 적용해"
+        }
+        return json(["status": "scheduled", "at": ISO8601DateFormatter().string(from: at), "noticed": noticed,
+                     "note": "\(minutes)분 뒤 적용해. 그때 작업 중인 패널이 있으면 1분마다 다시 시도하고, \(after) (events 의 controller_apply_update)"])
+    }
+
+    /// One try of a scheduled apply (FloatScheduledApply): applies, or tries again a minute later while panes are busy.
+    private static func scheduleAttempt(callerPaneID: String, at: Date, force: Bool, forceAfterMinutes: Int?, allowQuiet: Bool,
+                                        delay: TimeInterval) {
+        let work = DispatchWorkItem {
+            scheduledApply = nil
+            let busy = FloatUpdateBusyRules.busyPanes(phases: openPanePhases(except: callerPaneID), callerPaneID: callerPaneID)
+            let now = Date()
+            let held = applyHeldUntil.map { $0 > now } ?? false
+            if !busy.isEmpty, allowQuiet, !held, now.timeIntervalSince(at) >= FloatQuietRunning.waitBeforeQuiet {
+                return tryQuietApply(callerPaneID: callerPaneID, at: at, force: force, forceAfterMinutes: forceAfterMinutes,
+                                     busy: busy, rechecked: false)
+            }
+            switch FloatScheduledApply.step(busy: !busy.isEmpty, force: force, scheduledAt: at, forceAfterMinutes: forceAfterMinutes,
+                                            held: held, now: now) {
+            case .apply(let forced):
+                // The outcome lands in the event feed (controller_apply_update).
+                _ = applyUpdate(callerPaneID: callerPaneID, args: ["force": forced])
+            case .retry:
+                FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "waiting", "count": busy.count])
+                scheduleAttempt(callerPaneID: callerPaneID, at: at, force: force, forceAfterMinutes: forceAfterMinutes,
+                                allowQuiet: allowQuiet, delay: FloatScheduledApply.retryInterval)
+            case .giveUp:
+                FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "gave_up", "count": busy.count])
+            }
+        }
+        scheduledApply = (work, at)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// allowQuietRunning, after FloatQuietRunning.waitBeforeQuiet: restarts when every busy pane is quiet, checked twice
+    /// (`rescanDelay` apart, so a call that just began still blocks). Otherwise the scheduled apply goes on as before.
+    private static func tryQuietApply(callerPaneID: String, at: Date, force: Bool, forceAfterMinutes: Int?,
+                                      busy: [String], rechecked: Bool) {
+        let phases = openPanePhases(except: callerPaneID)
+        let subagents = Dictionary(uniqueKeysWithValues: busy.map { ($0, FloatUsageMonitor.shared.runningSubagents(paneID: $0)) })
+        let token = UUID()
+        quietCheck = token
+        DispatchQueue.global(qos: .utility).async {
+            let quiet = FloatQuietRunning.quietPanes(busy, phases: phases, subagents: subagents)
+            DispatchQueue.main.async {
+                // A cancel or a new schedule in the meantime wins.
+                guard quietCheck == token else { return }
+                quietCheck = nil
+                // A pane that turned into a question (or ended) during the scan is not cut.
+                let phasesNow = openPanePhases(except: callerPaneID)
+                let quiet = quiet.filter { pane in
+                    phasesNow.first { $0.key.caseInsensitiveCompare(pane) == .orderedSame }?.value == .running
+                }
+                let blocking = FloatQuietRunning.blocking(busy: busy, quiet: quiet, allowed: true,
+                                                          waited: FloatQuietRunning.waitBeforeQuiet)
+                if !blocking.isEmpty {
+                    let now = Date()
+                    switch FloatScheduledApply.step(busy: true, force: force, scheduledAt: at, forceAfterMinutes: forceAfterMinutes,
+                                                    held: applyHeldUntil.map { $0 > now } ?? false, now: now) {
+                    case .apply(let forced):
+                        _ = applyUpdate(callerPaneID: callerPaneID, args: ["force": forced])
+                    case .retry:
+                        FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: [
+                            "outcome": "waiting", "count": blocking.count, "quiet": busy.count - blocking.count,
+                        ])
+                        scheduleAttempt(callerPaneID: callerPaneID, at: at, force: force, forceAfterMinutes: forceAfterMinutes,
+                                        allowQuiet: true, delay: FloatScheduledApply.retryInterval)
+                    case .giveUp:
+                        FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "gave_up", "count": blocking.count])
+                    }
+                    return
+                }
+                guard rechecked else {
+                    let pending = UUID()
+                    quietCheck = pending
+                    DispatchQueue.main.asyncAfter(deadline: .now() + FloatQuietRunning.rescanDelay) {
+                        guard quietCheck == pending else { return }
+                        quietCheck = nil
+                        let again = FloatUpdateBusyRules.busyPanes(phases: openPanePhases(except: callerPaneID), callerPaneID: callerPaneID)
+                        guard !again.isEmpty else {
+                            _ = applyUpdate(callerPaneID: callerPaneID, args: ["force": false])
+                            return
+                        }
+                        tryQuietApply(callerPaneID: callerPaneID, at: at, force: force, forceAfterMinutes: forceAfterMinutes,
+                                      busy: again, rechecked: true)
+                    }
+                    return
+                }
+                // A hold set during the check means a live deploy: no restart of running panes now.
+                if applyHeldUntil.map({ $0 > Date() }) ?? false {
+                    FloatEvents.record("controller_apply_update", paneID: callerPaneID, fields: ["outcome": "waiting", "count": busy.count])
+                    return scheduleAttempt(callerPaneID: callerPaneID, at: at, force: force, forceAfterMinutes: forceAfterMinutes,
+                                           allowQuiet: true, delay: FloatScheduledApply.retryInterval)
+                }
+                for paneID in busy {
+                    FloatEvents.record("quiet_running_restarted", paneID: paneID, fields: ["count": busy.count])
+                }
+                _ = applyUpdate(callerPaneID: callerPaneID, args: ["force": true])
+            }
+        }
+    }
+
+    /// Phase of every open pane that has a known state, except the caller. Main thread only.
+    private static func openPanePhases(except callerPaneID: String) -> [String: FloatPaneState.Phase] {
+        let states = FloatUsageMonitor.shared.states
+        return allPanes().reduce(into: [String: FloatPaneState.Phase]()) { result, entry in
+            let id = entry.pane.id.uuidString
+            guard id.caseInsensitiveCompare(callerPaneID) != .orderedSame, let phase = states[id]?.phase else { return }
+            result[id] = phase
+        }
+    }
+
+    /// Lines from the event feed as a JSON object: {events, next, rotated}.
+    static func eventsSince(_ args: [String: Any]) -> String {
+        let cursor = UInt64(max(0, args["cursor"] as? Int ?? 0))
+        let limit = min(max(args["limit"] as? Int ?? 100, 1), 500)
+        let page = FloatEventLog.shared.read(since: cursor, limit: limit)
+        let events = page.lines.joined(separator: ",")
+        return "{\"events\":[\(events)],\"next\":\(page.next),\"rotated\":\(page.rotated)}"
+    }
+
+    /// Main thread only. Pane IDs and session IDs with a resume in flight.
+    private static var resumeGuard = FloatResumeGuard()
+
+    /// True while a pane_resume is typing or verifying in this pane. Main thread only.
+    static func isResumeInFlight(_ paneID: String) -> Bool {
+        resumeGuard.active.contains("pane:" + paneID.uppercased())
+    }
+
+    /// pane_resume: brings a dead pane's Claude session back in that same pane. Reply is JSON.
+    static func resumePane(_ args: [String: Any], completion: @escaping FloatBrowserControl.Completion) {
+        guard let paneID = args["pane"] as? String else {
+            return completion(.success(.init(text: verdict("refused", "패널을 찾을 수 없어 (pane 확인)"))))
+        }
+        performResume(paneID: paneID) { outcome in
+            if case .refused(let reason) = outcome {
+                FloatEvents.record("resume_refused", paneID: paneID,
+                                   fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": reason]) { $1 })
+            }
+            completion(.success(.init(text: render(outcome))))
+        }
+    }
+
+    /// Shared by pane_resume and the auto-resume watchdog: judged in the background, judged again on main
+    /// right before typing. Only a fully fresh pass may type. Calls back on main, exactly once.
+    static func performResume(paneID: String, completion: @escaping (FloatResumeOutcome) -> Void) {
+        guard let pane = surface(paneID) else {
+            return completion(.refused("패널을 찾을 수 없어 (pane 확인)"))
+        }
+        guard let root = FloatPaneRoots.shared.root(for: paneID) else {
+            return completion(.refused("패널 셸을 확인 못 해서 안 보냈어"))
+        }
+        guard !FloatAccountSwitcher.isSwitchInFlight(paneID) else {
+            return completion(.refused("이 패널은 계정 전환 중이라 안 보냈어"))
+        }
+        let request = resumeRequest(paneID: paneID, root: root, pane: pane)
+        guard let sessionID = request.sessionID else {
+            return completion(.refused("이 패널의 세션 ID를 아직 몰라서 안 보냈어"))
+        }
+        guard resumeGuard.begin(paneID: paneID, sessionID: sessionID) else {
+            return completion(.refused("이 패널 또는 이 세션의 재개가 이미 진행 중이라 안 보냈어"))
+        }
+        let finish: (FloatResumeOutcome) -> Void = { outcome in
+            resumeGuard.finish(paneID: paneID, sessionID: sessionID)
+            completion(outcome)
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let decision = FloatPaneResume.check(resumeFacts(request))
+            DispatchQueue.main.async {
+                if case .failure(let refusal) = decision {
+                    return finish(.refused(refusal.message))
+                }
+                typeResume(paneID: paneID, pane: pane, root: root, sessionID: sessionID, finish: finish)
+            }
+        }
+    }
+
+    private static func render(_ outcome: FloatResumeOutcome) -> String {
+        switch outcome {
+        case .resumed(let pid): return json(["status": "resumed", "pid": Int(pid)])
+        case .launched: return json(["status": "launched", "pid": NSNull()])
+        case .refused(let reason): return verdict("refused", reason)
+        }
+    }
+
+    /// Main thread. Re-judges everything from live state right before typing.
+    private static func typeResume(paneID: String, pane: Ghostty.SurfaceView, root: FloatPaneRoot, sessionID: String,
+                                   finish: @escaping (FloatResumeOutcome) -> Void) {
+        let fresh = resumeRequest(paneID: paneID, root: root, pane: pane)
+        let facts = resumeFacts(fresh)
+        let recheck = FloatPaneResume.check(facts)
+        guard case .success(let confirmed) = recheck, confirmed == sessionID, let folder = facts.folder else {
+            let reason: String
+            if case .failure(let refusal) = recheck { reason = refusal.message } else { reason = "재확인 중에 세션이 바뀌어서 안 보냈어" }
+            return finish(.refused(reason))
+        }
+        guard pane.surfaceModel != nil else {
+            return finish(.refused("패널을 준비하지 못했어"))
+        }
+        let typed = FloatPaneResume.typedLaunch(sessionID: sessionID, folder: folder,
+                                                command: pane.floatLaunch?.command, profile: fresh.profile)
+        let line = typed.line
+        // Last guard before typing: never send a line the shell's line editor could act on.
+        guard !FloatPaneResume.hasControlCharacters(line) else {
+            return finish(.refused("보낼 명령에 제어 문자가 있어서 안 보냈어"))
+        }
+        // The resumed login must trust the folder, or Claude stops at the trust dialog.
+        FloatTrustCarryOver.ensure(cwd: folder, accountFile: fresh.profile.accountFile)
+        FloatAccountSwitcher.sendLine(line, to: pane)
+        // A later 401 must know whether this Claude runs on the token (FloatClaudeTokenPreference.shouldMark).
+        pane.floatLaunch?.tokenCarried = typed.carriesToken
+        pane.floatLaunch?.tokenInjected = typed.carriesToken
+        FloatEvents.record("controller_resume", paneID: paneID, fields: ["profileID": fresh.profile.id])
+        awaitClaude(paneID: paneID, root: root, attemptsLeft: resumeVerifyAttempts) { pid in
+            if let pid {
+                finish(.resumed(pid: pid))
+            } else {
+                finish(.launched)
+            }
+        }
+    }
+
+    /// Main thread. Everything the resume decision reads, captured from the UI and monitor state.
+    private static func resumeRequest(paneID: String, root: FloatPaneRoot, pane: Ghostty.SurfaceView) -> FloatPaneResume.Request {
+        let monitor = FloatUsageMonitor.shared
+        let status = monitor.byPane[paneID]
+        let profile = FloatProfileStore.shared.profile(configDirectory: status?.configDirectory)
+        let otherSessions = monitor.byPane.reduce(into: [String: String]()) { result, entry in
+            guard entry.key != paneID, let raw = FloatPaneResume.sessionID(entry.value.sessionID) else { return }
+            result[entry.key] = raw
+        }
+        let roots = FloatClaudeLiveness.roots(for: otherSessions.keys).merging([paneID: root]) { own, _ in own }
+        // A recent crash, or a failure the watchdog is tracking (unexpected exit, failed switch).
+        let exitEvidence = FloatClaudeExitRule.hasRecentCrash(
+            phase: monitor.states[paneID]?.phase,
+            lastExit: FloatClaudeWatch.shared.lastExit(paneID: paneID),
+            now: Date()) || FloatAutoResume.shared.hasFailureCause(paneID: paneID)
+        return FloatPaneResume.Request(
+            paneID: paneID, root: root, profile: profile,
+            paneCwd: pane.pwd, statusCwd: status?.cwd, sessionRaw: status?.sessionID,
+            configDirectory: profile.configDirectory?.path ?? NSHomeDirectory() + "/.claude",
+            exitEvidence: exitEvidence, home: NSHomeDirectory(),
+            otherSessions: otherSessions, roots: roots)
+    }
+
+    /// Reads the live process table and shell. Safe on any thread: no UI state is touched.
+    private static func resumeFacts(_ request: FloatPaneResume.Request) -> FloatPaneResume.Facts {
+        FloatPaneResume.gather(request, candidates: FloatProcessTable.candidates(),
+                               shell: FloatProcessTable.shellSnapshot(pid: request.root.pid),
+                               trusted: FloatPeerAuth.trustedClaudeExecutables())
+    }
+
+    private static let resumeVerifyInterval: TimeInterval = 0.5
+    private static let resumeVerifyAttempts = 10
+
+    /// Background polls for a top-level Claude in the pane; calls back on main with its PID, or nil on timeout.
+    private static func awaitClaude(paneID: String, root: FloatPaneRoot, attemptsLeft: Int, _ done: @escaping (Int32?) -> Void) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + resumeVerifyInterval) {
+            let pid = FloatClaudeLiveness.livePIDs([paneID: root], trusted: FloatPeerAuth.trustedClaudeExecutables(),
+                                                   candidates: FloatProcessTable.candidates())[paneID]
+            if pid != nil || attemptsLeft <= 1 {
+                DispatchQueue.main.async { done(pid) }
+            } else {
+                awaitClaude(paneID: paneID, root: root, attemptsLeft: attemptsLeft - 1, done)
+            }
+        }
+    }
+
+    /// Types one line + Enter into a pane whose Claude is verifiably idle. Logs only the length.
+    static func sendText(_ args: [String: Any], callerPaneID: String? = nil) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+        guard let paneID = args["paneID"] as? String, let pane = surface(paneID) else {
+            return .failure(.init(message: "패널을 찾을 수 없어 (paneID 확인)"))
+        }
+        let text = args["text"] as? String ?? ""
+        if let problem = FloatNudgeGate.validate(text) {
+            return .success(.init(text: verdict("refused", problem)))
+        }
+        if let refusal = liveNudgeRefusal(paneID: paneID) {
+            FloatEvents.record("nudge_refused", paneID: paneID,
+                               fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": refusal]) { $1 })
+            return .success(.init(text: verdict("refused", refusal)))
+        }
+        typeAndSubmit(text, to: pane)
+        FloatEvents.record("controller_nudge", paneID: paneID, fields: ["length": text.count])
+        if let callerPaneID {
+            MainActor.assumeIsolated { FloatMemory.shared.recordPeer(fromPaneID: callerPaneID, toPaneID: paneID, text: text) }
+        }
+        return .success(.init(text: verdict("sent")))
+    }
+
+    /// The live gate every nudge passes (pane_send_text and the update resume nudge). Main thread only.
+    /// nil when the pane may take input right now; otherwise the reason in Korean.
+    static func liveNudgeRefusal(paneID: String) -> String? {
+        // Live checks, not the cached state alone: the Claude process must exist right now.
+        // Claude must be a real, pane-rooted process right now (not inferred from env or a stale file).
+        let claudeStart = FloatPaneRoots.shared.root(for: paneID).flatMap { root in
+            FloatPeerAuth.liveClaudeStartMicros(paneID: paneID, root: root,
+                                                trusted: FloatPeerAuth.trustedClaudeExecutables(),
+                                                in: FloatProcessTable.candidates())
+        }.map { Date(timeIntervalSince1970: TimeInterval($0) / 1_000_000) }
+        let monitor = FloatUsageMonitor.shared
+        return FloatNudgeGate.refusal(
+            state: monitor.states[paneID],
+            claudeStartedAt: claudeStart,
+            subagents: monitor.runningSubagents(paneID: paneID),
+            backgroundBusy: FloatBackgroundWork.paneHasBackgroundShells(paneID: paneID))
+    }
+
+    /// Paste semantics: Ghostty wraps the text in bracketed paste when the terminal enabled mode 2004.
+    /// Then exactly one Enter key press. Callers must pass `liveNudgeRefusal` first.
+    static func typeAndSubmit(_ text: String, to pane: Ghostty.SurfaceView) {
+        guard let model = pane.surfaceModel else { return }
+        MainActor.assumeIsolated {
+            model.sendText(text)
+            model.sendKeyEvent(.init(key: .enter, action: .press, mods: []))
+            model.sendKeyEvent(.init(key: .enter, action: .release, mods: []))
+        }
+    }
+
+    /// Opens a preset in a new pane. Runs on the main thread (FloatBrowserControl.run is main-only).
+    /// Logs the preset name and target only, never the command.
+    static func launchPreset(_ args: [String: Any], callerPaneID: String) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+        switch FloatControllerPresets.parseLaunch(args, presets: FloatPresetStore.shared.presets) {
+        case .failure(let refusal):
+            return .success(.init(text: verdict("refused", refusal.message)))
+        case .success(let request):
+            let created = FloatPresetLauncher.launch(request.preset, target: request.target.launcherTarget)
+            FloatEvents.record("controller_launch", paneID: callerPaneID,
+                               fields: ["preset": request.preset.name, "target": request.target.rawValue])
+            return .success(.init(text: created.map { $0.id.uuidString } ?? "launched"))
+        }
+    }
+
+    // MARK: Helpers
+
+    static func allPanes() -> [(pane: Ghostty.SurfaceView, window: TerminalController)] {
+        TerminalController.all.flatMap { controller in
+            controller.surfaceTree.map { (pane: $0, window: controller) }
+        }
+    }
+
+    static func surface(_ paneID: String) -> Ghostty.SurfaceView? {
+        UUID(uuidString: paneID).flatMap { (NSApp.delegate as? AppDelegate)?.findSurface(forUUID: $0) }
+    }
+
+    private static func verdict(_ status: String, _ reason: String? = nil) -> String {
+        let object: [String: Any] = ["status": status, "reason": reason.map { $0 as Any } ?? NSNull()]
+        return json(object)
+    }
+
+    static func json(_ value: Any) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])) ?? Data("null".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+}

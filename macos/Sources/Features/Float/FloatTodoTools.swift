@@ -1,0 +1,285 @@
+import AppKit
+import Foundation
+
+/// Live sessions the to-do window and the controller can hand work to (one per open pane with a session).
+enum FloatTodoSessions {
+    static let controllerKeyword = "controller"
+
+    static func live() -> [FloatLiveSession] {
+        let monitor = FloatUsageMonitor.shared
+        return FloatControllerTools.allPanes().compactMap { entry -> FloatLiveSession? in
+            let paneID = entry.pane.id.uuidString
+            guard let sessionID = monitor.byPane[paneID]?.sessionID, !sessionID.isEmpty else { return nil }
+            let phase = monitor.states[paneID]?.phase
+            return FloatLiveSession(
+                sessionID: sessionID,
+                name: entry.pane.title,
+                paneID: paneID,
+                busy: phase == .running || phase == .question,
+                folder: FloatTodoLabels.folderName(cwd: entry.pane.pwd),
+                presetName: entry.pane.floatLaunch?.presetName ?? "")
+        }
+    }
+
+    /// The pane an assignee's work runs in: a session's pane, or the controller pane for "controller".
+    static func paneID(for assignee: FloatTodoAssignee?, live: [FloatLiveSession],
+                       controllerPaneID: String? = FloatController.paneID) -> String {
+        switch assignee {
+        case .session(let id): live.first { $0.sessionID == id }?.paneID ?? ""
+        case .controller: controllerPaneID ?? ""
+        case .owner, nil: ""
+        }
+    }
+
+    /// The live session behind an assignee, for the name and the busy dot. "controller" resolves to the controller pane.
+    static func liveSession(for assignee: FloatTodoAssignee?, live: [FloatLiveSession],
+                            controllerPaneID: String? = FloatController.paneID) -> FloatLiveSession? {
+        switch assignee {
+        case .session(let id):
+            return live.first { $0.sessionID == id }
+        case .controller:
+            guard let pane = controllerPaneID else { return nil }
+            return live.first { $0.paneID.caseInsensitiveCompare(pane) == .orderedSame }
+        case .owner, nil:
+            return nil
+        }
+    }
+}
+
+/// Controller tools for the to-do list: todo_list, todo_done_list, todo_add, todo_update, todo_delete, todo_restore.
+/// Only reached through FloatControllerTools, which checks the caller is the controller pane.
+enum FloatTodoTools {
+    static let names: Set<String> = ["todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore"]
+    /// todo_done_list rows by default, and at most.
+    static let doneListLimit = 50
+    static let doneListMax = 500
+
+    /// How an `assigneeSessionID` argument reads: left out, a valid assignee (nil = clear), or refused.
+    enum AssigneeArg: Equatable {
+        case absent
+        case set(FloatTodoAssignee?)
+        case invalid
+    }
+
+    static func run(tool: String, args: [String: Any], store: FloatTodoStore = .shared,
+                    live: [FloatLiveSession] = FloatTodoSessions.live(), now: Date = Date()) -> Result<String, FloatBrowserControl.ControlError> {
+        switch tool {
+        case "todo_list": return list(args, store: store, live: live)
+        case "todo_done_list": return doneList(args, store: store, live: live)
+        case "todo_add": return add(args, store: store, live: live, now: now)
+        case "todo_update": return update(args, store: store, live: live, now: now)
+        case "todo_delete": return delete(args, store: store, live: live, now: now)
+        case "todo_restore": return restore(args, store: store, live: live, now: now)
+        default: return refuse("알 수 없는 to-do 도구: \(tool)")
+        }
+    }
+
+    // MARK: Tools
+
+    /// Open to-dos only; done ones live in the archive (todo_done_list). status=done answers with the newest
+    /// archived ones, as todo_done_list does.
+    static func list(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession]) -> Result<String, FloatBrowserControl.ControlError> {
+        var rows = store.todos
+        if let raw = args["status"] as? String, !raw.isEmpty {
+            guard let status = FloatTodoStatus(rawValue: raw) else { return refuse("status 는 todo, assigned, in_progress, blocked, done 중 하나야") }
+            if status == .done { return doneList([:], store: store, live: live) }
+            rows = rows.filter { $0.status == status }
+        }
+        return .success(json(["todos": rows.map { row($0, live: live) }, "archived": store.archived.count]))
+    }
+
+    /// The archive, newest finished first: since (ISO 8601 or YYYY-MM-DD), assignee ("controller" | "owner" |
+    /// "session:<id>" or a bare session ID), q (text in title, detail, note or source), limit (default 50, at most 500).
+    static func doneList(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession]) -> Result<String, FloatBrowserControl.ControlError> {
+        var since: Date?
+        if let raw = args["since"] as? String, !raw.isEmpty {
+            guard let date = parseDate(raw) else { return refuse("since 는 ISO 8601 시각이나 YYYY-MM-DD 날짜야") }
+            since = date
+        }
+        let assignee = (args["assignee"] as? String).flatMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return FloatTodoAssignee(stored: trimmed)?.stored ?? "session:\(trimmed)"
+        }
+        let limit = min(max((args["limit"] as? NSNumber)?.intValue ?? doneListLimit, 1), doneListMax)
+        let rows = store.archivedTodos(since: since, assignee: assignee, query: args["q"] as? String)
+        return .success(json(["todos": rows.prefix(limit).map { row($0, live: live) }, "total": rows.count]))
+    }
+
+    /// "2026-10-28" (local midnight) or a full ISO 8601 time.
+    static func parseDate(_ raw: String) -> Date? {
+        if let date = try? Date(raw, strategy: .iso8601) { return date }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy-MM-dd"
+        return format.date(from: raw)
+    }
+
+    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+        guard let title = FloatTodoRules.validTitle(args["title"] as? String ?? "") else {
+            return refuse("title 이 비었거나 \(FloatTodoRules.maxTitle)자를 넘어")
+        }
+        guard let detail = FloatTodoRules.validText(args["detail"] as? String ?? "", limit: FloatTodoRules.maxDetail) else {
+            return refuse("detail 이 \(FloatTodoRules.maxDetail)자를 넘어")
+        }
+        let assignee: FloatTodoAssignee?
+        switch assigneeArg(args, live: live) {
+        case .absent: assignee = nil
+        case .set(let value): assignee = value
+        case .invalid: return refuse("assigneeSessionID 를 찾을 수 없어 (panes_list 의 sessionID, \"controller\", 또는 \"owner\")")
+        }
+        let source = (args["source"] as? String).flatMap { String($0.prefix(100)) }
+        let todo = FloatTodoRules.make(title: title, detail: detail, assignee: assignee, source: source, by: .controller, now: now)
+        guard store.add(todo) else { return refuse("to-do 목록을 저장하지 못했어") }
+        recordEvents(old: nil, new: todo, by: .controller, live: live, now: now)
+        return .success(json(["ok": true, "todo": row(todo, live: live)]))
+    }
+
+    static func update(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+        guard let id = args["id"] as? String, let current = store.todo(id: id) else {
+            return refuse("그 id 의 to-do 가 없어 (todo_list 로 확인)")
+        }
+        var next = current
+        if let raw = args["status"] as? String, !raw.isEmpty {
+            guard let status = FloatTodoStatus(rawValue: raw) else { return refuse("status 는 todo, assigned, in_progress, blocked, done 중 하나야") }
+            next = FloatTodoRules.setStatus(next, to: status, by: .controller, now: now)
+        }
+        switch assigneeArg(args, live: live) {
+        case .absent: break
+        case .set(let value): next = FloatTodoRules.setAssignee(next, to: value, by: .controller, now: now)
+        case .invalid: return refuse("assigneeSessionID 를 찾을 수 없어 (panes_list 의 sessionID, \"controller\", 또는 \"owner\")")
+        }
+        if let raw = args["note"] as? String {
+            guard let note = FloatTodoRules.validText(raw, limit: FloatTodoRules.maxNote) else {
+                return refuse("note 가 \(FloatTodoRules.maxNote)자를 넘어")
+            }
+            next = FloatTodoRules.setNote(next, to: note, by: .controller, now: now)
+        }
+        guard next != current else { return .success(json(["ok": true, "todo": row(current, live: live)])) }
+        guard store.replace(next) else { return refuse("to-do 목록을 저장하지 못했어") }
+        recordEvents(old: current, new: next, by: .controller, live: live, now: now)
+        return .success(json(["ok": true, "todo": row(next, live: live)]))
+    }
+
+    /// Soft delete: the to-do leaves the list and stays in the history until restored.
+    static func delete(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+        guard let id = args["id"] as? String, let current = store.todo(id: id) else {
+            return refuse("그 id 의 to-do 가 없어 (todo_list 로 확인)")
+        }
+        guard store.delete(id: id) else { return refuse("to-do 목록을 저장하지 못했어") }
+        recordLifecycle("todo_deleted", todo: current, by: .controller, live: live, now: now)
+        return .success(json(["ok": true, "id": id]))
+    }
+
+    /// Brings a soft-deleted to-do back to the top of the list, or reopens an archived one (status back to its
+    /// assignee's flow).
+    static func restore(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+        if let id = args["id"] as? String, let finished = store.archivedTodo(id: id) {
+            let reopened = FloatTodoRules.setStatus(finished, to: FloatTodoRules.flowStatus(for: finished.assignee), by: .controller, now: now)
+            guard store.replace(reopened) else { return refuse("to-do 목록을 저장하지 못했어") }
+            recordLifecycle("todo_restored", todo: reopened, by: .controller, live: live, now: now)
+            return .success(json(["ok": true, "todo": row(reopened, live: live)]))
+        }
+        guard let id = args["id"] as? String, let back = store.deletedTodo(id: id) else {
+            return refuse("삭제 기록에도 완료 보관함에도 그 id 가 없어")
+        }
+        guard store.restore(id: id) else { return refuse("to-do 목록을 저장하지 못했어") }
+        recordLifecycle("todo_restored", todo: back, by: .controller, live: live, now: now)
+        return .success(json(["ok": true, "todo": row(back, live: live)]))
+    }
+
+    // MARK: Pure helpers (unit tested)
+
+    /// `assigneeSessionID`: absent key = no change; "" or "controller" = 컨트롤러 (the default);
+    /// "owner" = 오너 (the owner does it himself); otherwise a live session's ID.
+    static func assigneeArg(_ args: [String: Any], live: [FloatLiveSession]) -> AssigneeArg {
+        guard let raw = args["assigneeSessionID"] as? String else { return .absent }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == FloatTodoSessions.controllerKeyword { return .set(.controller) }
+        if trimmed == FloatTodoAssignee.owner.stored { return .set(.owner) }
+        guard live.contains(where: { $0.sessionID == trimmed }) else { return .invalid }
+        return .set(.session(trimmed))
+    }
+
+    /// One JSON row for a to-do, with the assignee's name and pane resolved now.
+    static func row(_ todo: FloatTodo, live: [FloatLiveSession], controllerPaneID: String? = FloatController.paneID) -> [String: Any] {
+        let sessionID: Any
+        if case .session(let id) = todo.assignee { sessionID = id } else { sessionID = NSNull() }
+        return [
+            "id": todo.id,
+            "title": todo.title,
+            "detail": todo.detail,
+            "status": todo.status.rawValue,
+            "assignee": todo.assignee?.stored ?? NSNull(),
+            "assigneeName": FloatTodoRules.displayName(for: todo.assignee, live: live, controllerPaneID: controllerPaneID),
+            "assigneeSessionID": sessionID,
+            "assigneePaneID": FloatTodoSessions.paneID(for: todo.assignee, live: live, controllerPaneID: controllerPaneID),
+            "createdBy": todo.createdBy.rawValue,
+            "source": todo.source ?? NSNull(),
+            "createdAt": iso(todo.createdAt),
+            "updatedAt": iso(todo.updatedAt),
+            "doneAt": todo.doneAt.map(iso) ?? NSNull(),
+            "note": todo.note,
+            "ownerReply": todo.ownerReply ?? NSNull(),
+        ]
+    }
+
+    /// Event-feed lines for one change: todo_added (new), todo_assigned (assignee moved),
+    /// todo_updated (status, title, detail or note changed). `sessionID` is set when a session
+    /// made the change, so the feed shows the actor as that session.
+    static func recordEvents(old: FloatTodo?, new: FloatTodo, by: FloatTodoActor, sessionID: String? = nil,
+                             live: [FloatLiveSession], now: Date) {
+        let paneID = FloatTodoSessions.paneID(for: new.assignee, live: live)
+        guard let old else {
+            FloatEvents.record("todo_added", paneID: paneID,
+                               fields: actorFields(["id": new.id, "status": new.status.rawValue, "assignee": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
+                               now: now)
+            return
+        }
+        if old.assignee != new.assignee {
+            FloatEvents.record("todo_assigned", paneID: paneID,
+                               fields: actorFields(["id": new.id, "from": old.assignee?.stored ?? NSNull(), "to": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
+                               now: now)
+        }
+        if old.status != new.status || old.note != new.note || old.title != new.title || old.detail != new.detail {
+            FloatEvents.record("todo_updated", paneID: paneID,
+                               fields: actorFields(["id": new.id, "status": new.status.rawValue, "note": new.note], by: by, sessionID: sessionID),
+                               now: now)
+        }
+    }
+
+    /// todo_deleted / todo_restored: the to-do's id and who did it.
+    static func recordLifecycle(_ type: String, todo: FloatTodo, by: FloatTodoActor, sessionID: String? = nil,
+                                live: [FloatLiveSession], now: Date) {
+        FloatEvents.record(type, paneID: FloatTodoSessions.paneID(for: todo.assignee, live: live),
+                           fields: actorFields(["id": todo.id], by: by, sessionID: sessionID), now: now)
+    }
+
+    /// todo_owner_reply {id, reply}: the owner's answer, for the controller to pick up through events_since.
+    static func recordOwnerReply(_ todo: FloatTodo, live: [FloatLiveSession], now: Date) {
+        FloatEvents.record("todo_owner_reply", paneID: FloatTodoSessions.paneID(for: todo.assignee, live: live),
+                           fields: ["id": todo.id, "reply": todo.ownerReply ?? ""], now: now)
+    }
+
+    private static func actorFields(_ fields: [String: Any], by: FloatTodoActor, sessionID: String?) -> [String: Any] {
+        var out = fields
+        out["by"] = by.rawValue
+        if let sessionID { out["sessionID"] = sessionID }
+        return out
+    }
+
+    // MARK: Output
+
+    private static func refuse(_ message: String) -> Result<String, FloatBrowserControl.ControlError> {
+        .failure(.init(message: message))
+    }
+
+    private static func json(_ value: Any) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])) ?? Data("null".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func iso(_ date: Date) -> String {
+        date.formatted(.iso8601)
+    }
+}

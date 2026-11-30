@@ -1,0 +1,45 @@
+{
+  "_comment": "Built-in memory folder (~/.claude/projects/<folder>/memory) -> mem scope, read by memcore ingest. First match wins. appafamily = folder shared by 앱A/앱B/앱E공부 sessions (recall-scopes.json shared_scopes lists its readers). Unmatched folders are reported and not ingested. Scopes that no FloatTerm preset maps to are read by no pane until one does. Home-dir sessions are untrusted: they go to scope 'home', never 'owner' (owner rules come only from curated sources).",
+  "folders": [
+    {
+      "regex": "^-Users-you-control-room$",
+      "scope": "controller"
+    },
+    {
+      "regex": "^-Users-you-appa-main$",
+      "scope": "appafamily"
+    },
+    {
+      "regex": "-dev-development-appa$",
+      "scope": "appafamily"
+    },
+    {
+      "regex": "^-Users-you-ad-studio$",
+      "scope": "ad"
+    },
+    {
+      "regex": "^-Users-you-game-a$",
+      "scope": "gamea"
+    },
+    {
+      "regex": "^-Users-you-shop$",
+      "scope": "shop"
+    },
+    {
+      "regex": "homepage(--1-)?$",
+      "scope": "homepage"
+    },
+    {
+      "regex": "^-Users-you$",
+      "scope": "home"
+    },
+    {
+      "regex": "-dev-side-project$",
+      "scope": "sideproject"
+    },
+    {
+      "regex": "-dev-development(-|$)",
+      "scope": "development"
+    }
+  ]
+}
