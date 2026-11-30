@@ -48,8 +48,7 @@ enum FloatAssistantTools {
     private static func ask(paneID: String, kind: FloatAssistant.Kind, summary: String, timeout: TimeInterval,
                             done: @escaping (Bool, String) -> Void) {
         var via = FloatOwnerBotText.askedConfirm(channels: .inAppOnly, botError: nil)
-        let inApp = FloatOwnerQuestion.InApp(title: "비서 확인 / Assistant confirm: \(kind.korean)", message: summary,
-                                             buttons: ["허락 / Allow", "거절 / Deny"])
+        let inApp = confirmSheet(kind: kind, summary: summary)
         let question = "[Floaterm 비서] \(kind.korean)(\(kind.rawValue)) 해도 돼?\n\(summary)\n(이 메시지에 예/아니 로 답장)"
         FloatOwnerQuestion.ask(paneID: paneID, inApp: inApp, botText: question,
                                timeout: min(max(timeout, 5), FloatOwnerAsk.maxReplyTimeout),
@@ -57,7 +56,13 @@ enum FloatAssistantTools {
                                done: { answer in done(isApproval(answer), via) })
     }
 
-    /// Pure: the sheet's first button, or a yes word in the bot reply.
+    /// The in-app sheet (pure): Deny is the neutral default (Return); Allow has no key.
+    static func confirmSheet(kind: FloatAssistant.Kind, summary: String) -> FloatOwnerQuestion.InApp {
+        FloatOwnerQuestion.InApp(title: "비서 확인 / Assistant confirm: \(kind.korean)", message: summary,
+                                 buttons: ["허락 / Allow"], neutralButton: "거절 / Deny")
+    }
+
+    /// Pure: the Allow button, or a yes word in the bot reply. Deny, closing and silence refuse.
     static func isApproval(_ answer: FloatOwnerQuestion.Answer?) -> Bool {
         switch answer {
         case .button(let index): index == 0

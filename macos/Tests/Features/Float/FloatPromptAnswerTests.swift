@@ -187,6 +187,8 @@ struct FloatPromptAnswerTests {
         let plain = FloatOwnerQuestion.InApp(title: "t", message: "m", buttons: ["보내기", "모르겠어"], textField: true)
         #expect(FloatOwnerQuestion.answer(button: 0, inApp: plain, typed: "hi") == .typed("hi"))
         #expect(FloatOwnerQuestion.answer(button: 1, inApp: plain, typed: "hi") == .button(1))
+        // Without a neutral button no button takes Return.
+        #expect(FloatOwnerQuestion.buttons(for: plain).allSatisfy { $0.keyEquivalent.isEmpty })
         #expect(FloatSafeAlert.armDelay >= 1)
     }
 

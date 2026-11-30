@@ -23,14 +23,15 @@ enum FloatOwnerQuestion {
         var buttons: [String]
         var image: NSImage? = nil
         var textField = false
-        /// When set, this button comes first and alone takes Return; `buttons` get no key at all.
+        /// When set, this button comes first and alone takes Return. `buttons` never get a key.
         var neutralButton: String? = nil
     }
 
     /// The sheet's buttons in order, with their keys (pure).
     static func buttons(for inApp: InApp) -> [FloatSafeAlert.Button] {
+        // Without a neutral button, no button takes Return (it could be an approval).
         guard let neutral = inApp.neutralButton else {
-            return inApp.buttons.enumerated().map { .init(title: $1, keyEquivalent: $0 == 0 ? "\r" : "") }
+            return inApp.buttons.map { .init(title: $0, keyEquivalent: "") }
         }
         return FloatSafeAlert.buttons(safe: neutral, others: inApp.buttons)
     }
@@ -89,7 +90,7 @@ enum FloatOwnerQuestion {
                 let typed = field?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 finish(answer(button: index, inApp: inApp, typed: typed), true)
             }
-            if inApp.neutralButton != nil { FloatSafeAlert.arm(alert) }
+            FloatSafeAlert.arm(alert)
         }
         if channels.usesBot {
             botAsk = bot.ask(text: botText, photo: botPhoto, timeout: timeout, sent: { result in

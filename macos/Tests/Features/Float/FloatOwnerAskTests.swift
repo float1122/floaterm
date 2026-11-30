@@ -20,6 +20,19 @@ struct FloatOwnerAskTests {
         #expect(!FloatAssistantTools.isApproval(nil))
     }
 
+    @Test func assistantConfirmDefaultsToDeny() {
+        let sheet = FloatAssistantTools.confirmSheet(kind: .purchase, summary: "생수 결제")
+        let buttons = FloatOwnerQuestion.buttons(for: sheet)
+        // Return is Deny; Allow has no key.
+        #expect(buttons.map(\.title) == ["거절 / Deny", "허락 / Allow"])
+        #expect(buttons[0].keyEquivalent == "\r")
+        #expect(buttons[1].keyEquivalent.isEmpty)
+        // Deny (the default) and closing are refusals; only Allow approves.
+        #expect(!FloatAssistantTools.isApproval(FloatOwnerQuestion.answer(button: 0, inApp: sheet, typed: nil)))
+        #expect(FloatAssistantTools.isApproval(FloatOwnerQuestion.answer(button: 1, inApp: sheet, typed: nil)))
+        #expect(!FloatAssistantTools.isApproval(.dismissed))
+    }
+
     @Test func sheetImagesFitWithoutGrowing() {
         #expect(FloatOwnerQuestion.fitted(NSSize(width: 1040, height: 400), maxWidth: 520, maxHeight: 360) == NSSize(width: 520, height: 200))
         #expect(FloatOwnerQuestion.fitted(NSSize(width: 100, height: 50), maxWidth: 520, maxHeight: 360) == NSSize(width: 100, height: 50))

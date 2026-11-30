@@ -69,7 +69,7 @@ chmod 600 ~/.config/floaterm/assistant
 - 대상을 못 찾거나 글자를 못 읽으면 통과시키지 않고 거부해요. `browser_click_at`·`browser_drag` 좌표가 iframe(다른 프레임) 위면 거부해요. 그 프레임 안 요소는 `browser_snapshot` 의 frame·ref 로 누르세요.
 - 결제·구매·주문·구독·Pay·Buy·Checkout·Place order·Subscribe, 보내기·전송·Send, 게시·올리기·Post·Publish·Tweet, 가입·회원가입·Sign up·Create account, 전화·Call, 삭제·Delete 같은 말이면, 그 기능이 `ask` 일 때 승인 없이는 클릭을 거부하고 「assistant_confirm 먼저」라고 돌려줘요. `off` 면 승인이 있어도 거부해요.
 - 대소문자·띄어쓰기는 상관없어요. 영어는 낱말 단위로 맞춰요(`Display` 는 `pay` 로 안 쳐요).
-- `assistant_confirm(kind, summary)` 에 허락하면 그 칸·그 기능에 **5분짜리 1회용** 승인이 생기고, 다음 가드 클릭 한 번에 써져요.
+- `assistant_confirm(kind, summary)` 에 허락하면 그 칸·그 기능에 **5분짜리 1회용** 승인이 생기고, 다음 가드 클릭 한 번에 써져요. 앱 확인 창은 「거절 / Deny」가 기본(Return) 버튼이고 「허락 / Allow」는 키가 없으며, 창이 뜨고 1초 뒤부터 눌려요.
 
 ### 전화 연결
 
