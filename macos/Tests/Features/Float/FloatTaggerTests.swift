@@ -120,4 +120,70 @@ private func scratchDir() throws -> URL {
         }
         #expect(env["MEM_DB"] != nil)
     }
+
+    // MARK: Publishing the embedded URL (port ownership + key probe)
+
+    private static let childPID: pid_t = 4242
+    private static let port = 50123
+
+    /// The port belongs to `owner`, nobody else.
+    private static func ownedBy(_ owner: pid_t) -> (pid_t, Int) -> Bool {
+        { pid, port in pid == owner && port == Self.port }
+    }
+
+    private func verdict(running: Bool = true, owner: pid_t = childPID,
+                         keyed: Int? = 200, anonymous: Int? = 401) -> FloatTaggerTrust.Verdict {
+        FloatTaggerTrust.verdict(childPID: Self.childPID, running: running, port: Self.port,
+                                 keyedStatus: keyed, anonymousStatus: anonymous, owns: Self.ownedBy(owner))
+    }
+
+    @Test func publishesOnlyWhenTheChildOwnsThePortAndTheKeyMatters() {
+        #expect(verdict() == .publish)
+    }
+
+    @Test func anotherProcessOnThePortIsNotPublished() {
+        #expect(verdict(owner: 9999) != .publish)
+    }
+
+    @Test func anExitedChildIsNotPublished() {
+        #expect(verdict(running: false) != .publish)
+    }
+
+    @Test func aServerThatIgnoresTheKeyIsNotPublished() {
+        #expect(verdict(anonymous: 200) != .publish)      // answers without the key
+        #expect(verdict(keyed: 401) != .publish)          // rejects our key
+        #expect(verdict(keyed: nil, anonymous: nil) != .publish)  // no answer
+    }
+
+    @Test func ownershipCheckSeesARealListenerOnlyForItsOwnPID() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        try #require(bound == 0)
+        try #require(listen(fd, 1) == 0)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+        }
+        let port = Int(UInt16(bigEndian: addr.sin_port))
+
+        let other = Process()
+        other.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        other.arguments = ["10"]
+        try other.run()
+        defer { kill(other.processIdentifier, SIGTERM); other.waitUntilExit() }
+
+        #expect(FloatTaggerTrust.isListening(pid: getpid(), port: port))
+        #expect(!FloatTaggerTrust.isListening(pid: other.processIdentifier, port: port))
+        #expect(FloatTaggerTrust.verdict(childPID: other.processIdentifier, running: true, port: port,
+                                         keyedStatus: 200, anonymousStatus: 401,
+                                         owns: FloatTaggerTrust.isListening) != .publish)
+    }
 }

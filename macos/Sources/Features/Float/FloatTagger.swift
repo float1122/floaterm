@@ -12,6 +12,8 @@ final class FloatTagger: ObservableObject {
     private static let logger = Logger(subsystem: "do.float.term", category: "tagger")
     private static let healthTimeout: TimeInterval = 90
     private static let maxRestarts = 2
+    /// One more port when the trust check fails (a lost port race or an impostor).
+    private static let maxPortRetries = 1
 
     enum State: Equatable {
         case off
@@ -32,6 +34,7 @@ final class FloatTagger: ObservableObject {
     private var downloader: FloatTaggerDownloader?
     private var verified = false
     private var restarts = 0
+    private var portRetries = 0
     private var wanted = false
     private var quitObserver: NSObjectProtocol?
 
@@ -45,6 +48,7 @@ final class FloatTagger: ObservableObject {
     func start() {
         wanted = true
         restarts = 0
+        portRetries = 0
         if let url = FloatTaggerServer.userOverride(ProcessInfo.processInfo.environment) {
             state = .external(url)
             return
@@ -241,10 +245,11 @@ final class FloatTagger: ObservableObject {
         installQuitObserver()
         state = .starting
         Self.logger.notice("tagger: llama-server pid \(server.processIdentifier, privacy: .public) on 127.0.0.1:\(port, privacy: .public)")
-        waitForHealth(server, url: FloatTaggerServer.baseURL(port: port), deadline: Date().addingTimeInterval(Self.healthTimeout))
+        waitForHealth(server, port: port, deadline: Date().addingTimeInterval(Self.healthTimeout))
     }
 
-    private func waitForHealth(_ server: Process, url: String, deadline: Date) {
+    private func waitForHealth(_ server: Process, port: Int, deadline: Date) {
+        let url = FloatTaggerServer.baseURL(port: port)
         guard process === server else { return }
         var request = URLRequest(url: URL(string: url + "/health")!)
         request.timeoutInterval = 2
@@ -254,21 +259,64 @@ final class FloatTagger: ObservableObject {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self, self.process === server else { return }
                     if ok {
-                        FloatTaggerServer.setEmbeddedURL(url)
-                        self.state = .ready
-                        Self.logger.notice("tagger: ready at \(url, privacy: .public)")
+                        self.verifyAndPublish(server, port: port)
                     } else if Date() < deadline {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                            self?.waitForHealth(server, url: url, deadline: deadline)
+                            self?.waitForHealth(server, port: port, deadline: deadline)
                         }
                     } else {
-                        Self.logger.error("tagger: server not healthy in time")
-                        self.stopServer()
-                        self.state = .failed("태그 서버가 응답하지 않아")
+                        self.rejectServer("server not healthy in time")
                     }
                 }
             }
         }.resume()
+    }
+
+    /// The URL reaches `mem` only after the port is proven to be the child's (before the key is sent)
+    /// and the server answers 200 with the key and 401 without it.
+    private func verifyAndPublish(_ server: Process, port: Int) {
+        let pid = server.processIdentifier
+        guard server.isRunning, FloatTaggerTrust.isListening(pid: pid, port: port) else {
+            rejectServer("port \(port) is not held by pid \(pid)")
+            return
+        }
+        guard let key = (try? String(contentsOf: FloatTaggerFiles.keyFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+            rejectServer("key file unreadable")
+            return
+        }
+        let url = FloatTaggerServer.baseURL(port: port)
+        FloatTaggerTrust.probe(baseURL: url, key: key) { keyed, anonymous in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, self.process === server else { return }
+                    let verdict = FloatTaggerTrust.verdict(childPID: pid, running: server.isRunning, port: port,
+                                                           keyedStatus: keyed, anonymousStatus: anonymous,
+                                                           owns: FloatTaggerTrust.isListening)
+                    switch verdict {
+                    case .publish:
+                        FloatTaggerServer.setEmbeddedURL(url)
+                        self.state = .ready
+                        Self.logger.notice("tagger: ready at \(url, privacy: .public) (pid \(pid, privacy: .public) owns the port)")
+                    case .reject(let reason):
+                        self.rejectServer(reason)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nothing is published; the child is stopped and one fresh port is tried before tagging stays off.
+    private func rejectServer(_ reason: String) {
+        Self.logger.error("tagger: not publishing: \(reason, privacy: .public)")
+        stopServer()
+        guard wanted else { return }
+        if portRetries < Self.maxPortRetries {
+            portRetries += 1
+            launchServer()
+        } else {
+            state = .failed("태그 서버를 확인하지 못해서 껐어. 기억은 태그 없이 저장돼.")
+        }
     }
 
     private func serverEnded(_ ended: Process) {

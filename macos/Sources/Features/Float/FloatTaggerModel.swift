@@ -122,8 +122,8 @@ enum FloatTaggerServer {
 
     static func baseURL(port: Int) -> String { "http://127.0.0.1:\(port)" }
 
-    /// Asks the kernel for a free loopback port. The server binds it a moment later; a lost race
-    /// fails the health check and the next start picks another.
+    /// Asks the kernel for a free loopback port. The server binds it a moment later, so the port is
+    /// only trusted after FloatTaggerTrust proves the child holds it.
     static func pickFreePort() -> Int? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
