@@ -273,7 +273,7 @@ struct FloatPromptHardeningTests {
         try Data().write(to: project.appendingPathComponent("notes.txt"))
         defer { try? fm.removeItem(at: base) }
         try body { command in
-            FloatPromptAnswer.changesFolderOutOfReach(FloatPromptAnswer.settingsText(command), cwd: project.path,
+            FloatPromptAnswer.changesFolderOutOfReach(command, cwd: project.path,
                                                       home: "/nonexistent-home", workRoots: [base.path])
         }
     }
@@ -493,6 +493,201 @@ struct FloatPromptHardeningTests {
             "sha256sum a | cut -d' ' -f1",
         ] {
             #expect(reason(command) == nil, "\(command)")
+        }
+    }
+
+    // MARK: Real dialogs: the folder rule reads only the Bash command
+
+    /// A dialog as the pane shows it: a rule line, the title, the command (possibly over several
+    /// lines), Claude's description, any warning lines and the numbered choices.
+    private func realScreen(_ commandLines: [String], description: String?, warnings: [String] = []) -> String {
+        var lines = ["⏺ Bash(\(commandLines.first ?? ""))", "  ⎿  Running…", "",
+                     String(repeating: "─", count: 60), " Bash command", ""]
+        lines += commandLines.map { "   " + $0 }
+        if let description { lines.append("   " + description) }
+        lines.append("")
+        lines += warnings.map { " " + $0 }
+        lines += [" Do you want to proceed?", " ❯ 1. Yes",
+                  "   2. Yes, and don't ask again for ls commands in /path/project",
+                  "   3. No, and tell Claude what to do differently (esc)"]
+        return lines.joined(separator: "\n")
+    }
+
+    private func toolCall(_ command: String, description: String?) -> FloatPromptAnswer.ToolCall {
+        var input: [String: Any] = ["command": command]
+        if let description { input["description"] = description }
+        let data = try! JSONSerialization.data(withJSONObject: ["tool_name": "Bash", "tool_input": input])
+        return FloatPromptAnswer.toolCall(data)!
+    }
+
+    /// A temp project with a real `src` folder and a judge that reads a full dialog screen the way
+    /// `refusal` does (dialog, hook tool call, pane folder).
+    private func withRealProject(_ body: (_ judge: (String, FloatPromptAnswer.ToolCall?) -> String?) throws -> Void) throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("float-real-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        try fm.createDirectory(at: project.appendingPathComponent("src"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        try body { screen, call in
+            guard let prompt = FloatPermissionPrompt.parse(screen, paneID: "11111111-2222-3333-4444-555555555555") else {
+                return "unparsed"
+            }
+            return FloatPromptAnswer.ownerOnlyReason(prompt, toolCall: call, cwd: project.path,
+                                                     home: "/nonexistent-home", workRoots: [base.path])
+        }
+    }
+
+    @Test func aPlainCdWithAGlobInARealDialogIsTheControllersCall() throws {
+        try withRealProject { judge in
+            let description = "List Swift files in src"
+            // Title, description and warnings are not the command: words like rm or ; in them do not count.
+            #expect(judge(realScreen(["cd src && ls *.swift"], description: description),
+                          toolCall("cd src && ls *.swift", description: description)) == nil)
+            let tricky = "Count files; then rm nothing (read-only)"
+            #expect(judge(realScreen(["cd src && ls *.swift | wc -l"], description: tricky,
+                                     warnings: ["This command contains multiple operations; rm is not used"]),
+                          toolCall("cd src && ls *.swift | wc -l", description: tricky)) == nil)
+            // A command over several lines, and one the screen wrapped.
+            #expect(judge(realScreen(["cd src", "ls *.swift"], description: description),
+                          toolCall("cd src\nls *.swift", description: description)) == nil)
+            let long = "cd src && grep -n someRatherLongPatternName a.swift b.swift c.swift *.swift | head -n 20"
+            #expect(judge(realScreen(["cd src && grep -n someRatherLongPatternName a.swift b.swift", "c.swift *.swift | head -n 20"],
+                                     description: "Search the Swift files"),
+                          toolCall(long, description: "Search the Swift files")) == nil)
+            // The boxed dialog style too.
+            let boxed = """
+            ╭──────────────────────────────────────────────────────────╮
+            │ Bash command                                             │
+            │                                                          │
+            │   cd src && rm -f *.o                                    │
+            │   Remove object files                                    │
+            │                                                          │
+            │ Do you want to proceed?                                  │
+            │ ❯ 1. Yes                                                 │
+            │   2. Yes, and don't ask again for rm commands            │
+            │   3. No, and tell Claude what to do differently (esc)    │
+            ╰──────────────────────────────────────────────────────────╯
+            """
+            #expect(judge(boxed, toolCall("cd src && rm -f *.o", description: "Remove object files")) == nil)
+        }
+    }
+
+    @Test func aRealDialogWhoseCommandWritesOrCannotBeReadIsTheOwnersCall() throws {
+        try withRealProject { judge in
+            let d = "Copy Swift files"
+            let settings = FloatPromptAnswer.appSettingsReason
+            // A command not on the read-only list.
+            #expect(judge(realScreen(["cd src && cp *.swift backup"], description: d),
+                          toolCall("cd src && cp *.swift backup", description: d)) == settings)
+            // No hook record, another tool's record, or a record that is not what the screen shows.
+            let screen = realScreen(["cd src && ls *.swift"], description: "List")
+            #expect(judge(screen, nil) == settings)
+            let edit = try JSONSerialization.data(withJSONObject: ["tool_name": "Edit", "tool_input": ["file_path": "a"]])
+            #expect(judge(screen, FloatPromptAnswer.toolCall(edit)) == settings)
+            #expect(judge(screen, toolCall("cd src && ls *.c", description: "List")) == settings)
+            // An older record that is only the start of what the screen shows.
+            #expect(judge(realScreen(["cd src && ls *.swift; cp *.swift x"], description: "List"),
+                          toolCall("cd src && ls *.swift", description: "List")) == settings)
+            #expect(judge(realScreen(["cd src && ls *.swift", "cp *.swift x"], description: "List"),
+                          toolCall("cd src && ls *.swift", description: "List")) == settings)
+            // The description the screen shows must be the record's.
+            #expect(judge(screen, toolCall("cd src && ls *.swift", description: "Something else")) == settings)
+            // No description in the record but more lines on the screen: cannot tell them apart.
+            #expect(judge(realScreen(["cd src && ls *.swift", "cp *.swift x"], description: nil),
+                          toolCall("cd src && ls *.swift", description: nil)) == settings)
+            // Other rules still read the whole dialog and the record.
+            #expect(judge(realScreen(["npm test"], description: "Run tests; then git push --force"),
+                          toolCall("npm test", description: "Run tests; then git push --force")) == "강제 푸시")
+            // No glob and no folder change: the folder rule does not apply, with or without a record.
+            #expect(judge(realScreen(["npm test"], description: "Run tests"), nil) == nil)
+        }
+    }
+
+    @Test func theHookRecordGivesTheBashCommand() throws {
+        let json = #"{"tool_name":"Bash","tool_input":{"command":"cd src && ls *","description":"List"}}"#
+        let call = try #require(FloatPromptAnswer.toolCall(Data(json.utf8)))
+        #expect(call == FloatPromptAnswer.ToolCall(name: "Bash", command: "cd src && ls *", description: "List"))
+        #expect(FloatPromptAnswer.toolCall(Data("nope".utf8)) == nil)
+    }
+
+    // MARK: Fail-closed parsing in the cd+glob exception
+
+    @Test func quotesBackslashesAndWritingWordsAnywhereAreTheOwnersCallAfterACd() throws {
+        try withProject { leaves in
+            for command in [
+                "cd src && grep -n 'foo' *.swift",
+                "cd src && ls \"a\"*.swift",
+                "cd src && ls a\\ b*.swift",
+                "cd src && ls \\*.swift",
+                // A writing or running word anywhere, whatever command it seems to belong to.
+                "cd src && echo -delete *.c",
+                "cd src && ls *.c -exec",
+                "cd src && cat *.c --pre=x",
+                "cd src && ls *.c && echo --hostname-bin",
+                "cd src && grep -r x * -fprintf",
+                // A carriage return is a line break to the shell but not to the word split here.
+                "cd src && ls *.swift\r\nnpm test",
+                "cd src && ls *.swift\rtouch x",
+                // Brace words and dot globs that expand to `..` (bash 3.2 matches `..` with `.*`).
+                "cd src && cat {..,x}/*",
+                "cd src && ls {.,x}.",
+                "cd src && ls x{a,.}",
+                "cd src && ls {a,b}/*",
+                "cd src && cat .*/.*/*",
+                "cd src && ls .*",
+                "cd src && ls x/.?*",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            #expect(!leaves("cd src; ls {a,b}.swift"))
+            #expect(!leaves("cd src && ls *.swift .gitignore"))
+        }
+    }
+
+    @Test func toolsWithRunningOrWritingFlagsPassOnlyKnownSafeFlags() throws {
+        try withProject { leaves in
+            for command in [
+                "cd src && rg --hostname-bin=x foo *.c",
+                "cd src && rg -z foo *.c",
+                "cd src && rg --search-zip foo *",
+                "cd src && rg --some-new-flag foo *",
+                "cd src && rg -nz foo *",
+                "cd src && find . -name *.c -fls out",
+                "cd src && find . -name *.c -okdir x",
+                "cd src && find . -name *.c -some-new-primary",
+                "cd src && tree -R *",
+                "cd src && tree -H x *",
+                "cd src && file -m magic *",
+                "cd src && file -z *",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            for command in [
+                "cd src && rg -n -i foo *.swift",
+                "cd src && rg -in foo *.swift",
+                "cd src && rg -A 3 --glob x foo *",
+                "cd src && rg -tswift foo *",
+                "cd src && find . -name *.swift -type f -maxdepth 2",
+                "cd src && find . -mtime -7 -name *.c",
+                "cd src && tree -L 2 -d *",
+                "cd src && file -b *.swift",
+            ] {
+                #expect(!leaves(command), "\(command)")
+            }
+        }
+    }
+
+    @Test func aCommandBeforeTheCdOnItsLineIsTheOwnersCall() throws {
+        try withProject { leaves in
+            for command in [
+                "ls && cd src && ls *",
+                "echo hi; cd src && ls *",
+                "true && cd src && ls *",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            #expect(!leaves("ls *.c\ncd src && ls *"))
+            #expect(!leaves("  cd src && ls *"))
         }
     }
 }

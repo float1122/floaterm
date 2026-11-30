@@ -89,14 +89,16 @@ enum FloatPromptAnswer {
     /// (also with screen line breaks removed, so a wrapped command still matches) and, when given,
     /// the pending tool call the pane's PreToolUse hook recorded; any of them can make it owner-only.
     /// `cwd` is the pane's folder; file paths (the dialog's and the tool call's file_path) must
-    /// resolve inside it.
+    /// resolve inside it. `toolCall` (the same hook record, parsed) gives the Bash command the
+    /// folder rule reads; `home` and `workRoots` are for tests.
     static func ownerOnlyReason(_ prompt: FloatPermissionPrompt, toolInput: String? = nil,
-                                toolFilePath: String? = nil, cwd: String? = nil) -> String? {
+                                toolFilePath: String? = nil, toolCall: ToolCall? = nil, cwd: String? = nil,
+                                home: String = NSHomeDirectory(), workRoots: [String]? = nil) -> String? {
         var paths: [String] = []
         if isFileDialog(prompt), let path = prompt.policyText.split(separator: "\n").dropFirst().first { paths.append(String(path)) }
         if let toolFilePath { paths.append(toolFilePath) }
         if toolInput == unreadableToolInput { return "도구 입력 확인 불가" }
-        if paths.contains(where: { outsideProject($0, cwd: cwd) }) { return "프로젝트 밖 파일" }
+        if paths.contains(where: { outsideProject($0, cwd: cwd, home: home, workRoots: workRoots) }) { return "프로젝트 밖 파일" }
         // Screen line breaks removed so a wrapped command still matches; the title stays its own
         // line (glued to the command it would hide `cd` and make `Bash commandfind . …` one command).
         let titleAndDetail = prompt.policyText.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
@@ -112,10 +114,64 @@ enum FloatPromptAnswer {
         if (texts + paths + [cwd ?? ""]).contains(where: { !$0.isEmpty && mentionsAppSettings($0) }) {
             return appSettingsReason
         }
-        if texts.contains(where: { changesFolderOutOfReach(settingsText($0), cwd: cwd) }) {
+        if changesFolderOutOfReach(prompt, texts: texts, toolCall: toolCall, cwd: cwd, home: home, workRoots: workRoots) {
             return appSettingsReason
         }
         return nil
+    }
+
+    /// The folder rule for a dialog. A Bash dialog also shows its title, Claude's description and
+    /// warnings, none of which the shell runs, so the rule reads only the command (`dialogCommand`);
+    /// when that cannot be told apart, a folder change with a glob is the owner's call. Other
+    /// dialogs are read as a whole.
+    private static func changesFolderOutOfReach(_ prompt: FloatPermissionPrompt, texts: [String], toolCall: ToolCall?,
+                                                cwd: String?, home: String, workRoots: [String]?) -> Bool {
+        guard isBashDialog(prompt) else {
+            return texts.contains { changesFolderOutOfReach($0, cwd: cwd, home: home, workRoots: workRoots) }
+        }
+        if let command = dialogCommand(prompt, toolCall: toolCall) {
+            return changesFolderOutOfReach(command, cwd: cwd, home: home, workRoots: workRoots)
+        }
+        return texts.contains {
+            changesFolderOutOfReach($0, cwd: cwd, home: home, workRoots: workRoots, allowCdException: false)
+        }
+    }
+
+    static func isBashDialog(_ prompt: FloatPermissionPrompt) -> Bool {
+        prompt.title.lowercased() == "bash command"
+    }
+
+    /// The Bash command a dialog asks about: the hook record's `command`, only when the screen shows
+    /// exactly that command (whitespace and line wrapping aside) on whole lines right under the
+    /// title, followed by exactly the record's description on whole lines. Lines after those are
+    /// warnings. Anything else (no record, another tool, an older call, a cut or reworded screen,
+    /// no description but more lines) is nil: the command cannot be told apart reliably.
+    static func dialogCommand(_ prompt: FloatPermissionPrompt, toolCall: ToolCall?) -> String? {
+        guard isBashDialog(prompt), let toolCall, toolCall.name == "Bash",
+              let command = toolCall.command, !compact(command).isEmpty else { return nil }
+        var lines = prompt.policyText.split(separator: "\n").dropFirst().map(String.init)[...]
+        guard consumeLines(&lines, matching: command) else { return nil }
+        if let description = toolCall.description, !compact(description).isEmpty {
+            guard consumeLines(&lines, matching: description) else { return nil }
+        } else if !lines.isEmpty {
+            return nil
+        }
+        return command
+    }
+
+    private static func compact(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+
+    /// Takes whole leading lines that together (whitespace removed) are exactly `text`.
+    private static func consumeLines(_ lines: inout ArraySlice<String>, matching text: String) -> Bool {
+        let target = compact(text)
+        var seen = ""
+        while let line = lines.first {
+            seen += compact(line)
+            lines = lines.dropFirst()
+            if seen == target { return true }
+            if !target.hasPrefix(seen) { return false }
+        }
+        return false
     }
 
     /// A folder-changing builtin (`cd`, `pushd`, `popd`, zsh's `chdir`) and the text after it up to
@@ -138,13 +194,49 @@ enum FloatPromptAnswer {
     static let readOnlyCommands: Set<String> = [
         "ls", "cat", "head", "tail", "grep", "rg", "wc", "file", "stat", "du", "tree", "echo", "printf", "find", "rm",
     ]
-    /// Words that make a read-only command write, run or delete (find -exec, rg --pre, tree -o, file -C).
-    static let writingOptions: [String: [String]] = [
-        "find": ["-exec", "-ok", "-delete", "-fprint", "-fls"],
-        "rg": ["--pre"],
-        "tree": ["-o"],
-        "file": ["-C", "--compile"],
+    /// Words that make a command write, run or delete (find -exec/-execdir/-ok/-okdir/-delete/-fprint*/
+    /// -fls, rg --pre/--pre-glob/--hostname-bin/--search-zip, file --compile), matched as a prefix
+    /// against every word of the whole command, whatever command it seems to belong to.
+    static let writingOptions: [String] = [
+        "-exec", "-ok", "-delete", "-fprint", "-fls", "--pre", "--hostname-bin", "--search-zip", "--compile",
     ]
+    /// Flags a tool may take after a plain `cd` with a glob: `short` letters (combinable), `valued`
+    /// letters that take the rest of the word or the next word as a value, and `long` names (before
+    /// any `=`). Only tools with flags that run a program or write a file are listed, and for them
+    /// any other flag is the owner's call: rg (--pre, --hostname-bin, -z runs decompressors),
+    /// tree (-o writes, -R with -H writes a page in each folder), file (-C writes, -z decompresses).
+    /// find is `findSafePrimaries`. The rest (ls, cat, head, tail, grep, wc, stat, du, echo, printf)
+    /// have no flag that runs a program or writes a file, so any flag passes; rm is checked on its own.
+    struct SafeFlags {
+        let short: Set<Character>
+        let valued: Set<Character>
+        let long: Set<String>
+    }
+    static let safeFlags: [String: SafeFlags] = [
+        "rg": SafeFlags(short: Set("nisSwxlcvFHNoUu.pqb"), valued: Set("egtTABCm"), long: [
+            "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive",
+            "--word-regexp", "--line-regexp", "--files-with-matches", "--files-without-match", "--count",
+            "--count-matches", "--invert-match", "--fixed-strings", "--regexp", "--glob", "--iglob", "--type",
+            "--type-not", "--hidden", "--no-ignore", "--files", "--context", "--after-context",
+            "--before-context", "--max-count", "--max-depth", "--with-filename", "--no-filename",
+            "--heading", "--no-heading", "--color", "--only-matching", "--multiline", "--sort", "--json",
+            "--vimgrep", "--column", "--quiet", "--stats",
+        ]),
+        "tree": SafeFlags(short: Set("adfishDCnFprt"), valued: Set("LIP"),
+                          long: ["--noreport", "--dirsfirst", "--gitignore", "--prune"]),
+        "file": SafeFlags(short: Set("biILhknr"), valued: [],
+                          long: ["--brief", "--mime", "--mime-type", "--mime-encoding", "--dereference",
+                                 "--no-dereference", "--keep-going"]),
+    ]
+    /// find primaries that only select or print (no -exec, -ok, -delete, -fprint, -fls or unknown ones).
+    static let findSafePrimaries: Set<String> = [
+        "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-type",
+        "-maxdepth", "-mindepth", "-newer", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-size",
+        "-empty", "-perm", "-user", "-group", "-links", "-print", "-print0", "-prune", "-not", "-a", "-o",
+        "-and", "-or", "-depth", "-true", "-false", "-E", "-H", "-P", "-x",
+    ]
+    /// A find number argument (`-mtime -7`, `-size +10k`), not a primary.
+    static let findNumber = try! NSRegularExpression(pattern: #"^[-+]?[0-9]+[a-zA-Z]?$"#)
     /// `cd` options that do not change where it goes (-L/-P only pick logical or physical paths).
     static let harmlessCdOption = try! NSRegularExpression(pattern: #"^-[LP]+$"#)
     /// A plain relative folder name: no ~, $, backtick, glob, quote, redirect or leading -, + or =.
@@ -157,14 +249,20 @@ enum FloatPromptAnswer {
     /// 3. with a glob: any expansion, and any folder change except one `cd` to a plain relative
     ///    folder that exists now and, symlinks followed, stays inside the pane's project, where
     ///    every other simple command is read-only (`readOnlyCommand`) and the line has no
-    ///    grouping `(`, `{ }`, redirection or here-doc (`cd src && ls *.swift`).
+    ///    grouping `(`, `{ }`, redirection or here-doc (`cd src && ls *.swift`). That exception is
+    ///    off with `allowCdException` false, and it also needs: no quote or backslash anywhere in
+    ///    `text` (the word split here is not the shell's), no writing word anywhere
+    ///    (`writingOptions`), and nothing before the `cd` on its line.
     /// Everything else with a glob is the owner's call: pushd/popd/chdir, cd with no folder, `-`,
     /// `+N`/`-N`, two or more folders, `~`, a ".." part, an absolute folder, a second folder change,
     /// CDPATH, a folder that does not exist yet, and an unknown or non-project `cwd` (see
     /// `outsideProject`). This is pattern matching, not a shell parser.
     /// From such a folder, relative globs can reach home, Library or FloatTerm's settings unseen.
-    static func changesFolderOutOfReach(_ text: String, cwd: String?, home: String = NSHomeDirectory(),
-                                        workRoots: [String]? = nil) -> Bool {
+    /// `text` is read with quotes and backslashes taken out (`settingsText`), so `"cd"` and `c\d`
+    /// count as `cd`.
+    static func changesFolderOutOfReach(_ raw: String, cwd: String?, home: String = NSHomeDirectory(),
+                                        workRoots: [String]? = nil, allowCdException: Bool = true) -> Bool {
+        let text = settingsText(raw)
         let range = NSRange(text.startIndex..., in: text)
         let changes = cdPattern.matches(in: text, range: range)
         let hasExpansion = shellExpansionPattern.firstMatch(in: text, range: range) != nil
@@ -184,8 +282,24 @@ enum FloatPromptAnswer {
         let match = changes[0]
         let keyword = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
         let args = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
-        guard keyword == "cd", cdStaysInProject(args: args, cwd: cwd, home: home, workRoots: workRoots) else { return true }
+        guard allowCdException, keyword == "cd",
+              cdStaysInProject(args: args, cwd: cwd, home: home, workRoots: workRoots) else { return true }
+        if raw.contains(where: { "'\"\\".contains($0) }) { return true }
+        // A carriage return (or other control character) breaks a line for the shell but not for
+        // `simpleCommands` ("\r\n" is one Swift character).
+        if raw.unicodeScalars.contains(where: { $0 != "\n" && $0 != "\t" && CharacterSet.controlCharacters.contains($0) }) {
+            return true
+        }
+        if !nothingBefore(match.range, onItsLineIn: text) { return true }
+        if simpleCommands(text).joined().contains(where: { word in writingOptions.contains { word.hasPrefix($0) } }) { return true }
         return !onlyReadOnlyBesidesCd(text)
+    }
+
+    /// True when only whitespace stands between the start of `range`'s line and `range`.
+    private static func nothingBefore(_ range: NSRange, onItsLineIn text: String) -> Bool {
+        guard let start = Range(range, in: text)?.lowerBound else { return false }
+        return text[..<start].split(separator: "\n", omittingEmptySubsequences: false).last?
+            .allSatisfy(\.isWhitespace) ?? true
     }
 
     /// The simple commands of `text` as words, split at `;`, `&`, `|`, newlines, parentheses and
@@ -215,13 +329,17 @@ enum FloatPromptAnswer {
     }
 
     /// True when `words` start with a command on `readOnlyCommands` used only to read: no `..`
-    /// part in any word, no writing option (`writingOptions`), and `rm` only as `rm -f` of plain
+    /// part in any word, no writing option (`writingOptions`), only known-safe flags for tools that
+    /// have dangerous ones (`safeFlags`, `findSafePrimaries`), and `rm` only as `rm -f` of plain
     /// file globs in this folder (no -r/-R/-d, no `/` or `~`).
     static func readOnlyCommand(_ words: [String]) -> Bool {
         guard let name = words.first, readOnlyCommands.contains(name) else { return false }
-        let args = words.dropFirst()
+        let args = Array(words.dropFirst())
         if args.contains(where: { $0.split(separator: "/").contains("..") }) { return false }
-        for option in writingOptions[name] ?? [] where args.contains(where: { matchesOption($0, option) }) { return false }
+        if args.contains(where: { word in writingOptions.contains { word.hasPrefix($0) } }) { return false }
+        if args.contains(where: reachesParent) { return false }
+        if name == "find" { return findArgsAreSafe(args) }
+        if let flags = safeFlags[name] { return flagsAreSafe(args, flags) }
         guard name == "rm" else { return true }
         let operands = args.filter { !$0.hasPrefix("-") }
         let optionsArePlainForce = args.filter { $0.hasPrefix("-") }.allSatisfy { $0.range(of: #"^-f+$"#, options: .regularExpression) != nil }
@@ -231,13 +349,43 @@ enum FloatPromptAnswer {
         }
     }
 
-    /// A one-letter short option (`-o`) also matches inside combined flags (`-ao`); longer ones
-    /// match as a prefix (`-execdir`, `--pre=sh`).
-    private static func matchesOption(_ word: String, _ option: String) -> Bool {
-        if option.count == 2, option.hasPrefix("-"), word.hasPrefix("-"), !word.hasPrefix("--") {
-            return word.dropFirst().contains(option.last!)
+    /// A path part starting with a dot and a glob (`.*` matches `..` in bash 3.2).
+    static let dotGlob = try! NSRegularExpression(pattern: #"(^|/)\.[^/]*[*?\[]"#)
+
+    /// True when `word` may expand to a `..` part or into another folder: a dot glob, or a brace
+    /// word with a `/`, a `..`, or a dot next to a brace or comma (`{..,x}/*`, `{.,x}.`, `x{a,.}`).
+    private static func reachesParent(_ word: String) -> Bool {
+        if dotGlob.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil { return true }
+        guard word.contains("{") || word.contains("}") else { return false }
+        return word.contains("/") || word.contains("..")
+            || word.range(of: #"[{,]\.|\.[,}]"#, options: .regularExpression) != nil
+    }
+
+    /// Every word starting with `-` (up to a `--`) is a known-safe flag; other words are operands
+    /// or values. A value that itself starts with `-` is read as flags, so it fails closed.
+    private static func flagsAreSafe(_ args: [String], _ flags: SafeFlags) -> Bool {
+        for word in args {
+            if word == "--" { return true }
+            guard word.hasPrefix("-"), word != "-" else { continue }
+            if word.hasPrefix("--") {
+                let name = String(word.split(separator: "=", maxSplits: 1).first ?? "")
+                guard flags.long.contains(name) else { return false }
+                continue
+            }
+            for letter in word.dropFirst() {
+                if flags.valued.contains(letter) { break }
+                guard flags.short.contains(letter) else { return false }
+            }
         }
-        return word.hasPrefix(option)
+        return true
+    }
+
+    /// Every word starting with `-` is a known-safe primary or a number argument (`-mtime -7`).
+    private static func findArgsAreSafe(_ args: [String]) -> Bool {
+        args.allSatisfy { word in
+            !word.hasPrefix("-") || findSafePrimaries.contains(word)
+                || findNumber.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil
+        }
     }
 
     /// True when `args` (the text after `cd`) is a space, optional -L/-P, and exactly one plain
@@ -308,6 +456,29 @@ enum FloatPromptAnswer {
         ["edit", "create", "write", "update"].contains { prompt.title.lowercased().hasPrefix($0) }
     }
 
+    /// The pending tool call's name and, for Bash, its command and description.
+    struct ToolCall: Equatable {
+        let name: String
+        let command: String?
+        let description: String?
+    }
+
+    /// The tool call the pane's PreToolUse hook recorded, if recent and readable.
+    static func pendingToolCall(paneID: String, now: Date = Date()) -> ToolCall? {
+        let url = FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tool")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date, now.timeIntervalSince(modified) < 600,
+              let data = try? Data(contentsOf: url) else { return nil }
+        return toolCall(data)
+    }
+
+    static func toolCall(_ data: Data) -> ToolCall? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let name = json["tool_name"] as? String else { return nil }
+        let input = json["tool_input"] as? [String: Any]
+        return ToolCall(name: name, command: input?["command"] as? String, description: input?["description"] as? String)
+    }
+
     /// Marks a recent tool record that cannot be read (cut at 64 KB, or not JSON): owner-only.
     static let unreadableToolInput = "\u{0}unreadable-tool-input"
 
@@ -348,7 +519,8 @@ enum FloatPromptAnswer {
     /// nil when `choice` may be pressed on `current` for `hash` by `by`; otherwise why not.
     /// The policy reads `current.policyText`, the raw full command.
     static func refusal(current: FloatPermissionPrompt?, hash: String, choice: Int, by: Answerer,
-                        toolInput: String? = nil, toolFilePath: String? = nil, cwd: String? = nil) -> String? {
+                        toolInput: String? = nil, toolFilePath: String? = nil, toolCall: ToolCall? = nil,
+                        cwd: String? = nil) -> String? {
         guard let current else { return "지금 그 패널에 권한 확인 창이 없어" }
         guard current.hash == hash else { return "그사이 창이 바뀌었어 (지금 hash \(current.hash)). events_since 로 새 창을 보고 다시 판단해" }
         guard let option = current.options.first(where: { $0.number == choice }) else {
@@ -360,7 +532,8 @@ enum FloatPromptAnswer {
         if by == .controller, approves(option), widens(option) {
             return "「다시 묻지 않기」처럼 앞으로도 허용하는 선택지는 오너만 고를 수 있어. 1번(이번만) 또는 pane_prompt_ask_owner"
         }
-        if by == .controller, approves(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath, cwd: cwd) {
+        if by == .controller, approves(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath,
+                                                                          toolCall: toolCall, cwd: cwd) {
             return "\(reason) 명령은 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
         return nil
@@ -371,7 +544,7 @@ enum FloatPromptAnswer {
         let current = FloatPermissionWatch.current(paneID: paneID)
         if let refusal = refusal(current: current, hash: hash, choice: choice, by: by,
                                  toolInput: pendingToolInput(paneID: paneID), toolFilePath: pendingToolFilePath(paneID: paneID),
-                                 cwd: FloatUsageMonitor.shared.byPane[paneID]?.cwd) {
+                                 toolCall: pendingToolCall(paneID: paneID), cwd: FloatUsageMonitor.shared.byPane[paneID]?.cwd) {
             record(paneID: paneID, prompt: current, choice: choice, by: by, outcome: "refused")
             return .failure(.init(message: refusal))
         }
