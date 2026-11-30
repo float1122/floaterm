@@ -44,6 +44,8 @@ enum FloatTaggerFiles {
     static var partialFile: URL { partialFile(support: FloatPaths.supportDirectory) }
     /// 0600 key shared by the embedded server (--api-key-file) and `mem` (MEM_TAGGER_KEY_FILE).
     static var keyFile: URL { FloatMemoryPaths.directory.appendingPathComponent("tagger.key") }
+    /// 0600 random key for a user-run local tagger; never the embedded server's tagger.key.
+    static var localKeyFile: URL { FloatMemoryPaths.directory.appendingPathComponent("tagger-local.key") }
     /// 0600 copy of the external server's Keychain key, filled only while 외부 서버 is active.
     static var externalKeyFile: URL { FloatMemoryPaths.directory.appendingPathComponent("tagger-external.key") }
     /// PID of the server this app started, so a crash-orphaned one is stopped on the next start.
@@ -158,7 +160,8 @@ enum FloatTaggerServer {
     static func environment(processEnv: [String: String], embeddedURL: String?, keyFile: String) -> [String: String] {
         let resolution = FloatTaggerSource.resolve(processEnv: processEnv, settings: FloatTaggerSourceSettings())
         return FloatTaggerSource.environment(resolution, processEnv: processEnv, embeddedURL: embeddedURL,
-                                             keyFile: keyFile, externalKeyFile: FloatTaggerFiles.externalKeyFile.path)
+                                             keyFile: keyFile, localKeyFile: FloatTaggerFiles.localKeyFile.path,
+                                             externalKeyFile: FloatTaggerFiles.externalKeyFile.path)
     }
 
     private static let lock = NSLock()
@@ -181,6 +184,7 @@ enum FloatTaggerServer {
         let resolution = FloatTaggerSource.resolve(processEnv: processEnv, settings: .load())
         return FloatTaggerSource.environment(resolution, processEnv: processEnv, embeddedURL: embeddedURL,
                                              keyFile: FloatTaggerFiles.keyFile.path,
+                                             localKeyFile: FloatTaggerFiles.localKeyFile.path,
                                              externalKeyFile: FloatTaggerFiles.externalKeyFile.path)
     }
 }

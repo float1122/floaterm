@@ -161,11 +161,13 @@ enum FloatTaggerSource {
         }
     }
 
-    /// What FloatMemoryCLI adds to `mem`'s environment. `mem` only takes its key from a file:
-    /// the embedded and local choices share the 0600 tagger.key, the external choice its own file
-    /// (FloatTaggerExternalKey writes it from the Keychain while that option is active).
+    /// What FloatMemoryCLI adds to `mem`'s environment. `mem` only takes its key from a file and
+    /// will not call a tagger without one. The embedded server's tagger.key goes only to the
+    /// embedded server; a local listener gets its own throwaway random key file (it guards nothing);
+    /// the external choice its own file (FloatTaggerExternalKey writes it from the Keychain while
+    /// that option is active).
     static func environment(_ resolution: FloatTaggerSourceResolution, processEnv: [String: String], embeddedURL: String?,
-                            keyFile: String, externalKeyFile: String) -> [String: String] {
+                            keyFile: String, localKeyFile: String, externalKeyFile: String) -> [String: String] {
         switch resolution {
         case .userOverride(let url):
             var env = [FloatTaggerServer.urlKey: url]
@@ -175,7 +177,7 @@ enum FloatTaggerSource {
             guard let embeddedURL else { return [:] }
             return [FloatTaggerServer.urlKey: embeddedURL, FloatTaggerServer.keyFileKey: keyFile]
         case .local(let url):
-            return [FloatTaggerServer.urlKey: url, FloatTaggerServer.keyFileKey: keyFile]
+            return [FloatTaggerServer.urlKey: url, FloatTaggerServer.keyFileKey: localKeyFile]
         case .external(let url):
             return [FloatTaggerServer.urlKey: url, FloatTaggerServer.keyFileKey: externalKeyFile]
         case .invalid:
@@ -183,15 +185,29 @@ enum FloatTaggerSource {
         }
     }
 
-    /// One log line per resolution. URLs carry no credentials (checkLocal/checkExternal refuse them).
+    /// One log line per resolution, with scheme://host:port only: a user-set MEM_TAGGER_URL may
+    /// carry userinfo, a path or query tokens, and none of that reaches the log.
     static func logLine(_ resolution: FloatTaggerSourceResolution) -> String {
         switch resolution {
-        case .userOverride(let url): "tagger: MEM_TAGGER_URL override \(url)"
+        case .userOverride(let url): "tagger: MEM_TAGGER_URL override \(originList(url))"
         case .embedded: "tagger: embedded"
-        case .local(let url): "tagger: local tagger \(url)"
-        case .external(let url): "tagger: external server \(url)"
+        case .local(let url): "tagger: local tagger \(originList(url))"
+        case .external(let url): "tagger: external server \(originList(url))"
         case .invalid(let kind, _): "tagger: \(kind.rawValue) has no usable address"
         }
+    }
+
+    /// scheme://host[:port] of a URL, nil when it has no scheme and host.
+    static func origin(_ url: String) -> String? {
+        guard let components = URLComponents(string: url.trimmingCharacters(in: .whitespaces)),
+              let scheme = components.scheme?.lowercased(), let host = components.host, !host.isEmpty else { return nil }
+        let shownHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return "\(scheme)://\(shownHost)" + (components.port.map { ":\($0)" } ?? "")
+    }
+
+    /// `mem` reads MEM_TAGGER_URL as a comma-separated list; each entry reduced to its origin.
+    private static func originList(_ value: String) -> String {
+        value.split(separator: ",").map { origin(String($0)) ?? "(unparsed)" }.joined(separator: ",")
     }
 
     // MARK: 연결 확인

@@ -92,7 +92,7 @@ struct FloatTaggerSourceTests {
             #expect(resolution == .userOverride("https://mine.example"))
             #expect(!resolution.runsEmbeddedServer)
             #expect(FloatTaggerSource.environment(resolution, processEnv: env, embeddedURL: "http://127.0.0.1:5",
-                                                  keyFile: "/k/e.key", externalKeyFile: "/k/x.key")
+                                                  keyFile: "/k/e.key", localKeyFile: "/k/l.key", externalKeyFile: "/k/x.key")
                 == ["MEM_TAGGER_URL": "https://mine.example", "MEM_TAGGER_KEY_FILE": "/k/mine.key"])
         }
     }
@@ -101,7 +101,7 @@ struct FloatTaggerSourceTests {
         func env(_ settings: FloatTaggerSourceSettings, embedded: String? = "http://127.0.0.1:5") -> [String: String] {
             let resolution = FloatTaggerSource.resolve(processEnv: [:], settings: settings)
             return FloatTaggerSource.environment(resolution, processEnv: [:], embeddedURL: embedded,
-                                                 keyFile: "/k/e.key", externalKeyFile: "/k/x.key")
+                                                 keyFile: "/k/e.key", localKeyFile: "/k/l.key", externalKeyFile: "/k/x.key")
         }
         // 내장: the embedded server once it is up, nothing before.
         #expect(env(FloatTaggerSourceSettings()) == ["MEM_TAGGER_URL": "http://127.0.0.1:5", "MEM_TAGGER_KEY_FILE": "/k/e.key"])
@@ -109,7 +109,10 @@ struct FloatTaggerSourceTests {
         // 로컬: the typed address; the embedded server is not used even if a URL is still set.
         let local = FloatTaggerSourceSettings(kind: .local, localURL: "http://127.0.0.1:8081/")
         #expect(FloatTaggerSource.resolve(processEnv: [:], settings: local) == .local("http://127.0.0.1:8081"))
-        #expect(env(local) == ["MEM_TAGGER_URL": "http://127.0.0.1:8081", "MEM_TAGGER_KEY_FILE": "/k/e.key"])
+        // Never the embedded server's key: a local listener gets its own throwaway key file
+        // (`mem` refuses to call a tagger without a key file).
+        #expect(env(local) == ["MEM_TAGGER_URL": "http://127.0.0.1:8081", "MEM_TAGGER_KEY_FILE": "/k/l.key"])
+        #expect(env(local)["MEM_TAGGER_KEY_FILE"] != "/k/e.key")
         // 외부: https URL and the key file written from the Keychain.
         let external = FloatTaggerSourceSettings(kind: .external, externalURL: "https://tags.example.com")
         #expect(env(external) == ["MEM_TAGGER_URL": "https://tags.example.com", "MEM_TAGGER_KEY_FILE": "/k/x.key"])
@@ -130,6 +133,33 @@ struct FloatTaggerSourceTests {
     @Test func serverEnvironmentKeepsItsOldShapeForTheEmbeddedDefault() {
         #expect(FloatTaggerServer.environment(processEnv: [:], embeddedURL: "http://127.0.0.1:5", keyFile: "/k/e.key")
             == ["MEM_TAGGER_URL": "http://127.0.0.1:5", "MEM_TAGGER_KEY_FILE": "/k/e.key"])
+    }
+
+    @Test func localKeyFileIsNotTheEmbeddedOne() {
+        #expect(FloatTaggerFiles.localKeyFile != FloatTaggerFiles.keyFile)
+        #expect(FloatTaggerFiles.localKeyFile != FloatTaggerFiles.externalKeyFile)
+    }
+
+    @Test func logLinesCarryOnlySchemeHostAndPort() {
+        let lines = [
+            FloatTaggerSource.logLine(.userOverride("https://user:pw@mine.example:8443/base/path?token=abc#frag")),
+            FloatTaggerSource.logLine(.userOverride("not a url ?token=abc")),
+            FloatTaggerSource.logLine(.userOverride("https://a.example/x?token=abc,https://b.example/?token=abc")),
+            FloatTaggerSource.logLine(.local("http://127.0.0.1:8081")),
+            FloatTaggerSource.logLine(.external("https://tags.example.com/tagger")),
+            FloatTaggerSource.logLine(.embedded),
+            FloatTaggerSource.logLine(.invalid(.external, "x")),
+        ]
+        for line in lines {
+            for leak in ["user", "pw@", "token", "abc", "frag", "/base", "/path", "/tagger", "?", "#"] {
+                #expect(!line.contains(leak), "\(leak) leaked into: \(line)")
+            }
+        }
+        #expect(lines[0].contains("https://mine.example:8443"))
+        #expect(lines[3].contains("http://127.0.0.1:8081"))
+        #expect(lines[4].contains("https://tags.example.com"))
+        #expect(FloatTaggerSource.origin("http://[::1]:8081/x") == "http://[::1]:8081")
+        #expect(FloatTaggerSource.origin("garbage") == nil)
     }
 
     // MARK: The external key
@@ -175,7 +205,7 @@ struct FloatTaggerSourceTests {
         #expect(key.save(Self.secret))
         let resolution = FloatTaggerSource.resolve(processEnv: [:], settings: settings)
         let env = FloatTaggerSource.environment(resolution, processEnv: [:], embeddedURL: nil,
-                                                keyFile: "/k/e.key", externalKeyFile: "/k/x.key")
+                                                keyFile: "/k/e.key", localKeyFile: "/k/l.key", externalKeyFile: "/k/x.key")
         let request = try #require(FloatTaggerSource.healthRequest(baseURL: "https://tags.example.com", key: Self.secret))
         var texts = [String(describing: settings), String(reflecting: settings), String(describing: resolution),
                      String(describing: key), String(reflecting: key), env.description,

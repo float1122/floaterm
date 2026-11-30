@@ -87,9 +87,10 @@ final class FloatTagger: ObservableObject {
             state = .external(url)
             return
         case .local(let url):
-            // `mem` always sends a key; a local tagger that checks one can use this file too.
+            // `mem` will not call a tagger without a key file. A local listener gets its own random
+            // one (it guards nothing), never the embedded server's tagger.key.
             do {
-                try FloatMemory.ensureOwnerToken(at: FloatTaggerFiles.keyFile)
+                try FloatMemory.ensureOwnerToken(at: FloatTaggerFiles.localKeyFile)
                 state = .local(url)
             } catch {
                 state = .failed("태그 키 파일을 못 만들었어: \(error.localizedDescription)")
