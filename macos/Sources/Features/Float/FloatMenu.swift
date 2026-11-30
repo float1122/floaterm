@@ -770,6 +770,7 @@ enum FloatTerm {
         FloatMenu.shared.install()
         FloatCloudMenu.shared.install()
         FloatUpgradeMenu.shared.install()
+        FloatWelcomeWindowController.installAndShowIfFirstLaunch()
         FloatClaudeBridge.upgradeIfInstalled()
         FloatShell.warmUp()
         FloatPaneLoginCoordinator.shared.start()
