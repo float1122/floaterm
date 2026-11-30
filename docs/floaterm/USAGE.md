@@ -48,7 +48,7 @@ browser_close()                                    # 다 쓰면 꼭
 
 - 클릭이 안 먹으면 `browser_inspect`(그 지점 요소 체인, 덮인 여부, click_at 좌표) → `browser_click_at`.
 - alert/confirm은 `browser_dialog`, 파일 업로드는 `browser_upload_file`, 다운로드 확인은 `browser_downloads`.
-- 화면에 사람만 풀 수 있는 게 있으면 `browser_ask_owner` → `browser_owner_reply`(스크린샷을 알림 중계로 보내고 답을 기다려요. 중계는 `FLOATTERM_ALERT_BIN`: `send` 인자로 실행되고 본문을 표준입력으로 받는 아무 실행 파일).
+- 화면에 사람만 풀 수 있는 게 있으면 `browser_ask_owner` → `browser_owner_reply`(격자 스크린샷을 앱 창에 띄우고, 설정 ▸ 오너 봇을 연결했으면 텔레그램으로도 보내요. 먼저 온 답을 써요).
 
 주의: `keep` 없이 연 브라우저는 턴이 끝나고 10분 동안 호출이 없으면 닫혀요.
 

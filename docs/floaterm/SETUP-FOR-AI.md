@@ -137,42 +137,39 @@ Open the `control-room` preset (or any dedicated Claude pane), then pane ⋯ men
 
 Check (in the controller pane's Claude): call `panes_list`; it returns every pane (in a non-controller pane it is refused).
 
-## 9. Connect the controller to a messenger / 메신저 연결 (required for the controller)
+## 9. Owner questions and the owner bot / 오너 질문과 오너 봇
 
-The controller reports to the human and receives orders/answers through a messenger (e.g. Telegram). **Without it, alerts are skipped (log only) and owner answers to permission prompts and browser questions never arrive.** Floaterm does not talk to a messenger itself; you provide a **relay executable**.
-컨트롤러는 꼭 메신저와 연결하세요. 연결이 없으면 알림은 로그만 남고, 권한 창·브라우저 질문의 오너 답도 안 들어와요.
+Owner questions (`pane_prompt_ask_owner`, `browser_ask_owner` / `browser_owner_reply`, `assistant_confirm`) always appear in an **in-app window**. To answer while away from the Mac, the human connects an **owner bot**: a Telegram bot used only by this app. With a bot, each question goes to the app window and to Telegram, and the first answer wins. Without one, everything still works; questions appear only in the app.
+오너 질문은 기본으로 앱 창에 떠요. 자리를 비울 때도 답하려면 오너 봇을 연결하세요.
 
-1. **Relay location.** `~/.local/bin/floaterm-alert`, or any path set in `FLOATTERM_ALERT_BIN`. It must be executable.
-2. **Sending.** Floaterm runs `<relay> send` and writes the message on **stdin** (never argv). For questions with a screenshot it runs `<relay> send --file <path>`. For `browser_ask_owner` / `pane_prompt_ask_owner` the relay must print the sent message ids on stdout as `ids=10,11` (e.g. `sent 2 message(s) ids=10,11`). The same alert goes at most once per 30 minutes.
-3. **Bot token and chat id stay in the relay's own config, typed by the human** — never in this repo, never in chat.
-4. **Replies.** The relay appends each owner reply as one JSON line to `~/.claude/channels/floaterm/inbox.jsonl` with fields `reply_to`, `message_id`, `text` and a signature `mac`. The inbox must be the user's own regular file with mode **0600**; unsigned or mismatched lines are ignored.
-5. **Signature (`floaterm-reply-v1`).** `mac` = hex(HMAC-SHA256(key, `floaterm-reply-v1\n<reply_to>\n<message_id>\n<text>`)). The key is a login Keychain generic password, service `do.float.term.owner-reply`, account `floaterm-reply-v1`, created by Floaterm the first time it asks the owner. Only FloatTerm may read it.
-6. **Keychain access for the relay.** The relay that signs replies must be its **own compiled/signed executable** that reads the item with the Keychain API (`SecItemCopyMatching`). On its first read macOS asks; the human chooses **"Always Allow" only when the prompt names that relay binary**. Never allow `security`, `node`, `python3`, a shell or a terminal — that would let every pane read the key. For any other program, choose "Deny".
-7. **List the relay path** (absolute, one per line, `#` comments) in `~/.config/floaterm/owner-reply-relays`. The file must be owned by the user and not writable by group/others. Floaterm refuses the key if the item's access list trusts any program other than FloatTerm and the listed relays. A new or changed list takes effect only after the human clicks **허용 (Allow)** in the one alert Floaterm shows listing the added entries; a declined content is not asked again, and removing entries needs no confirmation. Recovery: the human deletes the item in Keychain Access; Floaterm creates a new self-only one; allow the relay again. Rebuilding the relay changes its signature, so macOS asks again.
+**The human does every step below. Never ask for, read, paste or log the bot token** — it is typed only into the app's settings and stored in a Keychain item only Floaterm can read. No MCP tool returns it.
 
-```sh
-mkdir -p ~/.config/floaterm && chmod 700 ~/.config/floaterm
-printf '%s\n' "$HOME/.local/bin/floaterm-alert" > ~/.config/floaterm/owner-reply-relays   # real path of the binary that signs replies
-chmod 600 ~/.config/floaterm/owner-reply-relays
-```
+1. In Telegram, the human sends `/newbot` to **@BotFather** and creates a **new bot just for Floaterm**. Do not reuse a bot that another program (an alert relay, another bridge) already polls: two readers of one bot lose answers, and the app shows "다른 프로그램이 같은 봇의 업데이트를 받고 있어".
+2. Floaterm ▸ 설정 ▸ **오너 봇** tab: paste the token BotFather gave into **봇 토큰 / Bot token** and press **연결 / Connect**. The app checks it with Telegram (`getMe`) and shows the bot's @name.
+3. In Telegram, the human sends **`/start`** to that bot.
+4. The app shows **「이 계정이 맞아요? / Is this you?」** with the sender's name and Telegram ID. If it is the human, **맞아요 / Yes**. The bot then says it is connected.
+5. To answer a question on Telegram, **reply** to the question message (permission prompts: the option number or 예/아니; assistant confirm: 예/아니; page questions: free text).
+6. **연결 끊기 / Disconnect** in the same tab removes the token and the owner from the Keychain.
 
-Check:
+What counts as an answer: only a new message in the private chat with the registered owner, sent by the owner, that replies to one of the app's open questions. Other people, groups, edited messages and plain messages are ignored. The app talks only to `https://api.telegram.org`, and polls (`getUpdates`, 25 s long poll) only while a question is open or while waiting for `/start`.
+
+Check (the human looks at the app): 설정 ▸ 오너 봇 shows 「연결됨 @<bot>」. Then in the controller pane, a `pane_prompt_ask_owner` result says 「앱 창과 오너 봇으로 물었어」.
+
+**Alerts are separate and one-way.** Login expiry, crashed sessions and duplicate sessions are sent through an **alert relay** executable you may provide (`~/.local/bin/floaterm-alert`, or `FLOATTERM_ALERT_BIN`): Floaterm runs `<relay> send` with the message on **stdin** (never argv). The same alert goes at most once per 30 minutes. The relay never carries answers; its own bot token and chat id stay in its own config, typed by the human.
 
 ```sh
 test -x "${FLOATTERM_ALERT_BIN:-$HOME/.local/bin/floaterm-alert}" && echo relay ok
-stat -f '%Lp %Su' ~/.claude/channels/floaterm/inbox.jsonl          # 600 <you>
-stat -f '%Lp %Su' ~/.config/floaterm/owner-reply-relays            # 600 <you>
 echo 'Floaterm relay test' | "${FLOATTERM_ALERT_BIN:-$HOME/.local/bin/floaterm-alert}" send   # the human sees it in the messenger
 ```
 
 **If stuck**
+- Owner bot: `log show --last 10m --predicate 'subsystem == "do.float.term" AND category == "owner-bot"'` (send/poll failures, never the token). 「텔레그램이 봇 토큰을 거부했어」: the token was revoked; connect again with a new one.
 - Alerts never arrive: `log show --last 10m --predicate 'subsystem == "do.float.term" AND category == "alert"'` — "floaterm-alert not found" means wrong path or not executable.
-- Owner answers ignored: check the inbox mode (0600), that every line has `mac`, and `log show --last 10m --predicate 'subsystem == "do.float.term" AND category == "owner-ask"'` (key refused / access list messages explain the fix).
-- An old `~/Library/Application Support/FloatTerm/owner-reply.key` file is no longer used; the human may remove it.
+- Older versions took answers from signed lines in `~/.claude/channels/floaterm/inbox.jsonl`. Answers are no longer read from there; the signing key (Keychain service `do.float.term.owner-reply`) and `~/.config/floaterm/owner-reply-relays` are unused and the human may remove them.
 
 ## 10. Extra trusted work folders (optional) / 추가 작업 폴더
 
-By default only folders under home count as the user's own work folders. To add others (e.g. projects on an external drive), list them in `~/.config/floaterm/work-roots`: absolute paths, one per line, `#` comments, at least two levels deep (never `/`, `/Volumes`, `/Users` or `/tmp` as a whole). **Nothing is listed by default.** The file must be the user's own and not writable by others, or it is ignored. Any program can write this file, so new entries count only after the human clicks **허용 (Allow)** in the alert Floaterm shows once for that content (「새 신뢰 경로/중계가 추가됐어요. 허용할까요?」). Until then, and after **거부 (Deny)**, the previously allowed list stays in use; a denied content is never asked again, and removing entries needs no confirmation.
+By default only folders under home count as the user's own work folders. To add others (e.g. projects on an external drive), list them in `~/.config/floaterm/work-roots`: absolute paths, one per line, `#` comments, at least two levels deep (never `/`, `/Volumes`, `/Users` or `/tmp` as a whole). **Nothing is listed by default.** The file must be the user's own and not writable by others, or it is ignored. Any program can write this file, so new entries count only after the human clicks **허용 (Allow)** in the alert Floaterm shows once for that content (「새 신뢰 경로가 추가됐어요. 허용할까요?」). Until then, and after **거부 (Deny)**, the previously allowed list stays in use; a denied content is never asked again, and removing entries needs no confirmation.
 
 ```sh
 printf '%s\n' '/Volumes/MyDrive/projects' >> ~/.config/floaterm/work-roots   # the human picks the folder
@@ -254,6 +251,6 @@ printf 'ask\n' > ~/.config/floaterm/contribute && chmod 600 ~/.config/floaterm/c
 - [ ] `~/.claude/settings.json` has Floaterm hooks; `claude mcp list` shows `floatterm-browser`
 - [ ] Profiles logged in (by the human)
 - [ ] Presets load; controller pane designated; `panes_list` works there
-- [ ] Relay test message reached the human; inbox and `owner-reply-relays` are 0600
+- [ ] Owner questions appear in the app; if the human connected an owner bot, 설정 ▸ 오너 봇 shows 「연결됨」
 - [ ] (optional) work-roots, shared memory, free pipeline
 - [ ] No secret was pasted into chat, printed, or committed

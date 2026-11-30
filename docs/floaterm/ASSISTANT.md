@@ -27,7 +27,7 @@
 | 메일 정리·보내기 | 웹메일을 칸 브라우저로 열거나 사용자가 붙인 메일 MCP + `assistant_confirm(send)` (정리는 읽기·분류·보관만, 지우기는 `delete`) |
 | 전화 | 내장 전화 기능은 없어요. 아래 「전화 연결」 |
 | 할 일·기억 | `todo_mine_*`, `note_set`, `schedule_*` |
-| 사용자에게 묻기 | 앱 안 확인 창. 메신저 중계를 설정했으면 메신저로도 와요(먼저 온 답이 이겨요) |
+| 사용자에게 묻기 | 앱 안 확인 창. 설정 ▸ 오너 봇을 연결했으면 텔레그램으로도 와요(먼저 온 답이 이겨요) |
 
 ### 설정 파일 `~/.config/floaterm/assistant`
 
@@ -129,7 +129,7 @@ Anything that spends money or goes out (purchase, send, post, sign-up, call, del
 | Mail tidy / send | webmail in the pane browser or a mail MCP you add + `assistant_confirm(send)` (tidying reads, labels, archives; deleting is `delete`) |
 | Phone | no built-in calling; see "Phone hook" |
 | To-dos and memory | `todo_mine_*`, `note_set`, `schedule_*` |
-| Asking the user | in-app confirm sheet, plus the messenger when the relay is set up (first answer wins) |
+| Asking the user | in-app confirm sheet, plus Telegram when the owner bot is connected in Settings ▸ 오너 봇 (first answer wins) |
 
 ### Config file `~/.config/floaterm/assistant`
 
