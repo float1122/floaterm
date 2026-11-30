@@ -130,15 +130,9 @@ xcrun swiftc -O -target arm64-apple-macos13.0 \
   "$ROOT/macos/Sources/Features/Float/FloatContribute.swift" \
   "$ROOT/macos/Sources/Features/Float/FloatAssistant.swift"
 
-echo "==> floatterm-reply-sign (signs messenger replies for the owner-reply inbox)"
-xcrun swiftc -O -target arm64-apple-macos13.0 \
-  -o "$APP/Contents/MacOS/floatterm-reply-sign" "$ROOT/float/reply-sign/main.swift" \
-  "$ROOT/macos/Sources/Features/Float/Browser/FloatOwnerReplyCore.swift"
-
 if [ -n "$SIGN_IDENTITY" ]; then
   echo "==> signing with: $SIGN_IDENTITY"
   codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/floatterm-mcp"
-  codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/floatterm-reply-sign"
   codesign --force --deep --options runtime --timestamp=none \
     --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP"
   codesign --verify --strict "$APP"
