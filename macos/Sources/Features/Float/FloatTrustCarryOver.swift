@@ -242,6 +242,7 @@ struct FloatTrustDialog: Equatable {
 /// (`#` comments) in `~/.config/floaterm/work-roots`. Only listed folders and the folders below them
 /// count; nothing is trusted by pattern (no "any volume"), and the list is empty by default.
 /// The file must be the user's own regular file that no one else can write; otherwise it is ignored.
+/// New entries count only after the owner allows them in the app (FloatListGuard).
 enum FloatWorkRoots {
     static let listFile = ".config/floaterm/work-roots"
 
@@ -258,8 +259,11 @@ enum FloatWorkRoots {
         }
     }
 
-    /// The listed roots under `home`; [] when the file is missing or not private enough.
+    /// The listed roots under `home`; [] when the file is missing or not private enough. For the
+    /// user's real home only content the owner confirmed in the app counts (FloatListGuard); other
+    /// homes (tests) read the file as is.
     static func configured(home: String = NSHomeDirectory()) -> [String] {
+        if home == NSHomeDirectory() { return roots(fromList: FloatListGuard.workRoots.current()) }
         let url = URL(fileURLWithPath: home).appendingPathComponent(listFile)
         return privateListText(url).map(roots(fromList:)) ?? []
     }

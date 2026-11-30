@@ -171,9 +171,11 @@ enum FloatOwnerReplyAuth {
         }
     }
 
-    /// The listed relays under `home`; [] when the file is missing or others can change it.
+    /// The listed relays under `home`; [] when the file is missing or others can change it. For the
+    /// user's real home only content the owner confirmed in the app counts (FloatListGuard).
     static func configuredRelays(home: String = NSHomeDirectory()) -> [String] {
-        FloatWorkRoots.privateListText(URL(fileURLWithPath: home).appendingPathComponent(relaysListFile))
+        if home == NSHomeDirectory() { return relays(fromList: FloatListGuard.replyRelays.current()) }
+        return FloatWorkRoots.privateListText(URL(fileURLWithPath: home).appendingPathComponent(relaysListFile))
             .map(relays(fromList:)) ?? []
     }
 
@@ -307,6 +309,7 @@ struct FloatKeychainReplyKeyStore: FloatOwnerReplyKeyStore {
 
     var service = defaultService
     var account = defaultAccount
+    var label = FloatKeychainReplyKeyStore.label
 
     var baseQuery: [String: Any] {
         [
@@ -381,10 +384,10 @@ struct FloatKeychainReplyKeyStore: FloatOwnerReplyKeyStore {
 
     func add(_ secret: Data) -> FloatOwnerReplyKeyAdd {
         // Without an explicit self-only access list the item is not created (fail closed).
-        guard let access = Self.selfOnlyAccess() else { return .failed(errSecParam) }
+        guard let access = Self.selfOnlyAccess(label: label) else { return .failed(errSecParam) }
         var query = baseQuery
         query[kSecValueData as String] = secret
-        query[kSecAttrLabel as String] = Self.label
+        query[kSecAttrLabel as String] = label
         query[kSecAttrAccess as String] = access
         let status = SecItemAdd(query as CFDictionary, nil)
         switch status {
@@ -395,7 +398,7 @@ struct FloatKeychainReplyKeyStore: FloatOwnerReplyKeyStore {
     }
 
     /// An access list whose only trusted application is the calling app.
-    static func selfOnlyAccess() -> SecAccess? {
+    static func selfOnlyAccess(label: String = label) -> SecAccess? {
         var app: SecTrustedApplication?
         guard SecTrustedApplicationCreateFromPath(nil, &app) == errSecSuccess, let app else { return nil }
         var access: SecAccess?

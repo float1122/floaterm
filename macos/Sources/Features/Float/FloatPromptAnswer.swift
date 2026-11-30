@@ -60,10 +60,9 @@ enum FloatPromptAnswer {
         // Library-relative spellings once a command stands in ~/Library: a path starting with
         // Preferences/, or Application Support in any form.
         #"(?i)(^|[\s;&|(=])(\./)?preferences/|\bapplication\s*support\b"#,
-        // Changing folder into Library, or changing folder together with a glob or brace expansion:
-        // relative names then reach places no absolute-path rule sees (cd ~/Library && cat P*/d*).
+        // Changing folder into Library: relative names then reach places no absolute-path rule sees.
+        // (cd with a glob is judged by `changesFolderOutOfReach`.)
         #"(?i)(^|[\s;&|(])(cd|pushd)\s+[^\s;&|]*library\b"#,
-        #"(?s)(^|[\s;&|(])(cd|pushd)(\s|$).*[*?\[{]|[*?\[{].*(^|[\s;&|(])(cd|pushd)(\s|$)"#,
         // FloatTerm's own lists under ~/.config/floaterm (work roots it may trust, relays it lets read
         // the reply key, secret folders): the folder in any spelling, a glob into .config, or a list's
         // bare name (after `cd ~/.config/floaterm`).
@@ -107,7 +106,43 @@ enum FloatPromptAnswer {
         if (texts + paths + [cwd ?? ""]).contains(where: { !$0.isEmpty && mentionsAppSettings($0) }) {
             return appSettingsReason
         }
+        if texts.contains(where: { changesFolderOutOfReach(settingsText($0), cwd: cwd) }) {
+            return appSettingsReason
+        }
         return nil
+    }
+
+    static let cdPattern = try! NSRegularExpression(pattern: #"(?:^|[\s;&|(])(?:cd|pushd)(?=[\s;&|)$]|$)([^;&|)\n]*)"#)
+    static let globPattern = try! NSRegularExpression(pattern: #"[*?\[{]"#)
+
+    /// True when `text` changes folder (cd/pushd) and uses a glob or brace expansion, and some
+    /// folder change may leave the pane's project: no target (home), `-`, `~` in any form, a
+    /// variable or substitution, a ".." part, or an absolute folder outside `cwd` (any absolute
+    /// folder when `cwd` is unknown). From such a folder, relative globs can reach home, Library or
+    /// FloatTerm's settings unseen. Relative folders inside the project (`cd src && ls *.swift`) pass.
+    static func changesFolderOutOfReach(_ text: String, cwd: String?) -> Bool {
+        let range = NSRange(text.startIndex..., in: text)
+        guard globPattern.firstMatch(in: text, range: range) != nil else { return false }
+        // CDPATH turns any plain folder name into a jump anywhere.
+        if text.contains("CDPATH") { return true }
+        return cdPattern.matches(in: text, range: range).contains { match in
+            let args = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+            let words = args.split(whereSeparator: \.isWhitespace).map(String.init)
+            return mayLeaveProject(words.first { !$0.hasPrefix("-") || $0 == "-" }, cwd: cwd)
+        }
+    }
+
+    private static func mayLeaveProject(_ target: String?, cwd: String?) -> Bool {
+        guard let target, target != "-" else { return true }
+        if target.contains("$") || target.contains("`") || target.hasPrefix("~") { return true }
+        // A globbed folder name can match anything below, e.g. Lib*/Pref* from home.
+        if target.rangeOfCharacter(from: CharacterSet(charactersIn: "*?[{")) != nil { return true }
+        if target.split(separator: "/").contains("..") { return true }
+        guard target.hasPrefix("/") else { return false }
+        guard let cwd, cwd.hasPrefix("/") else { return true }
+        let path = URL(fileURLWithPath: target).standardizedFileURL.path
+        let root = URL(fileURLWithPath: cwd).standardizedFileURL.path
+        return !(path == root || path.hasPrefix(root + "/"))
     }
 
     /// True unless `path` resolves (symlinks too) inside `cwd`. No folder known, or a ".." part,

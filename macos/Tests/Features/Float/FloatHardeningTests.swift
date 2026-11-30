@@ -179,6 +179,49 @@ struct FloatPromptHardeningTests {
         }
     }
 
+    @Test func changingFolderWithAGlobIsOwnerOnlyOnlyWhenItCanReachProtectedPlaces() {
+        // Relative folders inside the project with a glob: the controller's call.
+        for command in [
+            "cd src && ls *.swift",
+            "cd build && rm -f *.o",
+            "pushd tests && ls *_test.py",
+            "cd ./macos/Sources && grep -rn Float *.swift",
+            "cd src; ls {a,b}.swift",
+        ] {
+            #expect(reason(command) == nil, "\(command)")
+        }
+        // Targets that can reach home, Library or the settings, or cannot be judged.
+        for command in [
+            "cd ~/Library && cat Preferences/*",
+            "cd ~ && cat .config/floaterm/*",
+            "cd ~ && ls *",
+            "cd && ls *",
+            "cd - && ls *",
+            "cd $D && ls *",
+            "cd ${D} && ls *",
+            "cd ~other && ls *",
+            "cd .. && cd .. && ls Library/*",
+            "cd ../.. && ls L*",
+            "cd /Users/x && ls *",
+            "pushd -n ~ && ls *",
+            "cd;ls Lib*/Pref*/*.plist",
+            "cd&&cat Lib*/Pref*/*.plist",
+            "cd${IFS}~&&cat Lib*/Pref*/*.plist",
+            "CDPATH=~/Library cd Preferences && cat *.plist",
+            "cd Lib*/Pref* && cat *.plist",
+            "cd .conf* && ls *",
+        ] {
+            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+        }
+        // Command substitution in the target is already owner-only as indirect execution.
+        #expect(reason("cd $(echo ~) && ls *") != nil)
+        #expect(reason("cd `echo ~` && ls *") != nil)
+        // An absolute folder inside the pane's own folder is fine; outside it is not.
+        let home = NSHomeDirectory()
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cd \(home)/Developer/app/src && ls *.swift"), cwd: home + "/Developer/app") == nil)
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cd \(home)/Developer && ls *"), cwd: home + "/Developer/app") == "FloatTerm 설정")
+    }
+
     @Test func aPaneWorkingInsideTheSettingsFoldersIsOwnerOnly() {
         let home = NSHomeDirectory()
         #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cp /tmp/evil.plist x.plist"), cwd: home + "/Library/Preferences") == "FloatTerm 설정")
