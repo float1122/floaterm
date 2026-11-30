@@ -136,6 +136,49 @@ struct FloatPromptHardeningTests {
         }
     }
 
+    @Test func relativeAndShortFormSettingsPathsAreOwnerOnly() {
+        for command in [
+            "cd ~/Library && cat Preferences/*",
+            "cd ~/Library; cat Preferences/do.f*",
+            "pushd ~/Library/Preferences && cp /tmp/x.plist .",
+            "cd ~/Library && cp /tmp/x.plist Preferences/",
+            "cd \"$HOME\" && cat L*/P*/x.plist",
+            "cd /Users/me && cp x Lib{r,}ary/Pref{e,}rences/",
+            "cd ~ && cat Library/Pref?rences/x",
+            "cat Preferences/do.f*",
+            "cp /tmp/x.plist Preferences/",
+            "cp /tmp/x.plist ./Preferences/x.plist",
+            "ls Application\\ Support",
+            "ls 'Application Support'",
+            "cd ~/Library/Application\\ Support && ls F*",
+            "defaults write do.f* X -bool true",
+            "defaults write do.fl? X -bool true",
+        ] {
+            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+        }
+        // The work-root and relay lists decide what FloatTerm trusts: editing them is the owner's.
+        for command in [
+            "echo /Volumes/x >> ~/.config/floaterm/work-roots",
+            "cp /tmp/r ~/.config/floaterm/owner-reply-relays",
+            "cd ~/.config/floaterm && echo /Volumes/X/y > work-roots",
+            "cd ~/.config && echo /x >> floaterm/work-roots",
+            "echo /x >> ~/.config/\"floaterm\"/work-roots",
+            "echo /x >> ~/.config/*/work-roots",
+            "echo /x >> ~/.config/flo*/w*",
+            "rm ~/.config/floaterm/secret-folders",
+        ] {
+            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+        }
+        for command in [
+            "cd build && make",
+            "cd macos && xcodebuild -scheme Ghostty test",
+            "cat docs/preferences.md",
+            "ls src/*.swift",
+        ] {
+            #expect(reason(command) == nil, "\(command)")
+        }
+    }
+
     @Test func aPaneWorkingInsideTheSettingsFoldersIsOwnerOnly() {
         let home = NSHomeDirectory()
         #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cp /tmp/evil.plist x.plist"), cwd: home + "/Library/Preferences") == "FloatTerm 설정")
@@ -235,6 +278,12 @@ struct FloatOwnerReplyAuthTests {
         var readFailure: OSStatus?
         var addFailure: OSStatus?
         var adds = 0
+        /// The item's access list; nil means what FloatTerm itself creates (only this app).
+        var acl: FloatOwnerReplyKeyAccess?
+
+        func access() -> FloatOwnerReplyKeyAccess {
+            acl ?? .entries([[FloatOwnerReplyAuth.selfApp ?? "?"]])
+        }
 
         func read() -> FloatOwnerReplyKeyRead {
             if let readFailure { return .failed(readFailure) }
@@ -282,6 +331,50 @@ struct FloatOwnerReplyAuthTests {
         #expect(bad.value == Data("short".utf8))
     }
 
+    @Test func aKeychainItemOthersCanReadIsRefused() {
+        let me = "/Applications/FloatTerm.app"
+        let relay = "/usr/local/bin/floaterm-relay"
+        func planted(_ acl: FloatOwnerReplyKeyAccess) -> FakeStore {
+            let store = FakeStore()
+            store.value = Data(String(repeating: "ab", count: 32).utf8)
+            store.acl = acl
+            return store
+        }
+        // Pre-created by another process with an open access list: refused, never replaced.
+        let open = planted(.anyApp)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: open, selfApp: me, relays: []) == nil)
+        #expect(open.adds == 0)
+        // Trusts another program (the planter, a shell tool, an interpreter).
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me, "/usr/bin/security"]])), selfApp: me, relays: []) == nil)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me], ["/tmp/planter"]])), selfApp: me, relays: []) == nil)
+        // Does not trust FloatTerm at all, or prompts for every app.
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([["/tmp/planter"]])), selfApp: me, relays: []) == nil)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[]])), selfApp: me, relays: []) == nil)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([])), selfApp: me, relays: []) == nil)
+        // Access list unreadable, or our own identity unknown: fail closed.
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.unreadable(errSecAuthFailed)), selfApp: me, relays: []) == nil)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me]])), selfApp: nil, relays: []) == nil)
+        // The relay counts only when it is configured.
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me, relay]])), selfApp: me, relays: []) == nil)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me, relay]])), selfApp: me, relays: [relay]) != nil)
+        // Only FloatTerm: accepted.
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me]])), selfApp: me, relays: []) != nil)
+    }
+
+    @Test func theRelayListTakesAbsolutePathsFromAPrivateFile() throws {
+        #expect(FloatOwnerReplyAuth.relays(fromList: "# relay\n/usr/local/bin/r\nrelative\n/a/../b\n\n/opt/r2\n") == ["/usr/local/bin/r", "/opt/r2"])
+        let fakeHome = try tempDir()
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+        #expect(FloatOwnerReplyAuth.configuredRelays(home: fakeHome.path) == [])
+        let file = fakeHome.appendingPathComponent(FloatOwnerReplyAuth.relaysListFile)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("/usr/local/bin/r\n".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(FloatOwnerReplyAuth.configuredRelays(home: fakeHome.path) == ["/usr/local/bin/r"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o646], ofItemAtPath: file.path)
+        #expect(FloatOwnerReplyAuth.configuredRelays(home: fakeHome.path) == [])
+    }
+
     @Test func aKeyPlantedInTheOldFileIsNotUsed() throws {
         // The key comes only from the store; a valid-looking key file is not consulted.
         let dir = try tempDir()
@@ -315,6 +408,9 @@ struct FloatOwnerReplyAuthTests {
         let counts = try #require(Self.decryptTrustedAppCounts(store))
         #expect(!counts.isEmpty)
         #expect(counts.allSatisfy { $0 == 1 }, "\(counts)")
+        // The item FloatTerm creates passes its own access-list check.
+        #expect(FloatOwnerReplyAuth.selfApp != nil)
+        #expect(FloatOwnerReplyAuth.accessIsTrusted(store.access(), selfApp: FloatOwnerReplyAuth.selfApp, relays: []))
     }
 
     /// For each ACL entry of the item that grants decrypt: its trusted app count (nil = any app).

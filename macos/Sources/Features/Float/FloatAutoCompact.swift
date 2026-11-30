@@ -126,7 +126,9 @@ enum FloatAutoCompactRules {
             if seen.now.timeIntervalSince(sentAt) > stepLimit {
                 return Step(stage: nil, action: .abort("인계 턴이 제한 시간 안에 안 끝났어"))
             }
-            // Finished means: idle or done, and written after step A was typed.
+            // Finished means: idle or done, and written after step A was typed. The stamp is whole
+            // seconds, so this needs a later second: the record left by the turn before step A often
+            // shares step A's second, while the handoff turn itself never ends within that second.
             guard let state = seen.state, FloatNudgeGate.allows(state.phase), state.at > sentAt else {
                 return Step(stage: stage, action: .wait)
             }

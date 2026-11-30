@@ -79,12 +79,19 @@ enum FloatNudgeGate {
         guard allows(state.phase) else {
             return "Claude가 아직 작업 중이거나 답을 기다리는 중이라 안 보냈어 (state: \(state.phase.rawValue))"
         }
-        guard state.at > claudeStartedAt else {
+        // The hook writes whole seconds (`date +%s`), so compare at that precision: a record written
+        // after this Claude started never has a second before the start's second.
+        guard writtenAfter(state.at, claudeStartedAt) else {
             return "상태 기록이 이 Claude 실행보다 오래돼서 (이전 세션 것일 수 있어) 안 보냈어"
         }
         guard subagents == 0 else { return "서브에이전트가 돌고 있어서 안 보냈어" }
         guard !backgroundBusy else { return "백그라운드 작업이 돌고 있어서 안 보냈어" }
         return nil
+    }
+
+    /// True when a hook state stamped `stateAt` (whole seconds) was written at or after `moment`.
+    static func writtenAfter(_ stateAt: Date, _ moment: Date) -> Bool {
+        stateAt.timeIntervalSince1970 >= moment.timeIntervalSince1970.rounded(.down)
     }
 
     /// nil when the text may be sent; otherwise the reason in Korean.

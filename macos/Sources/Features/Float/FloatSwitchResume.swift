@@ -70,7 +70,8 @@ enum FloatSwitchResumeRules {
 
     /// Whether a line typed at `submit.typedAt` has been submitted: a turn started after it.
     static func isSubmitted(_ submit: FloatResumeSubmit, state: FloatPaneState?) -> Bool {
-        guard let state, state.at >= submit.typedAt else { return false }
+        // Whole-second hook stamp: a turn that started in the typing's own second counts.
+        guard let state, FloatNudgeGate.writtenAfter(state.at, submit.typedAt) else { return false }
         return state.phase == .running || state.event == "UserPromptSubmit"
     }
 

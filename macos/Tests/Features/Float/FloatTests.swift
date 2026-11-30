@@ -3008,7 +3008,10 @@ struct FloatNudgeStateTests {
     @Test func stateOlderThanTheLiveProcessIsStale() {
         // Idle/done written by an earlier Claude in the same pane must not license a send.
         #expect(FloatNudgeGate.refusal(state: state(.done, at: 999), claudeStartedAt: claudeStart, subagents: 0, backgroundBusy: false) != nil)
-        #expect(FloatNudgeGate.refusal(state: state(.done, at: 1_000), claudeStartedAt: claudeStart, subagents: 0, backgroundBusy: false) != nil)
+        #expect(FloatNudgeGate.refusal(state: state(.done, at: 999), claudeStartedAt: claudeStart.addingTimeInterval(0.9), subagents: 0, backgroundBusy: false) != nil)
+        // The hook stamps whole seconds, so the start's own second counts as "after" (a fresh
+        // SessionStart lands there; an earlier session's last record would be `off`, refused above).
+        #expect(FloatNudgeGate.refusal(state: state(.done, at: 1_000), claudeStartedAt: claudeStart, subagents: 0, backgroundBusy: false) == nil)
     }
 
     @Test func subagentsOrBackgroundWorkBlockTheNudge() {
@@ -3412,6 +3415,23 @@ struct FloatAutoCompactTests {
         #expect(observe(90, finished) == .init(stage: nil, action: .sendCompact))
     }
 
+    /// The hook writes whole seconds: the Stop of the turn before step A, stamped in step A's own
+    /// second, is not the handoff turn finishing; a Stop in a later second is.
+    @Test func aStopInTheHandoffsOwnSecondIsTheEarlierTurn() {
+        let sentAt = now.addingTimeInterval(0.6)
+        func step(stopAt: Date) -> FloatAutoCompactRules.Step {
+            let stop = FloatPaneState(phase: .done, at: stopAt, event: "Stop", message: "")
+            let seen = FloatAutoCompactRules.Observation(now: now.addingTimeInterval(5), state: stop,
+                                                         contextPercent: 80, threshold: 75, typingBusy: false)
+            return FloatAutoCompactRules.advance(.handoff(sentAt: sentAt), seen, gateRefusal: { nil })
+        }
+        #expect(step(stopAt: now) == .init(stage: .handoff(sentAt: sentAt), action: .wait))
+        guard case .compactDue = step(stopAt: now.addingTimeInterval(1)).stage else {
+            Issue.record("a Stop in the next second should finish the handoff")
+            return
+        }
+    }
+
     @Test func runningTooLongAborts() {
         let step = FloatAutoCompactRules.advance(.handoff(sentAt: now.addingTimeInterval(-60)),
                                                  .init(now: now, state: state(.running, secondsAgo: 11 * 60),
@@ -3731,6 +3751,15 @@ struct FloatSwitchResumeTests {
         // A question or dialog on screen would take the Enter as an answer: never press.
         #expect(FloatSwitchResumeRules.nextSubmit(typed, state: state(.question, at: -3), screen: "", now: now) == .wait)
         #expect(FloatSwitchResumeRules.nextSubmit(typed, state: idle, screen: "Esc to cancel", now: now) == .wait)
+    }
+
+    @Test func aTurnStampedInTheTypingsOwnSecondIsASubmit() {
+        // The hook writes whole seconds: typed at N.4, UserPromptSubmit stamped N.
+        let typed = FloatResumeSubmit(typedAt: now.addingTimeInterval(0.4), presses: 1, lastPressAt: now.addingTimeInterval(0.5))
+        let submitted = FloatPaneState(phase: .running, at: now, event: "UserPromptSubmit", message: "")
+        #expect(FloatSwitchResumeRules.isSubmitted(typed, state: submitted))
+        let earlier = FloatPaneState(phase: .running, at: now.addingTimeInterval(-1), event: "UserPromptSubmit", message: "")
+        #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: earlier))
     }
 
     @Test func submitFinishesWhenATurnStartsAfterTheTypedLine() {

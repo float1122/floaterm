@@ -25,6 +25,12 @@ import Security
 ///   - The relay must be its own executable (a compiled binary or signed app), not a script run
 ///     by a shared interpreter: the access list trusts the program that asks, so allowing
 ///     `node`, `python3`, `bash`, `security` or a terminal would let every pane read the key.
+///   - List the relay binary's absolute path in `~/.config/floaterm/owner-reply-relays` (one per
+///     line, a file only you can write). FloatTerm checks the item's access list every time it loads
+///     the key and refuses the key (fails closed, logs how to recover) when the list is open to any
+///     application or trusts any program other than FloatTerm and the listed relays: an item another
+///     program pre-created with a permissive list is never trusted. To recover, delete the item in
+///     Keychain Access; FloatTerm creates a new self-only one, then allow the relay again.
 ///   - Never choose "Always Allow" for a prompt that names any program other than FloatTerm or
 ///     the relay binary; choose "Deny".
 ///   - Rebuilding or replacing the relay binary (or an ad-hoc signed FloatTerm build) changes its
@@ -81,10 +87,14 @@ enum FloatOwnerReplyAuth {
 
     /// Uncached: reads the key from `store`, or creates and stores a new random one when the
     /// store has none. A stored value that is not a 64-hex key is refused, never replaced.
-    static func loadOrCreateKey(from store: FloatOwnerReplyKeyStore) -> SymmetricKey? {
+    /// A stored item is used only when its access list trusts FloatTerm (`selfApp`) and nothing
+    /// beyond the configured relays (`relays`; nil reads the relay list file), see `accessIsTrusted`.
+    static func loadOrCreateKey(from store: FloatOwnerReplyKeyStore, selfApp: String? = selfApp,
+                                relays: [String]? = nil) -> SymmetricKey? {
+        let relays = relays ?? configuredRelays()
         switch store.read() {
         case .found(let data):
-            return key(fromStored: data)
+            return trustedKey(data, store: store, selfApp: selfApp, relays: relays)
         case .failed(let status):
             logger.error("owner reply key unreadable from Keychain (status \(status, privacy: .public))")
             return nil
@@ -95,14 +105,80 @@ enum FloatOwnerReplyAuth {
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
         switch store.add(Data(hex(Data(bytes)).utf8)) {
         case .added, .duplicate:
-            // Read back: on a race (duplicate) the item that won is the key.
-            if case .found(let data) = store.read() { return key(fromStored: data) }
+            // Read back: on a race (duplicate) the item that won is the key, and it must pass the
+            // same access-list check (another process may have planted it first).
+            if case .found(let data) = store.read() { return trustedKey(data, store: store, selfApp: selfApp, relays: relays) }
             logger.error("owner reply key not readable right after it was stored")
             return nil
         case .failed(let status):
             logger.error("owner reply key could not be stored in Keychain (status \(status, privacy: .public))")
             return nil
         }
+    }
+
+    /// The stored key, only when the item's access list passes `accessIsTrusted`.
+    private static func trustedKey(_ data: Data, store: FloatOwnerReplyKeyStore, selfApp: String?,
+                                   relays: [String]) -> SymmetricKey? {
+        let access = store.access()
+        guard accessIsTrusted(access, selfApp: selfApp, relays: relays) else {
+            logger.error("""
+                owner reply key refused: its Keychain item (service \(FloatKeychainReplyKeyStore.defaultService, privacy: .public), \
+                account \(FloatKeychainReplyKeyStore.defaultAccount, privacy: .public)) can be read by programs other than FloatTerm \
+                and the relays listed in ~/\(relaysListFile, privacy: .public). It may have been planted by another program: \
+                delete the item in Keychain Access so FloatTerm creates a new one, then allow the relay again
+                """)
+            return nil
+        }
+        return key(fromStored: data)
+    }
+
+    /// Pure: the access list of the key item is FloatTerm's own. Every entry that can decrypt names
+    /// its trusted programs explicitly (none open to any application, none empty, which would let any
+    /// program ask), each program is FloatTerm itself or a relay listed in the relay file, and
+    /// FloatTerm is among them. Unknown own identity or an unreadable list fails closed.
+    ///
+    /// This refuses an item another program pre-created with an open or wider list. It cannot tell
+    /// an item a planter created with a list naming only FloatTerm (the planter then knows the key);
+    /// the Keychain offers no creator record a same-user program cannot also set.
+    static func accessIsTrusted(_ access: FloatOwnerReplyKeyAccess, selfApp: String?, relays: [String]) -> Bool {
+        guard let selfApp, !selfApp.isEmpty, case .entries(let entries) = access, !entries.isEmpty else { return false }
+        let allowed = Set([selfApp] + relays.map(standardized))
+        let allApps = entries.flatMap { $0 }
+        return entries.allSatisfy { !$0.isEmpty }
+            && allApps.allSatisfy { allowed.contains($0) || allowed.contains(standardized($0)) }
+            && allApps.contains(selfApp)
+    }
+
+    /// This app's identity as an access-list entry names it, nil when it cannot be read.
+    static let selfApp: String? = {
+        var app: SecTrustedApplication?
+        guard SecTrustedApplicationCreateFromPath(nil, &app) == errSecSuccess, let app else { return nil }
+        return FloatKeychainReplyKeyStore.identity(of: app)
+    }()
+
+    /// Relay executables allowed in the key's access list, one absolute path per line (`#` comments),
+    /// in this file under home. The file must be the user's own and writable by no one else.
+    static let relaysListFile = ".config/floaterm/owner-reply-relays"
+
+    /// Relay paths from the list's text (pure): absolute, no "..", standardized, no duplicates.
+    static func relays(fromList text: String) -> [String] {
+        var seen = Set<String>()
+        return text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let raw = line.trimmingCharacters(in: .whitespaces)
+            guard raw.hasPrefix("/"), !raw.split(separator: "/").contains("..") else { return nil }
+            let path = standardized(raw)
+            return seen.insert(path).inserted ? path : nil
+        }
+    }
+
+    /// The listed relays under `home`; [] when the file is missing or others can change it.
+    static func configuredRelays(home: String = NSHomeDirectory()) -> [String] {
+        FloatWorkRoots.privateListText(URL(fileURLWithPath: home).appendingPathComponent(relaysListFile))
+            .map(relays(fromList:)) ?? []
+    }
+
+    private static func standardized(_ path: String) -> String {
+        path.hasPrefix("/") ? URL(fileURLWithPath: path).standardizedFileURL.path : path
     }
 
     /// The key from a stored value: exactly 64 hex characters (a trailing newline is tolerated).
@@ -198,6 +274,16 @@ enum FloatOwnerReplyAuth {
 protocol FloatOwnerReplyKeyStore {
     func read() -> FloatOwnerReplyKeyRead
     func add(_ secret: Data) -> FloatOwnerReplyKeyAdd
+    func access() -> FloatOwnerReplyKeyAccess
+}
+
+/// Who the key item's access list lets decrypt without asking.
+enum FloatOwnerReplyKeyAccess: Equatable {
+    /// One list of trusted programs (identities) per access-list entry that can decrypt.
+    case entries([[String]])
+    /// Some entry that can decrypt is open to any application.
+    case anyApp
+    case unreadable(OSStatus)
 }
 
 enum FloatOwnerReplyKeyRead: Equatable {
@@ -247,6 +333,50 @@ struct FloatKeychainReplyKeyStore: FloatOwnerReplyKeyStore {
         default:
             return .failed(status)
         }
+    }
+
+    /// The item's access list: for each entry that grants decrypt, its trusted programs. Exactly one
+    /// matching item may exist in the keychain search list; with more, `read()` and this check could
+    /// see different items, so it fails closed.
+    func access() -> FloatOwnerReplyKeyAccess {
+        var query = baseQuery
+        query[kSecReturnRef as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return .unreadable(status) }
+        let refs = (result as? [AnyObject]) ?? (result.map { [$0] } ?? [])
+        guard refs.count == 1, let ref = refs.first, CFGetTypeID(ref) == SecKeychainItemGetTypeID() else {
+            return .unreadable(errSecDuplicateItem)
+        }
+        let item = unsafeBitCast(ref, to: SecKeychainItem.self)
+        var access: SecAccess?
+        let accessStatus = SecKeychainItemCopyAccess(item, &access)
+        guard accessStatus == errSecSuccess, let access else { return .unreadable(accessStatus) }
+        var list: CFArray?
+        let listStatus = SecAccessCopyACLList(access, &list)
+        guard listStatus == errSecSuccess, let acls = list as? [SecACL] else { return .unreadable(listStatus) }
+        var entries: [[String]] = []
+        for acl in acls {
+            let tags = SecACLCopyAuthorizations(acl) as? [String] ?? []
+            guard tags.contains(kSecACLAuthorizationDecrypt as String) || tags.contains(kSecACLAuthorizationAny as String) else { continue }
+            var apps: CFArray?
+            var description: CFString?
+            var selector = SecKeychainPromptSelector()
+            let contentStatus = SecACLCopyContents(acl, &apps, &description, &selector)
+            guard contentStatus == errSecSuccess else { return .unreadable(contentStatus) }
+            guard let trusted = apps as? [SecTrustedApplication] else { return .anyApp }
+            entries.append(trusted.map { Self.identity(of: $0) ?? "" })
+        }
+        return .entries(entries)
+    }
+
+    /// The program an access-list entry names (its path for path-based entries), NULs trimmed.
+    static func identity(of app: SecTrustedApplication) -> String? {
+        var data: CFData?
+        guard SecTrustedApplicationCopyData(app, &data) == errSecSuccess, let data = data as Data? else { return nil }
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+        return text.isEmpty ? nil : text
     }
 
     func add(_ secret: Data) -> FloatOwnerReplyKeyAdd {

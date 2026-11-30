@@ -126,6 +126,22 @@ struct FloatPromptAnswerTests {
         #expect(FloatPromptAnswer.outsideProject("a", cwd: "/Users/me/Library/x", home: home, caseSensitive: true))
     }
 
+    @Test func aPaneInAListedWorkRootHasAProjectBoundary() {
+        let home = "/Users/me"
+        let cwd = "/Volumes/X/Dev/app"
+        // Listed root: files inside the pane folder are inside the project.
+        #expect(!FloatPromptAnswer.outsideProject("src/a.swift", cwd: cwd, home: home, workRoots: ["/Volumes/X/Dev"], caseSensitive: true))
+        #expect(!FloatPromptAnswer.outsideProject("/Volumes/X/Dev/app/a.swift", cwd: cwd, home: home, workRoots: ["/Volumes/X/Dev"], caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("/Volumes/X/Dev/other/a.swift", cwd: cwd, home: home, workRoots: ["/Volumes/X/Dev"], caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("../other/a.swift", cwd: cwd, home: home, workRoots: ["/Volumes/X/Dev"], caseSensitive: true))
+        // Not listed (the default): no boundary, every file counts as outside.
+        #expect(FloatPromptAnswer.outsideProject("src/a.swift", cwd: cwd, home: home, workRoots: [], caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("src/a.swift", cwd: cwd, home: home, caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("src/a.swift", cwd: cwd, home: home, workRoots: ["/Volumes/Y"], caseSensitive: true))
+        // Dot folders right under a listed root stay out.
+        #expect(FloatPromptAnswer.outsideProject("a", cwd: "/Volumes/X/Dev/.ssh", home: home, workRoots: ["/Volumes/X/Dev"], caseSensitive: true))
+    }
+
     @Test func ownerRepliesBecomeChoices() {
         let options = prompt("npm test").options
         #expect(FloatPromptAnswer.choice(fromReply: "1", options: options) == 1)

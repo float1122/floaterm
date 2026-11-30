@@ -35,6 +35,20 @@ enum FloatTrustCarryOver {
         return entry[trustKey] as? Bool == true
     }
 
+    /// Pure: whether the document trusts `cwd` or any folder above it, as Claude Code does (a trusted
+    /// parent folder covers its subfolders). nil when the document is not a JSON object.
+    static func isTrusted(_ data: Data, cwdOrAncestor cwd: String) -> Bool? {
+        guard let root = jsonObject(data) else { return nil }
+        let projects = root["projects"] as? [String: Any] ?? [:]
+        guard cwd.hasPrefix("/"), !cwd.split(separator: "/").contains("..") else { return false }
+        var path = URL(fileURLWithPath: cwd).standardizedFileURL.path
+        while true {
+            if (projects[path] as? [String: Any])?[trustKey] as? Bool == true { return true }
+            guard path != "/" else { return false }
+            path = (path as NSString).deletingLastPathComponent
+        }
+    }
+
     /// Pure: the document with the trust flag set for `cwd`, every other key unchanged.
     /// nil when the document is not a JSON object (the caller then writes nothing).
     static func settingTrust(_ data: Data, cwd: String) -> Data? {
@@ -51,6 +65,8 @@ enum FloatTrustCarryOver {
     /// writes when either document is unreadable.
     static func carry(cwd: String?, from sourceFile: URL, to targetFile: URL) -> Outcome {
         guard let cwd, !cwd.isEmpty else { return .noFolder }
+        writeLock.lock()
+        defer { writeLock.unlock() }
         guard let source = try? Data(contentsOf: sourceFile), let trusted = isTrusted(source, cwd: cwd) else {
             return .unreadable
         }
@@ -70,18 +86,20 @@ enum FloatTrustCarryOver {
         return .carried
     }
 
-    /// Pure: a folder FloatTerm may trust on its own: home itself or a folder below it, not home's
-    /// Library or a top-level dot folder, never with a ".." part. Compared case-sensitively (fails closed).
-    static func isOwnWorkFolder(_ cwd: String, home: String = NSHomeDirectory()) -> Bool {
+    /// Serializes this process's read-modify-write of login configs, so two writers (a switch's
+    /// `prepare` and a launch's `ensure`) never drop each other's flag.
+    private static let writeLock = NSLock()
+
+    /// A folder FloatTerm may trust on its own: home itself or a folder below it, or a work root the
+    /// person listed in `~/.config/floaterm/work-roots` (`extraRoots`; nil reads that list under
+    /// `home`) or a folder below one. Never a top-level dot folder or Library below a root, never
+    /// with a ".." part. Compared case-sensitively (fails closed). No root is listed by default, so
+    /// nothing outside home (an external volume included) counts unless the person lists it.
+    static func isOwnWorkFolder(_ cwd: String, home: String = NSHomeDirectory(), extraRoots: [String]? = nil) -> Bool {
         guard cwd.hasPrefix("/"), !cwd.split(separator: "/").contains("..") else { return false }
         let path = URL(fileURLWithPath: cwd).standardizedFileURL.path
-        let root = URL(fileURLWithPath: home).standardizedFileURL.path
-        guard root != "/" else { return false }
-        if path == root { return true }
-        guard path.hasPrefix(root + "/"), let top = path.dropFirst(root.count + 1).split(separator: "/").first else {
-            return false
-        }
-        return !top.hasPrefix(".") && top.lowercased() != "library"
+        let roots = [home] + (extraRoots ?? FloatWorkRoots.configured(home: home))
+        return roots.contains { FloatWorkRoots.isInside(path, root: URL(fileURLWithPath: $0).standardizedFileURL.path) }
     }
 
     /// The `.claude.json` of every FloatTerm login. Main thread only.
@@ -89,12 +107,12 @@ enum FloatTrustCarryOver {
         FloatProfileStore.shared.all.map(\.accountFile)
     }
 
-    /// True when any of `loginFiles` (other than `except`) already trusts exactly `cwd`: the person
-    /// accepted this folder's trust dialog at least once.
+    /// True when any of `loginFiles` (other than `except`) already trusts `cwd` or a folder above it:
+    /// the person accepted this folder's (or its parent's) trust dialog at least once.
     static func trustedByAnyLogin(_ cwd: String, loginFiles: [URL], except: URL? = nil) -> Bool {
         loginFiles.contains { file in
             file.standardizedFileURL != except?.standardizedFileURL
-                && (try? Data(contentsOf: file)).flatMap { isTrusted($0, cwd: cwd) } == true
+                && (try? Data(contentsOf: file)).flatMap { isTrusted($0, cwdOrAncestor: cwd) } == true
         }
     }
 
@@ -103,9 +121,11 @@ enum FloatTrustCarryOver {
     /// never trusts a folder nobody accepted). Only that flag is written, atomically; the file is never created.
     @discardableResult
     static func ensure(cwd: String?, accountFile: URL, home: String = NSHomeDirectory(),
-                       loginFiles: [URL]? = nil) -> Outcome {
+                       extraRoots: [String]? = nil, loginFiles: [URL]? = nil) -> Outcome {
         guard let cwd, !cwd.isEmpty else { return .noFolder }
-        guard isOwnWorkFolder(cwd, home: home) else { return .notWorkFolder }
+        guard isOwnWorkFolder(cwd, home: home, extraRoots: extraRoots) else { return .notWorkFolder }
+        writeLock.lock()
+        defer { writeLock.unlock() }
         guard let data = try? Data(contentsOf: accountFile), let trusted = isTrusted(data, cwd: cwd) else {
             return .unreadable
         }
@@ -149,9 +169,9 @@ enum FloatTrustCarryOver {
             original.st_uid = getuid()
             original.st_gid = getgid()
         }
+        // A name of its own per write: concurrent writers never share (or unlink) one temp file.
         let temp = target.deletingLastPathComponent()
-            .appendingPathComponent(".\(target.lastPathComponent).\(getpid()).tmp").path
-        unlink(temp)
+            .appendingPathComponent(".\(target.lastPathComponent).\(getpid()).\(UUID().uuidString).tmp").path
         let fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let written = writeAll(fd, data) && fchmod(fd, mode) == 0 && fsync(fd) == 0
@@ -211,8 +231,56 @@ struct FloatTrustDialog: Equatable {
     }
 
     /// Yes only for our work folder that some login already trusts (`trustedElsewhere`).
-    static func mayAnswer(_ dialog: FloatTrustDialog?, home: String = NSHomeDirectory(), trustedElsewhere: Bool) -> Bool {
+    static func mayAnswer(_ dialog: FloatTrustDialog?, home: String = NSHomeDirectory(), extraRoots: [String]? = nil,
+                          trustedElsewhere: Bool) -> Bool {
         guard let dialog, trustedElsewhere else { return false }
-        return FloatTrustCarryOver.isOwnWorkFolder(dialog.folder, home: home)
+        return FloatTrustCarryOver.isOwnWorkFolder(dialog.folder, home: home, extraRoots: extraRoots)
+    }
+}
+
+/// Work folders outside home that the person explicitly listed, one absolute path per line
+/// (`#` comments) in `~/.config/floaterm/work-roots`. Only listed folders and the folders below them
+/// count; nothing is trusted by pattern (no "any volume"), and the list is empty by default.
+/// The file must be the user's own regular file that no one else can write; otherwise it is ignored.
+enum FloatWorkRoots {
+    static let listFile = ".config/floaterm/work-roots"
+
+    /// Roots from the list's text (pure): absolute, no "..", at least two levels deep (never "/",
+    /// "/Volumes", "/Users" or "/tmp" as a whole), standardized, no duplicates.
+    static func roots(fromList text: String) -> [String] {
+        var seen = Set<String>()
+        return text.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+            let raw = line.trimmingCharacters(in: .whitespaces)
+            guard raw.hasPrefix("/"), !raw.split(separator: "/").contains("..") else { return nil }
+            let path = URL(fileURLWithPath: raw).standardizedFileURL.path
+            guard path.split(separator: "/").count >= 2, seen.insert(path).inserted else { return nil }
+            return path
+        }
+    }
+
+    /// The listed roots under `home`; [] when the file is missing or not private enough.
+    static func configured(home: String = NSHomeDirectory()) -> [String] {
+        let url = URL(fileURLWithPath: home).appendingPathComponent(listFile)
+        return privateListText(url).map(roots(fromList:)) ?? []
+    }
+
+    /// The text of a settings list that only this user can change: a regular file (not a symlink)
+    /// owned by the user, not writable by group or others. nil otherwise or when missing.
+    static func privateListText(_ url: URL) -> String? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(), (info.st_mode & 0o022) == 0 else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// Pure: `path` is `root` or below it, and not in a dot folder or Library right under `root`.
+    /// Both are standardized absolute paths; `root` "/" never counts.
+    static func isInside(_ path: String, root: String) -> Bool {
+        guard root != "/", !root.isEmpty else { return false }
+        if path == root { return true }
+        guard path.hasPrefix(root + "/"), let top = path.dropFirst(root.count + 1).split(separator: "/").first else {
+            return false
+        }
+        return !top.hasPrefix(".") && top.lowercased() != "library"
     }
 }

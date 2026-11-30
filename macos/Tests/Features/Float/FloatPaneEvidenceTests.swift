@@ -47,6 +47,18 @@ struct FloatPaneEvidenceTests {
         #expect(reason?.contains("off") == true)
         #expect(reason?.contains("작업 중") == false)
     }
+
+    /// The hook writes whole seconds (`date +%s`); a SessionStart in the same second the process
+    /// started must not read as older than the process.
+    @Test func aStateWrittenInTheSameSecondAsTheStartCounts() throws {
+        let start = Date(timeIntervalSince1970: 1_796_000_000.4)
+        let fresh = try #require(FloatPaneState.parse("idle 1796000000 SessionStart\n"))
+        #expect(FloatNudgeGate.refusal(state: fresh, claudeStartedAt: start, subagents: 0, backgroundBusy: false) == nil)
+        let older = try #require(FloatPaneState.parse("idle 1795999999 SessionStart\n"))
+        #expect(FloatNudgeGate.refusal(state: older, claudeStartedAt: start, subagents: 0, backgroundBusy: false)?.contains("오래돼서") == true)
+        let off = try #require(FloatPaneState.parse("off 1796000000 SessionEnd\n"))
+        #expect(FloatNudgeGate.refusal(state: off, claudeStartedAt: start, subagents: 0, backgroundBusy: false) != nil)
+    }
 }
 
 struct FloatCloudLoginStateConcurrencyTests {

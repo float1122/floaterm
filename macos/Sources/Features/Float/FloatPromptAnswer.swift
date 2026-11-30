@@ -55,7 +55,19 @@ enum FloatPromptAnswer {
         #"(?i)application\s*support/+[^\s/]*(float|[*?\[$])|application[^\s/]*[*?\[]"#,
         // A glob that could reach the plist or the domain (d*.term.plist, do.*.term, *float_term*).
         // A bare `*.plist` stays allowed: inside a project it cannot reach the preferences folder.
-        #"(?i)[*?\[][^\s]*(\.term\b|float\W?term)|float\W?term[^\s]*[*?\[]|\bdo\.[*?\[]"#,
+        // Short globbed prefixes of the domain too (do.*, do.f*, do.fl?).
+        #"(?i)[*?\[][^\s]*(\.term\b|float\W?term)|float\W?term[^\s]*[*?\[]|\bdo\.[a-z]{0,5}[*?\[]"#,
+        // Library-relative spellings once a command stands in ~/Library: a path starting with
+        // Preferences/, or Application Support in any form.
+        #"(?i)(^|[\s;&|(=])(\./)?preferences/|\bapplication\s*support\b"#,
+        // Changing folder into Library, or changing folder together with a glob or brace expansion:
+        // relative names then reach places no absolute-path rule sees (cd ~/Library && cat P*/d*).
+        #"(?i)(^|[\s;&|(])(cd|pushd)\s+[^\s;&|]*library\b"#,
+        #"(?s)(^|[\s;&|(])(cd|pushd)(\s|$).*[*?\[{]|[*?\[{].*(^|[\s;&|(])(cd|pushd)(\s|$)"#,
+        // FloatTerm's own lists under ~/.config/floaterm (work roots it may trust, relays it lets read
+        // the reply key, secret folders): the folder in any spelling, a glob into .config, or a list's
+        // bare name (after `cd ~/.config/floaterm`).
+        #"(?i)\.config/+(floaterm\b|[^\s/]*[*?\[{])|\b(work-roots|owner-reply-relays|secret-folders)\b"#,
     ].map { try! NSRegularExpression(pattern: $0) }
     /// ANSI-C quoting with escapes (`$'\x64o...'`) spells names that no pattern can see.
     static let ansiEscapePattern = try! NSRegularExpression(pattern: #"\$'[^']*\\"#)
@@ -100,11 +112,13 @@ enum FloatPromptAnswer {
 
     /// True unless `path` resolves (symlinks too) inside `cwd`. No folder known, or a ".." part,
     /// counts as outside. `cwd` only counts as a project when it lies inside the home folder,
-    /// below its top-level dot folders and Library; "/", /Users, home itself, system folders and
-    /// other spellings of home (/System/Volumes/Data/...) are no boundary. Compared without case
+    /// below its top-level dot folders and Library, or inside a work root the person listed
+    /// (`workRoots`; nil reads `~/.config/floaterm/work-roots`, see FloatWorkRoots); "/", /Users, home
+    /// itself, unlisted volumes, system folders and other spellings of home (/System/Volumes/Data/...)
+    /// are no boundary. Compared without case
     /// only when the home volume is case-insensitive (`homeIsCaseSensitive`).
     static func outsideProject(_ path: String, cwd: String?, home: String = NSHomeDirectory(),
-                               caseSensitive: Bool = homeIsCaseSensitive) -> Bool {
+                               workRoots: [String]? = nil, caseSensitive: Bool = homeIsCaseSensitive) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespaces)
         guard let cwd, !cwd.isEmpty, !trimmed.isEmpty,
               !trimmed.split(separator: "/").contains("..") else { return true }
@@ -114,9 +128,10 @@ enum FloatPromptAnswer {
         }
         let root = canonical(URL(fileURLWithPath: cwd))
         let homeRoot = canonical(URL(fileURLWithPath: home))
-        guard root.hasPrefix(homeRoot + "/"),
-              let top = root.dropFirst(homeRoot.count + 1).split(separator: "/").first,
-              !top.hasPrefix("."), top.lowercased() != "library" else { return true }
+        let listed = (workRoots ?? FloatWorkRoots.configured(home: home)).map { canonical(URL(fileURLWithPath: $0)) }
+        // Home itself is no boundary; a listed work root itself is (the person named that folder).
+        let insideHome = root != homeRoot && FloatWorkRoots.isInside(root, root: homeRoot)
+        guard insideHome || listed.contains(where: { FloatWorkRoots.isInside(root, root: $0) }) else { return true }
         let expanded = (trimmed as NSString).expandingTildeInPath
         let resolved = canonical(URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)))
         return !(resolved == root || resolved.hasPrefix(root + "/"))
