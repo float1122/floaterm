@@ -141,7 +141,7 @@ final class FloatOwnerBot: ObservableObject {
     enum State: Equatable {
         case off
         case checking
-        case waitingForStart(bot: String?)
+        case waitingForStart(bot: String?, code: String)
         case connected(bot: String?)
         case failed(String)
     }
@@ -162,11 +162,12 @@ final class FloatOwnerBot: ObservableObject {
     private let confirmOwner: ConfirmOwner
     private let pollGap: TimeInterval
     private let now: () -> Date
+    private let makeCode: () -> String
 
     private var loaded = false
     private var config: (token: String, chat: Int64)?
     private var botName: String?
-    private var registration: (token: String, declined: Set<Int64>, asking: Bool)?
+    private var registration: (token: String, info: FloatOwnerBotRegistration, declined: Set<Int64>, asking: Bool)?
     private var pending = FloatOwnerBotPending()
     private var handlers: [UUID: (String) -> Void] = [:]
     private var cancelled: Set<UUID> = []
@@ -178,12 +179,14 @@ final class FloatOwnerBot: ObservableObject {
     private var generation = 0
 
     init(secrets: FloatOwnerBotSecrets, transport: FloatOwnerBotTransport, confirmOwner: @escaping ConfirmOwner,
-         pollGap: TimeInterval = 0.5, now: @escaping () -> Date = Date.init) {
+         pollGap: TimeInterval = 0.5, now: @escaping () -> Date = Date.init,
+         makeCode: @escaping () -> String = FloatOwnerBotRegistration.makeCode) {
         self.secrets = secrets
         self.transport = transport
         self.confirmOwner = confirmOwner
         self.pollGap = pollGap
         self.now = now
+        self.makeCode = makeCode
     }
 
     var isConfigured: Bool { loadConfig() != nil }
@@ -300,8 +303,9 @@ final class FloatOwnerBot: ObservableObject {
                     self.loaded = true
                     self.config = nil
                     self.botName = user.username
-                    self.registration = (token, [], false)
-                    self.state = .waitingForStart(bot: user.username)
+                    let info = FloatOwnerBotRegistration(code: self.makeCode(), startedAt: self.now())
+                    self.registration = (token, info, [], false)
+                    self.state = .waitingForStart(bot: user.username, code: info.code)
                     self.startPolling()
                 case .success:
                     self.state = .failed(FloatOwnerBotText.describe(.invalidResponse))
@@ -367,6 +371,7 @@ final class FloatOwnerBot: ObservableObject {
 
     private func poll() {
         for id in pending.expire(now: now()) { handlers[id] = nil }
+        if let registration, registration.info.isExpired(now: now()) { expireRegistration() }
         guard needsPolling, let token = activeToken else {
             isPolling = false
             return
@@ -412,12 +417,23 @@ final class FloatOwnerBot: ObservableObject {
         }
     }
 
+    /// The owner did not send the code in time: forget the token, ask to connect again.
+    private func expireRegistration() {
+        generation += 1
+        stopAll()
+        secrets.clear()
+        loaded = true
+        config = nil
+        state = .failed("등록 코드가 만료됐어요(10분). 다시 연결해 주세요 / The registration code expired (10 minutes). Connect again.")
+        Self.logger.notice("owner bot registration expired")
+    }
+
     /// Stops at the first new /start sender and asks the owner in the app; later updates are read
     /// again after the answer (the offset only moves past what was looked at).
     private func handleRegistration(_ updates: [FloatTelegram.Update], gen: Int) {
         for update in updates.sorted(by: { $0.updateID < $1.updateID }) {
             offset = FloatOwnerBotOffset.next(after: offset, updates: [update])
-            guard var registration, let user = FloatOwnerBotFilter.startSender(in: update),
+            guard var registration, let user = registration.info.sender(in: update, now: now()),
                   !registration.declined.contains(user.id) else { continue }
             registration.asking = true
             self.registration = registration
@@ -426,7 +442,15 @@ final class FloatOwnerBot: ObservableObject {
         }
     }
 
-    /// The in-app question that binds the owner: the sender's name and id, yes or no.
+    /// The confirm window's buttons: Return answers No; Yes has no key.
+    static let confirmButtons = FloatSafeAlert.buttons(safe: "아니에요 / No", others: ["맞아요 / Yes"])
+
+    static func isConfirmed(_ response: NSApplication.ModalResponse) -> Bool {
+        response == .alertSecondButtonReturn
+    }
+
+    /// The in-app question that binds the owner: the sender's name and id, yes or no. It does not
+    /// take focus from other apps, and its buttons wait a moment before they can be pressed.
     static func confirmInApp(_ user: FloatTelegram.User, _ answer: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = "이 계정이 맞아요? / Is this you?"
@@ -435,13 +459,13 @@ final class FloatOwnerBot: ObservableObject {
         alert.informativeText = "\(String(name.prefix(80)))\(String(handle.prefix(40)))\nTelegram ID \(user.id)\n\n"
             + "이 계정이 오너 질문을 받고 답해요. 본인이 아니면 「아니에요」를 누르세요. / This account will receive and answer owner questions."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "맞아요 / Yes")
-        alert.addButton(withTitle: "아니에요 / No")
-        NSApp.activate(ignoringOtherApps: true)
+        FloatSafeAlert.add(confirmButtons, to: alert)
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            alert.beginSheetModal(for: window) { answer($0 == .alertFirstButtonReturn) }
+            alert.beginSheetModal(for: window) { answer(isConfirmed($0)) }
+            FloatSafeAlert.arm(alert)
         } else {
-            answer(alert.runModal() == .alertFirstButtonReturn)
+            FloatSafeAlert.arm(alert)
+            answer(isConfirmed(alert.runModal()))
         }
     }
 }

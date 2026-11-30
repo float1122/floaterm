@@ -147,13 +147,36 @@ enum FloatOwnerBotFilter {
         guard !text.isEmpty else { return nil }
         return FloatOwnerBotAnswer(questionMessageID: replyTo, text: text)
     }
+}
 
-    /// The person who sent `/start` to the bot in a private chat (registration), else nil.
-    static func startSender(in update: FloatTelegram.Update) -> FloatTelegram.User? {
-        guard let message = update.message, message.chat.type == "private",
+/// Owner registration: the app shows a one-time code and takes only `/start <code>` sent in a
+/// private chat by a person, within `lifetime` of connecting.
+struct FloatOwnerBotRegistration: Equatable {
+    static let lifetime: TimeInterval = 10 * 60
+    static let codeLength = 8
+    /// No 0/O, 1/I/L: easy to read off the screen and type.
+    static let alphabet = Array("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+
+    let code: String
+    let startedAt: Date
+    var expiresAt: Date { startedAt.addingTimeInterval(Self.lifetime) }
+
+    /// A random code (the system generator is cryptographically secure on Apple platforms).
+    static func makeCode() -> String {
+        var generator = SystemRandomNumberGenerator()
+        return String((0..<codeLength).map { _ in alphabet.randomElement(using: &generator)! })
+    }
+
+    func isExpired(now: Date) -> Bool { now >= expiresAt }
+
+    /// The sender of `/start <code>` (or `/start@bot <code>`), else nil. Case and surrounding
+    /// spaces are ignored; nothing else may follow the code.
+    func sender(in update: FloatTelegram.Update, now: Date) -> FloatTelegram.User? {
+        guard !isExpired(now: now), let message = update.message, message.chat.type == "private",
               let from = message.from, !from.isBot, from.id == message.chat.id,
-              let word = message.text?.split(whereSeparator: { $0.isWhitespace }).first,
-              word == "/start" || word.hasPrefix("/start@") else { return nil }
+              let words = message.text?.split(whereSeparator: { $0.isWhitespace }), words.count == 2,
+              words[0] == "/start" || words[0].hasPrefix("/start@"),
+              words[1].uppercased() == code.uppercased() else { return nil }
         return from
     }
 }
@@ -353,8 +376,8 @@ enum FloatOwnerBotText {
         switch state {
         case .off: "연결 안 됨 — 질문은 앱 창으로만 와요 / Not connected: questions appear only in the app"
         case .checking: "봇 확인 중… / Checking the bot…"
-        case .waitingForStart(let bot):
-            "텔레그램에서 \(handle(bot)) 에게 /start 를 보내 주세요 / Send /start to \(handle(bot)) in Telegram"
+        case .waitingForStart(let bot, let code):
+            "텔레그램에서 \(handle(bot)) 에게 「/start \(code)」 를 10분 안에 보내 주세요 / Send \"/start \(code)\" to \(handle(bot)) in Telegram within 10 minutes"
         case .connected(let bot):
             "연결됨 \(handle(bot)) — 질문이 앱 창과 텔레그램으로 함께 가요 / Connected: questions go to the app and Telegram"
         case .failed(let message): "연결 실패 / Failed: " + redact(message, token: nil)

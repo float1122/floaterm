@@ -12,8 +12,11 @@ struct FloatOwnerBotSettingsView: View {
             Section {
                 Text(FloatOwnerBotText.status(bot.state))
                     .foregroundStyle(statusColor)
-                if case .waitingForStart = bot.state {
-                    Text("봇에게 /start 를 보내면 이 앱에 「이 계정이 맞아요?」 창이 떠요. 이름과 ID가 본인이면 「맞아요」. / After you send /start, this app asks \"Is this you?\" with the sender's name and ID.")
+                if case .waitingForStart(_, let code) = bot.state {
+                    Text(code)
+                        .font(.system(.title2, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text("봇에게 「/start \(code)」 를 보내면 이 앱에 「이 계정이 맞아요?」 창이 떠요. 이름과 ID가 본인이면 「맞아요」. 코드는 10분 동안만 써요. / After you send \"/start \(code)\", this app asks \"Is this you?\" with the sender's name and ID. The code works for 10 minutes.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -38,7 +41,7 @@ struct FloatOwnerBotSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("1. 텔레그램에서 @BotFather 에게 /newbot 을 보내 이 앱 전용 봇을 만들어요 (다른 프로그램이 쓰는 봇은 쓰지 마세요).")
                         Text("2. BotFather가 준 토큰을 여기에 붙여 넣고 「연결」. 토큰은 키체인에만 저장되고 다시 보이지 않아요.")
-                        Text("3. 새 봇에게 /start 를 보내고, 앱에 뜨는 확인 창에서 본인 계정이 맞으면 「맞아요」.")
+                        Text("3. 앱이 보여 주는 코드로 새 봇에게 「/start 코드」 를 10분 안에 보내고, 앱에 뜨는 확인 창에서 본인 계정이 맞으면 「맞아요」.")
                         Text("연결 전에는 질문이 앱 창으로만 와요. / Until connected, owner questions appear only in the app.")
                     }
                     .font(.caption)

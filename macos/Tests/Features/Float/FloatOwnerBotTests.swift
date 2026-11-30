@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Security
 import Testing
@@ -62,22 +63,59 @@ struct FloatOwnerBotFilterTests {
         #expect(capped.text.count == FloatOwnerBotFilter.maxReplyLength)
     }
 
-    @Test func registrationTakesAPrivateStartFromAPerson() throws {
-        let start = try #require(try Self.updates([Self.update(1, chat: 555, from: 555, replyTo: nil, text: "/start")]).first)
-        #expect(FloatOwnerBotFilter.startSender(in: start)?.id == 555)
-        let startWithPayload = try #require(try Self.updates([Self.update(2, chat: 555, from: 555, replyTo: nil, text: "/start abc")]).first)
-        #expect(FloatOwnerBotFilter.startSender(in: startWithPayload)?.id == 555)
-        for data in [
-            Self.update(3, chat: -100, chatType: "group", from: 555, replyTo: nil, text: "/start"),
-            Self.update(4, chat: 555, from: 555, isBot: true, replyTo: nil, text: "/start"),
-            Self.update(5, chat: 555, from: 555, replyTo: nil, text: "hello"),
-            Self.update(6, chat: 555, from: 555, replyTo: nil, text: "/start", key: "edited_message"),
-            Self.update(7, chat: 556, from: 555, replyTo: nil, text: "/start"),
-            Self.update(8, chat: 555, from: 555, replyTo: nil, text: "/startx"),
-        ] {
+    @Test func registrationTakesOnlyAPrivateStartWithTheCodeBeforeItExpires() throws {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let registration = FloatOwnerBotRegistration(code: "K7P2QX9M", startedAt: start)
+        #expect(registration.expiresAt == start.addingTimeInterval(FloatOwnerBotRegistration.lifetime))
+        #expect(FloatOwnerBotRegistration.lifetime == 600)
+        func sender(_ data: Data, at now: Date = start.addingTimeInterval(5)) throws -> Int64? {
             let update = try #require(try Self.updates([data]).first)
-            #expect(FloatOwnerBotFilter.startSender(in: update) == nil)
+            return registration.sender(in: update, now: now)?.id
         }
+        #expect(try sender(Self.update(1, chat: 555, from: 555, replyTo: nil, text: "/start K7P2QX9M")) == 555)
+        #expect(try sender(Self.update(2, chat: 555, from: 555, replyTo: nil, text: " /start@my_bot  k7p2qx9m ")) == 555)
+        // Wrong or missing code, extra words, other commands.
+        for text in ["/start", "/start K7P2QX9N", "/start K7P2QX9M now", "/startx K7P2QX9M", "K7P2QX9M", "/start  "] {
+            #expect(try sender(Self.update(3, chat: 555, from: 555, replyTo: nil, text: text)) == nil, "\(text)")
+        }
+        // Expired: the right code after ten minutes is refused.
+        #expect(try sender(Self.update(4, chat: 555, from: 555, replyTo: nil, text: "/start K7P2QX9M"),
+                           at: registration.expiresAt) == nil)
+        #expect(registration.isExpired(now: registration.expiresAt))
+        #expect(!registration.isExpired(now: start.addingTimeInterval(599)))
+        // Group, bot sender, edited message, chat that is not the sender's own.
+        for data in [
+            Self.update(5, chat: -100, chatType: "group", from: 555, replyTo: nil, text: "/start K7P2QX9M"),
+            Self.update(6, chat: 555, from: 555, isBot: true, replyTo: nil, text: "/start K7P2QX9M"),
+            Self.update(7, chat: 555, from: 555, replyTo: nil, text: "/start K7P2QX9M", key: "edited_message"),
+            Self.update(8, chat: 556, from: 555, replyTo: nil, text: "/start K7P2QX9M"),
+        ] {
+            #expect(try sender(data) == nil)
+        }
+    }
+
+    @Test func registrationCodesAreRandomAndEasyToType() {
+        let codes = (0..<20).map { _ in FloatOwnerBotRegistration.makeCode() }
+        #expect(Set(codes).count == codes.count)
+        for code in codes {
+            #expect(code.count == FloatOwnerBotRegistration.codeLength)
+            #expect(code.allSatisfy { FloatOwnerBotRegistration.alphabet.contains($0) })
+        }
+        #expect(!FloatOwnerBotRegistration.alphabet.contains("O") && !FloatOwnerBotRegistration.alphabet.contains("0"))
+    }
+
+    @Test func theOwnerConfirmWindowDefaultsToNo() {
+        let buttons = FloatOwnerBot.confirmButtons
+        #expect(buttons.count == 2)
+        // Return presses "No"; "Yes" has no key at all.
+        #expect(buttons[0].title.hasPrefix("아니에요"))
+        #expect(buttons[0].keyEquivalent == "\r")
+        #expect(buttons[1].title.hasPrefix("맞아요"))
+        #expect(buttons[1].keyEquivalent.isEmpty)
+        #expect(!FloatOwnerBot.isConfirmed(.alertFirstButtonReturn))
+        #expect(FloatOwnerBot.isConfirmed(.alertSecondButtonReturn))
+        #expect(!FloatOwnerBot.isConfirmed(.abort))
+        #expect(FloatSafeAlert.armDelay >= 1)
     }
 }
 
@@ -209,7 +247,7 @@ struct FloatOwnerBotProtocolTests {
                 }
             }
         }
-        for state in [FloatOwnerBot.State.off, .checking, .waitingForStart(bot: "my_bot"), .connected(bot: "my_bot"),
+        for state in [FloatOwnerBot.State.off, .checking, .waitingForStart(bot: "my_bot", code: "K7P2QX9M"), .connected(bot: "my_bot"),
                       .connected(bot: nil), .failed(leaky)] {
             #expect(!FloatOwnerBotText.status(state).contains(token))
         }
@@ -268,7 +306,7 @@ struct FloatOwnerBotRuntimeTests {
 
     private func bot(_ secrets: MemorySecrets, _ transport: FakeTransport,
                      confirm: @escaping FloatOwnerBot.ConfirmOwner = { _, answer in answer(true) }) -> FloatOwnerBot {
-        FloatOwnerBot(secrets: secrets, transport: transport, confirmOwner: confirm, pollGap: 0.01)
+        FloatOwnerBot(secrets: secrets, transport: transport, confirmOwner: confirm, pollGap: 0.01, makeCode: { "K7P2QX9M" })
     }
 
     @Test func withoutABotNothingIsSent() {
@@ -343,11 +381,16 @@ struct FloatOwnerBotRuntimeTests {
         #expect(transport.requests.isEmpty)
         #expect(secrets.storedToken == nil)
         transport.updateBatches = [
-            Self.batch([FloatOwnerBotFilterTests.update(1, chat: 777, from: 777, replyTo: nil, text: "/start")]),
-            Self.batch([FloatOwnerBotFilterTests.update(2, chat: 777, from: 777, replyTo: nil, text: "/start"),
-                        FloatOwnerBotFilterTests.update(3, chat: 4242, from: 4242, replyTo: nil, text: "/start")]),
+            // A bare /start and a wrong code are not even shown.
+            Self.batch([FloatOwnerBotFilterTests.update(1, chat: 888, from: 888, replyTo: nil, text: "/start"),
+                        FloatOwnerBotFilterTests.update(2, chat: 889, from: 889, replyTo: nil, text: "/start AAAAAAAA"),
+                        FloatOwnerBotFilterTests.update(3, chat: 777, from: 777, replyTo: nil, text: "/start K7P2QX9M")]),
+            Self.batch([FloatOwnerBotFilterTests.update(4, chat: 777, from: 777, replyTo: nil, text: "/start K7P2QX9M"),
+                        FloatOwnerBotFilterTests.update(5, chat: 4242, from: 4242, replyTo: nil, text: "/start K7P2QX9M")]),
         ]
         bot.connect(token: FloatOwnerBotFilterTests.token)
+        await waitUntil { bot.state != .checking }
+        #expect(bot.state == .waitingForStart(bot: "owner_test_bot", code: "K7P2QX9M"))
         await waitUntil { secrets.storedChat != nil }
         #expect(secrets.storedToken == FloatOwnerBotFilterTests.token)
         #expect(transport.calls("getMe").count == 1)
@@ -358,6 +401,31 @@ struct FloatOwnerBotRuntimeTests {
         bot.disconnect()
         #expect(secrets.storedToken == nil && secrets.storedChat == nil)
         #expect(bot.state == .off)
+        #expect(!bot.isConfigured)
+    }
+
+    @Test func registrationExpiresAfterTenMinutes() async throws {
+        let secrets = MemorySecrets()
+        let transport = FakeTransport()
+        var clock = Date(timeIntervalSince1970: 2_000_000)
+        var shown = 0
+        let bot = FloatOwnerBot(secrets: secrets, transport: transport, confirmOwner: { _, answer in shown += 1; answer(true) },
+                                pollGap: 0.01, now: { clock }, makeCode: { "K7P2QX9M" })
+        bot.connect(token: FloatOwnerBotFilterTests.token)
+        await waitUntil { bot.state != .checking }
+        #expect(bot.state == .waitingForStart(bot: "owner_test_bot", code: "K7P2QX9M"))
+        clock = clock.addingTimeInterval(FloatOwnerBotRegistration.lifetime + 1)
+        transport.updateBatches = [
+            Self.batch([FloatOwnerBotFilterTests.update(1, chat: 4242, from: 4242, replyTo: nil, text: "/start K7P2QX9M")]),
+        ]
+        await waitUntil { !bot.isPolling }
+        #expect(shown == 0)
+        #expect(secrets.storedChat == nil)
+        #expect(secrets.storedToken == nil)
+        guard case .failed = bot.state else {
+            Issue.record("expected failed, got \(bot.state)")
+            return
+        }
         #expect(!bot.isConfigured)
     }
 }

@@ -13,6 +13,8 @@ enum FloatOwnerQuestion {
         case typed(String)
         /// The owner's bot reply text (data, never run).
         case bot(String)
+        /// The sheet's neutral default button (`InApp.neutralButton`): nothing is chosen.
+        case dismissed
     }
 
     struct InApp {
@@ -21,6 +23,23 @@ enum FloatOwnerQuestion {
         var buttons: [String]
         var image: NSImage? = nil
         var textField = false
+        /// When set, this button comes first and alone takes Return; `buttons` get no key at all.
+        var neutralButton: String? = nil
+    }
+
+    /// The sheet's buttons in order, with their keys (pure).
+    static func buttons(for inApp: InApp) -> [FloatSafeAlert.Button] {
+        guard let neutral = inApp.neutralButton else {
+            return inApp.buttons.enumerated().map { .init(title: $1, keyEquivalent: $0 == 0 ? "\r" : "") }
+        }
+        return FloatSafeAlert.buttons(safe: neutral, others: inApp.buttons)
+    }
+
+    /// The answer for the sheet button at `index` (0 = first button shown). Pure.
+    static func answer(button index: Int, inApp: InApp, typed: String?) -> Answer {
+        if inApp.neutralButton != nil { return index == 0 ? .dismissed : .button(index - 1) }
+        if inApp.textField, index == 0, let typed { return .typed(typed) }
+        return .button(index)
     }
 
     /// Closes the question without an answer (`done` is not called).
@@ -67,12 +86,10 @@ enum FloatOwnerQuestion {
             alert.beginSheetModal(for: window) { code in
                 guard code != .abort else { return }
                 let index = code.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-                if inApp.textField, index == 0, let field {
-                    finish(.typed(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), true)
-                } else {
-                    finish(.button(index), true)
-                }
+                let typed = field?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                finish(answer(button: index, inApp: inApp, typed: typed), true)
             }
+            if inApp.neutralButton != nil { FloatSafeAlert.arm(alert) }
         }
         if channels.usesBot {
             botAsk = bot.ask(text: botText, photo: botPhoto, timeout: timeout, sent: { result in
@@ -109,7 +126,7 @@ enum FloatOwnerQuestion {
         let alert = NSAlert()
         alert.messageText = inApp.title
         alert.informativeText = inApp.message
-        for title in inApp.buttons { alert.addButton(withTitle: title) }
+        FloatSafeAlert.add(buttons(for: inApp), to: alert)
         var views: [NSView] = []
         if let image = inApp.image {
             let size = fitted(image.size, maxWidth: 520, maxHeight: 360)
@@ -146,5 +163,36 @@ enum FloatOwnerQuestion {
         guard size.width > 0, size.height > 0 else { return NSSize(width: maxWidth, height: maxHeight) }
         let scale = min(1, maxWidth / size.width, maxHeight / size.height)
         return NSSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+    }
+}
+
+/// Alerts whose default (Return) button is the safe one: approving buttons get no key and every
+/// button waits `armDelay` before it can be pressed, so a stray Return or click does not approve.
+enum FloatSafeAlert {
+    static let armDelay: TimeInterval = 1
+
+    struct Button: Equatable {
+        let title: String
+        let keyEquivalent: String
+    }
+
+    /// The safe button first (Return), then the others with no key. Pure.
+    static func buttons(safe: String, others: [String]) -> [Button] {
+        [Button(title: safe, keyEquivalent: "\r")] + others.map { Button(title: $0, keyEquivalent: "") }
+    }
+
+    static func add(_ buttons: [Button], to alert: NSAlert) {
+        for spec in buttons {
+            // NSAlert gives the first button Return and some titles Escape; set every key explicitly.
+            alert.addButton(withTitle: spec.title).keyEquivalent = spec.keyEquivalent
+        }
+    }
+
+    /// Disables the alert's buttons until `armDelay` has passed.
+    static func arm(_ alert: NSAlert) {
+        for button in alert.buttons { button.isEnabled = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + armDelay) {
+            for button in alert.buttons { button.isEnabled = true }
+        }
     }
 }

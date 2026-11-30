@@ -30,7 +30,7 @@ enum FloatOwnerAsk {
         switch answer {
         case .bot(let text): return text
         case .typed(let text): return text.isEmpty ? "(오너가 답을 비워서 보냈어)" : String(text.prefix(FloatOwnerBotFilter.maxReplyLength))
-        case .button: return "(오너가 모르겠다고 했어. 사용자에게 넘겨)"
+        case .button, .dismissed: return "(오너가 모르겠다고 했어. 사용자에게 넘겨)"
         }
     }
 

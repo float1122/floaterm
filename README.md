@@ -54,11 +54,11 @@ float/build.sh --install   # /Applications/FloatTerm.app 로 복사
 2. 설정 ▸ 계정 탭에서 프로필(로그인)을 추가하고 각각 로그인. 패널마다 어떤 프로필을 쓸지는 프리셋의 `profileID`나 패널 ⋯ 메뉴에서 직접 골라요.
 3. 패널 ⋯ 메뉴 ▸ **이 창을 컨트롤러로 지정**.
 
-> **오너 질문(권한 창·브라우저 질문·비서 확인)은 기본으로 앱 창에 떠요.** 자리를 비울 때도 답하려면 **오너 봇**(앱 전용 텔레그램 봇)을 연결하세요. 연결하면 질문이 앱 창과 텔레그램으로 함께 가고, 먼저 온 답을 써요. 봇 없이도 모든 기능이 돌아가요(질문이 앱 창으로만 와요).
+> **오너 질문(권한 창·브라우저 질문·비서 확인)은 기본으로 앱 창에 떠요.** 자리를 비울 때도 답하려면 **오너 봇**(앱 전용 텔레그램 봇)을 연결하세요. 연결하면 질문이 앱 창과 텔레그램으로 함께 가고, 먼저 온 답을 써요. 봇 없이도 모든 기능이 돌아가요(질문이 앱 창으로만 와요). 앱 안 권한 확인 창은 「취소 / Cancel」이 기본(Return) 버튼이라 아무것도 누르지 않고, 허용 버튼은 키가 없고 창이 뜬 뒤 1초가 지나야 눌려요.
 > 1. 텔레그램에서 **@BotFather** 에게 `/newbot` 을 보내 이 앱 전용 봇을 새로 만들어요. 다른 프로그램(알림 중계 등)이 이미 쓰는 봇은 쓰지 마세요 — 같은 봇을 두 곳이 받으면 답을 놓쳐요.
 > 2. Floaterm 설정 ▸ **오너 봇** 탭에서 BotFather가 준 토큰을 붙여 넣고 **「연결 / Connect」**. 토큰은 앱만 읽을 수 있는 로그인 키체인 항목(`do.float.term.owner-bot`)에만 저장되고, 화면·로그·MCP 도구 어디에도 다시 나오지 않아요.
-> 3. 앱이 봇 이름(@…)을 보여 주면, 텔레그램에서 그 봇에게 **`/start`** 를 보내요.
-> 4. 앱에 **「이 계정이 맞아요? / Is this you?」** 창이 이름과 텔레그램 ID와 함께 떠요. 본인이면 **「맞아요」**. 이제 질문이 오면 그 메시지에 **답장(reply)** 으로 답해요(권한 창은 번호나 예/아니).
+> 3. 앱이 봇 이름(@…)과 **일회용 코드**(8자)를 보여 주면, 텔레그램에서 그 봇에게 **`/start 코드`** 를 10분 안에 보내요(코드 없는 `/start`나 다른 코드는 무시, 10분이 지나면 다시 연결).
+> 4. 앱에 **「이 계정이 맞아요? / Is this you?」** 창이 이름과 텔레그램 ID와 함께 떠요. 본인이면 **「맞아요」**(Return은 「아니에요」라서 실수로 눌러도 등록되지 않아요). 이제 질문이 오면 그 메시지에 **답장(reply)** 으로 답해요(권한 창은 번호나 예/아니).
 > 5. 끊으려면 같은 탭의 **「연결 끊기 / Disconnect」** — 토큰과 오너 정보가 키체인에서 지워져요.
 >
 > 앱은 등록한 오너의 1:1 대화에서, 앱이 보낸 질문에 답장한 메시지만 답으로 받아요. 다른 사람·그룹·수정한 메시지·답장 아닌 메시지는 무시해요. 봇이 질문이 열려 있을 때만 텔레그램에 물어봐요(대기 중엔 요청 없음).
@@ -150,7 +150,7 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Setup:** Settings ▸ Usage: turn on the Claude Code integration (status line + hooks, MCP server registration); Settings ▸ Accounts: add profiles and log in; pane ⋯ menu ▸ designate the controller; Settings ▸ Memory: turn on shared memory (memory engine). On first enable Floaterm asks once, then downloads the tag model [FloatDo/qwen3-0.6b-float-right-tagger-GGUF](https://huggingface.co/FloatDo/qwen3-0.6b-float-right-tagger-GGUF) (Q4_K_M, 461 MB, Apache-2.0, based on Qwen/Qwen3-0.6B) from Hugging Face, checks its sha256 and runs it with the bundled llama-server (llama.cpp) on this Mac; the model is not shipped in the app. To use your own tagger instead, `launchctl setenv MEM_TAGGER_URL https://…` (key file: `MEM_TAGGER_KEY_FILE`) and restart Floaterm; the embedded server then stays off.
 
-**Owner questions and the owner bot.** Owner questions (permission prompts, page questions, assistant confirms) appear in an in-app window. To answer from Telegram too, create a bot just for Floaterm with @BotFather (`/newbot`), paste its token in Settings ▸ 오너 봇 and press 연결 / Connect, send `/start` to the bot, and confirm 「이 계정이 맞아요? / Is this you?」 in the app. Then answer by replying to the question message; the first answer (app or Telegram) wins. The token is kept in a Keychain item only Floaterm can read and is never shown to panes. One-way alerts (login expiry, crashed sessions) still go through an optional alert relay executable (`~/.local/bin/floaterm-alert` or `FLOATTERM_ALERT_BIN`; `<relay> send`, message on stdin). Details in the Korean "첫 설정" section.
+**Owner questions and the owner bot.** Owner questions (permission prompts, page questions, assistant confirms) appear in an in-app window. In the in-app permission window, Return presses a neutral 취소 / Cancel (nothing is pressed in the pane); the options have no key and work only a second after the window appears. To answer from Telegram too, create a bot just for Floaterm with @BotFather (`/newbot`), paste its token in Settings ▸ 오너 봇 and press 연결 / Connect, send `/start <code>` to the bot with the one-time code the app shows (valid 10 minutes), and confirm 「이 계정이 맞아요? / Is this you?」 in the app (Return means No). Then answer by replying to the question message; the first answer (app or Telegram) wins. The token is kept in a Keychain item only Floaterm can read and is never shown to panes. One-way alerts (login expiry, crashed sessions) still go through an optional alert relay executable (`~/.local/bin/floaterm-alert` or `FLOATTERM_ALERT_BIN`; `<relay> send`, message on stdin). Details in the Korean "첫 설정" section.
 
 **Presets:** see [examples/presets.json](examples/presets.json) (controller, resumed work session, browser QA pane, free-model dev pane, free session in screen).
 

@@ -167,6 +167,29 @@ struct FloatPromptAnswerTests {
         #expect(FloatPromptAnswer.choice(from: .bot("1 말고 3"), sheetOptions: sheet, currentOptions: options) == nil)
     }
 
+    @Test func theOwnerSheetDefaultsToANeutralButton() {
+        let p = prompt("npm test")
+        let sheet = FloatPromptAnswer.ownerSheet(name: "앱B", prompt: p, note: nil)
+        let buttons = FloatOwnerQuestion.buttons(for: sheet.inApp)
+        // Return presses the neutral button; no approving option has a key.
+        #expect(buttons.count == sheet.options.count + 1)
+        #expect(buttons[0].title == FloatPromptAnswer.neutralButton)
+        #expect(buttons[0].keyEquivalent == "\r")
+        #expect(buttons.dropFirst().allSatisfy { $0.keyEquivalent.isEmpty })
+        #expect(buttons.dropFirst().map(\.title) == sheet.inApp.buttons)
+        // The default button presses nothing; the others keep their option.
+        let first = FloatOwnerQuestion.answer(button: 0, inApp: sheet.inApp, typed: nil)
+        #expect(first == .dismissed)
+        #expect(FloatPromptAnswer.choice(from: first, sheetOptions: sheet.options, currentOptions: p.options) == nil)
+        let yes = FloatOwnerQuestion.answer(button: 1, inApp: sheet.inApp, typed: nil)
+        #expect(FloatPromptAnswer.choice(from: yes, sheetOptions: sheet.options, currentOptions: p.options) == 1)
+        // Sheets without a neutral button keep their order (text field sheets send with the first).
+        let plain = FloatOwnerQuestion.InApp(title: "t", message: "m", buttons: ["보내기", "모르겠어"], textField: true)
+        #expect(FloatOwnerQuestion.answer(button: 0, inApp: plain, typed: "hi") == .typed("hi"))
+        #expect(FloatOwnerQuestion.answer(button: 1, inApp: plain, typed: "hi") == .button(1))
+        #expect(FloatSafeAlert.armDelay >= 1)
+    }
+
     @Test func telegramTextShowsTheMaskedDialog() {
         let p = prompt("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' https://x")
         let text = FloatPromptAnswer.telegramText(prompt: p, pane: "앱B", note: "배포 전 확인")

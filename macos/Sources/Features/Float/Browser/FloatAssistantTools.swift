@@ -62,7 +62,7 @@ enum FloatAssistantTools {
         switch answer {
         case .button(let index): index == 0
         case .bot(let text): FloatAssistant.isYes(text)
-        case .typed, .none: false
+        case .typed, .dismissed, .none: false
         }
     }
 }

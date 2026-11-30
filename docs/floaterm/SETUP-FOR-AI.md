@@ -146,8 +146,8 @@ Owner questions (`pane_prompt_ask_owner`, `browser_ask_owner` / `browser_owner_r
 
 1. In Telegram, the human sends `/newbot` to **@BotFather** and creates a **new bot just for Floaterm**. Do not reuse a bot that another program (an alert relay, another bridge) already polls: two readers of one bot lose answers, and the app shows "다른 프로그램이 같은 봇의 업데이트를 받고 있어".
 2. Floaterm ▸ 설정 ▸ **오너 봇** tab: paste the token BotFather gave into **봇 토큰 / Bot token** and press **연결 / Connect**. The app checks it with Telegram (`getMe`) and shows the bot's @name.
-3. In Telegram, the human sends **`/start`** to that bot.
-4. The app shows **「이 계정이 맞아요? / Is this you?」** with the sender's name and Telegram ID. If it is the human, **맞아요 / Yes**. The bot then says it is connected.
+3. The app shows a one-time 8-character code. Within 10 minutes, the human sends **`/start <code>`** to that bot in Telegram. A bare `/start`, another code, or a late one is ignored; after 10 minutes the token is forgotten and the human connects again.
+4. The app shows **「이 계정이 맞아요? / Is this you?」** with the sender's name and Telegram ID. If it is the human, **맞아요 / Yes** (Return answers No, and the buttons wait a second before they work). The bot then says it is connected.
 5. To answer a question on Telegram, **reply** to the question message (permission prompts: the option number or 예/아니; assistant confirm: 예/아니; page questions: free text).
 6. **연결 끊기 / Disconnect** in the same tab removes the token and the owner from the Keychain.
 

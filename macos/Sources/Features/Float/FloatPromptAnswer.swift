@@ -605,7 +605,25 @@ enum FloatPromptAnswer {
         switch answer {
         case .button(let index): sheetOptions.indices.contains(index) ? sheetOptions[index].number : nil
         case .bot(let text), .typed(let text): choice(fromReply: text, options: currentOptions)
+        case .dismissed: nil
         }
+    }
+
+    /// The in-app sheet's neutral default: Return presses this, which presses nothing in the pane.
+    static let neutralButton = "취소 / Cancel"
+
+    /// The in-app sheet for the pane's dialog (pure): the neutral button first and default, then
+    /// up to `maxSheetButtons` options with no key.
+    static func ownerSheet(name: String, prompt: FloatPermissionPrompt, note: String?)
+        -> (inApp: FloatOwnerQuestion.InApp, options: [FloatPermissionPrompt.Option]) {
+        let options = Array(prompt.options.prefix(maxSheetButtons))
+        let inApp = FloatOwnerQuestion.InApp(
+            title: "권한 확인 / Permission: \(name)",
+            message: (promptLines(prompt: prompt, note: note) + ["그사이 창이 바뀌면 누르지 않아요. / Nothing is pressed if the dialog changed."])
+                .joined(separator: "\n"),
+            buttons: options.map { "\($0.number). \(FloatRedact.redact($0.label))" },
+            neutralButton: neutralButton)
+        return (inApp, options)
     }
 
     /// The dialog as the owner sees it: title, detail, question, options, the controller's note.
@@ -633,12 +651,7 @@ enum FloatPromptAnswer {
         pending[paneID]?.question.cancel()
         pending[paneID] = nil
         let name = FloatUsageMonitor.shared.byPane[paneID]?.sessionName ?? paneID
-        let sheetOptions = Array(prompt.options.prefix(maxSheetButtons))
-        let inApp = FloatOwnerQuestion.InApp(
-            title: "권한 확인 / Permission: \(name)",
-            message: (promptLines(prompt: prompt, note: note) + ["그사이 창이 바뀌면 누르지 않아요. / Nothing is pressed if the dialog changed."])
-                .joined(separator: "\n"),
-            buttons: sheetOptions.map { "\($0.number). \(FloatRedact.redact($0.label))" })
+        let (inApp, sheetOptions) = ownerSheet(name: name, prompt: prompt, note: note)
         let question = FloatOwnerQuestion.ask(
             paneID: paneID, inApp: inApp, botText: telegramText(prompt: prompt, pane: name, note: note), timeout: ownerWait,
             asked: { channels, error in
@@ -659,6 +672,10 @@ enum FloatPromptAnswer {
         pending[paneID] = nil
         guard let answer else {
             FloatEvents.record("permission_owner_expired", paneID: paneID, fields: ["hash": hash])
+            return
+        }
+        if answer == .dismissed {
+            FloatEvents.record("permission_owner_cancelled", paneID: paneID, fields: ["hash": hash])
             return
         }
         let current = FloatPermissionWatch.current(paneID: paneID)
