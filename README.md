@@ -5,7 +5,7 @@ Claude Code 여러 세션을 조율하는 macOS 터미널. Ghostty를 포크해�
 > **먼저 읽어 주세요 — 면책**
 >
 > - 여러 계정·프로필을 쓰는 것과 각 AI 제공자(무료 파이프라인이 쓰는 LLM 제공자 포함)의 약관을 지키는 것은 **전적으로 사용자 책임**이에요. 한 사람이 여러 계정을 쓰는 것은 제공자 약관에 어긋날 수 있어요.
-> - 계정 정지·이용 제한·약관 위반 판정·데이터 손실·비용 등 **어떤 불이익에도 개발자·기여자는 책임지지 않아요.** 소프트웨어는 MIT 라이선스대로 "있는 그대로" 제공돼요.
+> - 계정 정지·이용 제한·약관 위반 판정·데이터 손실·비용 등 **어떤 불이익에도 개발자·기여자는 책임지지 않아요.** 소프트웨어는 라이선스(Ghostty 부분 MIT, Floaterm 부분 PolyForm Noncommercial 1.0.0)대로 "있는 그대로" 제공돼요.
 > - Floaterm은 **공식 제품이 아니고 Anthropic과 제휴 관계가 없어요.** Claude, Claude Code, Anthropic은 각 소유자의 상표예요.
 > - 무료 등급 중엔 입력을 학습에 쓰는 곳이 있어요. 비밀값·고객 데이터는 무료 모델에 보내지 마세요.
 >
@@ -43,6 +43,11 @@ float/build.sh --install   # /Applications/FloatTerm.app 로 복사
 1. 설정 ▸ 사용량 탭에서 **「Claude Code 연동」 켜기**: `~/.claude/settings.json`에 상태줄과 훅을 넣고(기존 훅은 그대로, 내용은 [examples/claude-settings.hooks.json](examples/claude-settings.hooks.json)), 로그인마다 `claude mcp add --scope user floatterm-browser …`로 MCP 서버를 붙여요.
 2. 설정 ▸ 계정 탭에서 프로필(로그인)을 추가하고 각각 로그인. 패널마다 어떤 프로필을 쓸지는 프리셋의 `profileID`나 패널 ⋯ 메뉴에서 직접 골라요.
 3. 패널 ⋯ 메뉴 ▸ **이 창을 컨트롤러로 지정**.
+
+> **컨트롤러는 메신저와 꼭 연결하세요.** 컨트롤러가 오너(사람)에게 보고하고 지시·답을 받으려면 메신저(예: 텔레그램)가 이어져 있어야 해요. 연결이 없으면 알림은 건너뛰고(로그만 남음), 권한 창·브라우저 질문에 대한 오너 답도 들어오지 않아요. 앱이 직접 메신저를 붙이진 않고, **중계(relay) 실행 파일**을 하나 두는 방식이에요.
+> 1. 중계 실행 파일 준비 — `send` 인자로 불리고 메시지는 표준입력으로 받는 실행 파일(예: 텔레그램 봇 스크립트). 위치는 `~/.local/bin/floaterm-alert`이거나 `FLOATTERM_ALERT_BIN`(아래 환경 변수)으로 지정. 봇 토큰·chat id는 중계 쪽에만 두고 이 저장소엔 넣지 마세요.
+> 2. 보내기 — 앱이 로그인 풀림·세션 비정상 종료·중복 세션 같은 알림을 `<중계> send`로 보내요. 같은 알림은 30분에 한 번만 가요.
+> 3. 답 받기 — 중계가 오너의 답을 `~/.claude/channels/floaterm/inbox.jsonl`(권한 0600)에 한 줄씩 적되, 각 줄에 서명 `mac`(프로토콜 `floaterm-reply-v1`)을 붙여요. 서명 없는 줄은 무시돼요. 키·서명 방법·「항상 허용」 주의는 아래 환경 변수 표의 「중계 답장 서명」 행 참고(키체인 서비스 `do.float.term.owner-reply`; 중계는 따로 컴파일한 실행 파일이어야 하고 `node`·`python3`·셸은 절대 허용하지 마세요).
 4. 설정 ▸ 기억 탭에서 **「공유 기억 켜기」**(기억 엔진, SessionStart / UserPromptSubmit / Stop 훅). 세션 시작 때 관련 기억까지 넣으려면 「세션 시작·compact 때 관련 기억 자동으로 넣기」도. DB는 처음 쓸 때 빈 채로 만들어져요(직접 만들려면 `mem init`).
 
 데이터 폴더: `~/Library/Application Support/FloatTerm/` (presets.json, profiles.json, todos.json, schedules.json, events.jsonl, pane-roles.json, mem/). 이 폴더는 절대 커밋하지 마세요.
@@ -97,7 +102,9 @@ bin/flh start && bin/flh status    # 로컬 라우터(127.0.0.1:3001)와 모델�
 
 ## 라이선스
 
-MIT — [LICENSE](LICENSE) (Ghostty 저작권 + Floaterm contributors). Ghostty 원래 README: [README.ghostty.md](README.ghostty.md).
+**상업적 판매·유료 재배포 금지, 개인·비영리 사용 가능.**
+
+두 라이선스가 경로별로 나뉘어요 — Ghostty에서 온 코드는 MIT, Floaterm contributors 코드(`macos/Sources/Features/Float/`, `float/`, `free-pipeline/`, `docs/floaterm/`, `examples/` 등)는 PolyForm Noncommercial 1.0.0. 자세한 경로 목록과 전문은 [LICENSE](LICENSE). 이전에 공개된 버전은 MIT로 나갔고 그 사본은 그대로 MIT예요. Ghostty 원래 README: [README.ghostty.md](README.ghostty.md).
 Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Anthropic과 관계없는 독립 프로젝트예요.
 
 ---
@@ -106,7 +113,7 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Floaterm** is a macOS terminal for coordinating many Claude Code sessions. It is a fork of Ghostty where every pane runs a Claude Code session and one controller pane directs the rest. (Not related to the vim-floaterm plugin.)
 
-> **Disclaimer.** Using several accounts or profiles, and complying with each AI provider's terms (including the LLM providers used by the free pipeline), is entirely your responsibility; one person using several accounts may violate a provider's terms. The developers and contributors accept no liability for account suspension or restriction, terms-violation findings, data loss, costs or any other harm. Provided "as is" under the MIT License. Floaterm is not an official product and is not affiliated with or endorsed by Anthropic; Claude, Claude Code and Anthropic are trademarks of their owners. Do not send secrets to free models. Full text: [DISCLAIMER.md](DISCLAIMER.md).
+> **Disclaimer.** Using several accounts or profiles, and complying with each AI provider's terms (including the LLM providers used by the free pipeline), is entirely your responsibility; one person using several accounts may violate a provider's terms. The developers and contributors accept no liability for account suspension or restriction, terms-violation findings, data loss, costs or any other harm. Provided "as is" under the licenses in [LICENSE](LICENSE) (Ghostty parts MIT, Floaterm parts PolyForm Noncommercial 1.0.0). Floaterm is not an official product and is not affiliated with or endorsed by Anthropic; Claude, Claude Code and Anthropic are trademarks of their owners. Do not send secrets to free models. Full text: [DISCLAIMER.md](DISCLAIMER.md).
 
 **Highlights**
 
@@ -122,8 +129,10 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Setup:** Settings ▸ Usage: turn on the Claude Code integration (status line + hooks, MCP server registration); Settings ▸ Accounts: add profiles and log in; pane ⋯ menu ▸ designate the controller; Settings ▸ Memory: turn on shared memory (memory engine).
 
+**Connect the controller to a messenger (e.g. Telegram).** Owner reports and replies flow through a relay executable you provide (`~/.local/bin/floaterm-alert` or `FLOATTERM_ALERT_BIN`; called as `<relay> send`, message on stdin). Replies must be appended to `~/.claude/channels/floaterm/inbox.jsonl` (mode 0600) with a `mac` signature (`floaterm-reply-v1`); unsigned lines are ignored. Details in the Korean "첫 설정" section and the environment table.
+
 **Presets:** see [examples/presets.json](examples/presets.json) (controller, resumed work session, browser QA pane, free-model dev pane, free session in screen).
 
 **Free pipeline:** [free-pipeline/README.md](free-pipeline/README.md). **Daily workflows:** [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md).
 
-License: MIT ([LICENSE](LICENSE)).
+License: Ghostty-derived code under MIT, Floaterm contributors' code under PolyForm Noncommercial 1.0.0 — see [LICENSE](LICENSE) for the path list. No commercial sale or paid redistribution; personal and noncommercial use is fine.
