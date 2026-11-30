@@ -219,6 +219,12 @@ Point the human to [USAGE.md](USAGE.md). In short:
 - Browser per pane: `browser_open` → `browser_snapshot` → click/type → `browser_close`. Passwords only via `browser_fill_secret` from a 0600 file under `~/.config/` or a Keychain item; never `browser_eval` on a login site.
 - Schedules: `schedule_add`. Resume work: `preset_save_session` / `preset_launch`. Updates: `app_apply_update`.
 
+### Assistant pane / 비서 칸
+
+EN: If the human wants errands done (log in, sign up, buy, send mail or DMs, post, tidy mail, calls), show them **Presets ▸ 비서 칸 열기 / Open assistant pane**: it opens a `claude` tab with the role `assistant`. In that pane, purchase, send, post, sign-up, call and delete are asked first through `assistant_confirm`, and Floaterm refuses such clicks until the user says yes. The human can set each kind to `ask`, `auto` or `off` in `~/.config/floaterm/assistant` (a file only they can write). Never store or type card numbers. Details: [ASSISTANT.md](ASSISTANT.md).
+
+KO: 심부름(로그인·가입·구매·메일·DM·SNS·정리·전화)을 맡기려면 **프리셋 ▸ 비서 칸 열기** 를 알려 주세요. role `assistant` 칸이 열리고, 결제·보내기·게시·가입·전화·삭제는 `assistant_confirm` 으로 먼저 물어봐요(허락 전에는 Floaterm 이 그 클릭을 막아요). 기능별 `ask`·`auto`·`off` 는 `~/.config/floaterm/assistant`(본인만 쓸 수 있는 파일). 카드 번호는 저장·입력하지 않아요. 자세히: [ASSISTANT.md](ASSISTANT.md).
+
 ## 14. Fixing Floaterm and contributing / 고치고 기부하기
 
 When the user has the controller change Floaterm's own code, after the change **always ask** whether to contribute it upstream (a PR to github.com/float1122/floaterm). Never open an upstream PR without a yes. If yes: first scan the diff for secrets, tokens, keys, personal paths, emails, phone numbers and names and remove them; then guide or do fork → branch → commit → PR as in [CONTRIBUTING.md](../../CONTRIBUTING.md).

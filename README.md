@@ -100,6 +100,8 @@ bin/flh start && bin/flh status    # 로컬 라우터(127.0.0.1:3001)와 모델�
 
 겉기능 말고 매일 쓰는 흐름 위주로 정리했어요: 기억 칸 → 내 할 일 → 패널 브라우저(+fill_secret) → 컨트롤러 조율 → 예약 → 프리셋 이어 붙이기 → 무료 모델 패널 → 업데이트 적용. 자세히: [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md).
 
+**비서 모드**: 로그인·가입·구매·메일·SNS·전화 심부름을 맡는 칸. 돈·보내기·게시 전엔 꼭 물어봐요 → [docs/floaterm/ASSISTANT.md](docs/floaterm/ASSISTANT.md).
+
 ## 환경 변수
 
 | 변수 | 쓰임 |
@@ -147,6 +149,6 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Presets:** see [examples/presets.json](examples/presets.json) (controller, resumed work session, browser QA pane, free-model dev pane, free session in screen).
 
-**Free pipeline:** [free-pipeline/README.md](free-pipeline/README.md). **Daily workflows:** [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md).
+**Free pipeline:** [free-pipeline/README.md](free-pipeline/README.md). **Daily workflows:** [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md). **Assistant mode** (errands: log in, buy, mail, social, calls; asks before money or anything going out): [docs/floaterm/ASSISTANT.md](docs/floaterm/ASSISTANT.md).
 
 License: Ghostty-derived code under MIT, Floaterm contributors' code under PolyForm Noncommercial 1.0.0 — see [LICENSE](LICENSE) for the path list. No commercial sale or paid redistribution; personal and noncommercial use is fine.
