@@ -1,4 +1,66 @@
-# Contributing to Ghostty
+# Contributing to Floaterm: Float AGI Project
+
+This repository (github.com/float1122/floaterm) is Floaterm, a fork of Ghostty. This first part is
+how to contribute to Floaterm. Ghostty's own guide follows below and applies to contributions to
+upstream Ghostty (ghostty-org/ghostty); its vouch system is not used here.
+
+이 저장소는 Ghostty를 포크한 Floaterm이에요. 아래 첫 부분이 Floaterm 기여 방법이고, 그 아래는 원래 Ghostty
+저장소(ghostty-org/ghostty)에 기여할 때의 안내예요.
+
+## Ask to contribute (controller) / 코드 기부 물어보기
+
+When you have the controller pane change Floaterm's own code, it asks after each change whether
+to contribute the fix here as a pull request. Small fixes for things that bother you are welcome.
+The behaviour is set in `~/.config/floaterm/contribute` (first word, a file only you can write):
+
+| value | what the controller does |
+|---|---|
+| `ask` (default) | after every change, asks whether to open a PR to github.com/float1122/floaterm |
+| `auto` | commits (and pushes to your own configured remote) without asking; an upstream PR still needs your yes |
+| `off` | does not ask; opens an upstream PR only when you ask |
+
+컨트롤러에게 Floaterm 코드를 고치게 하면, 고친 뒤 매번 이 저장소에 PR로 기부할지 물어봐요. 위 파일로 바꿀 수 있어요.
+
+## How to open a pull request / PR 보내는 법
+
+1. **Remove personal info and secrets first.** Scan the diff for tokens, API keys, passwords, bot ids,
+   personal paths (`/Users/<name>`, external volume names), emails, phone numbers, real names and
+   internal project names. Never include anything from `~/Library/Application Support/FloatTerm/`
+   or `~/.config/`.
+   `git diff main... | grep -nE '/Users/|@[A-Za-z0-9.-]+\.[a-z]{2,}|[0-9]{3}-[0-9]{3,4}-[0-9]{4}|(api|secret|token|key)[_-]?[A-Za-z]*\s*[:=]'`
+   비밀값·개인 경로·메일·전화번호·이름은 보내기 전에 꼭 지워 주세요.
+2. Fork github.com/float1122/floaterm, create a branch, commit with Conventional Commits
+   (`fix: …`, `feat: …`, subject ≤ 50 chars). Use a commit identity you are fine making public.
+3. Run the tests: `float/build.sh --test` (all suites), or `float/build.sh --quick` for the fast set in
+   `float/test-quick.txt`. For one suite:
+   `xcodebuild -project macos/Ghostty.xcodeproj -scheme Ghostty -configuration Debug -skip-testing GhosttyUITests -only-testing:GhosttyTests/<Suite> test`.
+   Python parts: `(cd float/mem && python3 -m pytest -q tests)` (also run by `--test`) and, in `free-pipeline/`,
+   `.venv/bin/python -m pytest -q tests`.
+4. Open the PR against `main` with what changed, why, and how you tested it.
+
+## License of contributions / 기여물의 라이선스
+
+Contributions are accepted under the same license as the files they touch: PolyForm Noncommercial
+1.0.0 for Floaterm parts (`macos/Sources/Features/Float/`, `float/`, `free-pipeline/`, `docs/floaterm/`,
+`examples/` …) and MIT for Ghostty-derived parts. The exact path list is in [LICENSE](LICENSE).
+By opening a PR you agree your contribution is licensed that way.
+기여물은 고친 파일과 같은 라이선스(Floaterm 부분 PolyForm Noncommercial 1.0.0, Ghostty 부분 MIT)로 받아요.
+
+## How maintainers pick what to merge / 무엇을 반영하나
+
+Maintainers regularly review incoming PRs and issues. They pick:
+
+- fixes that several people made in a similar way — label `common-fix`;
+- fixes that are novel or high-impact — label `notable`;
+
+and merge those into the main repository. Not every PR is merged as-is; maintainers may combine
+similar PRs into one change.
+메인테이너가 들어온 PR·이슈를 주기적으로 보고, 여러 사람이 비슷하게 고친 것(`common-fix`)이나 새롭거나
+효과가 큰 것(`notable`)을 골라 반영해요. 모든 PR이 그대로 머지되진 않고, 비슷한 PR은 합쳐서 반영할 수 있어요.
+
+---
+
+# Ghostty's original guide: Contributing to Ghostty
 
 This document describes the process of contributing to Ghostty. It is intended
 for anyone considering opening an **issue**, **discussion** or **pull request**.

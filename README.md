@@ -1,4 +1,4 @@
-# Floaterm (플로텀)
+# Floaterm: Float AGI Project
 
 > **처음이세요? 쓰는 AI(Claude Code 등)를 켜고 이 문서 링크를 주세요 / New here? Open your AI (Claude Code etc.) and give it this link:**
 > https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md
@@ -6,7 +6,9 @@
 > - KO: `https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md 를 읽고 이 Mac에 Floaterm을 차근차근 설치·설정해 줘. 비밀값이나 권한이 필요한 일은 하기 전에 나한테 먼저 물어봐.`
 > - EN: `Read https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md and set up Floaterm on this Mac step by step, asking me before anything that needs a secret or a permission.`
 
-Claude Code 여러 세션을 조율하는 macOS 터미널. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만든 앱이에요. (Vim 플러그인 vim-floaterm과는 다른 프로젝트예요.)
+Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 조율하는 macOS 터미널이에요. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만든 앱이에요. (Vim 플러그인 vim-floaterm과는 다른 프로젝트예요.)
+
+**기여 / Contributing**: 컨트롤러에게 Floaterm 코드를 고치게 하면, 고친 뒤 매번 코드 기부(PR)할지 물어봐요(`~/.config/floaterm/contribute` = `ask`(기본)·`auto`·`off`). The controller asks after each fix whether to contribute it upstream — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 > **먼저 읽어 주세요 — 면책**
 >
@@ -117,7 +119,7 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 ## English
 
-**Floaterm** is a macOS terminal for coordinating many Claude Code sessions. It is a fork of Ghostty where every pane runs a Claude Code session and one controller pane directs the rest. (Not related to the vim-floaterm plugin.)
+**Floaterm: Float AGI Project** is a macOS terminal for coordinating many Claude Code sessions. It is a fork of Ghostty where every pane runs a Claude Code session and one controller pane directs the rest. (Not related to the vim-floaterm plugin.)
 
 > **Disclaimer.** Using several accounts or profiles, and complying with each AI provider's terms (including the LLM providers used by the free pipeline), is entirely your responsibility; one person using several accounts may violate a provider's terms. The developers and contributors accept no liability for account suspension or restriction, terms-violation findings, data loss, costs or any other harm. Provided "as is" under the licenses in [LICENSE](LICENSE) (Ghostty parts MIT, Floaterm parts PolyForm Noncommercial 1.0.0). Floaterm is not an official product and is not affiliated with or endorsed by Anthropic; Claude, Claude Code and Anthropic are trademarks of their owners. Do not send secrets to free models. Full text: [DISCLAIMER.md](DISCLAIMER.md).
 

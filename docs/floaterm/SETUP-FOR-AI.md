@@ -1,4 +1,4 @@
-# Floaterm setup guide for your AI / AI에게 주는 설치·설정 안내
+# Floaterm: Float AGI Project — setup guide for your AI / AI에게 주는 설치·설정 안내
 
 > **사람에게**: 이 파일은 당신이 쓰는 AI(Claude Code 등)에게 주는 문서예요. AI를 켜고 이렇게 말하세요.
 >
@@ -84,7 +84,7 @@ The app shows as **Floaterm**; the bundle and internal id are still `FloatTerm` 
 
 ## 4. First launch / 첫 실행
 
-The human opens `/Applications/FloatTerm.app`. On the first launch a **welcome window** appears ("쓰는 AI를 켜고 이걸 주세요") with this guide's link; it can be reopened from **Help ▸ Floaterm 시작 안내…**. macOS may ask for permissions as features are used; the human answers them.
+The human opens `/Applications/FloatTerm.app`. On the first launch a **welcome window** ("Floaterm: Float AGI Project 시작 안내") appears ("쓰는 AI를 켜고 이걸 주세요") with this guide's link; it can be reopened from **Help ▸ Floaterm 시작 안내…**. macOS may ask for permissions as features are used; the human answers them.
 
 Check:
 
@@ -215,6 +215,23 @@ Point the human to [USAGE.md](USAGE.md). In short:
 - Controller: `todo_add` on each request → `pane_send_text` to the right pane → follow `events_since` (cursor, not polling) → report to the human via the messenger.
 - Browser per pane: `browser_open` → `browser_snapshot` → click/type → `browser_close`. Passwords only via `browser_fill_secret` from a 0600 file under `~/.config/` or a Keychain item; never `browser_eval` on a login site.
 - Schedules: `schedule_add`. Resume work: `preset_save_session` / `preset_launch`. Updates: `app_apply_update`.
+
+## 14. Fixing Floaterm and contributing / 고치고 기부하기
+
+When the user has the controller change Floaterm's own code, after the change **always ask** whether to contribute it upstream (a PR to github.com/float1122/floaterm). Never open an upstream PR without a yes. If yes: first scan the diff for secrets, tokens, keys, personal paths, emails, phone numbers and names and remove them; then guide or do fork → branch → commit → PR as in [CONTRIBUTING.md](../../CONTRIBUTING.md).
+컨트롤러에게 Floaterm 코드를 고치게 하면, 고친 뒤 매번 코드 기부(PR)할지 물어봐요.
+
+The human can change this in `~/.config/floaterm/contribute` (first word; a file only they can write, otherwise the default applies). The controller's MCP server reads it when Claude starts:
+
+| value | behaviour |
+|---|---|
+| `ask` (default) | ask after every change whether to open an upstream PR |
+| `auto` | commit and push to the user's own configured remote without asking; an upstream PR still needs a yes |
+| `off` | do not ask; upstream PR only when the user asks |
+
+```sh
+printf 'ask\n' > ~/.config/floaterm/contribute && chmod 600 ~/.config/floaterm/contribute   # ask | auto | off
+```
 
 ## Done checklist / 완료 확인
 
