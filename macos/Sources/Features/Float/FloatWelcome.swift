@@ -81,7 +81,7 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
     private init(state: FloatWelcomeState) {
         self.state = state
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 300),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 320),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false)
@@ -120,8 +120,14 @@ private struct FloatWelcomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("쓰는 AI를 켜고 이걸 주세요")
-                .font(.title2.bold())
+            HStack(spacing: 12) {
+                Image("FloatermLogo")
+                    .resizable()
+                    .frame(width: 40, height: 40)
+                    .accessibilityHidden(true)
+                Text("쓰는 AI를 켜고 이걸 주세요")
+                    .font(.title2.bold())
+            }
             Text("Open the AI you use (Claude Code etc.) and give it this guide. It walks you through install, setup and daily use.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -153,6 +159,6 @@ private struct FloatWelcomeView: View {
             }
         }
         .padding(20)
-        .frame(width: 520, height: 300)
+        .frame(width: 520, height: 320)
     }
 }

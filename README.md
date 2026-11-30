@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/floaterm/logo.svg" width="96" height="96" alt="Floaterm"></p>
+
 # Floaterm: Float AGI Project
 
 > **처음이세요? 쓰는 AI(Claude Code 등)를 켜고 이 문서 링크를 주세요 / New here? Open your AI (Claude Code etc.) and give it this link:**
