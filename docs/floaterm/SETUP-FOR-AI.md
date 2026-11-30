@@ -32,20 +32,22 @@ Reference docs in this repo: [README.md](../../README.md) (build, first setup, e
 
 ## 1. Check the Mac / 맥 확인
 
-Needs: Apple silicon, Xcode 26 (checked on 26.3), Zig 0.16.0, Python 3, and at least 15 GB free on the home volume.
-필요: Apple silicon, Xcode 26, Zig 0.16.0, Python 3, 홈 볼륨 여유 15GB 이상.
+Needs: Apple silicon, Xcode 26 (checked on 26.3), Zig 0.16.0, Python 3, CMake (builds the memory tagger's llama-server), and at least 15 GB free on the home volume.
+필요: Apple silicon, Xcode 26, Zig 0.16.0, Python 3, CMake(기억 태거용 llama-server 빌드), 홈 볼륨 여유 15GB 이상.
 
 ```sh
 uname -m                                   # arm64
 xcodebuild -version                        # Xcode 26.x
 "${ZIG:-$HOME/.local/zig/zig-aarch64-macos-0.16.0/zig}" version   # 0.16.0
 python3 --version
+cmake --version                            # any recent 3.x
 df -h ~                                    # Avail >= 15G
 ```
 
 **If stuck / 막히면**
 - No Xcode: the human installs Xcode 26 from the App Store and opens it once to accept the license.
 - Zig missing: the human downloads Zig 0.16.0 for aarch64-macos from ziglang.org and unpacks it to `~/.local/zig/zig-aarch64-macos-0.16.0/`, or sets `ZIG=/path/to/zig` for the build.
+- CMake missing: the human installs it (Homebrew `cmake` or cmake.org).
 - Low disk: `float/build.sh` stops under 15 GB (`FLOAT_MIN_FREE_GB`). Free space first; `FLOAT_FORCE_BUILD=1` only with the human's OK.
 
 ## 2. Get the source / 소스 받기
@@ -61,7 +63,7 @@ The rest of this guide assumes `~/floaterm`. If the human wants another folder, 
 
 ```sh
 cd ~/floaterm
-float/build.sh             # libghostty (zig) -> FloatTerm.app (xcodebuild Release) -> mem CLI -> MCP helper -> signing
+float/build.sh             # libghostty (zig) -> FloatTerm.app (xcodebuild Release) -> mem CLI -> MCP helper -> llama-server (cmake) -> signing
 float/build.sh --test      # optional: unit tests + mem tests first
 float/build.sh --install   # copy to /Applications/FloatTerm.app
 ```
@@ -181,6 +183,10 @@ stat -f '%Lp %Su' ~/.config/floaterm/work-roots
 ## 11. Shared memory (optional) / 공유 기억
 
 The human turns on **Settings ▸ Memory ▸ 「공유 기억 켜기」** (SessionStart / UserPromptSubmit / Stop hooks), and optionally 「세션 시작·compact 때 관련 기억 자동으로 넣기」. The DB is created empty on first use.
+
+Tag model: on first enable Floaterm asks once (「태그 모델을 받을까?」 — the human answers, not the AI). On 「받기」 it downloads [FloatDo/qwen3-0.6b-float-right-tagger-GGUF](https://huggingface.co/FloatDo/qwen3-0.6b-float-right-tagger-GGUF) (`qwen3-0.6b-float-right-tagger-Q4_K_M.gguf`, 461 MB, Apache-2.0, based on Qwen/Qwen3-0.6B) from Hugging Face into `~/Library/Application Support/FloatTerm/models/`, verifies its sha256, and runs it with the llama-server bundled by `float/build.sh` (llama.cpp, MIT; the build needs `cmake`). Progress and state: Settings ▸ Memory ▸ 태그 모델. Without the model, memories are stored untagged. To use your own tagger instead: `launchctl setenv MEM_TAGGER_URL https://…` (and `MEM_TAGGER_KEY_FILE`), then restart Floaterm.
+
+/ 태그 모델: 처음 켤 때 한 번 물어요(사람이 답해요). 받으면 Hugging Face에서 461MB 모델을 받아 앱 안 llama-server로 이 맥에서 태깅해요. 내 서버를 쓰려면 `MEM_TAGGER_URL`.
 
 ```sh
 grep -c 'claude-mem-hook.sh' ~/.claude/settings.json

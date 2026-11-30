@@ -130,8 +130,12 @@ xcrun swiftc -O -target arm64-apple-macos13.0 \
   "$ROOT/macos/Sources/Features/Float/FloatContribute.swift" \
   "$ROOT/macos/Sources/Features/Float/FloatAssistant.swift"
 
+echo "==> llama-server (memory tagger runtime, llama.cpp pinned; the model downloads from Hugging Face)"
+"$ROOT/float/llama/build-llama-server.sh" "$APP/Contents/MacOS/llama-server"
+
 if [ -n "$SIGN_IDENTITY" ]; then
   echo "==> signing with: $SIGN_IDENTITY"
+  codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/llama-server"
   codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" "$APP/Contents/MacOS/floatterm-mcp"
   codesign --force --deep --options runtime --timestamp=none \
     --entitlements "$ENTITLEMENTS" --sign "$SIGN_IDENTITY" "$APP"

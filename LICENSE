@@ -29,6 +29,14 @@ pipeline's router, FreeLLMAPI, is MIT licensed and is not part of this
 repository: free-pipeline/bin/setup.sh fetches it at the commit pinned in
 free-pipeline/config/vendor.lock. It stays under its own MIT license.
 
+The memory tagger is not part of this repository either. float/build.sh builds
+llama-server from llama.cpp (MIT, copyright The ggml authors) at the commit
+pinned in float/llama/build-llama-server.sh and bundles that binary in the app.
+The tag model, FloatDo/qwen3-0.6b-float-right-tagger-GGUF (a fine-tune of
+Qwen/Qwen3-0.6B, Apache License 2.0, copyright the Qwen team / Alibaba Cloud),
+is never bundled: the app downloads it from Hugging Face after asking the user
+and it stays under the Apache License 2.0.
+
 In short: you may use Floaterm's own code for personal and noncommercial
 purposes. Selling it, or redistributing it for a fee, is not allowed. Versions
 published before this license change were released under the MIT License and

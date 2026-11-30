@@ -315,6 +315,8 @@ enum FloatMemoryCLI {
             "MEM_DB": FloatMemoryPaths.database.path,
         ]
         if let token { env["MEM_OWNER_TOKEN"] = token }
+        // The embedded tagger (or the user's own MEM_TAGGER_URL); nothing while neither is up.
+        env.merge(FloatTaggerServer.currentEnvironment()) { _, tagger in tagger }
         return env
     }
 
@@ -464,6 +466,7 @@ final class FloatMemory {
         schedule(Self.inboxInterval) { $0.pollInbox() }
         schedule(FloatDreamTrigger.interval) { _ in FloatDreamTrigger.shared.tick() }  // 꿈: idle panes, Haiku subagent
         FloatDreamAgent.installAll()  // the Read-only dream-haiku agent in every Claude profile
+        FloatTagger.shared.start()  // model from Hugging Face (asks once) + bundled llama-server
         FloatMemoryCLI.run(["flush"], ownerToken: true)
         ingestAfterMemcoreChange()
         Self.logger.notice("memory started")
@@ -505,6 +508,7 @@ final class FloatMemory {
     }
 
     func stop() {
+        FloatTagger.shared.stop()
         timers.forEach { $0.invalidate() }
         timers = []
         if let todoObserver { NotificationCenter.default.removeObserver(todoObserver) }

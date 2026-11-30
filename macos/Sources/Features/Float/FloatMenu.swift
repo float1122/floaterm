@@ -799,5 +799,11 @@ enum FloatTerm {
         FloatScheduleDelivery.shared.start()
         FloatMemoryBridge.upgradeIfInstalled()
         MainActor.assumeIsolated { FloatMemory.shared.startIfEnabled() }
+#if DEBUG
+        // Screenshot hook for isolated test apps: opens one settings tab (e.g. "memory") at launch.
+        if let tab = ProcessInfo.processInfo.environment["FLOATTERM_OPEN_SETTINGS"].flatMap(FloatSettingsWindowController.Tab.init) {
+            FloatSettingsWindowController.show(tab)
+        }
+#endif
     }
 }

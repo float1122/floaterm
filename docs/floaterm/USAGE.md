@@ -120,7 +120,7 @@ mem retire 1234                           # 숨기기(지우지 않음)
 mem config                                # 회상 개수·묶음 시간
 ```
 
-**태그**: OpenAI 호환 로컬 서버(예: llama-server + 작은 instruct 모델)가 3~10개 태그를 달아요. 기본 `http://127.0.0.1:8081`(`MEM_TAGGER_URL`), 키 파일 `~/.config/float-mem/tagger.key`(0600). 서버가 없으면 태그 없이 저장되고 전문 검색은 그대로 돼요.
+**태그**: 기억을 처음 켤 때 태그 모델을 받을지 한 번 물어요(설정 ▸ 기억 ▸ 태그 모델에서 나중에 받거나 다시 받기). 받으면 [FloatDo/qwen3-0.6b-float-right-tagger-GGUF](https://huggingface.co/FloatDo/qwen3-0.6b-float-right-tagger-GGUF)의 `qwen3-0.6b-float-right-tagger-Q4_K_M.gguf`(484,219,680바이트 ≈ 461MB, Apache-2.0, 기반 Qwen/Qwen3-0.6B)를 고정 리비전으로 받아 sha256을 확인하고 `~/Library/Application Support/FloatTerm/models/`에 둬요(끊기면 이어 받기, 최대 4번 시도). 기억이 켜져 있는 동안 앱에 든 llama-server(llama.cpp, `float/llama/build-llama-server.sh`가 고정 커밋으로 빌드)가 임의의 로컬 포트에서 돌고, `mem`에는 `MEM_TAGGER_URL`·`MEM_TAGGER_KEY_FILE`(기억 폴더의 0600 `tagger.key`)로 넘겨줘요. 3~10개 태그를 달아요. 모델이 없거나 서버가 안 뜨면 태그 없이 저장되고 전문 검색은 그대로 돼요. 내 서버(OpenAI 호환 `/v1/completions`)를 쓰려면 `launchctl setenv MEM_TAGGER_URL https://…`(필요하면 `MEM_TAGGER_KEY_FILE`도) 뒤 Floaterm을 다시 켜요 — 그 값이 우선이고 내장 서버는 안 떠요.
 
 **꿈(dream)**: 세션이 일정 시간(`dream_idle_min`, 기본 30분) 쉬고 새 기억이 쌓이면, Floaterm이 그 패널에 한 줄을 보내 세션 자신의 `dream-haiku` 서브에이전트(Haiku)가 기억을 정리하게 해요 — `mem dream prepare`가 묶음 파일을 만들고, 에이전트가 답 JSON을 쓰면 `mem dream apply`가 반영해요(API 키 없음, 추가 비용 없음). 내용 없는 잡담·완전 중복은 빼고(실제 삭제가 아니라 대체 처리), 같은 주제는 합치고, 주제별 「전제 + 타임라인」 기억을 만들어요. `mem dream pending` / `runs` / `retry`로 상태를 보고 다시 돌릴 수 있어요. 자동 실행은 `config.json`의 `dream_auto`(기본 1, 예시 파일은 0으로 꺼 둠)로 켜고 꺼요. 최근 하루치와 확인된 사람 말은 보호돼요. 옛 API 경로(`dream_api`, `MEM_DREAM_KEY_FILE`)는 기본 꺼짐이에요.
 

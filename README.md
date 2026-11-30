@@ -58,7 +58,7 @@ float/build.sh --install   # /Applications/FloatTerm.app 로 복사
 > 1. 중계 실행 파일 준비 — `send` 인자로 불리고 메시지는 표준입력으로 받는 실행 파일(예: 텔레그램 봇 스크립트). 위치는 `~/.local/bin/floaterm-alert`이거나 `FLOATTERM_ALERT_BIN`(아래 환경 변수)으로 지정. 봇 토큰·chat id는 중계 쪽에만 두고 이 저장소엔 넣지 마세요.
 > 2. 보내기 — 앱이 로그인 풀림·세션 비정상 종료·중복 세션 같은 알림을 `<중계> send`로 보내요. 같은 알림은 30분에 한 번만 가요.
 > 3. 답 받기 — 중계가 오너의 답을 `~/.claude/channels/floaterm/inbox.jsonl`(권한 0600)에 한 줄씩 적되, 각 줄에 서명 `mac`(프로토콜 `floaterm-reply-v1`)을 붙여요. 서명 없는 줄은 무시돼요. 키·서명 방법·「항상 허용」 주의는 아래 환경 변수 표의 「중계 답장 서명」 행 참고(키체인 서비스 `do.float.term.owner-reply`; 중계는 따로 컴파일한 실행 파일이어야 하고 `node`·`python3`·셸은 절대 허용하지 마세요).
-4. 설정 ▸ 기억 탭에서 **「공유 기억 켜기」**(기억 엔진, SessionStart / UserPromptSubmit / Stop 훅). 세션 시작 때 관련 기억까지 넣으려면 「세션 시작·compact 때 관련 기억 자동으로 넣기」도. DB는 처음 쓸 때 빈 채로 만들어져요(직접 만들려면 `mem init`).
+4. 설정 ▸ 기억 탭에서 **「공유 기억 켜기」**(기억 엔진, SessionStart / UserPromptSubmit / Stop 훅). 세션 시작 때 관련 기억까지 넣으려면 「세션 시작·compact 때 관련 기억 자동으로 넣기」도. DB는 처음 쓸 때 빈 채로 만들어져요(직접 만들려면 `mem init`). 처음 켤 때 태그 모델을 받을지 한 번 물어요 — 받으면 [FloatDo/qwen3-0.6b-float-right-tagger-GGUF](https://huggingface.co/FloatDo/qwen3-0.6b-float-right-tagger-GGUF)(Q4_K_M, 461MB, Apache-2.0, 기반 Qwen/Qwen3-0.6B)를 Hugging Face에서 받아 sha256을 확인하고, 앱에 들어 있는 llama-server(llama.cpp)가 이 맥 안에서 태그를 달아요. 모델은 앱에 안 들어 있어요. 안 받아도 기억은 태그 없이 저장되고 본문 검색은 돼요. 내 태그 서버를 쓰려면 `launchctl setenv MEM_TAGGER_URL https://…`(키는 `MEM_TAGGER_KEY_FILE`) 뒤 Floaterm을 다시 켜요 — 그러면 내장 서버는 안 떠요.
 
 데이터 폴더: `~/Library/Application Support/FloatTerm/` (presets.json, profiles.json, todos.json, schedules.json, events.jsonl, pane-roles.json, mem/). 이 폴더는 절대 커밋하지 마세요.
 
@@ -143,7 +143,7 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Build:** Apple silicon, Xcode 26, Zig 0.16.0, Python 3. `float/build.sh [--test] [--install]`; output `macos/build/Release/FloatTerm.app`.
 
-**Setup:** Settings ▸ Usage: turn on the Claude Code integration (status line + hooks, MCP server registration); Settings ▸ Accounts: add profiles and log in; pane ⋯ menu ▸ designate the controller; Settings ▸ Memory: turn on shared memory (memory engine).
+**Setup:** Settings ▸ Usage: turn on the Claude Code integration (status line + hooks, MCP server registration); Settings ▸ Accounts: add profiles and log in; pane ⋯ menu ▸ designate the controller; Settings ▸ Memory: turn on shared memory (memory engine). On first enable Floaterm asks once, then downloads the tag model [FloatDo/qwen3-0.6b-float-right-tagger-GGUF](https://huggingface.co/FloatDo/qwen3-0.6b-float-right-tagger-GGUF) (Q4_K_M, 461 MB, Apache-2.0, based on Qwen/Qwen3-0.6B) from Hugging Face, checks its sha256 and runs it with the bundled llama-server (llama.cpp) on this Mac; the model is not shipped in the app. To use your own tagger instead, `launchctl setenv MEM_TAGGER_URL https://…` (key file: `MEM_TAGGER_KEY_FILE`) and restart Floaterm; the embedded server then stays off.
 
 **Connect the controller to a messenger (e.g. Telegram).** Owner reports and replies flow through a relay executable you provide (`~/.local/bin/floaterm-alert` or `FLOATTERM_ALERT_BIN`; called as `<relay> send`, message on stdin). Replies must be appended to `~/.claude/channels/floaterm/inbox.jsonl` (mode 0600) with a `mac` signature (`floaterm-reply-v1`); unsigned lines are ignored. Details in the Korean "첫 설정" section and the environment table.
 

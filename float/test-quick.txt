@@ -127,3 +127,4 @@ FloatLoginFirstTests
 FloatTodoArchiveTests
 FloatResumePlanTests
 FloatAgentDownloadTests
+FloatTaggerTests
