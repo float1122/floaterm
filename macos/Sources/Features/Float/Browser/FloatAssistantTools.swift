@@ -4,8 +4,8 @@ import WebKit
 
 /// assistant_confirm: asks the user before an assistant pane does something that is `ask` in
 /// ~/.config/floaterm/assistant, and on yes leaves a one-time approval (5 minutes) that the next guarded
-/// click of that kind uses up. The question goes to an in-app sheet on the pane's window and, when the
-/// messenger relay is set up, to the messenger as well; the first answer wins. Main thread only.
+/// click of that kind uses up. The question goes to an in-app sheet and, when the owner bot is
+/// connected, to the owner on Telegram as well; the first answer wins (FloatOwnerQuestion). Main thread only.
 enum FloatAssistantTools {
     static let names: Set<String> = ["assistant_confirm"]
     static let defaultTimeout: TimeInterval = 120
@@ -31,10 +31,10 @@ enum FloatAssistantTools {
             completion(.success(.init(text: "granted: \(kind.rawValue) 는 auto 라서 묻지 않고 진행해도 돼.")))
         case .ask(let kind):
             let timeout = (args["timeout_ms"] as? Double).map { $0 / 1000 } ?? defaultTimeout
-            ask(paneID: callerPaneID, kind: kind, summary: String(summary.prefix(maxSummary)), timeout: timeout) { yes in
+            ask(paneID: callerPaneID, kind: kind, summary: String(summary.prefix(maxSummary)), timeout: timeout) { yes, via in
                 FloatEvents.record("assistant_confirm", paneID: callerPaneID, fields: ["kind": kind.rawValue, "granted": yes])
                 guard yes else {
-                    return completion(.failure(.init(message: "사용자가 허락하지 않았어 (또는 답이 없었어). 하지 말고 사용자에게 넘겨.")))
+                    return completion(.failure(.init(message: "사용자가 허락하지 않았어 (또는 답이 없었어; \(via)). 하지 말고 사용자에게 넘겨.")))
                 }
                 approvals.grant(pane: callerPaneID, kind: kind, now: Date())
                 completion(.success(.init(text: "granted: \(kind.rawValue) 1회 승인 (5분 안에 다음 \(kind.rawValue) 클릭 한 번에 써져).")))
@@ -44,55 +44,26 @@ enum FloatAssistantTools {
 
     // MARK: Asking
 
+    /// `done(yes, via)`: `via` says where the question went (for the refusal text).
     private static func ask(paneID: String, kind: FloatAssistant.Kind, summary: String, timeout: TimeInterval,
-                            done: @escaping (Bool) -> Void) {
-        var finished = false
-        var sheet: (window: NSWindow, alert: NSAlert)?
-        let finish: (Bool) -> Void = { yes in
-            guard !finished else { return }
-            finished = true
-            if let sheet, sheet.alert.window.sheetParent != nil { sheet.window.endSheet(sheet.alert.window) }
-            done(yes)
-        }
-        let question = "[Floaterm 비서] \(kind.korean)(\(kind.rawValue)) 해도 돼?\n\(summary)"
-        if let window = FloatControllerTools.surface(paneID)?.window {
-            let alert = NSAlert()
-            alert.messageText = "비서 확인 / Assistant confirm: \(kind.korean)"
-            alert.informativeText = summary
-            alert.addButton(withTitle: "허락 / Allow")
-            alert.addButton(withTitle: "거절 / Deny")
-            sheet = (window, alert)
-            alert.beginSheetModal(for: window) { finish($0 == .alertFirstButtonReturn) }
-        }
-        let relayed = askOnMessenger(question + "\n(예/아니 로 답장)", timeout: timeout) { finish($0) }
-        guard sheet != nil || relayed else { return finish(false) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + min(max(timeout, 5), FloatOwnerAsk.maxReplyTimeout)) { finish(false) }
+                            done: @escaping (Bool, String) -> Void) {
+        var via = FloatOwnerBotText.askedConfirm(channels: .inAppOnly, botError: nil)
+        let inApp = FloatOwnerQuestion.InApp(title: "비서 확인 / Assistant confirm: \(kind.korean)", message: summary,
+                                             buttons: ["허락 / Allow", "거절 / Deny"])
+        let question = "[Floaterm 비서] \(kind.korean)(\(kind.rawValue)) 해도 돼?\n\(summary)\n(이 메시지에 예/아니 로 답장)"
+        FloatOwnerQuestion.ask(paneID: paneID, inApp: inApp, botText: question,
+                               timeout: min(max(timeout, 5), FloatOwnerAsk.maxReplyTimeout),
+                               asked: { channels, error in via = FloatOwnerBotText.askedConfirm(channels: channels, botError: error) },
+                               done: { answer in done(isApproval(answer), via) })
     }
 
-    /// Sends the question through the messenger relay when it is set up and polls for a signed reply.
-    /// False when there is no relay (the in-app sheet is then the only way to answer).
-    private static func askOnMessenger(_ message: String, timeout: TimeInterval, answer: @escaping (Bool) -> Void) -> Bool {
-        let binary = FloatTelegramAlert.shared.binary
-        guard FileManager.default.isExecutableFile(atPath: binary.path),
-              FloatOwnerReplyAuth.loadOrCreateKey() != nil else { return false }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let ids = FloatOwnerAsk.messageIDs(fromSendOutput: FloatOwnerAsk.send(binary: binary, message: message, file: nil) ?? "")
-            guard !ids.isEmpty else {
-                logger.error("assistant confirm: messenger send failed")
-                return
-            }
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                let text = FloatOwnerReplyAuth.readInbox()
-                if let reply = FloatOwnerAsk.reply(inInbox: text, to: ids, key: FloatOwnerReplyAuth.loadOrCreateKey()) {
-                    let yes = FloatAssistant.isYes(reply)
-                    DispatchQueue.main.async { answer(yes) }
-                    return
-                }
-                Thread.sleep(forTimeInterval: 1.5)
-            }
+    /// Pure: the sheet's first button, or a yes word in the bot reply.
+    static func isApproval(_ answer: FloatOwnerQuestion.Answer?) -> Bool {
+        switch answer {
+        case .button(let index): index == 0
+        case .bot(let text): FloatAssistant.isYes(text)
+        case .typed, .none: false
         }
-        return true
     }
 }
 

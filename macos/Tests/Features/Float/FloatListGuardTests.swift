@@ -3,7 +3,7 @@ import Security
 import Testing
 @testable import Ghostty
 
-/// Trust lists (work roots, reply relays) count only in content the owner confirmed in the app.
+/// Trust lists (work roots) count only in content the owner confirmed in the app.
 struct FloatListGuardTests {
     private final class MemoryStore: FloatListPinStore {
         var state: FloatListPinState?

@@ -1,0 +1,447 @@
+import AppKit
+import Foundation
+import OSLog
+
+/// The HTTP layer, so tests never reach Telegram. Completion may run on any thread.
+protocol FloatOwnerBotTransport: AnyObject {
+    func perform(_ request: URLRequest, completion: @escaping (Result<(Data, Int), Error>) -> Void)
+}
+
+/// URLSession without cache, cookies or redirects, refusing anything but https to api.telegram.org.
+final class FloatURLSessionBotTransport: NSObject, FloatOwnerBotTransport, URLSessionTaskDelegate {
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForRequest = 45
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    func perform(_ request: URLRequest, completion: @escaping (Result<(Data, Int), Error>) -> Void) {
+        guard let url = request.url, url.scheme == "https", url.host == FloatTelegramRequest.host else {
+            return completion(.failure(URLError(.unsupportedURL)))
+        }
+        session.dataTask(with: request) { data, response, error in
+            if let error { return completion(.failure(error)) }
+            completion(.success((data ?? Data(), (response as? HTTPURLResponse)?.statusCode ?? 0)))
+        }.resume()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// The Bot API calls FloatTerm makes. The token stays inside the request URL.
+struct FloatTelegramBotClient {
+    let token: String
+    let transport: FloatOwnerBotTransport
+
+    static let pollSeconds = 25
+
+    func getMe(_ done: @escaping (Result<FloatTelegram.User, FloatOwnerBotError>) -> Void) {
+        call(FloatTelegramRequest.make(token: token, method: "getMe", fields: [:], timeout: 20), done)
+    }
+
+    func sendMessage(chatID: Int64, text: String, _ done: @escaping (Result<FloatTelegram.Sent, FloatOwnerBotError>) -> Void) {
+        let fields: [String: Any] = ["chat_id": chatID, "text": String(text.prefix(4000))]
+        call(FloatTelegramRequest.make(token: token, method: "sendMessage", fields: fields, timeout: 30), done)
+    }
+
+    func sendPhoto(chatID: Int64, caption: String, png: Data, _ done: @escaping (Result<FloatTelegram.Sent, FloatOwnerBotError>) -> Void) {
+        call(FloatTelegramRequest.photo(token: token, chatID: chatID, caption: caption, png: png), done)
+    }
+
+    func getUpdates(offset: Int64?, _ done: @escaping (Result<[FloatTelegram.Update], FloatOwnerBotError>) -> Void) {
+        var fields: [String: Any] = ["timeout": Self.pollSeconds, "allowed_updates": ["message"]]
+        if let offset { fields["offset"] = offset }
+        call(FloatTelegramRequest.make(token: token, method: "getUpdates", fields: fields, timeout: TimeInterval(Self.pollSeconds + 15)), done)
+    }
+
+    private func call<T: Decodable>(_ request: URLRequest?, _ done: @escaping (Result<T, FloatOwnerBotError>) -> Void) {
+        guard let request else { return done(.failure(.badToken)) }
+        let token = token
+        transport.perform(request) { result in
+            switch result {
+            case .success(let (data, status)):
+                done(FloatTelegram.decode(T.self, data: data, status: status))
+            case .failure(let error):
+                done(.failure(.network(FloatOwnerBotText.redact(error.localizedDescription, token: token))))
+            }
+        }
+    }
+}
+
+/// The bot token and the owner's chat id. Readable only by FloatTerm.
+protocol FloatOwnerBotSecrets: AnyObject {
+    func token() -> String?
+    func setToken(_ token: String) -> Bool
+    func ownerChatID() -> Int64?
+    func setOwnerChatID(_ id: Int64) -> Bool
+    func clear()
+}
+
+/// Both values in self-only login Keychain items (FloatKeychainSecretStore), never on disk elsewhere.
+final class FloatKeychainOwnerBotSecrets: FloatOwnerBotSecrets {
+    static let defaultService = "do.float.term.owner-bot"
+    static let tokenAccount = "bot-token"
+    static let chatAccount = "owner-chat"
+    private static let logger = Logger(subsystem: "do.float.term", category: "owner-bot")
+
+    private let tokenItem: FloatKeychainSecretStore
+    private let chatItem: FloatKeychainSecretStore
+
+    init(service: String = defaultService) {
+        tokenItem = FloatKeychainSecretStore(service: service, account: Self.tokenAccount, label: "FloatTerm owner bot token")
+        chatItem = FloatKeychainSecretStore(service: service, account: Self.chatAccount, label: "FloatTerm owner chat")
+    }
+
+    func token() -> String? {
+        guard let text = read(tokenItem), FloatTelegramRequest.isValidToken(text) else { return nil }
+        return text
+    }
+
+    func setToken(_ token: String) -> Bool {
+        guard FloatTelegramRequest.isValidToken(token) else { return false }
+        return tokenItem.replace(with: Data(token.utf8)) == .added
+    }
+
+    func ownerChatID() -> Int64? {
+        read(chatItem).flatMap { Int64($0) }
+    }
+
+    func setOwnerChatID(_ id: Int64) -> Bool {
+        chatItem.replace(with: Data(String(id).utf8)) == .added
+    }
+
+    func clear() {
+        tokenItem.delete()
+        chatItem.delete()
+    }
+
+    private func read(_ item: FloatKeychainSecretStore) -> String? {
+        switch item.trustedRead() {
+        case .found(let data): return String(data: data, encoding: .utf8)
+        case .missing: return nil
+        case .failed(let status):
+            Self.logger.error("owner bot item \(item.account, privacy: .public) unreadable or not FloatTerm's own (status \(status, privacy: .public)); disconnect and connect again")
+            return nil
+        }
+    }
+}
+
+/// FloatTerm's own Telegram bot for owner questions: sends each question to the registered owner
+/// and long-polls getUpdates while questions are open (or while registering), accepting only the
+/// owner's private replies to those questions (FloatOwnerBotFilter). Idle, it makes no requests.
+/// Main thread only.
+final class FloatOwnerBot: ObservableObject {
+    enum State: Equatable {
+        case off
+        case checking
+        case waitingForStart(bot: String?)
+        case connected(bot: String?)
+        case failed(String)
+    }
+
+    typealias ConfirmOwner = (_ user: FloatTelegram.User, _ answer: @escaping (Bool) -> Void) -> Void
+
+    static let shared = FloatOwnerBot(secrets: FloatKeychainOwnerBotSecrets(), transport: FloatURLSessionBotTransport(),
+                                      confirmOwner: FloatOwnerBot.confirmInApp)
+
+    private static let logger = Logger(subsystem: "do.float.term", category: "owner-bot")
+    static let maxBackoff: TimeInterval = 60
+
+    @Published private(set) var state: State = .off
+    private(set) var isPolling = false
+
+    private let secrets: FloatOwnerBotSecrets
+    private let transport: FloatOwnerBotTransport
+    private let confirmOwner: ConfirmOwner
+    private let pollGap: TimeInterval
+    private let now: () -> Date
+
+    private var loaded = false
+    private var config: (token: String, chat: Int64)?
+    private var botName: String?
+    private var registration: (token: String, declined: Set<Int64>, asking: Bool)?
+    private var pending = FloatOwnerBotPending()
+    private var handlers: [UUID: (String) -> Void] = [:]
+    private var cancelled: Set<UUID> = []
+    private var inFlight: Set<UUID> = []
+    private var offset: Int64?
+    private var backoff: TimeInterval = 0
+    private var rateLimit = FloatOwnerBotRateLimit(limit: 20, window: 60)
+    /// Bumped on connect/disconnect so answers to older requests are dropped.
+    private var generation = 0
+
+    init(secrets: FloatOwnerBotSecrets, transport: FloatOwnerBotTransport, confirmOwner: @escaping ConfirmOwner,
+         pollGap: TimeInterval = 0.5, now: @escaping () -> Date = Date.init) {
+        self.secrets = secrets
+        self.transport = transport
+        self.confirmOwner = confirmOwner
+        self.pollGap = pollGap
+        self.now = now
+    }
+
+    var isConfigured: Bool { loadConfig() != nil }
+
+    private func loadConfig() -> (token: String, chat: Int64)? {
+        if !loaded {
+            loaded = true
+            if let token = secrets.token(), let chat = secrets.ownerChatID() { config = (token, chat) }
+            if config != nil, state == .off { state = .connected(bot: botName) }
+        }
+        return config
+    }
+
+    private func client(_ token: String) -> FloatTelegramBotClient {
+        FloatTelegramBotClient(token: token, transport: transport)
+    }
+
+    /// Re-reads the Keychain state and the bot's name (for the settings window).
+    func refresh() {
+        guard registration == nil else { return }
+        loaded = false
+        config = nil
+        guard let config = loadConfig() else {
+            if case .failed = state { return }
+            state = .off
+            return
+        }
+        state = .connected(bot: botName)
+        let gen = generation
+        client(config.token).getMe { result in
+            DispatchQueue.main.async {
+                guard gen == self.generation, case .success(let user) = result else { return }
+                self.botName = user.username
+                if case .connected = self.state { self.state = .connected(bot: user.username) }
+            }
+        }
+    }
+
+    // MARK: Asking
+
+    /// Sends `text` (with `photo` as a PNG when given) to the owner. `sent` reports the send;
+    /// `reply` gets the owner's reply text once, at most `timeout` seconds later. nil when no bot
+    /// is configured (nothing is sent).
+    func ask(text: String, photo: Data?, timeout: TimeInterval,
+             sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void, reply: @escaping (String) -> Void) -> UUID? {
+        guard let config = loadConfig() else { return nil }
+        let id = UUID()
+        guard rateLimit.allow(now: now()) else {
+            DispatchQueue.main.async { sent(.failure(.rateLimitedLocally)) }
+            return id
+        }
+        let gen = generation
+        inFlight.insert(id)
+        let done: (Result<FloatTelegram.Sent, FloatOwnerBotError>) -> Void = { result in
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return sent(.failure(.notConfigured)) }
+                self.inFlight.remove(id)
+                switch result {
+                case .success(let message):
+                    if self.cancelled.remove(id) == nil {
+                        self.pending.add(ask: id, messageIDs: [message.messageID], until: self.now().addingTimeInterval(timeout))
+                        self.handlers[id] = reply
+                        self.startPolling()
+                    }
+                    sent(.success(()))
+                case .failure(let error):
+                    self.cancelled.remove(id)
+                    if case .rateLimited(let seconds) = error {
+                        self.rateLimit.block(until: self.now().addingTimeInterval(TimeInterval(seconds)))
+                    }
+                    Self.logger.error("owner bot send failed: \(FloatOwnerBotText.describe(error), privacy: .public)")
+                    sent(.failure(error))
+                }
+            }
+        }
+        if let photo {
+            client(config.token).sendPhoto(chatID: config.chat, caption: text, png: photo, done)
+        } else {
+            client(config.token).sendMessage(chatID: config.chat, text: text, done)
+        }
+        return id
+    }
+
+    /// The question was answered elsewhere (or dropped): a later bot reply is ignored.
+    func cancel(_ id: UUID) {
+        pending.cancel(ask: id)
+        handlers[id] = nil
+        if inFlight.contains(id) { cancelled.insert(id) }
+    }
+
+    // MARK: Connecting
+
+    /// Checks the token with getMe, stores it, and waits for the owner's /start.
+    func connect(token raw: String) {
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard FloatTelegramRequest.isValidToken(token) else {
+            state = .failed(FloatOwnerBotText.describe(.badToken))
+            return
+        }
+        generation += 1
+        let gen = generation
+        stopAll()
+        state = .checking
+        client(token).getMe { result in
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                switch result {
+                case .success(let user) where user.isBot:
+                    self.secrets.clear()
+                    guard self.secrets.setToken(token) else {
+                        self.state = .failed("키체인에 토큰을 저장하지 못했어 / Could not store the token in the Keychain")
+                        return
+                    }
+                    self.loaded = true
+                    self.config = nil
+                    self.botName = user.username
+                    self.registration = (token, [], false)
+                    self.state = .waitingForStart(bot: user.username)
+                    self.startPolling()
+                case .success:
+                    self.state = .failed(FloatOwnerBotText.describe(.invalidResponse))
+                case .failure(let error):
+                    self.state = .failed(FloatOwnerBotText.describe(error))
+                }
+            }
+        }
+    }
+
+    /// Forgets the token and the owner; questions go to the app only.
+    func disconnect() {
+        generation += 1
+        stopAll()
+        secrets.clear()
+        loaded = true
+        config = nil
+        botName = nil
+        state = .off
+    }
+
+    private func stopAll() {
+        registration = nil
+        pending = FloatOwnerBotPending()
+        handlers = [:]
+        cancelled = []
+        inFlight = []
+        offset = nil
+        backoff = 0
+        isPolling = false
+    }
+
+    private func finishRegistration(_ user: FloatTelegram.User, yes: Bool, gen: Int) {
+        guard gen == generation, var registration else { return }
+        registration.asking = false
+        guard yes else {
+            registration.declined.insert(user.id)
+            self.registration = registration
+            return startPolling()
+        }
+        guard secrets.setOwnerChatID(user.id) else {
+            self.registration = nil
+            state = .failed("키체인에 오너 정보를 저장하지 못했어 / Could not store the owner in the Keychain")
+            return
+        }
+        self.registration = nil
+        config = (registration.token, user.id)
+        state = .connected(bot: botName)
+        Self.logger.notice("owner bot connected")
+        client(registration.token).sendMessage(chatID: user.id, text: "Floaterm에 연결됐어요. 질문이 오면 그 메시지에 답장(reply)으로 답해 주세요. / Connected to Floaterm. Answer a question by replying to it.") { _ in }
+    }
+
+    // MARK: Polling
+
+    private var needsPolling: Bool { registration.map { !$0.asking } ?? !pending.isEmpty }
+    private var activeToken: String? { registration?.token ?? config?.token }
+
+    private func startPolling() {
+        guard !isPolling, needsPolling else { return }
+        isPolling = true
+        poll()
+    }
+
+    private func poll() {
+        for id in pending.expire(now: now()) { handlers[id] = nil }
+        guard needsPolling, let token = activeToken else {
+            isPolling = false
+            return
+        }
+        let gen = generation
+        client(token).getUpdates(offset: offset) { result in
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                switch result {
+                case .success(let updates):
+                    self.backoff = 0
+                    self.handle(updates, gen: gen)
+                    self.schedule(self.pollGap, gen: gen)
+                case .failure(let error):
+                    self.backoff = min(max(self.backoff * 2, 2), Self.maxBackoff)
+                    if case .rateLimited(let seconds) = error { self.backoff = max(self.backoff, TimeInterval(seconds)) }
+                    Self.logger.error("owner bot poll failed: \(FloatOwnerBotText.describe(error), privacy: .public)")
+                    if error == .unauthorized || error == .conflict { self.state = .failed(FloatOwnerBotText.describe(error)) }
+                    self.schedule(self.backoff, gen: gen)
+                }
+            }
+        }
+    }
+
+    private func schedule(_ delay: TimeInterval, gen: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard gen == self.generation else { return }
+            self.poll()
+        }
+    }
+
+    private func handle(_ updates: [FloatTelegram.Update], gen: Int) {
+        if registration != nil { return handleRegistration(updates, gen: gen) }
+        offset = FloatOwnerBotOffset.next(after: offset, updates: updates)
+        if case .failed = state, config != nil { state = .connected(bot: botName) }
+        guard let owner = config?.chat else { return }
+        for update in updates {
+            guard let answer = FloatOwnerBotFilter.answer(in: update, ownerID: owner, pending: pending.messageIDs),
+                  let ask = pending.resolve(messageID: answer.questionMessageID),
+                  let handler = handlers.removeValue(forKey: ask) else { continue }
+            Self.logger.notice("owner bot reply accepted for message \(answer.questionMessageID, privacy: .public)")
+            handler(answer.text)
+        }
+    }
+
+    /// Stops at the first new /start sender and asks the owner in the app; later updates are read
+    /// again after the answer (the offset only moves past what was looked at).
+    private func handleRegistration(_ updates: [FloatTelegram.Update], gen: Int) {
+        for update in updates.sorted(by: { $0.updateID < $1.updateID }) {
+            offset = FloatOwnerBotOffset.next(after: offset, updates: [update])
+            guard var registration, let user = FloatOwnerBotFilter.startSender(in: update),
+                  !registration.declined.contains(user.id) else { continue }
+            registration.asking = true
+            self.registration = registration
+            confirmOwner(user) { yes in self.finishRegistration(user, yes: yes, gen: gen) }
+            return
+        }
+    }
+
+    /// The in-app question that binds the owner: the sender's name and id, yes or no.
+    static func confirmInApp(_ user: FloatTelegram.User, _ answer: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "이 계정이 맞아요? / Is this you?"
+        let name = [user.firstName, user.lastName].compactMap { $0 }.joined(separator: " ")
+        let handle = user.username.map { " (@\($0))" } ?? ""
+        alert.informativeText = "\(String(name.prefix(80)))\(String(handle.prefix(40)))\nTelegram ID \(user.id)\n\n"
+            + "이 계정이 오너 질문을 받고 답해요. 본인이 아니면 「아니에요」를 누르세요. / This account will receive and answer owner questions."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "맞아요 / Yes")
+        alert.addButton(withTitle: "아니에요 / No")
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            alert.beginSheetModal(for: window) { answer($0 == .alertFirstButtonReturn) }
+        } else {
+            answer(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
+}

@@ -18,7 +18,7 @@ protocol FloatListPinStore: AnyObject {
     func save(_ state: FloatListPinState)
 }
 
-/// Pins a trust list file (`~/.config/floaterm/work-roots`, `owner-reply-relays`) to content the
+/// Pins a trust list file (`~/.config/floaterm/work-roots`) to content the
 /// owner confirmed in the app. Any process of the user can write the file, so a change only takes
 /// effect after one in-app confirmation listing the added entries. Until then (and after a "no")
 /// the last confirmed content stays in use, or nothing when none was ever confirmed. The same
@@ -144,9 +144,6 @@ extension FloatListGuard {
     /// `~/.config/floaterm/work-roots` for the user's real home.
     static let workRoots = FloatListGuard.forFile(FloatWorkRoots.listFile, name: "work-roots",
                                                   entries: FloatWorkRoots.roots(fromList:))
-    /// `~/.config/floaterm/owner-reply-relays` for the user's real home.
-    static let replyRelays = FloatListGuard.forFile(FloatOwnerReplyAuth.relaysListFile, name: "owner-reply-relays",
-                                                    entries: FloatOwnerReplyAuth.relays(fromList:))
 
     private static func forFile(_ relativePath: String, name: String, entries: @escaping (String) -> [String]) -> FloatListGuard {
         let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(relativePath)
@@ -162,7 +159,7 @@ extension FloatListGuard {
         logger.notice("trust list \(name, privacy: .public) changed: asking the owner")
         DispatchQueue.main.async {
             let alert = NSAlert()
-            alert.messageText = "새 신뢰 경로/중계가 추가됐어요. 허용할까요?"
+            alert.messageText = "새 신뢰 경로가 추가됐어요. 허용할까요?"
             alert.informativeText = "~/.config/floaterm/\(name) 에 추가된 항목:\n\n"
                 + added.map { "• \($0)" }.joined(separator: "\n")
                 + "\n\n직접 추가한 게 아니면 거부하세요. 거부하면 이 내용은 다시 묻지 않아요."
@@ -178,20 +175,20 @@ extension FloatListGuard {
 }
 
 /// A list's confirmed state as a generic password in the login Keychain whose access list trusts
-/// only FloatTerm (checked on every load, like the reply key). Another program cannot quietly mark
+/// only FloatTerm (checked on every load, FloatKeychainAccessCheck). Another program cannot quietly mark
 /// content confirmed; an item whose access list is wider is ignored (everything is asked again).
 final class FloatKeychainListPinStore: FloatListPinStore {
     static let defaultService = "do.float.term.list-pin"
     private static let logger = Logger(subsystem: "do.float.term", category: "trust-list")
 
-    let item: FloatKeychainReplyKeyStore
+    let item: FloatKeychainSecretStore
 
     init(name: String, service: String = defaultService) {
-        item = FloatKeychainReplyKeyStore(service: service, account: name, label: "FloatTerm trust list pin")
+        item = FloatKeychainSecretStore(service: service, account: name, label: "FloatTerm trust list pin")
     }
 
     private var isOwnItem: Bool {
-        FloatOwnerReplyAuth.accessIsTrusted(item.access(), selfApp: FloatOwnerReplyAuth.selfApp, relays: [])
+        FloatKeychainAccessCheck.accessIsTrusted(item.access(), selfApp: FloatKeychainAccessCheck.selfApp)
     }
 
     func load() -> FloatListPinState? {
@@ -212,7 +209,7 @@ final class FloatKeychainListPinStore: FloatListPinStore {
             }
         case .found where !isOwnItem:
             // Someone else's item (wider access list): replace it with a self-only one.
-            SecItemDelete(item.baseQuery as CFDictionary)
+            item.delete()
             if case .failed(let status) = item.add(data) {
                 Self.logger.error("trust list pin could not replace a foreign Keychain item (status \(status, privacy: .public))")
             }

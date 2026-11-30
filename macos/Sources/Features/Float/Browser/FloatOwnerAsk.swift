@@ -1,11 +1,10 @@
 import AppKit
-import CryptoKit
 import OSLog
 
-/// Asks the owner on Telegram about what is on the page (e.g. a CAPTCHA): sends a
-/// screenshot with a pixel grid through floaterm-alert, then reads the owner's reply to
-/// that message from the floaterm-alert inbox. Nothing here solves a challenge; the pane's
-/// Claude acts on the owner's answer with browser_click_at / browser_drag.
+/// Asks the owner about what is on the page (e.g. a CAPTCHA): shows a screenshot with a pixel grid
+/// in an in-app sheet and, when the owner bot is connected, sends it to the owner on Telegram too
+/// (FloatOwnerQuestion; the first answer wins). Nothing here solves a challenge; the pane's Claude
+/// acts on the owner's answer with browser_click_at / browser_drag.
 enum FloatOwnerAsk {
     private static let logger = Logger(subsystem: "do.float.term", category: "owner-ask")
 
@@ -13,41 +12,26 @@ enum FloatOwnerAsk {
     static let gridStep = 100
     static let defaultReplyTimeout: TimeInterval = 120
     static let maxReplyTimeout: TimeInterval = 600
+    /// How long a page question stays open for the owner.
+    static let questionLifetime: TimeInterval = 30 * 60
 
-    /// Written by the relay; only signed lines from a 0600 file count (FloatOwnerReplyAuth).
-    static var inboxURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/channels/floaterm/inbox.jsonl")
+    /// The open question per pane and, once it came, the owner's answer.
+    private final class Question {
+        var handle: FloatOwnerQuestion.Handle?
+        var answer: String?
     }
 
-    /// The last question per pane: the Telegram message ids a reply must answer.
-    private static var pending: [String: [Int]] = [:]
+    private static var questions: [String: Question] = [:]
 
     // MARK: Pure parts (tested)
 
-    /// The message ids in `floaterm-alert send` output ("sent 2 message(s) ids=10,11").
-    static func messageIDs(fromSendOutput output: String) -> [Int] {
-        guard let range = output.range(of: "ids=") else { return [] }
-        return output[range.upperBound...].prefix { $0.isNumber || $0 == "," }
-            .split(separator: ",").compactMap { Int($0) }
-    }
-
-    /// The text of the newest inbox line that replies to one of `ids` and carries the relay's
-    /// valid signature (see FloatOwnerReplyAuth). No key: no reply counts (fail closed).
-    static func reply(inInbox text: String, to ids: [Int], key: SymmetricKey?) -> String? {
-        guard !ids.isEmpty, let key else { return nil }
-        var found: String?
-        for line in text.split(separator: "\n") {
-            guard let data = line.data(using: .utf8),
-                  let entry = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let replyTo = (entry["reply_to"] as? NSNumber)?.intValue, ids.contains(replyTo),
-                  let body = entry["text"] as? String else { continue }
-            guard FloatOwnerReplyAuth.isAuthentic(entry, key: key) else {
-                logger.debug("owner reply ignored: missing or invalid signature")
-                continue
-            }
-            found = body
+    /// What the owner's answer becomes for the pane. A skipped sheet or an empty field says so.
+    static func answerText(_ answer: FloatOwnerQuestion.Answer) -> String {
+        switch answer {
+        case .bot(let text): return text
+        case .typed(let text): return text.isEmpty ? "(오너가 답을 비워서 보냈어)" : String(text.prefix(FloatOwnerBotFilter.maxReplyLength))
+        case .button: return "(오너가 모르겠다고 했어. 사용자에게 넘겨)"
         }
-        return found
     }
 
     static func caption(question: String, host: String?) -> String {
@@ -92,12 +76,12 @@ enum FloatOwnerAsk {
         return rep
     }
 
-    // MARK: Telegram
+    // MARK: Asking
 
-    /// Saves the gridded screenshot, sends it with the question, and remembers the
-    /// message ids for `waitForReply`. Completes with the image path.
+    /// Saves the gridded screenshot and asks the owner. Completes with the image path and the tool
+    /// text once the question is out (or fails when nothing could ask).
     static func ask(paneID: String, question: String, host: String?, screenshot: NSBitmapImageRep,
-                    completion: @escaping (Result<String, FloatBrowserControl.ControlError>) -> Void) {
+                    completion: @escaping (Result<(path: String, text: String), FloatBrowserControl.ControlError>) -> Void) {
         guard let grid = gridded(screenshot), let png = grid.representation(using: .png, properties: [:]) else {
             return completion(.failure(.init(message: "격자 그림을 만들지 못했어")))
         }
@@ -107,80 +91,58 @@ enum FloatOwnerAsk {
         do { try png.write(to: url) } catch {
             return completion(.failure(.init(message: "그림 저장 실패: \(error.localizedDescription)")))
         }
-        let binary = FloatTelegramAlert.shared.binary
-        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
-            return completion(.failure(.init(message: "floaterm-alert 이 없어서 오너에게 보낼 수 없어")))
-        }
-        // Replies only count when the relay signs them with this key; without it, don't ask.
-        guard FloatOwnerReplyAuth.loadOrCreateKey() != nil else {
-            return completion(.failure(.init(message: "키체인의 답장 확인 키를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
-        }
-        let message = caption(question: question, host: host)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let output = send(binary: binary, message: message, file: url)
-            DispatchQueue.main.async {
-                let ids = messageIDs(fromSendOutput: output ?? "")
-                guard !ids.isEmpty else {
-                    return completion(.failure(.init(message: "텔레그램 전송 실패 (floaterm-alert 출력에 메시지 번호가 없어)")))
+        questions[paneID]?.handle?.cancel()
+        let open = Question()
+        questions[paneID] = open
+        let inApp = FloatOwnerQuestion.InApp(
+            title: "오너 질문 / Question: \(host ?? "페이지")",
+            message: question + "\n\n격자 숫자는 픽셀 좌표야. 아래 칸에 답을 적어 줘. / Grid numbers are pixels; type your answer below.",
+            buttons: ["보내기 / Send", "모르겠어 / Skip"],
+            image: NSImage(data: png), textField: true)
+        let width = grid.pixelsWide, height = grid.pixelsHigh
+        open.handle = FloatOwnerQuestion.ask(
+            paneID: paneID, inApp: inApp, botText: caption(question: question, host: host), botPhoto: png,
+            timeout: questionLifetime,
+            asked: { channels, error in
+                let text = FloatOwnerBotText.askedPage(channels: channels, botError: error, width: width, height: height)
+                guard channels != .none, !(channels == .botOnly && error != nil) else {
+                    if questions[paneID] === open { questions[paneID] = nil }
+                    return completion(.failure(.init(message: text)))
                 }
-                pending[paneID] = ids
-                FloatEvents.record("owner_asked", paneID: paneID, fields: ["messages": ids.map(String.init).joined(separator: ",")])
-                completion(.success(url.path))
-            }
-        }
+                FloatEvents.record("owner_asked", paneID: paneID, fields: ["via": channels.rawValue])
+                completion(.success((url.path, text)))
+            },
+            done: { answer in
+                guard questions[paneID] === open else { return }
+                guard let answer else {
+                    questions[paneID] = nil
+                    return
+                }
+                open.answer = answerText(answer)
+                logger.notice("owner answered a page question")
+            })
     }
 
-    /// Polls the inbox until the owner replies to this pane's last question.
+    /// Waits until the owner answers this pane's open question.
     static func waitForReply(paneID: String, timeout: TimeInterval,
                              completion: @escaping (Result<String, FloatBrowserControl.ControlError>) -> Void) {
-        guard let ids = pending[paneID] else {
-            return completion(.failure(.init(message: "보낸 질문이 없어. browser_ask_owner 먼저 불러.")))
+        guard questions[paneID] != nil else {
+            return completion(.failure(.init(message: "열린 질문이 없어 (안 보냈거나 시간이 지났어). browser_ask_owner 먼저 불러.")))
         }
         let deadline = Date().addingTimeInterval(min(max(timeout, 1), maxReplyTimeout))
-        func poll() {
-            DispatchQueue.global(qos: .utility).async {
-                let text = FloatOwnerReplyAuth.readInbox()
-                let answer = reply(inInbox: text, to: ids, key: FloatOwnerReplyAuth.loadOrCreateKey())
-                DispatchQueue.main.async {
-                    if let answer {
-                        pending[paneID] = nil
-                        return completion(.success(answer))
-                    }
-                    if Date() > deadline {
-                        return completion(.failure(.init(message: "아직 오너 답이 없어. browser_owner_reply 를 다시 불러서 더 기다려.")))
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: poll)
-                }
+        func check() {
+            guard let open = questions[paneID] else {
+                return completion(.failure(.init(message: "질문이 닫혔어 (시간이 지났거나 새 질문으로 바뀌었어).")))
             }
+            if let answer = open.answer {
+                questions[paneID] = nil
+                return completion(.success(answer))
+            }
+            if Date() > deadline {
+                return completion(.failure(.init(message: "아직 오너 답이 없어. browser_owner_reply 를 다시 불러서 더 기다려.")))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: check)
         }
-        poll()
-    }
-
-    /// Runs `floaterm-alert send [--file <path>]` with the message on STDIN; returns its stdout. Blocking.
-    static func send(binary: URL, message: String, file: URL?) -> String? {
-        let plan = FloatTelegramAlert.launchPlan(binary: binary, shebang: FloatTelegramAlert.shebang(of: binary)) {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
-        let process = Process()
-        process.executableURL = plan.executable
-        process.arguments = plan.arguments + (file.map { ["--file", $0.path] } ?? [])
-        process.environment = plan.environment
-        let input = Pipe(), output = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        do { try process.run() } catch {
-            logger.error("floaterm-alert did not start: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
-        let writer = input.fileHandleForWriting
-        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
-        try? writer.write(contentsOf: Data(message.utf8))
-        try? writer.close()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            logger.error("floaterm-alert exited with status \(process.terminationStatus, privacy: .public)")
-        }
-        return String(decoding: data, as: UTF8.self)
+        check()
     }
 }

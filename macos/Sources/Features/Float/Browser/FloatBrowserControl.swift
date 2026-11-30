@@ -552,8 +552,8 @@ enum FloatBrowserControl {
         }
     }
 
-    /// Sends the visible page (with a pixel grid) and a question to the owner on
-    /// Telegram. Refused like browser_screenshot while a filled secret is visible.
+    /// Shows the visible page (with a pixel grid) and a question to the owner (in-app sheet, plus
+    /// the owner bot when connected). Refused like browser_screenshot while a filled secret is visible.
     private static func askOwner(model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
         guard let question = (args["question"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !question.isEmpty else {
             return completion(.failure(.init(message: "question 필요")))
@@ -572,10 +572,7 @@ enum FloatBrowserControl {
                 }
                 let host = model.url?.host
                 FloatOwnerAsk.ask(paneID: model.paneID, question: question, host: host, screenshot: rep) { result in
-                    completion(result.map {
-                        .init(text: "오너 텔레그램으로 보냈어 (\(rep.pixelsWide)x\(rep.pixelsHigh) px, 격자 = 픽셀 좌표). browser_owner_reply 로 답을 기다려.",
-                              imagePath: $0)
-                    })
+                    completion(result.map { .init(text: $0.text, imagePath: $0.path) })
                 }
             }
         }

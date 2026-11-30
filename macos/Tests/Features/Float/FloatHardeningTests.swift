@@ -156,10 +156,10 @@ struct FloatPromptHardeningTests {
         ] {
             #expect(reason(command) == "FloatTerm 설정", "\(command)")
         }
-        // The work-root and relay lists decide what FloatTerm trusts: editing them is the owner's.
+        // The work-root and secret-folder lists decide what FloatTerm trusts: editing them is the owner's.
         for command in [
             "echo /Volumes/x >> ~/.config/floaterm/work-roots",
-            "cp /tmp/r ~/.config/floaterm/owner-reply-relays",
+            "cp /tmp/r ~/.config/floaterm/secret-folders",
             "cd ~/.config/floaterm && echo /Volumes/X/y > work-roots",
             "cd ~/.config && echo /x >> floaterm/work-roots",
             "echo /x >> ~/.config/\"floaterm\"/work-roots",
@@ -692,192 +692,89 @@ struct FloatPromptHardeningTests {
     }
 }
 
-/// Owner replies in the relay inbox count only when signed with the install's key.
-struct FloatOwnerReplyAuthTests {
-    private func tempDir() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-reply-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    private func entry(_ id: Int, _ text: String, replyTo: Int, mac: String?) -> String {
-        var object: [String: Any] = ["ts": "2026-11-30T00:00:00Z", "message_id": id, "text": text, "reply_to": replyTo]
-        if let mac { object["mac"] = mac }
-        let data = try! JSONSerialization.data(withJSONObject: object)
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    @Test func aSignedReplyIsAccepted() {
-        let key = SymmetricKey(size: .bits256)
-        let mac = FloatOwnerReplyAuth.mac(replyTo: 7, messageID: 20, text: "1", key: key)
-        #expect(mac.count == 64)
-        #expect(FloatOwnerAsk.reply(inInbox: entry(20, "1", replyTo: 7, mac: mac), to: [7], key: key) == "1")
-    }
-
-    @Test func unsignedOrForgedRepliesAreIgnored() {
-        let key = SymmetricKey(size: .bits256)
-        let other = SymmetricKey(size: .bits256)
-        let good = FloatOwnerReplyAuth.mac(replyTo: 7, messageID: 20, text: "1", key: key)
-        // No mac at all (what another pane's Claude could append).
-        #expect(FloatOwnerAsk.reply(inInbox: entry(20, "1", replyTo: 7, mac: nil), to: [7], key: key) == nil)
-        // Signed with a different key.
-        let forged = FloatOwnerReplyAuth.mac(replyTo: 7, messageID: 20, text: "1", key: other)
-        #expect(FloatOwnerAsk.reply(inInbox: entry(20, "1", replyTo: 7, mac: forged), to: [7], key: key) == nil)
-        // A valid mac moved onto other text, another question, or another message id.
-        #expect(FloatOwnerAsk.reply(inInbox: entry(20, "2", replyTo: 7, mac: good), to: [7], key: key) == nil)
-        #expect(FloatOwnerAsk.reply(inInbox: entry(20, "1", replyTo: 8, mac: good), to: [8], key: key) == nil)
-        #expect(FloatOwnerAsk.reply(inInbox: entry(21, "1", replyTo: 7, mac: good), to: [7], key: key) == nil)
-        // Garbage mac.
-        #expect(FloatOwnerAsk.reply(inInbox: entry(20, "1", replyTo: 7, mac: "zz"), to: [7], key: key) == nil)
-        // A forged line after a real one does not replace it.
-        let inbox = entry(20, "3", replyTo: 7, mac: FloatOwnerReplyAuth.mac(replyTo: 7, messageID: 20, text: "3", key: key))
-            + "\n" + entry(21, "1", replyTo: 7, mac: nil)
-        #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [7], key: key) == "3")
-    }
-
-    /// In-memory key store standing in for the Keychain.
-    private final class FakeStore: FloatOwnerReplyKeyStore {
+/// FloatTerm's Keychain secrets (trust-list pins, owner bot) are trusted only in a self-only item.
+struct FloatKeychainItemTests {
+    /// In-memory store standing in for the Keychain.
+    private final class FakeStore: FloatSecretStore {
         var value: Data?
-        var readFailure: OSStatus?
-        var addFailure: OSStatus?
-        var adds = 0
-        /// The item's access list; nil means what FloatTerm itself creates (only this app).
-        var acl: FloatOwnerReplyKeyAccess?
-
-        func access() -> FloatOwnerReplyKeyAccess {
-            acl ?? .entries([[FloatOwnerReplyAuth.selfApp ?? "?"]])
+        var acl: FloatSecretAccess
+        var deletes = 0
+        init(value: Data?, acl: FloatSecretAccess) {
+            self.value = value
+            self.acl = acl
         }
-
-        func read() -> FloatOwnerReplyKeyRead {
-            if let readFailure { return .failed(readFailure) }
-            return value.map { .found($0) } ?? .missing
-        }
-
-        func add(_ secret: Data) -> FloatOwnerReplyKeyAdd {
-            adds += 1
-            if let addFailure { return .failed(addFailure) }
+        func access() -> FloatSecretAccess { acl }
+        func read() -> FloatSecretRead { value.map { .found($0) } ?? .missing }
+        func add(_ secret: Data) -> FloatSecretAdd {
             guard value == nil else { return .duplicate }
             value = secret
             return .added
         }
-    }
-
-    private func bytes(_ key: SymmetricKey) -> Data { key.withUnsafeBytes { Data($0) } }
-
-    @Test func theKeyIsCreatedInTheStoreOnceAndReused() throws {
-        let store = FakeStore()
-        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
-        #expect(store.adds == 1)
-        let stored = try #require(store.value)
-        #expect(stored.count == 64)
-        #expect(String(decoding: stored, as: UTF8.self) == FloatOwnerReplyAuth.hex(bytes(key)))
-        let again = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
-        #expect(bytes(again) == bytes(key))
-        #expect(store.adds == 1)
-    }
-
-    @Test func theKeyStoreFailsClosed() {
-        // Unreadable (locked, denied): no key, and nothing is written over it.
-        let locked = FakeStore()
-        locked.readFailure = errSecInteractionNotAllowed
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: locked) == nil)
-        #expect(locked.adds == 0)
-        // Cannot be stored: no key.
-        let readOnly = FakeStore()
-        readOnly.addFailure = errSecWrPerm
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: readOnly) == nil)
-        // A value that is not a 64-hex key is refused, never replaced.
-        let bad = FakeStore()
-        bad.value = Data("short".utf8)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: bad) == nil)
-        #expect(bad.adds == 0)
-        #expect(bad.value == Data("short".utf8))
-    }
-
-    @Test func aKeychainItemOthersCanReadIsRefused() {
-        let me = "/Applications/FloatTerm.app"
-        let relay = "/usr/local/bin/floaterm-relay"
-        func planted(_ acl: FloatOwnerReplyKeyAccess) -> FakeStore {
-            let store = FakeStore()
-            store.value = Data(String(repeating: "ab", count: 32).utf8)
-            store.acl = acl
-            return store
+        func delete() -> OSStatus {
+            deletes += 1
+            value = nil
+            return errSecSuccess
         }
-        // Pre-created by another process with an open access list: refused, never replaced.
-        let open = planted(.anyApp)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: open, selfApp: me, relays: []) == nil)
-        #expect(open.adds == 0)
-        // Trusts another program (the planter, a shell tool, an interpreter).
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me, "/usr/bin/security"]])), selfApp: me, relays: []) == nil)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me], ["/tmp/planter"]])), selfApp: me, relays: []) == nil)
+    }
+
+    @Test func anItemOthersCanReadIsRefused() {
+        let me = "/Applications/FloatTerm.app"
+        func trusted(_ acl: FloatSecretAccess, selfApp: String? = me) -> Bool {
+            FloatKeychainAccessCheck.accessIsTrusted(acl, selfApp: selfApp)
+        }
+        // Open to any application, or trusting another program (a planter, a shell tool).
+        #expect(!trusted(.anyApp))
+        #expect(!trusted(.entries([[me, "/usr/bin/security"]])))
+        #expect(!trusted(.entries([[me], ["/tmp/planter"]])))
         // Does not trust FloatTerm at all, or prompts for every app.
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([["/tmp/planter"]])), selfApp: me, relays: []) == nil)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[]])), selfApp: me, relays: []) == nil)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([])), selfApp: me, relays: []) == nil)
-        // Access list unreadable, or our own identity unknown: fail closed.
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.unreadable(errSecAuthFailed)), selfApp: me, relays: []) == nil)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me]])), selfApp: nil, relays: []) == nil)
-        // The relay counts only when it is configured.
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me, relay]])), selfApp: me, relays: []) == nil)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me, relay]])), selfApp: me, relays: [relay]) != nil)
+        #expect(!trusted(.entries([["/tmp/planter"]])))
+        #expect(!trusted(.entries([[]])))
+        #expect(!trusted(.entries([])))
+        // Unreadable list, or our own identity unknown: fail closed.
+        #expect(!trusted(.unreadable(errSecAuthFailed)))
+        #expect(!trusted(.entries([[me]]), selfApp: nil))
         // Only FloatTerm: accepted.
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: planted(.entries([[me]])), selfApp: me, relays: []) != nil)
+        #expect(trusted(.entries([[me]])))
+        // A planted item's value is not returned by trustedRead.
+        let planted = FakeStore(value: Data("x".utf8), acl: .entries([[me, "/tmp/planter"]]))
+        #expect(planted.trustedRead(selfApp: me) == .failed(errSecInvalidOwnerEdit))
+        #expect(FakeStore(value: Data("x".utf8), acl: .entries([[me]])).trustedRead(selfApp: me) == .found(Data("x".utf8)))
+        #expect(FakeStore(value: nil, acl: .anyApp).trustedRead(selfApp: me) == .missing)
     }
 
-    @Test func theRelayListTakesAbsolutePathsFromAPrivateFile() throws {
-        #expect(FloatOwnerReplyAuth.relays(fromList: "# relay\n/usr/local/bin/r\nrelative\n/a/../b\n\n/opt/r2\n") == ["/usr/local/bin/r", "/opt/r2"])
-        let fakeHome = try tempDir()
-        defer { try? FileManager.default.removeItem(at: fakeHome) }
-        #expect(FloatOwnerReplyAuth.configuredRelays(home: fakeHome.path) == [])
-        let file = fakeHome.appendingPathComponent(FloatOwnerReplyAuth.relaysListFile)
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("/usr/local/bin/r\n".utf8).write(to: file)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        #expect(FloatOwnerReplyAuth.configuredRelays(home: fakeHome.path) == ["/usr/local/bin/r"])
-        try FileManager.default.setAttributes([.posixPermissions: 0o646], ofItemAtPath: file.path)
-        #expect(FloatOwnerReplyAuth.configuredRelays(home: fakeHome.path) == [])
-    }
-
-    @Test func aKeyPlantedInTheOldFileIsNotUsed() throws {
-        // The key comes only from the store; a valid-looking key file is not consulted.
-        let dir = try tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let planted = SymmetricKey(size: .bits256)
-        let file = dir.appendingPathComponent("owner-reply.key")
-        try Data((FloatOwnerReplyAuth.hex(bytes(planted)) + "\n").utf8).write(to: file)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: FakeStore()))
-        #expect(bytes(key) != bytes(planted))
-        #expect(FloatOwnerReplyAuth.legacyKeyURL.lastPathComponent == "owner-reply.key")
+    @Test func replacingDeletesTheOldItemFirst() {
+        let store = FakeStore(value: Data("old".utf8), acl: .anyApp)
+        #expect(store.replace(with: Data("new".utf8)) == .added)
+        #expect(store.deletes == 1)
+        #expect(store.value == Data("new".utf8))
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
     func theKeychainStoreCreatesASelfOnlyItem() throws {
-        // A throwaway item (unique service), so the real reply key is never touched.
-        let store = FloatKeychainReplyKeyStore(service: "do.float.term.owner-reply.test-\(UUID().uuidString)")
-        defer { SecItemDelete(store.baseQuery as CFDictionary) }
+        // A throwaway item (unique TEST service), so no real item is touched.
+        let store = FloatKeychainSecretStore(service: "do.float.term.keychain-item.test-\(UUID().uuidString)",
+                                             account: "test", label: "FloatTerm test item")
+        defer { store.delete() }
         #expect(store.read() == .missing)
-        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
-        guard case .found(let stored) = store.read() else {
-            Issue.record("item not readable after it was created")
-            return
-        }
-        #expect(String(decoding: stored, as: UTF8.self) == FloatOwnerReplyAuth.hex(bytes(key)))
-        #expect(store.add(Data(repeating: 0x61, count: 64)) == .duplicate)
-        let again = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
-        #expect(bytes(again) == bytes(key))
+        #expect(store.add(Data("secret".utf8)) == .added)
+        #expect(store.read() == .found(Data("secret".utf8)))
+        #expect(store.add(Data("other".utf8)) == .duplicate)
         // Every access-list entry that allows decrypting names exactly one trusted app (the
         // test host); none is open to any application.
         let counts = try #require(Self.decryptTrustedAppCounts(store))
         #expect(!counts.isEmpty)
         #expect(counts.allSatisfy { $0 == 1 }, "\(counts)")
         // The item FloatTerm creates passes its own access-list check.
-        #expect(FloatOwnerReplyAuth.selfApp != nil)
-        #expect(FloatOwnerReplyAuth.accessIsTrusted(store.access(), selfApp: FloatOwnerReplyAuth.selfApp, relays: []))
+        #expect(FloatKeychainAccessCheck.selfApp != nil)
+        #expect(store.trustedRead() == .found(Data("secret".utf8)))
+        #expect(store.replace(with: Data("new".utf8)) == .added)
+        #expect(store.trustedRead() == .found(Data("new".utf8)))
+        store.delete()
+        #expect(store.read() == .missing)
     }
 
     /// For each ACL entry of the item that grants decrypt: its trusted app count (nil = any app).
-    private static func decryptTrustedAppCounts(_ store: FloatKeychainReplyKeyStore) -> [Int?]? {
+    private static func decryptTrustedAppCounts(_ store: FloatKeychainSecretStore) -> [Int?]? {
         var query = store.baseQuery
         query[kSecReturnRef as String] = true
         var ref: CFTypeRef?
@@ -899,18 +796,6 @@ struct FloatOwnerReplyAuthTests {
             counts.append((apps as? [Any])?.count)
         }
         return counts
-    }
-
-    @Test func anInboxOthersCanAccessIsNotRead() throws {
-        let dir = try tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("inbox.jsonl")
-        try Data("line\n".utf8).write(to: url)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        #expect(FloatOwnerReplyAuth.readInbox(at: url) == "line\n")
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
-        #expect(FloatOwnerReplyAuth.readInbox(at: url) == "")
-        #expect(FloatOwnerReplyAuth.readInbox(at: dir.appendingPathComponent("missing.jsonl")) == "")
     }
 }
 

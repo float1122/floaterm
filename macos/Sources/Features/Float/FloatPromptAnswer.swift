@@ -2,7 +2,7 @@ import AppKit
 import OSLog
 
 /// Answers a Claude Code permission dialog in another pane (the controller
-/// reviews and presses; what really needs the owner goes to the owner on Telegram).
+/// reviews and presses; what really needs the owner goes to the owner: in-app sheet, plus the owner bot).
 /// Every answer names the dialog by its hash, so a dialog that changed in between is never
 /// answered, and every answer is logged as `permission_answered`. Main thread only.
 enum FloatPromptAnswer {
@@ -14,7 +14,7 @@ enum FloatPromptAnswer {
     }
 
     /// Commands the controller may not approve by itself, whatever its own rules say; only the
-    /// owner's Telegram reply can (force pushes, database writes, keys and permissions, payments,
+    /// owner's answer can (force pushes, database writes, keys and permissions, payments,
     /// deleting a root or home folder, editing secrets or CI, interpreter one-liners, pipes into a
     /// shell or interpreter, copies to another host, AppleScript). A floor, not the whole policy: the
     /// owner chose the controller to review and press the rest, so this is a denylist
@@ -63,10 +63,10 @@ enum FloatPromptAnswer {
         // Changing folder into Library: relative names then reach places no absolute-path rule sees.
         // (cd with a glob is judged by `changesFolderOutOfReach`.)
         #"(?i)(^|[\s;&|(])(cd|pushd)\s+[^\s;&|]*library\b"#,
-        // FloatTerm's own lists under ~/.config/floaterm (work roots it may trust, relays it lets read
-        // the reply key, secret folders): the folder in any spelling, a glob into .config, or a list's
+        // FloatTerm's own lists under ~/.config/floaterm (work roots it may trust, secret folders):
+        // the folder in any spelling, a glob into .config, or a list's
         // bare name (after `cd ~/.config/floaterm`).
-        #"(?i)\.config/+(floaterm\b|[^\s/]*[*?\[{])|\b(work-roots|owner-reply-relays|secret-folders)\b"#,
+        #"(?i)\.config/+(floaterm\b|[^\s/]*[*?\[{])|\b(work-roots|secret-folders)\b"#,
     ].map { try! NSRegularExpression(pattern: $0) }
     /// ANSI-C quoting with escapes (`$'\x64o...'`) spells names that no pattern can see.
     static let ansiEscapePattern = try! NSRegularExpression(pattern: #"\$'[^']*\\"#)
@@ -577,13 +577,14 @@ enum FloatPromptAnswer {
 
     struct Pending {
         let hash: String
-        let messageIDs: [Int]
+        let question: FloatOwnerQuestion.Handle
         let sentAt: Date
     }
 
     private(set) static var pending: [String: Pending] = [:]
-    private static var timer: Timer?
     static let ownerWait: TimeInterval = 60 * 60
+    /// At most this many options become buttons in the in-app sheet.
+    static let maxSheetButtons = 4
 
     /// The owner's answer in a reply: exactly one option number ("1", "1번") or one yes/no word.
     /// Anything else is unclear and nothing is pressed.
@@ -598,73 +599,73 @@ enum FloatPromptAnswer {
         return nil
     }
 
-    static func telegramText(prompt: FloatPermissionPrompt, pane: String, note: String?) -> String {
+    /// The option number the owner picked: a sheet button by its option, a bot reply as `choice(fromReply:)`.
+    static func choice(from answer: FloatOwnerQuestion.Answer, sheetOptions: [FloatPermissionPrompt.Option],
+                       currentOptions: [FloatPermissionPrompt.Option]) -> Int? {
+        switch answer {
+        case .button(let index): sheetOptions.indices.contains(index) ? sheetOptions[index].number : nil
+        case .bot(let text), .typed(let text): choice(fromReply: text, options: currentOptions)
+        }
+    }
+
+    /// The dialog as the owner sees it: title, detail, question, options, the controller's note.
+    static func promptLines(prompt: FloatPermissionPrompt, note: String?) -> [String] {
         let shown = prompt.eventFields()
-        var lines = ["[Floaterm 권한 확인] \(pane)", shown["title"] as? String ?? ""]
+        var lines = [shown["title"] as? String ?? ""]
         if let detail = shown["detail"] as? String, !detail.isEmpty { lines.append(detail) }
         lines.append(shown["question"] as? String ?? "")
         lines += (shown["options"] as? [String] ?? [])
         if let note, !note.isEmpty { lines.append("컨트롤러 메모: \(FloatRedact.redact(note))") }
-        lines.append("이 메시지에 번호로 답장해 줘 (예: 1). 그사이 창이 바뀌면 누르지 않아.")
-        return lines.joined(separator: "\n")
+        return lines
     }
 
-    /// Sends the pane's dialog to the owner; the reply is pressed when it comes (hash checked again).
+    static func telegramText(prompt: FloatPermissionPrompt, pane: String, note: String?) -> String {
+        (["[Floaterm 권한 확인] \(pane)"] + promptLines(prompt: prompt, note: note)
+            + ["이 메시지에 번호로 답장해 줘 (예: 1). 그사이 창이 바뀌면 누르지 않아."]).joined(separator: "\n")
+    }
+
+    /// Asks the owner about the pane's dialog (in-app sheet, plus the owner bot when connected); the
+    /// answer is pressed when it comes, after the hash is checked again.
     static func askOwner(paneID: String, hash: String, note: String?, completion: @escaping FloatBrowserControl.Completion) {
         guard let prompt = FloatPermissionWatch.current(paneID: paneID), prompt.hash == hash else {
             return completion(.failure(.init(message: "그 창이 지금 없거나 바뀌었어 (hash 확인)")))
         }
-        let binary = FloatTelegramAlert.shared.binary
-        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
-            return completion(.failure(.init(message: "floaterm-alert 이 없어서 오너에게 보낼 수 없어")))
-        }
-        // The reply is only trusted when the relay signs it with this key (FloatOwnerReplyAuth).
-        guard FloatOwnerReplyAuth.loadOrCreateKey() != nil else {
-            return completion(.failure(.init(message: "키체인의 답장 확인 키를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
-        }
+        pending[paneID]?.question.cancel()
+        pending[paneID] = nil
         let name = FloatUsageMonitor.shared.byPane[paneID]?.sessionName ?? paneID
-        let text = telegramText(prompt: prompt, pane: name, note: note)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let output = FloatOwnerAsk.send(binary: binary, message: text, file: nil) ?? ""
-            DispatchQueue.main.async {
-                let ids = FloatOwnerAsk.messageIDs(fromSendOutput: output)
-                guard !ids.isEmpty else { return completion(.failure(.init(message: "텔레그램 전송 실패"))) }
-                pending[paneID] = Pending(hash: hash, messageIDs: ids, sentAt: Date())
-                FloatEvents.record("permission_owner_asked", paneID: paneID, fields: ["hash": hash, "messages": ids.map(String.init).joined(separator: ",")])
-                startWatching()
-                completion(.success(.init(text: "오너 텔레그램으로 물었어. 답장이 오면 Floaterm이 hash 를 다시 확인하고 눌러 (결과는 permission_answered 이벤트).")))
-            }
-        }
+        let sheetOptions = Array(prompt.options.prefix(maxSheetButtons))
+        let inApp = FloatOwnerQuestion.InApp(
+            title: "권한 확인 / Permission: \(name)",
+            message: (promptLines(prompt: prompt, note: note) + ["그사이 창이 바뀌면 누르지 않아요. / Nothing is pressed if the dialog changed."])
+                .joined(separator: "\n"),
+            buttons: sheetOptions.map { "\($0.number). \(FloatRedact.redact($0.label))" })
+        let question = FloatOwnerQuestion.ask(
+            paneID: paneID, inApp: inApp, botText: telegramText(prompt: prompt, pane: name, note: note), timeout: ownerWait,
+            asked: { channels, error in
+                let text = FloatOwnerBotText.askedPrompt(channels: channels, botError: error)
+                guard channels != .none, !(channels == .botOnly && error != nil) else {
+                    return completion(.failure(.init(message: text)))
+                }
+                FloatEvents.record("permission_owner_asked", paneID: paneID, fields: ["hash": hash, "via": channels.rawValue])
+                completion(.success(.init(text: text)))
+            },
+            done: { answer in ownerAnswered(paneID: paneID, hash: hash, answer: answer, sheetOptions: sheetOptions) })
+        pending[paneID] = Pending(hash: hash, question: question, sentAt: Date())
     }
 
-    private static func startWatching() {
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in checkReplies() }
-    }
-
-    private static func checkReplies() {
-        let now = Date()
-        for (paneID, ask) in pending where now.timeIntervalSince(ask.sentAt) > ownerWait {
-            pending[paneID] = nil
-            FloatEvents.record("permission_owner_expired", paneID: paneID, fields: ["hash": ask.hash])
-        }
-        guard !pending.isEmpty else {
-            timer?.invalidate()
-            timer = nil
+    private static func ownerAnswered(paneID: String, hash: String, answer: FloatOwnerQuestion.Answer?,
+                                      sheetOptions: [FloatPermissionPrompt.Option]) {
+        guard pending[paneID]?.hash == hash else { return }
+        pending[paneID] = nil
+        guard let answer else {
+            FloatEvents.record("permission_owner_expired", paneID: paneID, fields: ["hash": hash])
             return
         }
-        // Only relay-signed replies from a private inbox count; anything else is ignored.
-        let inbox = FloatOwnerReplyAuth.readInbox()
-        let key = FloatOwnerReplyAuth.loadOrCreateKey()
-        for (paneID, ask) in pending {
-            guard let reply = FloatOwnerAsk.reply(inInbox: inbox, to: ask.messageIDs, key: key) else { continue }
-            pending[paneID] = nil
-            let current = FloatPermissionWatch.current(paneID: paneID)
-            guard let choice = choice(fromReply: reply, options: current?.options ?? []) else {
-                FloatEvents.record("permission_owner_unclear", paneID: paneID, fields: ["hash": ask.hash])
-                continue
-            }
-            _ = answer(paneID: paneID, choice: choice, hash: ask.hash, by: .owner)
+        let current = FloatPermissionWatch.current(paneID: paneID)
+        guard let choice = choice(from: answer, sheetOptions: sheetOptions, currentOptions: current?.options ?? []) else {
+            FloatEvents.record("permission_owner_unclear", paneID: paneID, fields: ["hash": hash])
+            return
         }
+        _ = self.answer(paneID: paneID, choice: choice, hash: hash, by: .owner)
     }
 }

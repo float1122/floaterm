@@ -2,10 +2,10 @@ import AppKit
 import SwiftUI
 
 /// First-launch welcome: "open your AI and give it this", the setup guide link, a Copy button for the
-/// one-line prompt, and a note that the controller pane needs a messenger.
+/// one-line prompt, and a note on connecting the owner bot.
 enum FloatWelcome {
     static let guideURL = URL(string: "https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md")!
-    /// README "첫 설정" section, which explains the messenger relay for the controller.
+    /// README "첫 설정" section, which explains the owner bot.
     static let messengerURL = URL(string: "https://github.com/float1122/floaterm#%EC%B2%AB-%EC%84%A4%EC%A0%95")!
     static let prompt = "\(guideURL.absoluteString) 를 읽고 이 Mac에 Floaterm을 차근차근 설치·설정해 줘. "
         + "비밀값이나 권한이 필요한 일은 하기 전에 나한테 먼저 물어봐. "
@@ -151,7 +151,7 @@ private struct FloatWelcomeView: View {
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: 4) {
-                Text("컨트롤러 패널은 꼭 메신저와 연결하세요.")
+                Text("자리를 비울 때도 답하려면 설정 ▸ 오너 봇을 연결하세요.")
                     .font(.callout)
                 Link("방법 보기 (README)", destination: FloatWelcome.messengerURL)
                     .font(.callout)

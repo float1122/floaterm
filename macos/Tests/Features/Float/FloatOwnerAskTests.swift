@@ -1,36 +1,28 @@
 import AppKit
-import CryptoKit
 import Foundation
 import Testing
 @testable import Ghostty
 
 struct FloatOwnerAskTests {
-    @Test func messageIDsComeFromSendOutput() {
-        #expect(FloatOwnerAsk.messageIDs(fromSendOutput: "sent 2 message(s) ids=3610,3611\n") == [3610, 3611])
-        #expect(FloatOwnerAsk.messageIDs(fromSendOutput: "sent 1 message(s) ids=42") == [42])
-        #expect(FloatOwnerAsk.messageIDs(fromSendOutput: "sent 1 message(s)") == [])
-        #expect(FloatOwnerAsk.messageIDs(fromSendOutput: "") == [])
+    @Test func answersBecomeToolText() {
+        #expect(FloatOwnerAsk.answerText(.bot("x 350 y 420 클릭")) == "x 350 y 420 클릭")
+        #expect(FloatOwnerAsk.answerText(.typed("1, 4, 7번")) == "1, 4, 7번")
+        #expect(FloatOwnerAsk.answerText(.typed("")).hasPrefix("("))
+        #expect(FloatOwnerAsk.answerText(.button(1)).contains("모르겠"))
     }
 
-    @Test func onlyAReplyToTheQuestionCounts() {
-        let key = SymmetricKey(size: .bits256)
-        func signed(_ id: Int, _ text: String, replyTo: Int) -> String {
-            let mac = FloatOwnerReplyAuth.mac(replyTo: replyTo, messageID: id, text: text, key: key)
-            return #"{"ts":"2026-10-27T00:00:00Z","message_id":\#(id),"text":"\#(text)","reply_to":\#(replyTo),"mac":"\#(mac)"}"#
-        }
-        let inbox = [
-            #"{"ts":"2026-10-27T00:00:00Z","message_id":10,"text":"unrelated"}"#,
-            signed(11, "other reply", replyTo: 5),
-            "not json",
-            signed(12, "x 350 y 420 클릭", replyTo: 8),
-            signed(13, "아니 1, 4, 7번", replyTo: 9),
-        ].joined(separator: "\n")
-        #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [8, 9], key: key) == "아니 1, 4, 7번")
-        #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [8], key: key) == "x 350 y 420 클릭")
-        #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [99], key: key) == nil)
-        #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [], key: key) == nil)
-        // No key: nothing counts.
-        #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [8], key: nil) == nil)
+    @Test func assistantApprovalIsTheFirstButtonOrAYesReply() {
+        #expect(FloatAssistantTools.isApproval(.button(0)))
+        #expect(!FloatAssistantTools.isApproval(.button(1)))
+        #expect(FloatAssistantTools.isApproval(.bot("예")))
+        #expect(!FloatAssistantTools.isApproval(.bot("아니")))
+        #expect(!FloatAssistantTools.isApproval(.bot("예 근데 잠깐")))
+        #expect(!FloatAssistantTools.isApproval(nil))
+    }
+
+    @Test func sheetImagesFitWithoutGrowing() {
+        #expect(FloatOwnerQuestion.fitted(NSSize(width: 1040, height: 400), maxWidth: 520, maxHeight: 360) == NSSize(width: 520, height: 200))
+        #expect(FloatOwnerQuestion.fitted(NSSize(width: 100, height: 50), maxWidth: 520, maxHeight: 360) == NSSize(width: 100, height: 50))
     }
 
     @Test func captionNamesThePageAndTheQuestion() {

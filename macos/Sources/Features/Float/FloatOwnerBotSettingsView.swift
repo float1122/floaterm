@@ -1,0 +1,94 @@
+import SwiftUI
+
+/// Settings ▸ 오너 봇: connect FloatTerm's own Telegram bot for owner questions. The token is typed
+/// here by the owner only, goes straight to the Keychain (FloatOwnerBot.connect) and is never shown
+/// again.
+struct FloatOwnerBotSettingsView: View {
+    @ObservedObject private var bot: FloatOwnerBot = .shared
+    @State private var token = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Text(FloatOwnerBotText.status(bot.state))
+                    .foregroundStyle(statusColor)
+                if case .waitingForStart = bot.state {
+                    Text("봇에게 /start 를 보내면 이 앱에 「이 계정이 맞아요?」 창이 떠요. 이름과 ID가 본인이면 「맞아요」. / After you send /start, this app asks \"Is this you?\" with the sender's name and ID.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("상태 / Status")
+            }
+
+            if showsConnect {
+                Section {
+                    SecureField("봇 토큰 / Bot token", text: $token)
+                        .textContentType(.password)
+                        .onSubmit(connect)
+                    HStack {
+                        Spacer()
+                        Button("연결 / Connect", action: connect)
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } header: {
+                    Text("봇 연결 / Connect a bot")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("1. 텔레그램에서 @BotFather 에게 /newbot 을 보내 이 앱 전용 봇을 만들어요 (다른 프로그램이 쓰는 봇은 쓰지 마세요).")
+                        Text("2. BotFather가 준 토큰을 여기에 붙여 넣고 「연결」. 토큰은 키체인에만 저장되고 다시 보이지 않아요.")
+                        Text("3. 새 봇에게 /start 를 보내고, 앱에 뜨는 확인 창에서 본인 계정이 맞으면 「맞아요」.")
+                        Text("연결 전에는 질문이 앱 창으로만 와요. / Until connected, owner questions appear only in the app.")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if showsDisconnect {
+                Section {
+                    HStack {
+                        Text("연결을 끊으면 토큰과 오너 정보가 키체인에서 지워지고, 질문은 앱 창으로만 와요. / Disconnecting removes the token and owner from the Keychain.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("연결 끊기 / Disconnect", role: .destructive) { bot.disconnect() }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { bot.refresh() }
+    }
+
+    private var showsConnect: Bool {
+        switch bot.state {
+        case .off, .failed: true
+        case .checking, .waitingForStart, .connected: false
+        }
+    }
+
+    private var showsDisconnect: Bool {
+        switch bot.state {
+        case .off, .checking: false
+        case .waitingForStart, .connected: true
+        case .failed: bot.isConfigured
+        }
+    }
+
+    private var statusColor: Color {
+        switch bot.state {
+        case .connected: .green
+        case .failed: .red
+        default: .primary
+        }
+    }
+
+    private func connect() {
+        let value = token
+        // Do not keep the token in view state.
+        token = ""
+        bot.connect(token: value)
+    }
+}

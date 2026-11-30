@@ -156,6 +156,17 @@ struct FloatPromptAnswerTests {
         #expect(FloatPromptAnswer.choice(fromReply: "글쎄", options: options) == nil)
     }
 
+    @Test func sheetButtonsAndBotRepliesBecomeChoices() {
+        let options = prompt("npm test").options
+        let sheet = Array(options.prefix(FloatPromptAnswer.maxSheetButtons))
+        // A sheet button presses its own option.
+        #expect(FloatPromptAnswer.choice(from: .button(2), sheetOptions: sheet, currentOptions: options) == 3)
+        #expect(FloatPromptAnswer.choice(from: .button(9), sheetOptions: sheet, currentOptions: options) == nil)
+        // A bot reply is read like before.
+        #expect(FloatPromptAnswer.choice(from: .bot("1"), sheetOptions: sheet, currentOptions: options) == 1)
+        #expect(FloatPromptAnswer.choice(from: .bot("1 말고 3"), sheetOptions: sheet, currentOptions: options) == nil)
+    }
+
     @Test func telegramTextShowsTheMaskedDialog() {
         let p = prompt("curl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' https://x")
         let text = FloatPromptAnswer.telegramText(prompt: p, pane: "앱B", note: "배포 전 확인")
