@@ -115,30 +115,54 @@ enum FloatPromptAnswer {
     /// A folder-changing builtin (`cd`, `pushd`, `popd`, zsh's `chdir`) and the text after it up to
     /// the next command separator. The keyword ends at anything that cannot continue a command
     /// name, so `cd<x` and `cd${IFS}~` are seen too.
+    /// The keyword may follow anything that cannot be part of a name (`}cd`, `"cd`), so a spelling
+    /// that may run `cd` is never missed; a path part like `src/cd` is not one.
     static let cdPattern = try! NSRegularExpression(
-        pattern: #"(?:^|[\s;&|(`{!])(cd|pushd|popd|chdir)(?![A-Za-z0-9_.-])([^;&|)\n]*)"#)
+        pattern: #"(?<![A-Za-z0-9_./-])(cd|pushd|popd|chdir)(?![A-Za-z0-9_.-])([^;&|)\n]*)"#)
     static let globPattern = try! NSRegularExpression(pattern: #"[*?\[{]"#)
+    /// Anything the shell expands or reads before running: a variable or substitution (`$x`,
+    /// `${x}`, `$'..'`, `$".."`, `$(..)`), backticks, `eval`, or sourcing a file (`source`, `.`).
+    /// Any of them can spell a folder change no pattern sees (`${x}cd`, `$'cd'`, `"$c" ~/Library`).
+    static let shellExpansionPattern = try! NSRegularExpression(
+        pattern: #"[$`]|(?<![A-Za-z0-9_./-])(eval|source)(?![A-Za-z0-9_.-])|(?:^|[;&|(`{!\n])\s*\.(?=\s|$)"#)
+    /// Commands that can make, move or replace a folder (or a symlink to one) in the same command
+    /// as the `cd`: ln, mv, mkdir, rmdir, `rm` of a folder (-r/-R/-d), `cp -s`/`cp -l`, `install -d`.
+    static let folderReplacingPattern = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_.-])(ln|mv|mkdir|rmdir)(?![A-Za-z0-9_.-])"#
+            + #"|(?<![A-Za-z0-9_.-])rm(?:\s+[^;&|\n]*)?\s(-[A-Za-z]*[rRd][A-Za-z]*|--recursive|--dir)\b"#
+            + #"|(?<![A-Za-z0-9_.-])cp(?:\s+[^;&|\n]*)?\s-[A-Za-z]*[sl][A-Za-z]*\b"#
+            + #"|(?<![A-Za-z0-9_.-])install(?:\s+[^;&|\n]*)?\s-[A-Za-z]*d[A-Za-z]*\b"#)
     /// `cd` options that do not change where it goes (-L/-P only pick logical or physical paths).
     static let harmlessCdOption = try! NSRegularExpression(pattern: #"^-[LP]+$"#)
     /// A plain relative folder name: no ~, $, backtick, glob, quote, redirect or leading -, + or =.
     static let plainRelativeFolder = try! NSRegularExpression(pattern: #"^[A-Za-z0-9_.][A-Za-z0-9_./@%+,-]*$"#)
 
     /// True when `text` changes folder and uses a glob or brace expansion, unless the only folder
-    /// change is one `cd` to a plain relative folder that, symlinks followed, stays inside the
-    /// pane's project (`cd src && ls *.swift`). Fail-closed: everything else with a glob is the
+    /// change is one `cd` to a plain relative folder that exists now and, symlinks followed, stays
+    /// inside the pane's project (`cd src && ls *.swift`). Fail-closed: everything else with a glob is the
     /// owner's call — pushd/popd/chdir (directory stack), cd with no folder, `-`, `+N`/`-N`, two or
     /// more folders, a redirect or anything but a space right after the keyword, `~`, a variable or
     /// substitution, a ".." part, an absolute folder, a second folder change (it would be judged
-    /// against the wrong folder), CDPATH, and an unknown or non-project `cwd` (see `outsideProject`).
+    /// against the wrong folder), CDPATH, a folder that does not exist yet, a command that also
+    /// makes or replaces folders (`folderReplacingPattern`), any shell expansion, eval or sourcing
+    /// anywhere (`shellExpansionPattern`, even without a visible `cd`), and an unknown or
+    /// non-project `cwd` (see `outsideProject`). This is pattern matching, not a shell parser.
     /// From such a folder, relative globs can reach home, Library or FloatTerm's settings unseen.
     static func changesFolderOutOfReach(_ text: String, cwd: String?, home: String = NSHomeDirectory(),
                                         workRoots: [String]? = nil) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
-        guard globPattern.firstMatch(in: text, range: range) != nil else { return false }
+        // `${` is parameter expansion, not a brace glob: `echo ${HOME}` alone has no glob.
+        let globText = text.replacingOccurrences(of: "${", with: "$")
+        guard globPattern.firstMatch(in: globText, range: NSRange(globText.startIndex..., in: globText)) != nil else { return false }
+        // An expansion can hide a folder change from the patterns below: the owner's call.
+        if shellExpansionPattern.firstMatch(in: text, range: range) != nil { return true }
         let changes = cdPattern.matches(in: text, range: range)
         guard !changes.isEmpty else { return false }
-        // CDPATH turns any plain folder name into a jump anywhere.
+        // CDPATH turns any plain folder name into a jump anywhere; a second change would be judged
+        // against the wrong folder; a folder made or replaced in the same command is not the one
+        // checked now (`ln -s ~/Library x && cd x`).
         if text.contains("CDPATH") || changes.count > 1 { return true }
+        if folderReplacingPattern.firstMatch(in: text, range: range) != nil { return true }
         let match = changes[0]
         let keyword = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
         let args = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
@@ -147,7 +171,7 @@ enum FloatPromptAnswer {
     }
 
     /// True when `args` (the text after `cd`) is a space, optional -L/-P, and exactly one plain
-    /// relative folder that resolves (symlinks too) inside `cwd`.
+    /// relative folder that exists now and resolves (symlinks too) inside `cwd`.
     private static func cdStaysInProject(args: String, cwd: String?, home: String, workRoots: [String]?) -> Bool {
         // Something other than a space right after the keyword (`cd<x`, `cd$x`), or no folder at all.
         guard let first = args.unicodeScalars.first, CharacterSet.whitespaces.contains(first) else { return false }
@@ -156,6 +180,12 @@ enum FloatPromptAnswer {
         guard folders.count == 1, let target = folders.first,
               plainRelativeFolder.firstMatch(in: target, range: NSRange(target.startIndex..., in: target)) != nil,
               !target.split(separator: "/").contains("..") else { return false }
+        // The folder must exist now as a folder (symlinks followed): one that does not exist yet
+        // can be made a symlink out of the project by the same command.
+        guard let cwd else { return false }
+        var isFolder: ObjCBool = false
+        let url = URL(fileURLWithPath: target, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true))
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isFolder), isFolder.boolValue else { return false }
         return !outsideProject(target, cwd: cwd, home: home, workRoots: workRoots)
     }
 

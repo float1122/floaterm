@@ -185,16 +185,8 @@ struct FloatPromptHardeningTests {
         func reason(_ command: String, cwd: String? = paneFolder) -> String? {
             FloatPromptAnswer.ownerOnlyReason(prompt(command), cwd: cwd)
         }
-        // One plain relative `cd` into the pane's own folder with a glob: the controller's call.
-        for command in [
-            "cd src && ls *.swift",
-            "cd build && rm -f *.o",
-            "cd ./macos/Sources && grep -rn Float *.swift",
-            "cd src; ls {a,b}.swift",
-            "cd -P src && ls *.swift",
-        ] {
-            #expect(reason(command) == nil, "\(command)")
-        }
+        // (Plain relative `cd` into a real folder of the pane's project: see
+        // `folderChangesWithAGlobStayAllowedOnlyForExistingRealFolders`, which needs real folders.)
         // Targets that can reach home, Library or the settings, or cannot be judged.
         for command in [
             "cd ~/Library && cat Preferences/*",
@@ -264,6 +256,106 @@ struct FloatPromptHardeningTests {
         #expect(leaves("cd lib && ls *"))
         #expect(leaves("cd lib/ && cat *"))
         #expect(leaves("cd ./lib && cat *"))
+    }
+
+    /// A temp project with real `src`, `build` and `macos/Sources` folders, a symlink `lib` that
+    /// leaves it, a file `notes.txt`, and a judge that reads the command as `ownerOnlyReason` does.
+    private func withProject(_ body: (_ leaves: (String) -> Bool) throws -> Void) throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("float-cd-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let outside = base.appendingPathComponent("outside")
+        for folder in ["src", "build", "macos/Sources"] {
+            try fm.createDirectory(at: project.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: project.appendingPathComponent("lib"), withDestinationURL: outside)
+        try Data().write(to: project.appendingPathComponent("notes.txt"))
+        defer { try? fm.removeItem(at: base) }
+        try body { command in
+            FloatPromptAnswer.changesFolderOutOfReach(FloatPromptAnswer.settingsText(command), cwd: project.path,
+                                                      home: "/nonexistent-home", workRoots: [base.path])
+        }
+    }
+
+    @Test func folderChangesWithAGlobStayAllowedOnlyForExistingRealFolders() throws {
+        try withProject { leaves in
+            // One plain relative `cd` into a real folder of the pane's project: the controller's call.
+            for command in [
+                "cd src && ls *.swift",
+                "cd build && rm -f *.o",
+                "cd ./macos/Sources && grep -rn Float *.swift",
+                "cd src; ls {a,b}.swift",
+                "cd -P src && ls *.swift",
+                "cd src/ && ls *.swift",
+            ] {
+                #expect(!leaves(command), "\(command)")
+            }
+            // A folder that does not exist yet (it may become a symlink in the same command),
+            // a file, or a symlink out of the project.
+            for command in [
+                "cd x && cat Preferences/*",
+                "cd notes.txt && ls *",
+                "cd lib && ls *",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+        }
+    }
+
+    @Test func shellExpansionsThatCanHideAFolderChangeAreOwnerOnlyWithAGlob() throws {
+        try withProject { leaves in
+            for command in [
+                "${x}cd ~/Library && cat Preferences/*",
+                "$'cd' ~/Library && cat Preferences/*",
+                "$\"cd\" ~/Library && cat Preferences/*",
+                "\"$c\" ~/Library && cat Preferences/*",
+                "$c src && ls *",
+                "x=cd; $x src && ls *",
+                "}cd ~/Library && cat Preferences/*",
+                "`echo cd` ~/Library && cat Preferences/*",
+                "echo `pwd` && ls *",
+                "cd src && ls ${x:-*}",
+                "eval 'cd ~/Library' && cat Preferences/*",
+                "source ./go.sh && cat Preferences/*",
+                ". ./go.sh && cat Preferences/*",
+                "ls; . ./go.sh; cat *",
+            ] {
+                #expect(leaves(command), "\(command)")
+                #expect(FloatPromptAnswer.ownerOnlyReason(prompt(command), cwd: NSHomeDirectory() + "/Developer/app") != nil,
+                        "\(command)")
+            }
+            // Without a glob these stay out of this rule; `${HOME}` alone is no glob.
+            #expect(!leaves("echo $TERM"))
+            #expect(!leaves("echo ${HOME}"))
+            #expect(!leaves("find . -name x"))
+        }
+    }
+
+    @Test func replacingAFolderInTheSameCommandAsCdAndAGlobIsOwnerOnly() throws {
+        try withProject { leaves in
+            for command in [
+                "ln -s ~/Library x && cd x && cat Preferences/*",
+                "ln -sfn ~/Library src && cd src && cat Preferences/*",
+                "/bin/ln -s ~/Library src; cd src && cat Preferences/*",
+                "mkdir x; mv ~/Library x; cd x && ls *",
+                "mv src old && mv /tmp/l src && cd src && ls *",
+                "cp -s /tmp/l src && cd src && ls *",
+                "cp -Rl /tmp/l src && cd src && ls *",
+                "mkdir -p src && cd src && ls *",
+                "rmdir src && cd src && ls *",
+                "rm -rf src && cd src && ls *",
+                "rm -d src; cd src && ls *",
+                "rm --recursive src; cd src && ls *",
+                "install -d src && cd src && ls *",
+                "cd src && ls * && ln -s ~/Library y",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            // Removing or copying files (not folders) next to a plain cd stays allowed.
+            #expect(!leaves("cd build && rm -f *.o"))
+            #expect(!leaves("cd build && cp *.o ../out"))
+        }
     }
 
     @Test func aPaneWorkingInsideTheSettingsFoldersIsOwnerOnly() {
