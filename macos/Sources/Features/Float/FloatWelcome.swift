@@ -81,7 +81,7 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
     private init(state: FloatWelcomeState) {
         self.state = state
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 320),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 360),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false)
@@ -144,6 +144,12 @@ private struct FloatWelcomeView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            HStack {
+                Button(FloatAssistantLauncher.menuTitle) { FloatAssistantLauncher.open() }
+                Text("심부름(로그인·구매·메일·SNS)을 맡길 칸, 돈·보내기 전엔 물어봐요")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             HStack(spacing: 4) {
                 Text("컨트롤러 패널은 꼭 메신저와 연결하세요.")
                     .font(.callout)
@@ -159,6 +165,6 @@ private struct FloatWelcomeView: View {
             }
         }
         .padding(20)
-        .frame(width: 520, height: 320)
+        .frame(width: 520, height: 360)
     }
 }

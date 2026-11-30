@@ -75,6 +75,11 @@ let tools: [[String: Any]] = [
      "inputSchema": schema(["text": ["type": "string"], "timeout_ms": ["type": "integer"]])],
     ["name": "browser_ask_owner", "description": "Ask the owner on Telegram about the visible page, e.g. a CAPTCHA you must not solve yourself: sends a screenshot with a pixel grid and your question, and returns the same image. Then call browser_owner_reply and act on the answer with browser_click_at / browser_drag (grid numbers are screenshot pixels). Refused while a filled secret is visible.",
      "inputSchema": schema(["question": ["type": "string", "description": "What the owner should answer, in Korean (e.g. 캡챠: 신호등이 있는 칸 번호를 알려 줘)"]], required: ["question"])],
+    ["name": "assistant_confirm", "description": "Assistant panes (role assistant): ask the user before an errand whose kind is ask in ~/.config/floaterm/assistant (defaults: login and organize auto; signup, purchase, send, post, call, delete ask). Shows the user an in-app confirm sheet (and the messenger when the relay is set up) with your summary, and waits up to 2 minutes. On yes it grants a one-time approval for this pane and kind, valid 5 minutes, used by the next guarded click of that kind; auto grants at once; off refuses. 비서 칸에서 결제·보내기·게시·가입·전화·삭제 전에 먼저 불러.",
+     "inputSchema": schema([
+        "kind": ["type": "string", "enum": ["login", "signup", "purchase", "send", "post", "organize", "call", "delete"]],
+        "summary": ["type": "string", "description": "What, to whom, how much (e.g. 생수 2L x12 18,900원 결제 / reply to Kim: meeting moved to 3pm)"],
+     ], required: ["kind", "summary"])],
     ["name": "browser_owner_reply", "description": "Wait for the owner's Telegram reply to this pane's last browser_ask_owner (default 120000 ms, at most 600000). On timeout, call again to keep waiting.",
      "inputSchema": schema(["timeout_ms": ["type": "integer"]])],
     ["name": "browser_screenshot", "description": "Screenshot of the visible page (returns the image, its PNG path and pixel size; browser_click_at and browser_drag use these pixels).",
@@ -283,7 +288,8 @@ func handle(_ message: [String: Any]) {
             "instructions": paneID.isEmpty
                 ? "Not running inside a Floaterm pane; no tools available."
                 : "Controls the embedded browser attached to YOUR Floaterm pane. Use browser_snapshot to read the page and get element refs before clicking or typing. 다 쓰면 browser_close 를 불러 (a browser you opened closes after your turn ends and 10 minutes without browser calls, unless browser_open got keep=true or the user takes it over; use keep=true for flows that wait on the user). Also saves this pane's Claude session as a Floaterm preset (preset_save_session) when the user asks to add or save it as a preset. 기억 칸: 오너 결정·약속·남은 단계는 받자마자 note_set(task) 하고 끝나면 note_delete, 다음 세션에도 필요한 사실은 note_set(carry). 세션 시작·압축 뒤 자동으로 다시 보여. 비밀값은 넣지 마. 컨트롤러로 지정된 패널이라면 panes_list, events_since, pane_send_text, presets_list, preset_launch, pane_open, pane_close, sessions_restore_all, pane_resume, app_apply_update, todo_list, todo_add, todo_update 로 다른 Floaterm 패널들을 조율할 수 있어. 패널의 Claude가 비정상 종료(claude_exited, unexpected true)하면 pane_resume 으로 같은 패널에 세션을 되살려. 폴링하지 말고 events_since 로 이벤트 피드를 읽어 (cursor 이어 읽기)."
-                    + FloatContribute.instructions(for: FloatContribute.configured()),
+                    + FloatContribute.instructions(for: FloatContribute.configured())
+                    + FloatAssistant.instructions(config: FloatAssistant.configured(), callHook: FloatAssistant.callHook()),
         ])
     case "ping":
         result(id, [:])
@@ -293,7 +299,7 @@ func handle(_ message: [String: Any]) {
         let name = params["name"] as? String ?? ""
         var args = params["arguments"] as? [String: Any] ?? [:]
         // The socket wait follows timeout_ms; a reply wait defaults to 2 minutes, at most 10.
-        if name == "browser_owner_reply" {
+        if name == "browser_owner_reply" || name == "assistant_confirm" {
             args["timeout_ms"] = min(args["timeout_ms"] as? Int ?? 120_000, 600_000)
         }
         guard !paneID.isEmpty else {

@@ -42,6 +42,9 @@ enum FloatBrowserControl {
         if FloatTodoMineTools.handles(tool) {
             return FloatTodoMineTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
+        if FloatAssistantTools.handles(tool) {
+            return FloatAssistantTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
+        }
         if FloatControllerTools.handles(tool) {
             return FloatControllerTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
@@ -131,6 +134,18 @@ enum FloatBrowserControl {
             model.answerDialog(accept: accept, text: args["text"] as? String)
             return afterAction(model, .success(.init(text: "\(dialog.kind) 에 \(accept ? "확인" : "취소")로 답했어")), args, completion)
         }
+        // Assistant panes: clicks (and Enter-submits) that read like a purchase, send, post, sign-up, call or
+        // delete need the user's approval first (FloatAssistant). Other panes pass straight through.
+        guard ["browser_click", "browser_click_at", "browser_type"].contains(tool) else {
+            return performPageTool(tool, model: model, args: args, completion: completion)
+        }
+        FloatAssistantGuard.check(tool: tool, model: model, args: args) { refusal in
+            if let refusal { return completion(.failure(.init(message: refusal))) }
+            performPageTool(tool, model: model, args: args, completion: completion)
+        }
+    }
+
+    private static func performPageTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
         let webView = model.toolWebView
         switch tool {
         case "browser_dialog":

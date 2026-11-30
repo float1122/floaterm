@@ -127,7 +127,8 @@ chmod 755 "$MEM_DEST/mem"
 echo "==> floatterm-mcp (pane browser tools for Claude Code)"
 xcrun swiftc -O -target arm64-apple-macos13.0 \
   -o "$APP/Contents/MacOS/floatterm-mcp" "$ROOT/float/mcp/main.swift" \
-  "$ROOT/macos/Sources/Features/Float/FloatContribute.swift"
+  "$ROOT/macos/Sources/Features/Float/FloatContribute.swift" \
+  "$ROOT/macos/Sources/Features/Float/FloatAssistant.swift"
 
 if [ -n "$SIGN_IDENTITY" ]; then
   echo "==> signing with: $SIGN_IDENTITY"

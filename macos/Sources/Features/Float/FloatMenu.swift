@@ -56,6 +56,18 @@ final class FloatMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
         return item
     }
 
+    /// 「비서 칸 열기 / Open assistant pane」: a new claude tab with the assistant role. The target runs `openAssistant`.
+    static func makeAssistantItem(target: AnyObject) -> NSMenuItem {
+        let item = NSMenuItem(title: FloatAssistantLauncher.menuTitle, action: #selector(openAssistant), keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "person.crop.circle.badge.checkmark", accessibilityDescription: nil)
+        item.target = target
+        return item
+    }
+
+    @objc private func openAssistant() {
+        FloatAssistantLauncher.open()
+    }
+
     @objc private func toggleTodos() {
         FloatTodoWindowController.toggle()
     }
@@ -110,6 +122,8 @@ final class FloatMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
             menu.addItem(submenuItem("새 창으로 열기", presets, .window, symbol: "macwindow.badge.plus"))
         }
 
+        menu.addItem(.separator())
+        menu.addItem(Self.makeAssistantItem(target: self))
         menu.addItem(.separator())
         menu.addItem(settingsItem("프리셋 관리…", .presets, key: "p"))
         menu.addItem(settingsItem("Claude 계정…", .accounts))
