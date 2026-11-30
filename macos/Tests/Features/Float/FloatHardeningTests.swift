@@ -352,9 +352,98 @@ struct FloatPromptHardeningTests {
             ] {
                 #expect(leaves(command), "\(command)")
             }
-            // Removing or copying files (not folders) next to a plain cd stays allowed.
+            // Removing files (not folders) next to a plain cd stays allowed; copying is not on
+            // the read-only list (and `..` leaves the folder): the owner's call.
             #expect(!leaves("cd build && rm -f *.o"))
-            #expect(!leaves("cd build && cp *.o ../out"))
+            #expect(leaves("cd build && cp *.o ../out"))
+        }
+    }
+
+    @Test func aSourcedFileAnywhereIsOwnerOnlyWithACdOrAGlob() throws {
+        try withProject { leaves in
+            for command in [
+                "ls *.c && x=1 . ./go.sh",
+                "cd src && time . ./go.sh && ls *",
+                "cd src && ls *.c && command . ./go.sh",
+                "ls * && if . ./go.sh; then ls; fi",
+                "cd src && ls *.c; { . ./go.sh; }",
+                "cd src && . ./env.sh && make",
+                "cd src && eval x && make",
+                "ls * | source /dev/stdin",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            // `.` as a folder argument of a read-only command is no sourcing.
+            #expect(!leaves("cd src && find . -name *.swift"))
+            #expect(!leaves("find . -name *.plist"))
+        }
+    }
+
+    @Test func expansionsNextToAFolderChangeAreOwnerOnlyEvenWithoutAGlob() throws {
+        try withProject { leaves in
+            for command in [
+                "cd ~/Library && cat ${x:-Preferences}/com.x.plist",
+                "${x}cd ~/Library && cat Pref${y}erences/com.x.plist",
+                "cd src${x} && make",
+                "cd src && make $T",
+                "cd src && make `x`",
+                "pushd ${D} && make",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            #expect(!leaves("cd build && make"))
+            #expect(!leaves("echo ${HOME}"))
+        }
+    }
+
+    @Test func onlyReadOnlyCommandsMayFollowAPlainCdWithAGlob() throws {
+        try withProject { leaves in
+            for command in [
+                // Commands not on the read-only list, including ones that can swap folders.
+                "cd src && python3 x.py *.txt",
+                "cd src && touch *.a",
+                "cd src && ls *.c && ditto ~/Library x",
+                "cd src && ls * && rsync -a ~/Library/ x",
+                "cd src && ls * && tar xf a.tar",
+                "cd src && x=1 ls *.c",
+                "cd src && /bin/ls *.c",
+                // Redirection, tee, grouping and here-docs.
+                "cd src && ls *.c > out",
+                "cd src && ls *.c >> out",
+                "cd src && echo *.c >| out",
+                "cd src && ls *.c | tee out",
+                "cd src && (ls *.c)",
+                "cd src && { ls *.c; }",
+                "cd src && cat <<EOF *.c",
+                // Read-only commands used to write or run, rm beyond plain files, `..`.
+                "cd src && find . -name *.c -exec rm {} +",
+                "cd src && find . -name *.c -delete",
+                "cd src && find . -name *.c -execdir sh x {} +",
+                "cd src && find . -name *.c -ok rm {} +",
+                "cd src && rg --pre sh x *.c",
+                "cd src && tree -o out *.c",
+                "cd build && rm -rf *.o",
+                "cd build && rm -R *.o",
+                "cd build && rm -d *.o",
+                "cd build && rm -f ../*.o",
+                "cd build && rm -f x/*.o",
+                "cd src && ls ../*.swift",
+            ] {
+                #expect(leaves(command), "\(command)")
+            }
+            for command in [
+                "cd src && ls *.swift",
+                "cd build && rm -f *.o",
+                "cd src && grep -n foo *.swift | head",
+                "cd src && cat *.swift | wc -l",
+                "cd src && head -n 5 *.swift; tail *.swift",
+                "cd src && rg foo *.swift",
+                "cd src && stat *.swift && file *.swift && du -sh * && tree *",
+                "cd src && echo *.swift",
+                "cd src && printf x *.swift",
+            ] {
+                #expect(!leaves(command), "\(command)")
+            }
         }
     }
 

@@ -97,7 +97,13 @@ enum FloatPromptAnswer {
         if let toolFilePath { paths.append(toolFilePath) }
         if toolInput == unreadableToolInput { return "도구 입력 확인 불가" }
         if paths.contains(where: { outsideProject($0, cwd: cwd) }) { return "프로젝트 밖 파일" }
-        let texts = [prompt.policyText, prompt.policyText.replacingOccurrences(of: "\n", with: ""), toolInput ?? ""]
+        // Screen line breaks removed so a wrapped command still matches; the title stays its own
+        // line (glued to the command it would hide `cd` and make `Bash commandfind . …` one command).
+        let titleAndDetail = prompt.policyText.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let unwrapped = titleAndDetail.count == 2
+            ? titleAndDetail[0] + "\n" + titleAndDetail[1].replacingOccurrences(of: "\n", with: "")
+            : prompt.policyText
+        let texts = [prompt.policyText, unwrapped, toolInput ?? ""]
         for text in texts where !text.isEmpty {
             if let hit = ownerOnly.first(where: { $0.pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }) {
                 return hit.reason
@@ -120,54 +126,118 @@ enum FloatPromptAnswer {
     static let cdPattern = try! NSRegularExpression(
         pattern: #"(?<![A-Za-z0-9_./-])(cd|pushd|popd|chdir)(?![A-Za-z0-9_.-])([^;&|)\n]*)"#)
     static let globPattern = try! NSRegularExpression(pattern: #"[*?\[{]"#)
-    /// Anything the shell expands or reads before running: a variable or substitution (`$x`,
-    /// `${x}`, `$'..'`, `$".."`, `$(..)`), backticks, `eval`, or sourcing a file (`source`, `.`).
-    /// Any of them can spell a folder change no pattern sees (`${x}cd`, `$'cd'`, `"$c" ~/Library`).
-    static let shellExpansionPattern = try! NSRegularExpression(
-        pattern: #"[$`]|(?<![A-Za-z0-9_./-])(eval|source)(?![A-Za-z0-9_.-])|(?:^|[;&|(`{!\n])\s*\.(?=\s|$)"#)
-    /// Commands that can make, move or replace a folder (or a symlink to one) in the same command
-    /// as the `cd`: ln, mv, mkdir, rmdir, `rm` of a folder (-r/-R/-d), `cp -s`/`cp -l`, `install -d`.
-    static let folderReplacingPattern = try! NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9_.-])(ln|mv|mkdir|rmdir)(?![A-Za-z0-9_.-])"#
-            + #"|(?<![A-Za-z0-9_.-])rm(?:\s+[^;&|\n]*)?\s(-[A-Za-z]*[rRd][A-Za-z]*|--recursive|--dir)\b"#
-            + #"|(?<![A-Za-z0-9_.-])cp(?:\s+[^;&|\n]*)?\s-[A-Za-z]*[sl][A-Za-z]*\b"#
-            + #"|(?<![A-Za-z0-9_.-])install(?:\s+[^;&|\n]*)?\s-[A-Za-z]*d[A-Za-z]*\b"#)
+    /// Anything the shell expands before running: a variable or substitution (`$x`, `${x}`,
+    /// `$'..'`, `$".."`, `$(..)`) or backticks. Any of them can spell a folder change no pattern
+    /// sees (`${x}cd`, `$'cd'`, `"$c" ~/Library`).
+    static let shellExpansionPattern = try! NSRegularExpression(pattern: #"[$`]"#)
+    /// `eval` or `source` as a word anywhere: they run text no pattern sees.
+    static let evalOrSourcePattern = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_./-])(eval|source)(?![A-Za-z0-9_.-])"#)
+    /// Commands that only read (or print) and may follow a plain `cd` with a glob. Anything else,
+    /// including every command that could make, move or replace a folder, is the owner's call.
+    static let readOnlyCommands: Set<String> = [
+        "ls", "cat", "head", "tail", "grep", "rg", "wc", "file", "stat", "du", "tree", "echo", "printf", "find", "rm",
+    ]
+    /// Words that make a read-only command write, run or delete (find -exec, rg --pre, tree -o, file -C).
+    static let writingOptions: [String: [String]] = [
+        "find": ["-exec", "-ok", "-delete", "-fprint", "-fls"],
+        "rg": ["--pre"],
+        "tree": ["-o"],
+        "file": ["-C", "--compile"],
+    ]
     /// `cd` options that do not change where it goes (-L/-P only pick logical or physical paths).
     static let harmlessCdOption = try! NSRegularExpression(pattern: #"^-[LP]+$"#)
     /// A plain relative folder name: no ~, $, backtick, glob, quote, redirect or leading -, + or =.
     static let plainRelativeFolder = try! NSRegularExpression(pattern: #"^[A-Za-z0-9_.][A-Za-z0-9_./@%+,-]*$"#)
 
-    /// True when `text` changes folder and uses a glob or brace expansion, unless the only folder
-    /// change is one `cd` to a plain relative folder that exists now and, symlinks followed, stays
-    /// inside the pane's project (`cd src && ls *.swift`). Fail-closed: everything else with a glob is the
-    /// owner's call — pushd/popd/chdir (directory stack), cd with no folder, `-`, `+N`/`-N`, two or
-    /// more folders, a redirect or anything but a space right after the keyword, `~`, a variable or
-    /// substitution, a ".." part, an absolute folder, a second folder change (it would be judged
-    /// against the wrong folder), CDPATH, a folder that does not exist yet, a command that also
-    /// makes or replaces folders (`folderReplacingPattern`), any shell expansion, eval or sourcing
-    /// anywhere (`shellExpansionPattern`, even without a visible `cd`), and an unknown or
-    /// non-project `cwd` (see `outsideProject`). This is pattern matching, not a shell parser.
+    /// True when `text` may change folder out of reach. Fail-closed, in this order:
+    /// 1. a folder-change keyword (`cdPattern`) with any `$`, backtick or `${` anywhere, glob or not;
+    /// 2. with a folder-change keyword or a glob: `eval`/`source` as a word anywhere, or a standalone
+    ///    `.` word anywhere except as an argument of a read-only command (`find . -name *.c`);
+    /// 3. with a glob: any expansion, and any folder change except one `cd` to a plain relative
+    ///    folder that exists now and, symlinks followed, stays inside the pane's project, where
+    ///    every other simple command is read-only (`readOnlyCommand`) and the line has no
+    ///    grouping `(`, `{ }`, redirection or here-doc (`cd src && ls *.swift`).
+    /// Everything else with a glob is the owner's call: pushd/popd/chdir, cd with no folder, `-`,
+    /// `+N`/`-N`, two or more folders, `~`, a ".." part, an absolute folder, a second folder change,
+    /// CDPATH, a folder that does not exist yet, and an unknown or non-project `cwd` (see
+    /// `outsideProject`). This is pattern matching, not a shell parser.
     /// From such a folder, relative globs can reach home, Library or FloatTerm's settings unseen.
     static func changesFolderOutOfReach(_ text: String, cwd: String?, home: String = NSHomeDirectory(),
                                         workRoots: [String]? = nil) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
+        let changes = cdPattern.matches(in: text, range: range)
+        let hasExpansion = shellExpansionPattern.firstMatch(in: text, range: range) != nil
+        // Checked before any glob test and on the raw text: `${x}` next to a folder change.
+        if !changes.isEmpty && hasExpansion { return true }
         // `${` is parameter expansion, not a brace glob: `echo ${HOME}` alone has no glob.
         let globText = text.replacingOccurrences(of: "${", with: "$")
-        guard globPattern.firstMatch(in: globText, range: NSRange(globText.startIndex..., in: globText)) != nil else { return false }
-        // An expansion can hide a folder change from the patterns below: the owner's call.
-        if shellExpansionPattern.firstMatch(in: text, range: range) != nil { return true }
-        let changes = cdPattern.matches(in: text, range: range)
+        let hasGlob = globPattern.firstMatch(in: globText, range: NSRange(globText.startIndex..., in: globText)) != nil
+        guard hasGlob || !changes.isEmpty else { return false }
+        if evalOrSourcePattern.firstMatch(in: text, range: range) != nil || sourcesAFile(text) { return true }
+        guard hasGlob else { return false }
+        if hasExpansion { return true }
         guard !changes.isEmpty else { return false }
         // CDPATH turns any plain folder name into a jump anywhere; a second change would be judged
-        // against the wrong folder; a folder made or replaced in the same command is not the one
-        // checked now (`ln -s ~/Library x && cd x`).
+        // against the wrong folder.
         if text.contains("CDPATH") || changes.count > 1 { return true }
-        if folderReplacingPattern.firstMatch(in: text, range: range) != nil { return true }
         let match = changes[0]
         let keyword = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
         let args = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
-        guard keyword == "cd" else { return true }
-        return !cdStaysInProject(args: args, cwd: cwd, home: home, workRoots: workRoots)
+        guard keyword == "cd", cdStaysInProject(args: args, cwd: cwd, home: home, workRoots: workRoots) else { return true }
+        return !onlyReadOnlyBesidesCd(text)
+    }
+
+    /// The simple commands of `text` as words, split at `;`, `&`, `|`, newlines, parentheses and
+    /// backticks (so a group or substitution never hides a command's start).
+    static func simpleCommands(_ text: String) -> [[String]] {
+        text.split(whereSeparator: { ";&|\n()`".contains($0) })
+            .map { $0.split(whereSeparator: \.isWhitespace).map(String.init) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// True when a standalone `.` word (sourcing) appears anywhere, unless it is an argument of a
+    /// read-only command (`find . -name x`, `ls .`).
+    static func sourcesAFile(_ text: String) -> Bool {
+        simpleCommands(text).contains { words in
+            guard let dot = words.firstIndex(of: ".") else { return false }
+            return dot == 0 || !readOnlyCommand(words)
+        }
+    }
+
+    /// True when every simple command but the one `cd` is read-only and the line has no grouping,
+    /// redirection, here-doc or `tee`.
+    private static func onlyReadOnlyBesidesCd(_ text: String) -> Bool {
+        if text.contains(where: { "()<>".contains($0) }) { return false }
+        let commands = simpleCommands(text)
+        if commands.contains(where: { $0.contains("{") || $0.contains("}") }) { return false }
+        return commands.allSatisfy { $0.first == "cd" || readOnlyCommand($0) }
+    }
+
+    /// True when `words` start with a command on `readOnlyCommands` used only to read: no `..`
+    /// part in any word, no writing option (`writingOptions`), and `rm` only as `rm -f` of plain
+    /// file globs in this folder (no -r/-R/-d, no `/` or `~`).
+    static func readOnlyCommand(_ words: [String]) -> Bool {
+        guard let name = words.first, readOnlyCommands.contains(name) else { return false }
+        let args = words.dropFirst()
+        if args.contains(where: { $0.split(separator: "/").contains("..") }) { return false }
+        for option in writingOptions[name] ?? [] where args.contains(where: { matchesOption($0, option) }) { return false }
+        guard name == "rm" else { return true }
+        let operands = args.filter { !$0.hasPrefix("-") }
+        let optionsArePlainForce = args.filter { $0.hasPrefix("-") }.allSatisfy { $0.range(of: #"^-f+$"#, options: .regularExpression) != nil }
+        return optionsArePlainForce && !operands.isEmpty && operands.allSatisfy { word in
+            !word.contains("/") && !word.hasPrefix("~")
+                && globPattern.firstMatch(in: word, range: NSRange(word.startIndex..., in: word)) != nil
+        }
+    }
+
+    /// A one-letter short option (`-o`) also matches inside combined flags (`-ao`); longer ones
+    /// match as a prefix (`-execdir`, `--pre=sh`).
+    private static func matchesOption(_ word: String, _ option: String) -> Bool {
+        if option.count == 2, option.hasPrefix("-"), word.hasPrefix("-"), !word.hasPrefix("--") {
+            return word.dropFirst().contains(option.last!)
+        }
+        return word.hasPrefix(option)
     }
 
     /// True when `args` (the text after `cd`) is a space, optional -L/-P, and exactly one plain
