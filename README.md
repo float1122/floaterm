@@ -1,5 +1,11 @@
 # Floaterm (플로텀)
 
+> **처음이세요? 쓰는 AI(Claude Code 등)를 켜고 이 문서 링크를 주세요 / New here? Open your AI (Claude Code etc.) and give it this link:**
+> https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md
+>
+> - KO: `https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md 를 읽고 이 Mac에 Floaterm을 차근차근 설치·설정해 줘. 비밀값이나 권한이 필요한 일은 하기 전에 나한테 먼저 물어봐.`
+> - EN: `Read https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md and set up Floaterm on this Mac step by step, asking me before anything that needs a secret or a permission.`
+
 Claude Code 여러 세션을 조율하는 macOS 터미널. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만든 앱이에요. (Vim 플러그인 vim-floaterm과는 다른 프로젝트예요.)
 
 > **먼저 읽어 주세요 — 면책**
