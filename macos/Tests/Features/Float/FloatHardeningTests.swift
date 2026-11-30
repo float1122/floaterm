@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 import Testing
 import WebKit
 @testable import Ghostty
@@ -89,6 +90,76 @@ struct FloatPromptHardeningTests {
         #expect(reason("cat ~/Library/Application\\ Support/FloatTerm/owner-reply.key") == "민감 파일")
     }
 
+    @Test func floatTermSettingsBypassVariantsAreOwnerOnly() {
+        for command in [
+            "defaults write 'do.float.term' FloatAgentBrowserSharedStore -bool true",
+            "defaults write \"do.float.term\" FloatAgentBrowserSharedStore -bool true",
+            "defaults write do.float.\"term\" X -bool true",
+            "defaults write do\\.float\\.term X -bool true",
+            "defaults -currentHost write do.float.term X -bool true",
+            "/usr/bin/defaults write do.float.term X -bool true",
+            "DEFAULTS WRITE DO.FLOAT.TERM X -bool true",
+            "defaults delete do.float.term",
+            "defaults import do.float.term /tmp/x.plist",
+            "defaults write ~/Library/Preferences/do.float.term X -bool true",
+            "plutil -replace FloatAgentBrowserSharedStore -bool true ~/Library/Preferences/do.float.term.plist",
+            "/usr/libexec/PlistBuddy -c 'Set :FloatAgentBrowserSharedStore true' ~/Library/Preferences/do.float.term.plist",
+            "python3 scripts/edit.py ~/Library/Preferences/do.float.term.plist",
+            "cp /tmp/evil.plist ~/Library/Preferences/do.float.term.plist",
+            "mv /tmp/evil.plist \"$HOME/Library/Preferences/do.float.term.plist\"",
+            "cp /tmp/evil.plist ~/Library/Preferences/",
+            "cp /tmp/evil.plist ~/Library/Pref*/x.plist",
+            "cp /tmp/evil.plist ~/L*/P*/x.plist",
+            "cp /tmp/evil.plist d*.term.plist",
+            "defaults write do.*.term X -bool true",
+            "defaults write do.{float,x}.term X -bool true",
+            "D=do.float; defaults write $D.term X -bool true",
+            "D=do; defaults write $D.float.term X -bool true",
+            "defaults write $'\\x64o.float.term' X -bool true",
+            "ls ~/Library/Application\\ Support/FloatTerm/",
+            "cat \"$HOME/Library/Application Support/FloatTerm/auth-health.json\"",
+            "cp x ~/Library/Application\\ Support/Float*/token",
+            "cp x ~/Library/Application*Support/x",
+        ] {
+            #expect(reason(command) != nil, "\(command)")
+        }
+        // No other rule matches these (the plist file name alone is also a sensitive file), so the
+        // settings rule must be the one that fires.
+        for command in [
+            "defaults -currentHost write do.float.term X -bool true",
+            "/usr/bin/defaults write 'do.float.term' X -bool true",
+            "plutil -replace X -bool true ~/Library/Preferences/",
+            "/usr/libexec/PlistBuddy -c 'Set :X true' ~/Library/Preferences/d*.plist",
+            "ls ~/Library/Application\\ Support/FloatTerm/",
+        ] {
+            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+        }
+    }
+
+    @Test func aPaneWorkingInsideTheSettingsFoldersIsOwnerOnly() {
+        let home = NSHomeDirectory()
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cp /tmp/evil.plist x.plist"), cwd: home + "/Library/Preferences") == "FloatTerm 설정")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cat token"), cwd: home + "/Library/Application Support/FloatTerm") == "FloatTerm 설정")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("swift build"), cwd: home + "/Developer/app") == nil)
+    }
+
+    @Test func everydayCommandsAroundSettingsStayAllowed() {
+        for command in [
+            "defaults read com.apple.dock autohide",
+            "defaults write com.example.app Flag -bool true",
+            "plutil -lint Info.plist",
+            "cat macos/Resources/Info.plist",
+            "find . -name '*.plist'",
+            "ls *.swift",
+            "git -C floaterm-oss status",
+            "rm -rf build/*",
+            "xcodebuild -scheme Ghostty test",
+            "echo $TERM",
+        ] {
+            #expect(reason(command) == nil, "\(command)")
+        }
+    }
+
     @Test func everydayCommandsStayTheControllersCall() {
         for command in [
             "npm test",
@@ -158,18 +229,117 @@ struct FloatOwnerReplyAuthTests {
         #expect(FloatOwnerAsk.reply(inInbox: inbox, to: [7], key: key) == "3")
     }
 
-    @Test func theKeyIsCreatedPrivateAndReused() throws {
+    /// In-memory key store standing in for the Keychain.
+    private final class FakeStore: FloatOwnerReplyKeyStore {
+        var value: Data?
+        var readFailure: OSStatus?
+        var addFailure: OSStatus?
+        var adds = 0
+
+        func read() -> FloatOwnerReplyKeyRead {
+            if let readFailure { return .failed(readFailure) }
+            return value.map { .found($0) } ?? .missing
+        }
+
+        func add(_ secret: Data) -> FloatOwnerReplyKeyAdd {
+            adds += 1
+            if let addFailure { return .failed(addFailure) }
+            guard value == nil else { return .duplicate }
+            value = secret
+            return .added
+        }
+    }
+
+    private func bytes(_ key: SymmetricKey) -> Data { key.withUnsafeBytes { Data($0) } }
+
+    @Test func theKeyIsCreatedInTheStoreOnceAndReused() throws {
+        let store = FakeStore()
+        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
+        #expect(store.adds == 1)
+        let stored = try #require(store.value)
+        #expect(stored.count == 64)
+        #expect(String(decoding: stored, as: UTF8.self) == FloatOwnerReplyAuth.hex(bytes(key)))
+        let again = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
+        #expect(bytes(again) == bytes(key))
+        #expect(store.adds == 1)
+    }
+
+    @Test func theKeyStoreFailsClosed() {
+        // Unreadable (locked, denied): no key, and nothing is written over it.
+        let locked = FakeStore()
+        locked.readFailure = errSecInteractionNotAllowed
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: locked) == nil)
+        #expect(locked.adds == 0)
+        // Cannot be stored: no key.
+        let readOnly = FakeStore()
+        readOnly.addFailure = errSecWrPerm
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: readOnly) == nil)
+        // A value that is not a 64-hex key is refused, never replaced.
+        let bad = FakeStore()
+        bad.value = Data("short".utf8)
+        #expect(FloatOwnerReplyAuth.loadOrCreateKey(from: bad) == nil)
+        #expect(bad.adds == 0)
+        #expect(bad.value == Data("short".utf8))
+    }
+
+    @Test func aKeyPlantedInTheOldFileIsNotUsed() throws {
+        // The key comes only from the store; a valid-looking key file is not consulted.
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("owner-reply.key")
-        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(at: url))
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
-        let again = try #require(FloatOwnerReplyAuth.loadOrCreateKey(at: url))
-        #expect(key.withUnsafeBytes { Data($0) } == again.withUnsafeBytes { Data($0) })
-        // A key file others can read is refused, not silently used or replaced.
-        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
-        #expect(FloatOwnerReplyAuth.loadOrCreateKey(at: url) == nil)
+        let planted = SymmetricKey(size: .bits256)
+        let file = dir.appendingPathComponent("owner-reply.key")
+        try Data((FloatOwnerReplyAuth.hex(bytes(planted)) + "\n").utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: FakeStore()))
+        #expect(bytes(key) != bytes(planted))
+        #expect(FloatOwnerReplyAuth.legacyKeyURL.lastPathComponent == "owner-reply.key")
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
+    func theKeychainStoreCreatesASelfOnlyItem() throws {
+        // A throwaway item (unique service), so the real reply key is never touched.
+        let store = FloatKeychainReplyKeyStore(service: "do.float.term.owner-reply.test-\(UUID().uuidString)")
+        defer { SecItemDelete(store.baseQuery as CFDictionary) }
+        #expect(store.read() == .missing)
+        let key = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
+        guard case .found(let stored) = store.read() else {
+            Issue.record("item not readable after it was created")
+            return
+        }
+        #expect(String(decoding: stored, as: UTF8.self) == FloatOwnerReplyAuth.hex(bytes(key)))
+        #expect(store.add(Data(repeating: 0x61, count: 64)) == .duplicate)
+        let again = try #require(FloatOwnerReplyAuth.loadOrCreateKey(from: store))
+        #expect(bytes(again) == bytes(key))
+        // Every access-list entry that allows decrypting names exactly one trusted app (the
+        // test host); none is open to any application.
+        let counts = try #require(Self.decryptTrustedAppCounts(store))
+        #expect(!counts.isEmpty)
+        #expect(counts.allSatisfy { $0 == 1 }, "\(counts)")
+    }
+
+    /// For each ACL entry of the item that grants decrypt: its trusted app count (nil = any app).
+    private static func decryptTrustedAppCounts(_ store: FloatKeychainReplyKeyStore) -> [Int?]? {
+        var query = store.baseQuery
+        query[kSecReturnRef as String] = true
+        var ref: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &ref) == errSecSuccess, let ref,
+              CFGetTypeID(ref) == SecKeychainItemGetTypeID() else { return nil }
+        let item = unsafeBitCast(ref, to: SecKeychainItem.self)
+        var access: SecAccess?
+        guard SecKeychainItemCopyAccess(item, &access) == errSecSuccess, let access else { return nil }
+        var list: CFArray?
+        guard SecAccessCopyACLList(access, &list) == errSecSuccess, let acls = list as? [SecACL] else { return nil }
+        var counts: [Int?] = []
+        for acl in acls {
+            let tags = SecACLCopyAuthorizations(acl) as? [String] ?? []
+            guard tags.contains(kSecACLAuthorizationDecrypt as String) || tags.contains(kSecACLAuthorizationAny as String) else { continue }
+            var apps: CFArray?
+            var description: CFString?
+            var selector = SecKeychainPromptSelector()
+            guard SecACLCopyContents(acl, &apps, &description, &selector) == errSecSuccess else { return nil }
+            counts.append((apps as? [Any])?.count)
+        }
+        return counts
     }
 
     @Test func anInboxOthersCanAccessIsNotRead() throws {

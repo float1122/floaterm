@@ -113,7 +113,7 @@ enum FloatOwnerAsk {
         }
         // Replies only count when the relay signs them with this key; without it, don't ask.
         guard FloatOwnerReplyAuth.loadOrCreateKey() != nil else {
-            return completion(.failure(.init(message: "답장 확인 키(owner-reply.key)를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
+            return completion(.failure(.init(message: "키체인의 답장 확인 키를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
         }
         let message = caption(question: question, host: host)
         DispatchQueue.global(qos: .userInitiated).async {

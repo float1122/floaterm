@@ -91,7 +91,7 @@ bin/flh start && bin/flh status    # 로컬 라우터(127.0.0.1:3001)와 모델�
 |---|---|
 | `ZIG`, `FLOAT_JOBS`, `FLOATTERM_SIGN_IDENTITY` | 빌드 |
 | `FLOATTERM_ALERT_BIN` | 알림 중계 실행 파일(`send` 인자, 본문은 표준입력). 텔레그램 봇 스크립트 등 |
-| 중계 답장 서명 (`mac`) | Owner replies in `~/.claude/channels/floaterm/inbox.jsonl` count only when the relay adds `mac` = HMAC-SHA256(key in `~/Library/Application Support/FloatTerm/owner-reply.key`, `floaterm-reply-v1\n<reply_to>\n<message_id>\n<text>`) and the inbox is mode 0600. Unsigned replies are ignored. |
+| 중계 답장 서명 (`mac`) | Owner replies in `~/.claude/channels/floaterm/inbox.jsonl` count only when the relay adds `mac` = HMAC-SHA256(key, `floaterm-reply-v1\n<reply_to>\n<message_id>\n<text>`) and the inbox is mode 0600. Unsigned replies are ignored. The key is a login Keychain generic password (service `do.float.term.owner-reply`, account `floaterm-reply-v1`) that only FloatTerm may read. The relay must be its own compiled/signed executable that reads the item with the Keychain API; approve its one-time Keychain prompt with "Always Allow". Never allow `security`, `node`, `python3`, a shell or a terminal, or panes could read the key. The old `owner-reply.key` file is no longer used. |
 | `MEM_DB`, `MEM_TAGGER_URL`, `MEM_TAGGER_KEY_FILE`, `MEM_DREAM_KEY_FILE`, `MEM_TIERS` | 기억 엔진 |
 | `FLH_ALERTS`, `FLH_REDACT` | 무료 파이프라인 |
 

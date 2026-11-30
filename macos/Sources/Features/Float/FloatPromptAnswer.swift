@@ -38,9 +38,41 @@ enum FloatPromptAnswer {
         ("네트워크 복사·전송", #"(^|[\s;&|(/])(scp|sftp|nc|ncat|netcat|socat)(\s|$)|\brsync\b[^\n;&|]*\s[\w.@-]+:|\bcurl\b[^\n;&|]*\s(-T|--upload-file|-F|--form|-d\s*@|--data(-binary|-raw|-urlencode)?[\s=]+@)|\bwget\b[^\n;&|]*\s--(post|body)-file\b|\|\s*(ssh|nc|ncat|socat)\b"#),
         // AppleScript/JXA drives other apps with the user's rights (mail, keychain prompts, Finder).
         ("AppleScript", #"(^|[\s;&|(/])osascript\b"#),
-        // FloatTerm's own settings (e.g. the agent browser's shared-store opt-in) are the owner's.
-        ("FloatTerm 설정", #"\bdefaults\s+(write|delete|import)\s+do\.float\.term\b"#),
     ].map { ($0.0, try! NSRegularExpression(pattern: $0.1)) }
+
+    /// FloatTerm's own settings and support folder are the owner's: the preference domain
+    /// (e.g. the agent browser's shared-store opt-in), its plist, and Application Support/FloatTerm
+    /// (tokens, hook scripts, state). Any mention counts, whatever the tool (`defaults` in any form,
+    /// `plutil`, `PlistBuddy`, `cp`/`mv`, a script), so these run on `settingsText(_:)`, where quotes
+    /// and backslashes are taken out. Everyday commands never name these places.
+    static let appSettingsReason = "FloatTerm 설정"
+    static let appSettingsPatterns: [NSRegularExpression] = [
+        // The preference domain in any spelling: do.float.term, do?float*, float.term, do.{float,x}.term.
+        #"(?i)\bdo[^a-z0-9\s]{1,3}float|\bfloat[^a-z0-9\s]{1,3}term\b"#,
+        // Anything under ~/Library/Preferences (also Pref*), or a glob right under home or Library.
+        #"(?i)library/+pref|library/+[^\s/]*[*?\[]|(~|\$\{?home\}?|/users/+[^\s/]+)/+[^\s/]*[*?\[]"#,
+        // The support folder, also through a glob or a variable (Application*Support/Float*).
+        #"(?i)application\s*support/+[^\s/]*(float|[*?\[$])|application[^\s/]*[*?\[]"#,
+        // A glob that could reach the plist or the domain (d*.term.plist, do.*.term, *float_term*).
+        // A bare `*.plist` stays allowed: inside a project it cannot reach the preferences folder.
+        #"(?i)[*?\[][^\s]*(\.term\b|float\W?term)|float\W?term[^\s]*[*?\[]|\bdo\.[*?\[]"#,
+    ].map { try! NSRegularExpression(pattern: $0) }
+    /// ANSI-C quoting with escapes (`$'\x64o...'`) spells names that no pattern can see.
+    static let ansiEscapePattern = try! NSRegularExpression(pattern: #"\$'[^']*\\"#)
+
+    /// `text` with quotes and backslashes removed, so `"do.float".term`, `do\.float\.term` and
+    /// `Application\ Support` read as plain names.
+    static func settingsText(_ text: String) -> String {
+        text.filter { $0 != "'" && $0 != "\"" && $0 != "\\" }
+    }
+
+    /// True when `text` (a command, path or folder) names FloatTerm's settings or support folder.
+    static func mentionsAppSettings(_ text: String) -> Bool {
+        if ansiEscapePattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil { return true }
+        let plain = settingsText(text)
+        let range = NSRange(plain.startIndex..., in: plain)
+        return appSettingsPatterns.contains { $0.firstMatch(in: plain, range: range) != nil }
+    }
 
     /// Why the controller alone may not approve this dialog, or nil. Reads the dialog's raw text
     /// (also with screen line breaks removed, so a wrapped command still matches) and, when given,
@@ -59,6 +91,9 @@ enum FloatPromptAnswer {
             if let hit = ownerOnly.first(where: { $0.pattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }) {
                 return hit.reason
             }
+        }
+        if (texts + paths + [cwd ?? ""]).contains(where: { !$0.isEmpty && mentionsAppSettings($0) }) {
+            return appSettingsReason
         }
         return nil
     }
@@ -248,7 +283,7 @@ enum FloatPromptAnswer {
         }
         // The reply is only trusted when the relay signs it with this key (FloatOwnerReplyAuth).
         guard FloatOwnerReplyAuth.loadOrCreateKey() != nil else {
-            return completion(.failure(.init(message: "답장 확인 키(owner-reply.key)를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
+            return completion(.failure(.init(message: "키체인의 답장 확인 키를 읽거나 만들 수 없어서 오너에게 묻지 않았어")))
         }
         let name = FloatUsageMonitor.shared.byPane[paneID]?.sessionName ?? paneID
         let text = telegramText(prompt: prompt, pane: name, note: note)
