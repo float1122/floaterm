@@ -180,13 +180,18 @@ struct FloatPromptHardeningTests {
     }
 
     @Test func changingFolderWithAGlobIsOwnerOnlyOnlyWhenItCanReachProtectedPlaces() {
-        // Relative folders inside the project with a glob: the controller's call.
+        let home = NSHomeDirectory()
+        let paneFolder = home + "/Developer/app"
+        func reason(_ command: String, cwd: String? = paneFolder) -> String? {
+            FloatPromptAnswer.ownerOnlyReason(prompt(command), cwd: cwd)
+        }
+        // One plain relative `cd` into the pane's own folder with a glob: the controller's call.
         for command in [
             "cd src && ls *.swift",
             "cd build && rm -f *.o",
-            "pushd tests && ls *_test.py",
             "cd ./macos/Sources && grep -rn Float *.swift",
             "cd src; ls {a,b}.swift",
+            "cd -P src && ls *.swift",
         ] {
             #expect(reason(command) == nil, "\(command)")
         }
@@ -200,26 +205,65 @@ struct FloatPromptHardeningTests {
             "cd $D && ls *",
             "cd ${D} && ls *",
             "cd ~other && ls *",
+            "cd .. && ls *",
             "cd .. && cd .. && ls Library/*",
             "cd ../.. && ls L*",
             "cd /Users/x && ls *",
-            "pushd -n ~ && ls *",
             "cd;ls Lib*/Pref*/*.plist",
             "cd&&cat Lib*/Pref*/*.plist",
             "cd${IFS}~&&cat Lib*/Pref*/*.plist",
             "CDPATH=~/Library cd Preferences && cat *.plist",
             "cd Lib*/Pref* && cat *.plist",
             "cd .conf* && ls *",
+            // More than one folder argument, redirects after the keyword, stack arguments,
+            // a second folder change (judged against the pane folder it would miss a symlink).
+            "cd a b && ls *",
+            "cd<x && ls *",
+            "cd>x && ls *",
+            "cd +1 && ls *",
+            "cd -1 && ls *",
+            "cd src && cd lib && ls *",
+            "chdir src && ls *",
+            // pushd and popd with a glob are always the owner's call (directory stack).
+            "pushd tests && ls *_test.py",
+            "pushd -n ~ && ls *",
+            "pushd +1 && ls *",
+            "pushd -1 && ls *",
+            "popd && ls *",
+            "popd +1 && ls *",
         ] {
             #expect(reason(command) == "FloatTerm 설정", "\(command)")
         }
+        // No pane folder known, or home itself (no project boundary): the owner's call.
+        #expect(reason("cd src && ls *.swift", cwd: nil) == "FloatTerm 설정")
+        #expect(reason("cd src && ls *", cwd: home) == "FloatTerm 설정")
         // Command substitution in the target is already owner-only as indirect execution.
         #expect(reason("cd $(echo ~) && ls *") != nil)
         #expect(reason("cd `echo ~` && ls *") != nil)
-        // An absolute folder inside the pane's own folder is fine; outside it is not.
-        let home = NSHomeDirectory()
-        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cd \(home)/Developer/app/src && ls *.swift"), cwd: home + "/Developer/app") == nil)
-        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cd \(home)/Developer && ls *"), cwd: home + "/Developer/app") == "FloatTerm 설정")
+        // Absolute folders with a glob are the owner's call, even inside the pane's own folder.
+        #expect(reason("cd \(home)/Developer/app/src && ls *.swift") == "FloatTerm 설정")
+        #expect(reason("cd \(home)/Developer && ls *") == "FloatTerm 설정")
+        // Without a glob, a folder change stays the controller's call.
+        #expect(reason("cd build && make") == nil)
+    }
+
+    @Test func changingFolderThroughASymlinkOutOfTheProjectIsOwnerOnly() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("float-cd-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("project")
+        let outside = base.appendingPathComponent("outside")
+        try fm.createDirectory(at: project.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: project.appendingPathComponent("lib"), withDestinationURL: outside)
+        defer { try? fm.removeItem(at: base) }
+        func leaves(_ command: String) -> Bool {
+            FloatPromptAnswer.changesFolderOutOfReach(command, cwd: project.path, home: "/nonexistent-home",
+                                                      workRoots: [base.path])
+        }
+        #expect(!leaves("cd src && ls *.swift"))
+        #expect(leaves("cd lib && ls *"))
+        #expect(leaves("cd lib/ && cat *"))
+        #expect(leaves("cd ./lib && cat *"))
     }
 
     @Test func aPaneWorkingInsideTheSettingsFoldersIsOwnerOnly() {

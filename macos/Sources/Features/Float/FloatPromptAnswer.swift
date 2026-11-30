@@ -112,37 +112,51 @@ enum FloatPromptAnswer {
         return nil
     }
 
-    static let cdPattern = try! NSRegularExpression(pattern: #"(?:^|[\s;&|(])(?:cd|pushd)(?=[\s;&|)$]|$)([^;&|)\n]*)"#)
+    /// A folder-changing builtin (`cd`, `pushd`, `popd`, zsh's `chdir`) and the text after it up to
+    /// the next command separator. The keyword ends at anything that cannot continue a command
+    /// name, so `cd<x` and `cd${IFS}~` are seen too.
+    static let cdPattern = try! NSRegularExpression(
+        pattern: #"(?:^|[\s;&|(`{!])(cd|pushd|popd|chdir)(?![A-Za-z0-9_.-])([^;&|)\n]*)"#)
     static let globPattern = try! NSRegularExpression(pattern: #"[*?\[{]"#)
+    /// `cd` options that do not change where it goes (-L/-P only pick logical or physical paths).
+    static let harmlessCdOption = try! NSRegularExpression(pattern: #"^-[LP]+$"#)
+    /// A plain relative folder name: no ~, $, backtick, glob, quote, redirect or leading -, + or =.
+    static let plainRelativeFolder = try! NSRegularExpression(pattern: #"^[A-Za-z0-9_.][A-Za-z0-9_./@%+,-]*$"#)
 
-    /// True when `text` changes folder (cd/pushd) and uses a glob or brace expansion, and some
-    /// folder change may leave the pane's project: no target (home), `-`, `~` in any form, a
-    /// variable or substitution, a ".." part, or an absolute folder outside `cwd` (any absolute
-    /// folder when `cwd` is unknown). From such a folder, relative globs can reach home, Library or
-    /// FloatTerm's settings unseen. Relative folders inside the project (`cd src && ls *.swift`) pass.
-    static func changesFolderOutOfReach(_ text: String, cwd: String?) -> Bool {
+    /// True when `text` changes folder and uses a glob or brace expansion, unless the only folder
+    /// change is one `cd` to a plain relative folder that, symlinks followed, stays inside the
+    /// pane's project (`cd src && ls *.swift`). Fail-closed: everything else with a glob is the
+    /// owner's call — pushd/popd/chdir (directory stack), cd with no folder, `-`, `+N`/`-N`, two or
+    /// more folders, a redirect or anything but a space right after the keyword, `~`, a variable or
+    /// substitution, a ".." part, an absolute folder, a second folder change (it would be judged
+    /// against the wrong folder), CDPATH, and an unknown or non-project `cwd` (see `outsideProject`).
+    /// From such a folder, relative globs can reach home, Library or FloatTerm's settings unseen.
+    static func changesFolderOutOfReach(_ text: String, cwd: String?, home: String = NSHomeDirectory(),
+                                        workRoots: [String]? = nil) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
         guard globPattern.firstMatch(in: text, range: range) != nil else { return false }
+        let changes = cdPattern.matches(in: text, range: range)
+        guard !changes.isEmpty else { return false }
         // CDPATH turns any plain folder name into a jump anywhere.
-        if text.contains("CDPATH") { return true }
-        return cdPattern.matches(in: text, range: range).contains { match in
-            let args = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
-            let words = args.split(whereSeparator: \.isWhitespace).map(String.init)
-            return mayLeaveProject(words.first { !$0.hasPrefix("-") || $0 == "-" }, cwd: cwd)
-        }
+        if text.contains("CDPATH") || changes.count > 1 { return true }
+        let match = changes[0]
+        let keyword = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+        let args = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
+        guard keyword == "cd" else { return true }
+        return !cdStaysInProject(args: args, cwd: cwd, home: home, workRoots: workRoots)
     }
 
-    private static func mayLeaveProject(_ target: String?, cwd: String?) -> Bool {
-        guard let target, target != "-" else { return true }
-        if target.contains("$") || target.contains("`") || target.hasPrefix("~") { return true }
-        // A globbed folder name can match anything below, e.g. Lib*/Pref* from home.
-        if target.rangeOfCharacter(from: CharacterSet(charactersIn: "*?[{")) != nil { return true }
-        if target.split(separator: "/").contains("..") { return true }
-        guard target.hasPrefix("/") else { return false }
-        guard let cwd, cwd.hasPrefix("/") else { return true }
-        let path = URL(fileURLWithPath: target).standardizedFileURL.path
-        let root = URL(fileURLWithPath: cwd).standardizedFileURL.path
-        return !(path == root || path.hasPrefix(root + "/"))
+    /// True when `args` (the text after `cd`) is a space, optional -L/-P, and exactly one plain
+    /// relative folder that resolves (symlinks too) inside `cwd`.
+    private static func cdStaysInProject(args: String, cwd: String?, home: String, workRoots: [String]?) -> Bool {
+        // Something other than a space right after the keyword (`cd<x`, `cd$x`), or no folder at all.
+        guard let first = args.unicodeScalars.first, CharacterSet.whitespaces.contains(first) else { return false }
+        let words = args.split(whereSeparator: \.isWhitespace).map(String.init)
+        let folders = words.drop { harmlessCdOption.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil }
+        guard folders.count == 1, let target = folders.first,
+              plainRelativeFolder.firstMatch(in: target, range: NSRange(target.startIndex..., in: target)) != nil,
+              !target.split(separator: "/").contains("..") else { return false }
+        return !outsideProject(target, cwd: cwd, home: home, workRoots: workRoots)
     }
 
     /// True unless `path` resolves (symlinks too) inside `cwd`. No folder known, or a ".." part,
