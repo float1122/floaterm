@@ -4,7 +4,9 @@ import OSLog
 
 /// The memory tagger inside Floaterm: asks once, downloads the model from Hugging Face, verifies it,
 /// and runs the bundled llama-server on a random loopback port while memory is on. `mem` reaches it
-/// through MEM_TAGGER_URL / MEM_TAGGER_KEY_FILE (FloatMemoryCLI.environment). Main thread only.
+/// through MEM_TAGGER_URL / MEM_TAGGER_KEY_FILE (FloatMemoryCLI.environment). Settings ▸ 기억 ▸
+/// 태그 모델 can point `mem` at a local tagger or an outside server instead (FloatTaggerSource); then
+/// nothing is downloaded or started here. Main thread only.
 @MainActor
 final class FloatTagger: ObservableObject {
     static let shared = FloatTagger()
@@ -23,9 +25,32 @@ final class FloatTagger: ObservableObject {
         case verifying
         case starting
         case ready
+        /// The user's MEM_TAGGER_URL env override.
         case external(String)
+        /// Settings ▸ 기억 ▸ 태그 모델 ▸ 로컬 태거.
+        case local(String)
+        /// Settings ▸ 기억 ▸ 태그 모델 ▸ 외부 서버.
+        case remote(String)
         case unavailable
         case failed(String)
+
+        /// The status line in Settings ▸ 기억. Never carries a key (states hold none).
+        var label: String {
+            switch self {
+            case .off: "기억이 꺼져 있어"
+            case .needsConsent: "모델을 받을지 물어보는 중"
+            case .declined: "안 받았어 — 태그 없이 저장돼"
+            case .downloading: "받는 중…"
+            case .verifying: "받은 파일 확인 중 (sha256)…"
+            case .starting: "태그 서버 켜는 중…"
+            case .ready: "켜짐 — 이 맥 안에서 태깅해"
+            case .external: "MEM_TAGGER_URL 서버를 써"
+            case .local(let url): "로컬 태거를 써: \(url)"
+            case .remote(let url): "외부 서버를 써: \(url)"
+            case .unavailable: "이 빌드에는 llama-server가 없어 (float/build.sh로 빌드)"
+            case .failed(let reason): reason
+            }
+        }
     }
 
     @Published private(set) var state: State = .off
@@ -36,7 +61,11 @@ final class FloatTagger: ObservableObject {
     private var restarts = 0
     private var portRetries = 0
     private var wanted = false
+    /// The source picked at the last start; the embedded steps run only while it is `.embedded`.
+    private var source: FloatTaggerSourceResolution = .embedded
     private var quitObserver: NSObjectProtocol?
+
+    private var embeddedWanted: Bool { wanted && source.runsEmbeddedServer }
 
     nonisolated static var consent: String? {
         get { UserDefaults.standard.string(forKey: consentKey) }
@@ -49,9 +78,32 @@ final class FloatTagger: ObservableObject {
         wanted = true
         restarts = 0
         portRetries = 0
-        if let url = FloatTaggerServer.userOverride(ProcessInfo.processInfo.environment) {
+        source = Self.currentSource()
+        installQuitObserver()
+        syncExternalKeyFile()
+        Self.logger.notice("\(FloatTaggerSource.logLine(self.source), privacy: .public)")
+        switch source {
+        case .userOverride(let url):
             state = .external(url)
             return
+        case .local(let url):
+            // `mem` always sends a key; a local tagger that checks one can use this file too.
+            do {
+                try FloatMemory.ensureOwnerToken(at: FloatTaggerFiles.keyFile)
+                state = .local(url)
+            } catch {
+                state = .failed("태그 키 파일을 못 만들었어: \(error.localizedDescription)")
+            }
+            return
+        case .external(let url):
+            state = FloatTaggerExternalKey().read() == nil
+                ? .failed("외부 서버 API 키가 없어. 설정 ▸ 기억 ▸ 태그 모델에서 저장해 줘.") : .remote(url)
+            return
+        case .invalid(let kind, let reason):
+            state = .failed("\(kind.label): \(reason)")
+            return
+        case .embedded:
+            break
         }
         guard FloatTaggerFiles.serverBinary != nil else {
             state = .unavailable
@@ -76,12 +128,41 @@ final class FloatTagger: ObservableObject {
         downloader?.cancel()
         downloader = nil
         stopServer()
+        syncExternalKeyFile()
         state = .off
+    }
+
+    /// Settings ▸ 기억 ▸ 태그 모델 changed: stop whatever runs and start again the new way.
+    /// Switching away from 내장 stops the embedded server; switching back starts it as usual.
+    func applySource() {
+        guard wanted else {
+            syncExternalKeyFile()
+            return
+        }
+        downloader?.cancel()
+        downloader = nil
+        stopServer()
+        start()
+    }
+
+    nonisolated static func currentSource() -> FloatTaggerSourceResolution {
+        FloatTaggerSource.resolve(processEnv: ProcessInfo.processInfo.environment, settings: .load())
+    }
+
+    /// The external key file holds the key only while memory is on and 외부 서버 is the active
+    /// choice (and no env override wins); otherwise it is emptied.
+    private func syncExternalKeyFile() {
+        let key = FloatTaggerExternalKey()
+        if wanted, case .external = source {
+            key.writeFile()
+        } else {
+            key.clearFile()
+        }
     }
 
     /// The one consent dialog. Also reachable from Settings ▸ 기억 while the model is missing.
     func askConsent() {
-        guard wanted, state == .needsConsent || state == .declined else { return }
+        guard embeddedWanted, state == .needsConsent || state == .declined else { return }
         let alert = NSAlert()
         alert.messageText = "태그 모델을 받을까?"
         alert.informativeText = """
@@ -104,14 +185,15 @@ final class FloatTagger: ObservableObject {
     func downloadNow() {
         Self.consent = "yes"
         wanted = true
-        if FloatTaggerServer.userOverride(ProcessInfo.processInfo.environment) != nil { return }
+        source = Self.currentSource()
+        guard source.runsEmbeddedServer else { return }
         download()
     }
 
     // MARK: Download
 
     private func download(attempt: Int = 1) {
-        guard wanted, downloader == nil else { return }
+        guard embeddedWanted, downloader == nil else { return }
         let model = FloatTaggerFiles.modelFile
         let partial = FloatTaggerFiles.partialFile
         let plan = FloatTaggerDownloadPlan.make(modelSize: FloatTaggerFiles.fileSize(model),
@@ -149,7 +231,7 @@ final class FloatTagger: ObservableObject {
 
     private func downloadFinished(error: Error?, attempt: Int) {
         downloader = nil
-        guard wanted else { return }
+        guard embeddedWanted else { return }
         let partial = FloatTaggerFiles.partialFile
         let size = FloatTaggerFiles.fileSize(partial) ?? 0
         if error == nil, size == FloatTaggerModel.size {
@@ -184,7 +266,7 @@ final class FloatTagger: ObservableObject {
     }
 
     private func verifiedFile(_ file: URL, ok: Bool) {
-        guard wanted else { return }
+        guard embeddedWanted else { return }
         let model = FloatTaggerFiles.modelFile
         guard ok else {
             try? FileManager.default.removeItem(at: file)
@@ -209,7 +291,7 @@ final class FloatTagger: ObservableObject {
     // MARK: Server process
 
     private func launchServer() {
-        guard wanted, process == nil, let binary = FloatTaggerFiles.serverBinary else { return }
+        guard embeddedWanted, process == nil, let binary = FloatTaggerFiles.serverBinary else { return }
         guard let port = FloatTaggerServer.pickFreePort() else {
             state = .failed("빈 포트를 못 찾았어")
             return
@@ -310,7 +392,7 @@ final class FloatTagger: ObservableObject {
     private func rejectServer(_ reason: String) {
         Self.logger.error("tagger: not publishing: \(reason, privacy: .public)")
         stopServer()
-        guard wanted else { return }
+        guard embeddedWanted else { return }
         if portRetries < Self.maxPortRetries {
             portRetries += 1
             launchServer()
@@ -324,7 +406,7 @@ final class FloatTagger: ObservableObject {
         process = nil
         FloatTaggerServer.setEmbeddedURL(nil)
         try? FileManager.default.removeItem(at: FloatTaggerFiles.pidFile)
-        guard wanted else { return }
+        guard embeddedWanted else { return }
         Self.logger.error("tagger: llama-server exited (\(ended.terminationStatus, privacy: .public))")
         if restarts < Self.maxRestarts {
             restarts += 1
@@ -349,6 +431,7 @@ final class FloatTagger: ObservableObject {
             MainActor.assumeIsolated {
                 self?.wanted = false
                 self?.stopServer()
+                FloatTaggerExternalKey().clearFile()
             }
         }
     }
