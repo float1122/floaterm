@@ -55,6 +55,24 @@ enum FloatOwnerQuestion {
         case replaced
     }
 
+    /// What is worth keeping from an aborted sheet's text field: the trimmed text, capped like a
+    /// reply, or nil when nothing was typed. Pure.
+    static func keptText(_ typed: String?) -> String? {
+        guard let text = typed?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return String(text.prefix(FloatOwnerBotFilter.maxReplyLength))
+    }
+
+    /// The short notice shown when an aborted sheet's text was kept. Pure.
+    static func keptNotice(_ reason: CloseReason) -> (title: String, body: String) {
+        let why: String
+        switch reason {
+        case .answeredElsewhere: why = "텔레그램 답이 먼저 와서 질문 창을 닫았어요."
+        case .timedOut: why = "시간이 지나 질문 창을 닫았어요."
+        case .replaced: why = "새 질문이 와서 질문 창을 닫았어요."
+        }
+        return ("적던 답을 저장해 뒀어요", why + " 적던 내용은 세션이 읽을 수 있어요.")
+    }
+
     /// Closes the question without an answer (`done` is not called).
     final class Handle {
         fileprivate var close: () -> Void = {}
@@ -64,13 +82,15 @@ enum FloatOwnerQuestion {
     /// `asked` runs once the question is out (after the bot send, when used); `done` once with the
     /// answer, or nil after `timeout`, when nothing could ask, or when the bot dropped a bot-only
     /// question. Both run on the main thread. `check` reads Telegram replies first (an unclear one
-    /// keeps the question open and the owner is told).
+    /// keeps the question open and the owner is told). `kept` gets the text typed into a sheet that
+    /// closed without being sent, so it is never thrown away.
     @discardableResult
     static func ask(paneID: String?, inApp: InApp, botText: String, botPhoto: Data? = nil, timeout: TimeInterval,
                     bot: FloatOwnerBot = .shared,
                     check: ((String) -> FloatOwnerReplyCheck)? = nil,
                     asked: @escaping (FloatOwnerChannels, FloatOwnerBotError?) -> Void,
-                    done: @escaping (Answer?) -> Void) -> Handle {
+                    done: @escaping (Answer?) -> Void,
+                    kept: ((String, CloseReason) -> Void)? = nil) -> Handle {
         let handle = Handle()
         let window = FloatTerm.isUnitTestHost ? nil : hostWindow(paneID: paneID)
         // The unit-test host never reads the real Keychain items.
@@ -91,7 +111,12 @@ enum FloatOwnerQuestion {
         let finish: (Answer?, Bool, CloseReason?) -> Void = { answer, notify, reason in
             guard !finished else { return }
             finished = true
-            if let sheet, sheet.alert.window.sheetParent != nil { sheet.window.endSheet(sheet.alert.window, returnCode: .abort) }
+            if let sheet, sheet.alert.window.sheetParent != nil {
+                if let reason, let text = keptText(field?.stringValue) {
+                    keep(text, reason: reason, paneID: paneID, kept: kept)
+                }
+                sheet.window.endSheet(sheet.alert.window, returnCode: .abort)
+            }
             if let botAsk { bot.cancel(botAsk, reason: reason == .timedOut ? .expired : .closed) }
             if notify { done(answer) }
         }
@@ -141,6 +166,16 @@ enum FloatOwnerQuestion {
             finish(nil, true, .timedOut)
         }
         return handle
+    }
+
+    /// Keeps the text of a sheet that closed unsent: handed to the asker, recorded (reason only,
+    /// never the text) and the owner gets a short notice.
+    private static func keep(_ text: String, reason: CloseReason, paneID: String?, kept: ((String, CloseReason) -> Void)?) {
+        logger.notice("owner sheet closed with typed text kept (\(reason.rawValue, privacy: .public))")
+        FloatEvents.record("owner_sheet_text_kept", paneID: paneID ?? "", fields: ["reason": reason.rawValue])
+        kept?(text, reason)
+        let notice = keptNotice(reason)
+        FloatNotifier.postApp(id: "owner-sheet-kept", title: notice.title, body: notice.body)
     }
 
     /// The pane's window, else the app's main or key window.

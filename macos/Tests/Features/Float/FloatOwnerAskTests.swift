@@ -33,6 +33,44 @@ struct FloatOwnerAskTests {
         #expect(!FloatAssistantTools.isApproval(.dismissed))
     }
 
+    @Test func textTypedIntoAnAbortedSheetIsKept() {
+        #expect(FloatOwnerQuestion.keptText("  x 350 y 420  ") == "x 350 y 420")
+        #expect(FloatOwnerQuestion.keptText("   ") == nil)
+        #expect(FloatOwnerQuestion.keptText(nil) == nil)
+        #expect(FloatOwnerQuestion.keptText(String(repeating: "a", count: 5000))?.count == FloatOwnerBotFilter.maxReplyLength)
+        for reason in [FloatOwnerQuestion.CloseReason.answeredElsewhere, .timedOut, .replaced] {
+            let notice = FloatOwnerQuestion.keptNotice(reason)
+            #expect(notice.title == "적던 답을 저장해 뒀어요")
+            #expect(notice.body.hasSuffix("요."))
+        }
+    }
+
+    @MainActor @Test func lateNotesAndUnreadAnswersReachTheNextReply() async {
+        FloatOwnerAsk.resetForTesting()
+        defer { FloatOwnerAsk.resetForTesting() }
+        let pane = "pane-late-notes"
+        // An answer nobody read is kept when a newer question replaces it.
+        let first = FloatOwnerAsk.open(paneID: pane)
+        first.answer = "3번 타일"
+        let second = FloatOwnerAsk.open(paneID: pane)
+        #expect(FloatOwnerAsk.questions[pane] === second)
+        #expect(FloatOwnerAsk.lateNotes[pane] == ["이전 질문의 답: 3번 타일"])
+        // Text from a sheet that closed unsent waits too.
+        FloatOwnerAsk.addLateNote(paneID: pane, "적던 답")
+        second.answer = "x 1 y 2"
+        var result: Result<String, FloatBrowserControl.ControlError>?
+        FloatOwnerAsk.waitForReply(paneID: pane, timeout: 1) { result = $0 }
+        func text() -> String? { if case .success(let text)? = result { return text }; return nil }
+        #expect(text() == "x 1 y 2\n\n늦게 온 오너 메모:\n- 이전 질문의 답: 3번 타일\n- 적던 답")
+        #expect(FloatOwnerAsk.lateNotes[pane] == nil)
+        // With no open question the notes alone are handed over, once.
+        FloatOwnerAsk.addLateNote(paneID: pane, "나중 메모")
+        FloatOwnerAsk.waitForReply(paneID: pane, timeout: 1) { result = $0 }
+        #expect(text() == "늦게 온 오너 메모:\n- 나중 메모")
+        FloatOwnerAsk.waitForReply(paneID: pane, timeout: 1) { result = $0 }
+        if case .failure = result {} else { Issue.record("expected no open question") }
+    }
+
     @Test func sheetImagesFitWithoutGrowing() {
         #expect(FloatOwnerQuestion.fitted(NSSize(width: 1040, height: 400), maxWidth: 520, maxHeight: 360) == NSSize(width: 520, height: 200))
         #expect(FloatOwnerQuestion.fitted(NSSize(width: 100, height: 50), maxWidth: 520, maxHeight: 360) == NSSize(width: 100, height: 50))

@@ -16,12 +16,59 @@ enum FloatOwnerAsk {
     static let questionLifetime: TimeInterval = 30 * 60
 
     /// The open question per pane and, once it came, the owner's answer.
-    private final class Question {
+    final class Question {
         var handle: FloatOwnerQuestion.Handle?
         var answer: String?
     }
 
-    private static var questions: [String: Question] = [:]
+    private(set) static var questions: [String: Question] = [:]
+    /// Owner text that is not the open question's answer but must not be lost: an answer nobody
+    /// read before a newer question replaced it, or text typed into a sheet that closed unsent.
+    /// browser_owner_reply hands it over (and then forgets it).
+    private(set) static var lateNotes: [String: [String]] = [:]
+    static let maxLateNotes = 10
+
+    static func addLateNote(paneID: String, _ text: String) {
+        lateNotes[paneID, default: []].append(text)
+        if let notes = lateNotes[paneID], notes.count > maxLateNotes { lateNotes[paneID] = Array(notes.suffix(maxLateNotes)) }
+    }
+
+    /// Opens a new question for the pane. The old one is closed; an answer it got that nobody read
+    /// is kept as a late note instead of being dropped.
+    @discardableResult
+    static func open(paneID: String) -> Question {
+        if let old = questions[paneID] {
+            if let unread = old.answer {
+                addLateNote(paneID: paneID, "이전 질문의 답: " + unread)
+                FloatEvents.record("owner_answer_kept", paneID: paneID, fields: ["reason": "replaced"])
+            }
+            old.handle?.cancel()
+        }
+        let open = Question()
+        questions[paneID] = open
+        return open
+    }
+
+    /// The reply text with any late notes after it; the notes are handed over once. Pure apart
+    /// from taking the notes.
+    static func withLateNotes(_ answer: String?, paneID: String) -> String? {
+        let notes = lateNotes.removeValue(forKey: paneID) ?? []
+        return joined(answer, notes: notes)
+    }
+
+    /// Pure: the answer, then each late note on its own line.
+    static func joined(_ answer: String?, notes: [String]) -> String? {
+        guard !notes.isEmpty else { return answer }
+        let late = notes.map { "- " + $0 }.joined(separator: "\n")
+        guard let answer else { return "늦게 온 오너 메모:\n" + late }
+        return answer + "\n\n늦게 온 오너 메모:\n" + late
+    }
+
+    /// Tests only: forget every question and note.
+    static func resetForTesting() {
+        questions = [:]
+        lateNotes = [:]
+    }
 
     // MARK: Pure parts (tested)
 
@@ -91,9 +138,7 @@ enum FloatOwnerAsk {
         do { try png.write(to: url) } catch {
             return completion(.failure(.init(message: "그림 저장 실패: \(error.localizedDescription)")))
         }
-        questions[paneID]?.handle?.cancel()
-        let open = Question()
-        questions[paneID] = open
+        let open = open(paneID: paneID)
         let inApp = FloatOwnerQuestion.InApp(
             title: "오너 질문 / Question: \(host ?? "페이지")",
             message: question + "\n\n격자 숫자는 픽셀 좌표야. 아래 칸에 답을 적어 줘. / Grid numbers are pixels; type your answer below.",
@@ -120,6 +165,9 @@ enum FloatOwnerAsk {
                 }
                 open.answer = answerText(answer)
                 logger.notice("owner answered a page question")
+            },
+            kept: { text, reason in
+                addLateNote(paneID: paneID, "보내지 않고 닫힌 질문 창에 적던 답(\(reason.rawValue)): " + text)
             })
     }
 
@@ -127,16 +175,18 @@ enum FloatOwnerAsk {
     static func waitForReply(paneID: String, timeout: TimeInterval,
                              completion: @escaping (Result<String, FloatBrowserControl.ControlError>) -> Void) {
         guard questions[paneID] != nil else {
+            if let notes = withLateNotes(nil, paneID: paneID) { return completion(.success(notes)) }
             return completion(.failure(.init(message: "열린 질문이 없어 (안 보냈거나 시간이 지났어). browser_ask_owner 먼저 불러.")))
         }
         let deadline = Date().addingTimeInterval(min(max(timeout, 1), maxReplyTimeout))
         func check() {
             guard let open = questions[paneID] else {
+                if let notes = withLateNotes(nil, paneID: paneID) { return completion(.success(notes)) }
                 return completion(.failure(.init(message: "질문이 닫혔어 (시간이 지났거나 새 질문으로 바뀌었어).")))
             }
             if let answer = open.answer {
                 questions[paneID] = nil
-                return completion(.success(answer))
+                return completion(.success(withLateNotes(answer, paneID: paneID) ?? answer))
             }
             if Date() > deadline {
                 return completion(.failure(.init(message: "아직 오너 답이 없어. browser_owner_reply 를 다시 불러서 더 기다려.")))
