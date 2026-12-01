@@ -263,6 +263,7 @@ enum FloatSecretSource {
     }
 
     static func readKeychain(service: String, account: String) -> Result<Secret, Failure> {
+        guard FloatKeychainGate.allow() else { return .failure(.init(message: "키체인에 그 항목이 없어")) }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

@@ -136,7 +136,7 @@ struct FloatListGuardTests {
         #expect(FloatListGuard.hash("x").count == 64)
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
+    @Test(.enabled(if: FloatKeychainGate.realKeychainAllowed && ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
     func theKeychainPinStoreRoundTripsInASelfOnlyItem() {
         let store = FloatKeychainListPinStore(name: "test", service: "do.float.term.list-pin.test-\(UUID().uuidString)")
         defer { SecItemDelete(store.item.baseQuery as CFDictionary) }

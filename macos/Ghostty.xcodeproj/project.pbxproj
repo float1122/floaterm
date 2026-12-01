@@ -444,7 +444,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# The generated Info.plist always takes CFBundleName from PRODUCT_NAME. PRODUCT_NAME stays\n# FloatTerm (the .app file name the updater and float/build.sh rely on); the name people see\n# in the menu bar, Dock and Finder is Floaterm.\nset -e\n/usr/libexec/PlistBuddy -c \"Set :CFBundleName Floaterm\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"\n";
+			shellScript = "# The generated Info.plist always takes CFBundleName from PRODUCT_NAME. PRODUCT_NAME stays\n# FloatTerm (the .app file name the updater and float/build.sh rely on); the name people see\n# in the menu bar, Dock and Finder is Floaterm.\n# Debug builds and any other bundle id (test builds) are named Floaterm Test, so a Keychain\n# or privacy prompt they raise is not mistaken for the live app.\nset -e\nNAME=Floaterm\nif [ \"$CONFIGURATION\" = Debug ] || [ \"$PRODUCT_BUNDLE_IDENTIFIER\" != do.float.term ]; then\n  NAME=\"Floaterm Test\"\nfi\nplutil -replace CFBundleName -string \"$NAME\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"\nif [ \"$NAME\" != Floaterm ]; then\n  for strings in \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"/*.lproj/InfoPlist.strings; do\n    [ -f \"$strings\" ] || continue\n    plutil -convert xml1 \"$strings\"\n    plutil -replace CFBundleName -string \"$NAME\" \"$strings\"\n    plutil -replace CFBundleDisplayName -string \"$NAME\" \"$strings\"\n  done\nfi\n";
 			showEnvVarsInLog = 0;
 		};
 /* End PBXShellScriptBuildPhase section */

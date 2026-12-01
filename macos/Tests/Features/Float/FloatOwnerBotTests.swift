@@ -432,7 +432,7 @@ struct FloatOwnerBotRuntimeTests {
 
 /// The token and owner chat live in a self-only Keychain item (a throwaway TEST service here).
 struct FloatOwnerBotKeychainTests {
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
+    @Test(.enabled(if: FloatKeychainGate.realKeychainAllowed && ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
     func secretsRoundTripInASelfOnlyItem() throws {
         let service = "do.float.term.owner-bot.test-\(UUID().uuidString)"
         let secrets = FloatKeychainOwnerBotSecrets(service: service)

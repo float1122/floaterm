@@ -749,7 +749,7 @@ struct FloatKeychainItemTests {
         #expect(store.value == Data("new".utf8))
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
+    @Test(.enabled(if: FloatKeychainGate.realKeychainAllowed && ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))
     func theKeychainStoreCreatesASelfOnlyItem() throws {
         // A throwaway item (unique TEST service), so no real item is touched.
         let store = FloatKeychainSecretStore(service: "do.float.term.keychain-item.test-\(UUID().uuidString)",

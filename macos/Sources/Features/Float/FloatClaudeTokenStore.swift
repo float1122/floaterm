@@ -18,6 +18,7 @@ struct FloatKeychainVault: FloatTokenVault {
     }
 
     func write(_ token: String, account: String) throws {
+        guard FloatKeychainGate.allow() else { throw VaultError.keychain(errSecNotAvailable) }
         let data = Data(token.utf8)
         let status = SecItemUpdate(baseQuery(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecSuccess { return }
@@ -30,6 +31,7 @@ struct FloatKeychainVault: FloatTokenVault {
     }
 
     func read(account: String) -> String? {
+        guard FloatKeychainGate.allow() else { return nil }
         var query = baseQuery(account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -40,6 +42,7 @@ struct FloatKeychainVault: FloatTokenVault {
     }
 
     func delete(account: String) {
+        guard FloatKeychainGate.allow() else { return }
         SecItemDelete(baseQuery(account) as CFDictionary)
     }
 

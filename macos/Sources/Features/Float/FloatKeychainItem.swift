@@ -2,6 +2,33 @@ import Foundation
 import OSLog
 import Security
 
+/// Whether code may call SecItem* on the real login Keychain.
+///
+/// Debug/test builds are ad-hoc signed, so "Always Allow" on a Keychain prompt binds to that
+/// build's cdhash and every rebuild prompts again. The XCTest host therefore never touches the
+/// real Keychain: every SecItem call site checks `allow()` and, when it says no, behaves as
+/// "not found / not stored" without writing anything. Tests that need the real Keychain opt in
+/// with FLOATTERM_REAL_KEYCHAIN_TESTS=1 (TEST_RUNNER_FLOATTERM_REAL_KEYCHAIN_TESTS=1 via
+/// xcodebuild). The live app is unaffected.
+enum FloatKeychainGate {
+    nonisolated(unsafe) static var realKeychainAllowed: Bool = defaultAllowed(ProcessInfo.processInfo.environment)
+
+    /// SecItem calls that passed the gate. Tests check it stays put while the gate is closed.
+    nonisolated(unsafe) private(set) static var passedCalls = 0
+
+    /// Pure: open outside XCTest, closed inside it unless the real-Keychain opt-in is set.
+    static func defaultAllowed(_ environment: [String: String]) -> Bool {
+        environment["XCTestConfigurationFilePath"] == nil || environment["FLOATTERM_REAL_KEYCHAIN_TESTS"] == "1"
+    }
+
+    /// Call right before a SecItem call; false means skip it.
+    static func allow() -> Bool {
+        guard realKeychainAllowed else { return false }
+        passedCalls += 1
+        return true
+    }
+}
+
 /// A secret FloatTerm keeps in the login Keychain as a generic password whose access list trusts
 /// only FloatTerm itself. Other programs of the same user (shells and agents in panes,
 /// `security find-generic-password -w`) get a Keychain prompt or are denied instead of the value.
@@ -102,6 +129,7 @@ struct FloatKeychainSecretStore: FloatSecretStore {
     }
 
     func read() -> FloatSecretRead {
+        guard FloatKeychainGate.allow() else { return .missing }
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -122,6 +150,7 @@ struct FloatKeychainSecretStore: FloatSecretStore {
     /// matching item may exist in the keychain search list; with more, `read()` and this check could
     /// see different items, so it fails closed.
     func access() -> FloatSecretAccess {
+        guard FloatKeychainGate.allow() else { return .unreadable(errSecNotAvailable) }
         var query = baseQuery
         query[kSecReturnRef as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitAll
@@ -164,6 +193,7 @@ struct FloatKeychainSecretStore: FloatSecretStore {
 
     func add(_ secret: Data) -> FloatSecretAdd {
         // Without an explicit self-only access list the item is not created (fail closed).
+        guard FloatKeychainGate.allow() else { return .failed(errSecNotAvailable) }
         guard let access = Self.selfOnlyAccess(label: label) else { return .failed(errSecParam) }
         var query = baseQuery
         query[kSecValueData as String] = secret
@@ -179,7 +209,8 @@ struct FloatKeychainSecretStore: FloatSecretStore {
 
     @discardableResult
     func delete() -> OSStatus {
-        SecItemDelete(baseQuery as CFDictionary)
+        guard FloatKeychainGate.allow() else { return errSecItemNotFound }
+        return SecItemDelete(baseQuery as CFDictionary)
     }
 
     /// An access list whose only trusted application is the calling app.

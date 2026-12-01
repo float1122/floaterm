@@ -244,6 +244,7 @@ final class FloatKeychainListPinStore: FloatListPinStore {
                 Self.logger.error("trust list pin could not replace a foreign Keychain item (status \(status, privacy: .public))")
             }
         case .found:
+            guard FloatKeychainGate.allow() else { return }
             let status = SecItemUpdate(item.baseQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
             if status != errSecSuccess {
                 Self.logger.error("trust list pin could not be updated (status \(status, privacy: .public))")
