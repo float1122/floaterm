@@ -1,0 +1,285 @@
+import Foundation
+import Network
+import OSLog
+
+/// Tailscale facts the messenger relies on: this machine's tailnet address, and the node key behind a peer address.
+enum FloatPeerTailnet {
+    private static let logger = Logger(subsystem: "do.float.term", category: "peers")
+
+    /// 100.64.0.0/10 (Tailscale's CGNAT range).
+    static func isTailnetIPv4(_ text: String) -> Bool {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { UInt8($0) }
+        guard octets.count == 4, parts.allSatisfy({ !$0.isEmpty && $0.count <= 3 }) else { return false }
+        return octets[0] == 100 && (octets[1] & 0xC0) == 64
+    }
+
+    /// A peer host must be on the tailnet: a 100.64/10 address or a MagicDNS name (*.ts.net).
+    static func isTailnetHost(_ host: String) -> Bool {
+        if isTailnetIPv4(host) { return true }
+        let lower = host.lowercased()
+        return lower.hasSuffix(".ts.net")
+            && lower.range(of: #"^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$"#, options: .regularExpression) != nil
+    }
+
+    /// This machine's tailnet IPv4 address, or nil when Tailscale is down.
+    static func localAddress() -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        defer { freeifaddrs(head) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let addr = entry.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let text = String(cString: host)
+            if isTailnetIPv4(text) { return text }
+        }
+        return nil
+    }
+
+    static func tailscaleExecutable() -> URL? {
+        FloatRemoteHosts.tailscaleCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }.map(URL.init(fileURLWithPath:))
+    }
+
+    /// `tailscale whois --json <ip>` → Node.Key ("nodekey:…"). Blocks; call off the main thread.
+    static func whois(_ ip: String, runner: FloatRemoteRunning = FloatProcessRunner()) -> String? {
+        guard isTailnetIPv4(ip), let exe = tailscaleExecutable() else { return nil }
+        let result = runner.run(exe, ["whois", "--json", ip], stdin: nil, timeout: 5)
+        guard result.status == 0 else { return nil }
+        return nodeKey(fromWhois: result.stdout)
+    }
+
+    static func nodeKey(fromWhois data: Data) -> String? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let node = root["Node"] as? [String: Any], let key = node["Key"] as? String,
+              key.hasPrefix("nodekey:"), key.count <= 100 else { return nil }
+        return key
+    }
+
+    /// This machine's MagicDNS name (to tell the other side where to join), or nil.
+    static func selfDNSName(runner: FloatRemoteRunning = FloatProcessRunner()) -> String? {
+        guard let data = FloatRemoteHosts.tailscaleStatus(runner: runner),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let me = root["Self"] as? [String: Any], let name = me["DNSName"] as? String, !name.isEmpty else { return nil }
+        return name.hasSuffix(".") ? String(name.dropLast()) : name
+    }
+}
+
+enum FloatPeerNetError: Error, Equatable {
+    case connect(String)
+    case notTailnet
+    case nodeMismatch
+    case timeout
+    case tooLarge
+    case closed
+}
+
+/// One request, one answer: connect, check who answered, send a line, read a line.
+protocol FloatPeerTransport {
+    /// `verify(remoteIP)` runs after the connection is up and before anything is sent; false aborts.
+    func exchange(host: String, port: UInt16, frame: Data, verify: @escaping (String) -> Bool,
+                  completion: @escaping (Result<(reply: Data, remoteIP: String), FloatPeerNetError>) -> Void)
+}
+
+enum FloatPeerLines {
+    /// Reads one newline-terminated line of at most `limit` bytes.
+    static func receiveLine(_ connection: NWConnection, limit: Int, buffer: Data = Data(),
+                            completion: @escaping (Result<Data, FloatPeerNetError>) -> Void) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: limit + 1) { content, _, isComplete, error in
+            var data = buffer
+            if let content { data.append(content) }
+            if let newline = data.firstIndex(of: 0x0A) { return completion(.success(data.prefix(upTo: newline))) }
+            if data.count > limit { return completion(.failure(.tooLarge)) }
+            if error != nil || isComplete { return completion(data.isEmpty ? .failure(.closed) : .success(data)) }
+            receiveLine(connection, limit: limit, buffer: data, completion: completion)
+        }
+    }
+
+    static func remoteIP(_ endpoint: NWEndpoint?) -> String? {
+        guard case .hostPort(let host, _)? = endpoint else { return nil }
+        switch host {
+        case .ipv4(let address):
+            return address.rawValue.map(String.init).joined(separator: ".")
+        default:
+            return nil
+        }
+    }
+}
+
+/// Network.framework transport (TCP inside the WireGuard tunnel Tailscale gives).
+final class FloatPeerNWTransport: FloatPeerTransport {
+    static let timeout: TimeInterval = 15
+    private let queue = DispatchQueue(label: "do.float.term.peers.client")
+
+    func exchange(host: String, port: UInt16, frame: Data, verify: @escaping (String) -> Bool,
+                  completion: @escaping (Result<(reply: Data, remoteIP: String), FloatPeerNetError>) -> Void) {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return completion(.failure(.connect("port"))) }
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let once = FloatPeerOnce()
+        let finish = { (result: Result<(reply: Data, remoteIP: String), FloatPeerNetError>) in
+            guard once.claim() else { return }
+            connection.cancel()
+            completion(result)
+        }
+        queue.asyncAfter(deadline: .now() + Self.timeout) { finish(.failure(.timeout)) }
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                guard let ip = FloatPeerLines.remoteIP(connection.currentPath?.remoteEndpoint),
+                      FloatPeerTailnet.isTailnetIPv4(ip) else { return finish(.failure(.notTailnet)) }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard verify(ip) else { return finish(.failure(.nodeMismatch)) }
+                    connection.send(content: frame, completion: .contentProcessed { error in
+                        if let error { return finish(.failure(.connect(String(describing: error).prefix(80).description))) }
+                        FloatPeerLines.receiveLine(connection, limit: FloatPeerProtocol.maxFrame) { result in
+                            finish(result.map { (reply: $0, remoteIP: ip) })
+                        }
+                    })
+                }
+            case .failed(let error):
+                finish(.failure(.connect(String(describing: error).prefix(80).description)))
+            case .waiting(let error):
+                finish(.failure(.connect(String(describing: error).prefix(80).description)))
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+    }
+}
+
+/// A thread-safe "only the first caller wins".
+final class FloatPeerOnce {
+    private let lock = NSLock()
+    private var done = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
+    }
+}
+
+/// Listens on the tailnet address only (never 0.0.0.0) and hands each line to `handler`, which answers once.
+/// A plain BSD socket bound to that one address: Network.framework's listener with a required local endpoint
+/// cannot complete inbound connections, and an interface-bound one never sees connections from this Mac.
+final class FloatPeerListener {
+    private static let logger = Logger(subsystem: "do.float.term", category: "peers")
+    static let readTimeout: TimeInterval = 10
+    static let answerTimeout: TimeInterval = 30
+
+    let address: String
+    let port: UInt16
+    private let queue = DispatchQueue(label: "do.float.term.peers.listener")
+    private let workers = DispatchQueue(label: "do.float.term.peers.connections", attributes: .concurrent)
+    private var source: DispatchSourceRead?
+    private let handler: (_ frame: Data, _ remoteIP: String, _ reply: @escaping (Data) -> Void) -> Void
+
+    init(address: String, port: UInt16, handler: @escaping (_ frame: Data, _ remoteIP: String, _ reply: @escaping (Data) -> Void) -> Void) {
+        self.address = address
+        self.port = port
+        self.handler = handler
+    }
+
+    var isRunning: Bool { source != nil }
+
+    func start() -> Bool {
+        guard source == nil, FloatPeerTailnet.isTailnetIPv4(address), port > 0 else { return false }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, address, &addr.sin_addr) == 1 else { close(fd); return false }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0, listen(fd, 16) == 0 else {
+            Self.logger.error("peer listener not started: errno \(errno, privacy: .public)")
+            close(fd)
+            return false
+        }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in self?.acceptAll(fd) }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        self.source = source
+        return true
+    }
+
+    func stop() {
+        source?.cancel()
+        source = nil
+    }
+
+    private func acceptAll(_ fd: Int32) {
+        while true {
+            var peer = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &length) }
+            }
+            guard client >= 0 else { return }
+            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let ip = inet_ntop(AF_INET, &peer.sin_addr, &text, socklen_t(INET_ADDRSTRLEN)).map { _ in String(cString: text) } ?? ""
+            // Tailnet peers only: anything else is dropped before a byte is read.
+            guard FloatPeerTailnet.isTailnetIPv4(ip) else {
+                close(client)
+                continue
+            }
+            workers.async { [handler] in Self.serve(client, ip: ip, handler: handler) }
+        }
+    }
+
+    /// Reads one line (blocking, with a timeout), hands it over, writes the single answer and closes.
+    private static func serve(_ client: Int32, ip: String, handler: (_ frame: Data, _ remoteIP: String, _ reply: @escaping (Data) -> Void) -> Void) {
+        _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
+        var on: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: Int(readTimeout), tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        guard let frame = readLine(client, limit: FloatPeerProtocol.maxFrame) else {
+            close(client)
+            return
+        }
+        let once = FloatPeerOnce()
+        DispatchQueue.global().asyncAfter(deadline: .now() + answerTimeout) { if once.claim() { close(client) } }
+        handler(frame, ip) { answer in
+            guard once.claim() else { return }
+            var line = answer
+            line.append(0x0A)
+            line.withUnsafeBytes { raw in
+                var offset = 0
+                while offset < raw.count {
+                    let sent = write(client, raw.baseAddress! + offset, raw.count - offset)
+                    if sent <= 0 { break }
+                    offset += sent
+                }
+            }
+            close(client)
+        }
+    }
+
+    static func readLine(_ fd: Int32, limit: Int) -> Data? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        while data.count <= limit {
+            let count = read(fd, &buffer, buffer.count)
+            guard count > 0 else { return data.isEmpty ? nil : data }
+            data.append(contentsOf: buffer[0..<count])
+            if let newline = data.firstIndex(of: 0x0A) { return Data(data.prefix(upTo: newline)) }
+        }
+        return nil
+    }
+}

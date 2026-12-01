@@ -72,6 +72,8 @@ enum FloatTodoActor: String, Codable, Equatable {
     case owner
     case controller
     case session
+    /// Made from a request another (paired) Floaterm sent. Untrusted: never typed into a pane, never kept in memory.
+    case peer
 }
 
 /// One entry of a to-do's history: what changed, from what, to what, by whom.
@@ -478,6 +480,8 @@ final class FloatTodoStore {
     /// Queues one owner-edit line for `target`. A newer edit to the same to-do replaces its queued text.
     @discardableResult
     func enqueue(target: String, todoID: String, text: String, now: Date) -> Bool {
+        // Peer to-dos hold another Floaterm's text: they are never typed into a pane (peer_inbox is the only way in).
+        if todo(id: todoID)?.createdBy == .peer { return true }
         var next = pending
         let item = FloatTodoPendingItem(todoID: todoID, text: text, at: now)
         if let index = next.firstIndex(where: { $0.target == target }) {

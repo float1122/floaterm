@@ -104,7 +104,16 @@ enum FloatNudgeGate {
         if text.unicodeScalars.contains(where: isUnsafe) {
             return "제어 문자, 줄바꿈, 보이지 않는 문자나 방향 제어 문자는 못 보내. 평문 한 줄만 보내줘"
         }
+        if carriesPeerText(text) {
+            return "다른 플로텀이 보낸 메시지(peer)는 패널에 넣지 않아. 받은 요청은 할 일로만 남아 있어"
+        }
         return nil
+    }
+
+    /// Received peer text is untrusted: it never travels into a pane, even quoted by the controller.
+    static func carriesPeerText(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("<peer-message") || lower.contains("trust=\"untrusted\"") || text.contains("peer 메시지는 다른 플로텀이")
     }
 
     /// Scalars that can change terminal or shell behaviour or hide what is typed.
@@ -250,6 +259,7 @@ enum FloatControllerTools {
         .union(FloatPaneCloseTools.names)
         .union(FloatPaneRoleTools.names)
         .union(FloatRemoteTools.names)
+        .union(FloatPeerTools.names)
 
     static func handles(_ tool: String) -> Bool {
         names.contains(tool)
@@ -305,6 +315,8 @@ enum FloatControllerTools {
             completion(FloatTodoTools.run(tool: tool, args: args).map { FloatBrowserControl.Output(text: $0) })
         case "hosts_list", "remote_send", "remote_replies", "remote_cdp":
             FloatRemoteTools.run(tool: tool, args: args, completion: completion)
+        case _ where FloatPeerTools.names.contains(tool):
+            FloatPeerTools.run(tool: tool, args: args, completion: completion)
         default:
             completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
         }

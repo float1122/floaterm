@@ -797,6 +797,7 @@ enum FloatTerm {
         MainActor.assumeIsolated { FloatTodoDeliveryController.shared.start() }
         FloatPaneRoleRenamer.shared.start()
         FloatScheduleDelivery.shared.start()
+        FloatPeerService.shared.start()  // listens on the tailnet address only while a peer is paired
         FloatMemoryBridge.upgradeIfInstalled()
         MainActor.assumeIsolated { FloatMemory.shared.startIfEnabled() }
 #if DEBUG
