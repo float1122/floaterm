@@ -1,0 +1,319 @@
+import Foundation
+import OSLog
+
+/// Runs the owner's send command. Completion may run on any thread.
+protocol FloatOwnerLinkRunner: AnyObject {
+    func run(executable: String, arguments: [String], input: Data, timeout: TimeInterval, maxOutput: Int,
+             completion: @escaping (Result<Data, FloatOwnerLinkError>) -> Void)
+}
+
+/// Process without a shell: an absolute executable, an argument array, the text on stdin, stderr
+/// dropped, stdout capped, killed after `timeout`.
+final class FloatProcessOwnerLinkRunner: FloatOwnerLinkRunner {
+    /// After a kill, how long to wait for the process to go away.
+    static let killGrace: TimeInterval = 2
+
+    func run(executable: String, arguments: [String], input: Data, timeout: TimeInterval, maxOutput: Int,
+             completion: @escaping (Result<Data, FloatOwnerLinkError>) -> Void) {
+        guard FloatOwnerLinkConfig.isAbsolutePath(executable) else { return completion(.failure(.notAbsolute)) }
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return completion(.failure(.notExecutable)) }
+        DispatchQueue.global(qos: .utility).async {
+            completion(Self.runNow(executable, arguments, input, timeout, maxOutput))
+        }
+    }
+
+    private final class Output: @unchecked Sendable {
+        let lock = NSLock()
+        var data = Data()
+        var tooLarge = false
+        var eof = false
+    }
+
+    private static func runNow(_ executable: String, _ arguments: [String], _ input: Data, _ timeout: TimeInterval,
+                               _ maxOutput: Int) -> Result<Data, FloatOwnerLinkError> {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let stdin = Pipe(), stdout = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        let output = Output()
+        let done = DispatchGroup()
+        done.enter()
+        done.enter()
+        process.terminationHandler = { _ in done.leave() }
+        stdout.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            output.lock.lock()
+            defer { output.lock.unlock() }
+            guard !output.eof else { return }
+            if chunk.isEmpty {
+                output.eof = true
+                handle.readabilityHandler = nil
+                done.leave()
+            } else if output.data.count + chunk.count > maxOutput {
+                output.tooLarge = true
+                if process.isRunning { process.terminate() }
+            } else {
+                output.data.append(chunk)
+            }
+        }
+        do { try process.run() } catch {
+            stdout.fileHandleForReading.readabilityHandler = nil
+            return .failure(.launchFailed)
+        }
+        let writer = stdin.fileHandleForWriting
+        // A command that exits early must not signal Floaterm; the write just fails.
+        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try? writer.write(contentsOf: input)
+        try? writer.close()
+        var timedOut = false
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            if process.isRunning { process.terminate() }
+            _ = done.wait(timeout: .now() + killGrace)
+        }
+        output.lock.lock()
+        stdout.fileHandleForReading.readabilityHandler = nil
+        let data = output.data, tooLarge = output.tooLarge
+        output.eof = true
+        output.lock.unlock()
+        if tooLarge { return .failure(.outputTooLarge) }
+        if timedOut { return .failure(.timedOut) }
+        guard !process.isRunning else { return .failure(.timedOut) }
+        guard process.terminationStatus == 0 else { return .failure(.exit(process.terminationStatus)) }
+        return .success(data)
+    }
+}
+
+/// The owner bot's external connection (Settings ▸ 오너 봇 ▸ 외부 연결): questions go out through
+/// the owner's send command and answers come from their inbox JSONL, read only while a question
+/// is open. Texts are never logged. Main thread only.
+final class FloatOwnerLink {
+    typealias Log = (String) -> Void
+
+    static let sendTimeout: TimeInterval = 15
+    static let maxText = 4000
+    static let removeKeyboardText = "답을 받았어요 / Answer received"
+
+    private static let logger = Logger(subsystem: "do.float.term", category: "owner-bot")
+    static let shared = FloatOwnerLink(
+        config: { FloatTerm.isUnitTestHost ? nil : FloatOwnerLinkStore.activeConfig(.ownerLink) },
+        runner: FloatProcessOwnerLinkRunner())
+
+    private let configProvider: () -> FloatOwnerLinkConfig?
+    private let runner: FloatOwnerLinkRunner
+    private let pollInterval: TimeInterval
+    private let now: () -> Date
+    private let log: Log
+
+    private var tail: FloatOwnerLinkTail?
+    private var pending = FloatOwnerBotPending()
+    private var questionChats: [Int: String?] = [:]
+    private var withButton: Set<UUID> = []
+    private var handlers: [UUID: (String) -> Void] = [:]
+    private var cancelled: Set<UUID> = []
+    private var inFlight: Set<UUID> = []
+    private var rateLimit = FloatOwnerBotRateLimit(limit: 20, window: 60)
+    private var generation = 0
+    private(set) var isPolling = false
+
+    init(config: @escaping () -> FloatOwnerLinkConfig?, runner: FloatOwnerLinkRunner, pollInterval: TimeInterval = 1,
+         now: @escaping () -> Date = Date.init,
+         log: @escaping Log = { FloatOwnerLink.logger.notice("\($0, privacy: .public)") }) {
+        self.configProvider = config
+        self.runner = runner
+        self.pollInterval = pollInterval
+        self.now = now
+        self.log = log
+    }
+
+    /// The pinned external config, else nil (built-in bot, invalid, or not allowed yet).
+    var config: FloatOwnerLinkConfig? {
+        guard let config = configProvider(), config.mode == .external else { return nil }
+        return config
+    }
+
+    var isActive: Bool { config != nil }
+
+    /// Sends `text` through the send command. nil when the link is not active (nothing runs).
+    func ask(text: String, button: (label: String, url: String)? = nil, timeout: TimeInterval,
+             sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void, reply: @escaping (String) -> Void) -> UUID? {
+        guard let config else { return nil }
+        let id = UUID()
+        guard rateLimit.allow(now: now()) else {
+            DispatchQueue.main.async { sent(.failure(.rateLimitedLocally)) }
+            return id
+        }
+        // Lines written from here on can answer; older ones never do.
+        if tail?.url.path != config.inbox { tail = FloatOwnerLinkTail(url: URL(fileURLWithPath: config.inbox)) }
+        let gen = generation
+        inFlight.insert(id)
+        let input = Data(String(text.prefix(Self.maxText)).utf8)
+        runner.run(executable: config.send, arguments: config.sendArguments(button: button), input: input,
+                   timeout: Self.sendTimeout, maxOutput: FloatOwnerLinkSent.maxOutputBytes) { result in
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return sent(.failure(.notConfigured)) }
+                self.inFlight.remove(id)
+                switch Self.sentMessage(result) {
+                case .success(let message):
+                    if self.cancelled.remove(id) == nil {
+                        self.pending.add(ask: id, messageIDs: [message.messageID], until: self.now().addingTimeInterval(timeout))
+                        self.questionChats[message.messageID] = message.chatID
+                        self.handlers[id] = reply
+                        if button != nil { self.withButton.insert(id) }
+                        self.startPolling()
+                    }
+                    self.log("owner link question sent as message \(message.messageID)")
+                    sent(.success(()))
+                case .failure(let error):
+                    self.cancelled.remove(id)
+                    self.log("owner link send failed: \(error.describe)")
+                    sent(.failure(.link(error)))
+                }
+            }
+        }
+        return id
+    }
+
+    /// The send result as the question's message (pure).
+    static func sentMessage(_ result: Result<Data, FloatOwnerLinkError>) -> Result<FloatOwnerLinkSent, FloatOwnerLinkError> {
+        switch result {
+        case .success(let data): FloatOwnerLinkSent.parse(data).map { .success($0) } ?? .failure(.badOutput)
+        case .failure(let error): .failure(error)
+        }
+    }
+
+    func cancel(_ id: UUID) {
+        pending.cancel(ask: id)
+        handlers[id] = nil
+        withButton.remove(id)
+        if inFlight.contains(id) { cancelled.insert(id) }
+        pruneChats()
+    }
+
+    /// The config changed (Settings saved): open questions are dropped and the inbox is read anew.
+    func reload() {
+        generation += 1
+        tail = nil
+        pending = FloatOwnerBotPending()
+        questionChats = [:]
+        withButton = []
+        handlers = [:]
+        cancelled = []
+        inFlight = []
+        isPolling = false
+    }
+
+    // MARK: Polling
+
+    private func startPolling() {
+        guard !isPolling, !pending.isEmpty else { return }
+        isPolling = true
+        poll()
+    }
+
+    private func poll() {
+        for id in pending.expire(now: now()) {
+            handlers[id] = nil
+            withButton.remove(id)
+        }
+        pruneChats()
+        guard !pending.isEmpty, let config, var tail, tail.url.path == config.inbox else {
+            isPolling = false
+            return
+        }
+        let lines = tail.next()
+        self.tail = tail
+        for line in lines {
+            guard let message = FloatOwnerLinkMessage.parse(line, fields: config.fields),
+                  let answer = FloatOwnerLinkFilter.answer(message, ownerChatID: config.ownerChatID, questions: questionChats),
+                  let ask = pending.resolve(messageID: answer.questionMessageID),
+                  let handler = handlers.removeValue(forKey: ask) else { continue }
+            questionChats[answer.questionMessageID] = nil
+            log("owner link reply accepted for message \(answer.questionMessageID)")
+            if withButton.remove(ask) != nil { removeKeyboard(config) }
+            handler(answer.text)
+        }
+        let gen = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + pollInterval) {
+            guard gen == self.generation else { return }
+            self.poll()
+        }
+    }
+
+    private func pruneChats() {
+        let open = pending.messageIDs
+        questionChats = questionChats.filter { open.contains($0.key) }
+    }
+
+    private func removeKeyboard(_ config: FloatOwnerLinkConfig) {
+        let log = log
+        runner.run(executable: config.send, arguments: config.removeKeyboardArguments, input: Data(Self.removeKeyboardText.utf8),
+                   timeout: Self.sendTimeout, maxOutput: FloatOwnerLinkSent.maxOutputBytes) { result in
+            if case .failure(let error) = result {
+                DispatchQueue.main.async { log("owner link keyboard removal failed: \(error.describe)") }
+            }
+        }
+    }
+}
+
+/// The link config file and its pin.
+enum FloatOwnerLinkStore {
+    static var url: URL { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(FloatOwnerLinkConfig.file) }
+
+    /// The pinned config when it is a valid external one, else nil. A changed file stays unused
+    /// (and the owner is asked once in the app) until allowed.
+    static func activeConfig(_ guardian: FloatListGuard) -> FloatOwnerLinkConfig? {
+        guard case .success(let config) = FloatOwnerLinkConfig.parse(guardian.current()), config.mode == .external else { return nil }
+        return config
+    }
+
+    /// The file as written (pinned or not), for the settings form.
+    static func fileConfig(at url: URL = url) -> (text: String, config: FloatOwnerLinkConfig?)? {
+        guard let text = FloatWorkRoots.privateListText(url) else { return nil }
+        return (text, try? FloatOwnerLinkConfig.parse(text).get())
+    }
+
+    /// Writes `config` as a private file (0600) and pins it: saving in Settings is the owner's own
+    /// confirmation. Returns an error text, or nil on success. Invalid configs are not written.
+    static func save(_ config: FloatOwnerLinkConfig, to url: URL = url, guardian: FloatListGuard) -> String? {
+        let text = config.text()
+        switch FloatOwnerLinkConfig.parse(text) {
+        case .failure(let error): return describe(error)
+        case .success: break
+        }
+        do {
+            try write(text, to: url)
+        } catch {
+            return "설정 파일을 쓰지 못했어 / Could not write the file: \(error.localizedDescription)"
+        }
+        guardian.pin(text)
+        return nil
+    }
+
+    static func write(_ text: String, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let temp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: temp.path, contents: Data(text.utf8), attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        // rename(2) replaces the name itself, never a file a symlink points to.
+        guard rename(temp.path, url.path) == 0 else {
+            let code = errno
+            try? FileManager.default.removeItem(at: temp)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+
+    static func describe(_ error: FloatOwnerLinkConfig.ParseError) -> String {
+        switch error {
+        case .unknownKey(let key): "모르는 설정 \(key) / Unknown key \(key)"
+        case .badValue(let key): "\(key) 값이 이상해 / Bad value for \(key)"
+        case .relativePath(let key): "\(key) 는 절대 경로여야 해 / \(key) must be an absolute path"
+        case .missing(let key): "\(key) 가 필요해 / \(key) is required"
+        }
+    }
+}

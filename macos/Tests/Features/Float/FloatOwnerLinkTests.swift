@@ -1,0 +1,416 @@
+import Foundation
+import Testing
+@testable import Ghostty
+
+/// The owner bot's external connection: a send command the owner chose plus an inbox JSONL file
+/// that another program appends replies to. Settings ▸ 오너 봇 ▸ 외부 연결.
+struct FloatOwnerLinkConfigTests {
+    static let external = """
+    # owner link
+    mode = external
+    send = /opt/tools/notify
+    send_args = ["send", "--to", "owner"]
+    inbox = /var/tmp/owner-inbox.jsonl
+    """
+
+    @Test func emptyMeansBuiltInWithDefaults() throws {
+        let config = try FloatOwnerLinkConfig.parse("").get()
+        #expect(config.mode == .builtin)
+        #expect(config.jsonArgs == ["--json"])
+        #expect(config.buttonArgs == ["--webapp-button", "{label}", "{url}"])
+        #expect(config.removeKeyboardArgs == ["--remove-keyboard"])
+        #expect(config.fields == FloatOwnerLinkFields())
+        #expect(config.fields.messageID == "message_id")
+        #expect(config.fields.chatID == "chat_id")
+        #expect(config.fields.text == "text")
+        #expect(config.fields.replyTo == "reply_to")
+        #expect(config.fields.webAppData == "web_app_data")
+        #expect(config.fields.webAppDataData == "data")
+        #expect(config.fields.webAppButtonText == "button_text")
+        #expect(config.ownerChatID == nil)
+    }
+
+    @Test func externalParsesAndRoundTrips() throws {
+        let config = try FloatOwnerLinkConfig.parse(Self.external).get()
+        #expect(config.mode == .external)
+        #expect(config.send == "/opt/tools/notify")
+        #expect(config.sendArgs == ["send", "--to", "owner"])
+        #expect(config.inbox == "/var/tmp/owner-inbox.jsonl")
+        #expect(try FloatOwnerLinkConfig.parse(config.text()).get() == config)
+        var custom = config
+        custom.ownerChatID = "-1001234"
+        custom.fields.text = "body"
+        custom.buttonArgs = ["--button", "{label}={url}"]
+        #expect(try FloatOwnerLinkConfig.parse(custom.text()).get() == custom)
+    }
+
+    @Test func relativePathsAndBadValuesAreRejected() {
+        let relative = Self.external.replacingOccurrences(of: "send = /opt/tools/notify", with: "send = tools/notify")
+        #expect(FloatOwnerLinkConfig.parse(relative) == .failure(.relativePath("send")))
+        let relativeInbox = Self.external.replacingOccurrences(of: "inbox = /var", with: "inbox = var")
+        #expect(FloatOwnerLinkConfig.parse(relativeInbox) == .failure(.relativePath("inbox")))
+        #expect(FloatOwnerLinkConfig.parse("mode = external\ninbox = /x.jsonl") == .failure(.missing("send")))
+        #expect(FloatOwnerLinkConfig.parse("mode = external\nsend = /x") == .failure(.missing("inbox")))
+        #expect(FloatOwnerLinkConfig.parse("mode = sideways") == .failure(.badValue("mode")))
+        #expect(FloatOwnerLinkConfig.parse("color = red") == .failure(.unknownKey("color")))
+        #expect(FloatOwnerLinkConfig.parse("send_args = send --to owner") == .failure(.badValue("send_args")))
+        #expect(FloatOwnerLinkConfig.parse("send_args = [1, 2]") == .failure(.badValue("send_args")))
+        #expect(FloatOwnerLinkConfig.parse("owner_chat_id = me") == .failure(.badValue("owner_chat_id")))
+        #expect(FloatOwnerLinkConfig.parse("field.text = a b") == .failure(.badValue("field.text")))
+        #expect(FloatOwnerLinkConfig.parse("mode = builtin\nmode = external") == .failure(.badValue("mode")))
+    }
+
+    @Test func argumentsAreAnArrayWithButtonsFilledIn() throws {
+        let config = try FloatOwnerLinkConfig.parse(Self.external).get()
+        #expect(config.sendArguments(button: nil) == ["send", "--to", "owner", "--json"])
+        #expect(config.sendArguments(button: (label: "열기 $(x)", url: "https://example.com/a b"))
+            == ["send", "--to", "owner", "--webapp-button", "열기 $(x)", "https://example.com/a b", "--json"])
+        #expect(config.removeKeyboardArguments == ["send", "--to", "owner", "--remove-keyboard", "--json"])
+    }
+}
+
+struct FloatOwnerLinkInboxTests {
+    @Test func linesMapThroughTheConfiguredFields() {
+        let fields = FloatOwnerLinkFields()
+        let line = #"{"message_id": 901, "chat_id": 4242, "text": " 예 ", "reply_to": 77}"#
+        let message = FloatOwnerLinkMessage.parse(line, fields: fields)
+        #expect(message == FloatOwnerLinkMessage(messageID: 901, chatID: "4242", text: " 예 ", replyTo: 77,
+                                                 webAppData: nil, webAppButton: nil))
+        #expect(message?.answerText == "예")
+        // Ids may be strings; web app data stands in for missing text.
+        let webApp = #"{"message_id":"902","chat_id":"-100","reply_to":"77","web_app_data":{"data":"1","button_text":"고르기"}}"#
+        let parsed = FloatOwnerLinkMessage.parse(webApp, fields: fields)
+        #expect(parsed?.chatID == "-100")
+        #expect(parsed?.replyTo == 77)
+        #expect(parsed?.webAppButton == "고르기")
+        #expect(parsed?.answerText == "1")
+        // Custom names.
+        var custom = FloatOwnerLinkFields()
+        custom.text = "body"
+        custom.replyTo = "answers"
+        custom.chatID = "room"
+        let other = FloatOwnerLinkMessage.parse(#"{"body":"아니","answers":5,"room":9}"#, fields: custom)
+        #expect(other?.answerText == "아니")
+        #expect(other?.replyTo == 5)
+        #expect(other?.chatID == "9")
+        // Not JSON objects, booleans as ids, fractions: nothing or no id.
+        #expect(FloatOwnerLinkMessage.parse("not json", fields: fields) == nil)
+        #expect(FloatOwnerLinkMessage.parse("[1,2]", fields: fields) == nil)
+        #expect(FloatOwnerLinkMessage.parse(#"{"reply_to": true, "text": "x"}"#, fields: fields)?.replyTo == nil)
+        #expect(FloatOwnerLinkMessage.parse(#"{"reply_to": 1.5, "text": "x"}"#, fields: fields)?.replyTo == nil)
+        let huge = #"{"text":""# + String(repeating: "a", count: FloatOwnerLinkMessage.maxLineBytes) + #""}"#
+        #expect(FloatOwnerLinkMessage.parse(huge, fields: fields) == nil)
+    }
+
+    @Test func sendOutputGivesTheQuestionMessage() {
+        #expect(FloatOwnerLinkSent.parse(Data(#"{"message_id":42,"chat_id":7}"#.utf8)) == FloatOwnerLinkSent(messageID: 42, chatID: "7"))
+        #expect(FloatOwnerLinkSent.parse(Data("sending...\n{\"message_id\":\"43\"}\n".utf8)) == FloatOwnerLinkSent(messageID: 43, chatID: nil))
+        #expect(FloatOwnerLinkSent.parse(Data(#"{"chat_id":7}"#.utf8)) == nil)
+        #expect(FloatOwnerLinkSent.parse(Data("ok".utf8)) == nil)
+        #expect(FloatOwnerLinkSent.parse(Data()) == nil)
+    }
+
+    @Test func onlyAReplyToTheQuestionMessageBinds() {
+        func message(replyTo: Int?, chat: String? = "4242", text: String? = "예") -> FloatOwnerLinkMessage {
+            FloatOwnerLinkMessage(messageID: 1, chatID: chat, text: text, replyTo: replyTo, webAppData: nil, webAppButton: nil)
+        }
+        let chats: [Int: String?] = [77: "4242", 88: nil]
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 77), ownerChatID: nil, questions: chats)
+            == FloatOwnerBotAnswer(questionMessageID: 77, text: "예"))
+        // Another message, no reply_to, or a chat other than the question's.
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 78), ownerChatID: nil, questions: chats) == nil)
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: nil), ownerChatID: nil, questions: chats) == nil)
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 77, chat: "999"), ownerChatID: nil, questions: chats) == nil)
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 77, chat: nil), ownerChatID: nil, questions: chats) == nil)
+        // The send command gave no chat: any chat, unless the owner filter is set.
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 88, chat: "5"), ownerChatID: nil, questions: chats) != nil)
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 88, chat: "5"), ownerChatID: "4242", questions: chats) == nil)
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 88, chat: "4242"), ownerChatID: "4242", questions: chats) != nil)
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 88, chat: nil), ownerChatID: "4242", questions: chats) == nil)
+        // No text.
+        #expect(FloatOwnerLinkFilter.answer(message(replyTo: 77, text: "  "), ownerChatID: nil, questions: chats) == nil)
+    }
+
+    private func tempFile() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-\(UUID().uuidString).jsonl")
+    }
+
+    private func append(_ text: String, to url: URL) throws {
+        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(text.utf8))
+    }
+
+    @Test func oldLinesAreIgnoredAndPartialLinesWait() throws {
+        let url = tempFile()
+        try append("{\"old\":1}\n{\"old\":2}\n", to: url)
+        var tail = FloatOwnerLinkTail(url: url)
+        #expect(tail.next().isEmpty)
+        try append("{\"new\":1}\n{\"ne", to: url)
+        #expect(tail.next() == ["{\"new\":1}"])
+        try append("w\":2}\n", to: url)
+        #expect(tail.next() == ["{\"new\":2}"])
+        #expect(tail.next().isEmpty)
+    }
+
+    @Test func aTruncatedInboxIsReadFromTheStart() throws {
+        let url = tempFile()
+        try append("{\"old\":1}\n{\"old\":2}\n{\"old\":3}\n", to: url)
+        var tail = FloatOwnerLinkTail(url: url)
+        try Data("{\"a\":1}\n".utf8).write(to: url)
+        #expect(tail.next() == ["{\"a\":1}"])
+        try append("{\"b\":2}\n", to: url)
+        #expect(tail.next() == ["{\"b\":2}"])
+        // A missing inbox reads as nothing, then starts from the top once it appears.
+        let missing = tempFile()
+        var later = FloatOwnerLinkTail(url: missing)
+        #expect(later.next().isEmpty)
+        try append("{\"c\":3}\n", to: missing)
+        #expect(later.next() == ["{\"c\":3}"])
+    }
+}
+
+/// The app side against a fake send command and a real temp inbox.
+@MainActor
+struct FloatOwnerLinkRuntimeTests {
+    final class FakeRunner: FloatOwnerLinkRunner, @unchecked Sendable {
+        var calls: [(executable: String, arguments: [String], input: String, timeout: TimeInterval)] = []
+        var output = #"{"message_id":501,"chat_id":4242}"#
+        var failure: FloatOwnerLinkError?
+
+        func run(executable: String, arguments: [String], input: Data, timeout: TimeInterval, maxOutput: Int,
+                 completion: @escaping (Result<Data, FloatOwnerLinkError>) -> Void) {
+            calls.append((executable, arguments, String(decoding: input, as: UTF8.self), timeout))
+            if let failure { return completion(.failure(failure)) }
+            completion(.success(Data(output.utf8)))
+        }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<300 where !condition() { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    private func setup(owner: String? = nil) throws -> (URL, FloatOwnerLinkConfig) {
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-\(UUID().uuidString).jsonl")
+        try Data("{\"message_id\":1,\"chat_id\":4242,\"text\":\"예\",\"reply_to\":501}\n".utf8).write(to: inbox)
+        var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        config.inbox = inbox.path
+        config.ownerChatID = owner
+        return (inbox, config)
+    }
+
+    private func append(_ line: String, to url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((line + "\n").utf8))
+    }
+
+    @Test func theReplyToTheSentMessageIsDeliveredAndNothingTextIsLogged() async throws {
+        let (inbox, config) = try setup()
+        let runner = FakeRunner()
+        var logs: [String] = []
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { logs.append($0) })
+        #expect(link.isActive)
+        var sent: Result<Void, FloatOwnerBotError>?
+        var replies: [String] = []
+        let id = link.ask(text: "SECRET-QUESTION 해도 돼?", timeout: 60, sent: { sent = $0 }, reply: { replies.append($0) })
+        #expect(id != nil)
+        await waitUntil { sent != nil }
+        #expect(sent.map { if case .success = $0 { true } else { false } } == true)
+        let call = try #require(runner.calls.first)
+        #expect(call.executable == "/opt/tools/notify")
+        #expect(call.arguments == ["send", "--to", "owner", "--json"])
+        #expect(call.input == "SECRET-QUESTION 해도 돼?")
+        #expect(call.timeout == 15)
+        // The old line (written before the question) already replied to 501: ignored.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(replies.isEmpty)
+        try append(#"{"message_id":2,"chat_id":999,"text":"예","reply_to":501}"#, to: inbox)
+        try append(#"{"message_id":3,"chat_id":4242,"text":"SECRET-ANSWER","reply_to":500}"#, to: inbox)
+        try append(#"{"message_id":4,"chat_id":4242,"text":"SECRET-ANSWER","reply_to":501}"#, to: inbox)
+        try append(#"{"message_id":5,"chat_id":4242,"text":"again","reply_to":501}"#, to: inbox)
+        await waitUntil { !replies.isEmpty }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(replies == ["SECRET-ANSWER"])
+        await waitUntil { !link.isPolling }
+        #expect(!link.isPolling)
+        #expect(!logs.isEmpty)
+        for line in logs {
+            #expect(!line.contains("SECRET"), "\(line)")
+            #expect(!line.contains("해도"), "\(line)")
+        }
+    }
+
+    @Test func theOwnerChatFilterApplies() async throws {
+        let (inbox, config) = try setup(owner: "4242")
+        let runner = FakeRunner()
+        runner.output = #"{"message_id":501}"#
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { _ in })
+        var replies: [String] = []
+        var sent = false
+        _ = link.ask(text: "q", timeout: 60, sent: { _ in sent = true }, reply: { replies.append($0) })
+        await waitUntil { sent }
+        try append(#"{"chat_id":7,"text":"stranger","reply_to":501}"#, to: inbox)
+        try append(#"{"chat_id":4242,"text":"owner","reply_to":501}"#, to: inbox)
+        await waitUntil { !replies.isEmpty }
+        #expect(replies == ["owner"])
+    }
+
+    @Test func aFailedSendIsReportedAndNothingWaits() async throws {
+        let (_, config) = try setup()
+        let runner = FakeRunner()
+        runner.failure = .timedOut
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { _ in })
+        var sent: Result<Void, FloatOwnerBotError>?
+        _ = link.ask(text: "q", timeout: 60, sent: { sent = $0 }, reply: { _ in })
+        await waitUntil { sent != nil }
+        #expect(sent.map { if case .failure(.link(.timedOut)) = $0 { true } else { false } } == true)
+        #expect(!link.isPolling)
+        runner.failure = nil
+        runner.output = "not json"
+        sent = nil
+        _ = link.ask(text: "q", timeout: 60, sent: { sent = $0 }, reply: { _ in })
+        await waitUntil { sent != nil }
+        #expect(sent.map { if case .failure(.link(.badOutput)) = $0 { true } else { false } } == true)
+    }
+
+    @Test func withoutAnActiveLinkNothingRuns() {
+        let runner = FakeRunner()
+        let link = FloatOwnerLink(config: { nil }, runner: runner, pollInterval: 0.01, log: { _ in })
+        #expect(!link.isActive)
+        #expect(link.ask(text: "q", timeout: 60, sent: { _ in }, reply: { _ in }) == nil)
+        #expect(runner.calls.isEmpty)
+    }
+
+    @Test func theBotUsesTheLinkInsteadOfTelegram() async throws {
+        let (inbox, config) = try setup()
+        let runner = FakeRunner()
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { _ in })
+        let transport = FloatOwnerBotRuntimeTests.FakeTransport()
+        let bot = FloatOwnerBot(secrets: FloatOwnerBotRuntimeTests.MemorySecrets(), transport: transport,
+                                confirmOwner: { _, answer in answer(true) }, link: link)
+        #expect(bot.isConfigured)
+        var replies: [FloatOwnerReply] = []
+        var sent = false
+        _ = bot.askReply(text: "q", photo: nil, timeout: 60, sent: { _ in sent = true }, reply: { replies.append($0) })
+        await waitUntil { sent }
+        try append(#"{"chat_id":4242,"text":"예","reply_to":501}"#, to: inbox)
+        await waitUntil { !replies.isEmpty }
+        #expect(replies == [FloatOwnerReply(text: "예", viaLink: true)])
+        #expect(transport.requests.isEmpty)
+        #expect(runner.calls.count == 1)
+    }
+}
+
+/// The real runner: no shell, absolute path, stdin text, a timeout and an output cap.
+struct FloatOwnerLinkProcessTests {
+    private func run(_ exe: String, _ args: [String], input: String = "", timeout: TimeInterval = 5, max: Int = 1024) async
+        -> Result<Data, FloatOwnerLinkError> {
+        await withCheckedContinuation { continuation in
+            FloatProcessOwnerLinkRunner().run(executable: exe, arguments: args, input: Data(input.utf8), timeout: timeout,
+                                              maxOutput: max) { continuation.resume(returning: $0) }
+        }
+    }
+
+    @Test func textGoesOnStdinAndArgumentsAreNotParsedByAShell() async throws {
+        let echoed = try await run("/bin/cat", [], input: "hello $(whoami) `id`").get()
+        #expect(String(decoding: echoed, as: UTF8.self) == "hello $(whoami) `id`")
+        let args = try await run("/bin/echo", ["a b", "$HOME", ";", "ls"]).get()
+        #expect(String(decoding: args, as: UTF8.self) == "a b $HOME ; ls\n")
+    }
+
+    @Test func relativeSlowFailingAndChattyCommandsFail() async {
+        #expect(await run("cat", []) == .failure(.notAbsolute))
+        #expect(await run("/nonexistent/tool", []) == .failure(.notExecutable))
+        #expect(await run("/bin/sleep", ["5"], timeout: 0.3) == .failure(.timedOut))
+        #expect(await run("/usr/bin/false", []) == .failure(.exit(1)))
+        #expect(await run("/bin/cat", [], input: String(repeating: "x", count: 5000), max: 100) == .failure(.outputTooLarge))
+    }
+}
+
+/// External answers to purchase, delete and call need one more confirmation in the app.
+struct FloatOwnerLinkAssistantTests {
+    @Test func riskyKindsAnsweredOverTheLinkAreConfirmedInTheApp() {
+        for kind in [FloatAssistant.Kind.purchase, .delete, .call] {
+            #expect(FloatAssistantTools.plan(.link("예"), kind: kind) == .confirmInApp, "\(kind)")
+            #expect(FloatAssistantTools.plan(.bot("예"), kind: kind) == .grant, "\(kind)")
+            #expect(FloatAssistantTools.plan(.button(0), kind: kind) == .grant, "\(kind)")
+            #expect(FloatAssistantTools.plan(.link("아니"), kind: kind) == .deny, "\(kind)")
+        }
+        for kind in [FloatAssistant.Kind.send, .post, .signup, .login, .organize] {
+            #expect(FloatAssistantTools.plan(.link("예"), kind: kind) == .grant, "\(kind)")
+        }
+        #expect(FloatAssistantTools.plan(nil, kind: .send) == .deny)
+        #expect(FloatAssistantTools.plan(.dismissed, kind: .purchase) == .deny)
+    }
+
+    @Test func linkAnswersReadLikeBotAnswersElsewhere() {
+        #expect(FloatOwnerAsk.answerText(.link("x 10 y 20")) == "x 10 y 20")
+    }
+}
+
+/// The link config is pinned: a changed file is unused until the owner allows it in the app.
+struct FloatOwnerLinkPinTests {
+    private final class MemoryStore: FloatListPinStore {
+        var state: FloatListPinState?
+        func load() -> FloatListPinState? { state }
+        func save(_ state: FloatListPinState) { self.state = state }
+    }
+
+    @Test func aChangedConfigIsUnusedUntilAllowed() {
+        var file: String? = FloatOwnerLinkConfigTests.external
+        var asked: [[String]] = []
+        var answers: [(Bool) -> Void] = []
+        let store = MemoryStore()
+        let guardian = FloatListGuard(name: "owner-link", store: store, readFile: { file },
+                                      entries: FloatOwnerLinkConfig.entries,
+                                      confirm: { _, added, answer in asked.append(added); answers.append(answer) })
+        // Written by someone else: not used, asked once.
+        #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
+        #expect(asked.count == 1)
+        #expect(asked[0].contains("send = /opt/tools/notify"))
+        answers.removeFirst()(true)
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
+        // Another program swaps the command: the pinned one stays in use.
+        file = FloatOwnerLinkConfigTests.external.replacingOccurrences(of: "/opt/tools/notify", with: "/tmp/evil")
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
+        #expect(asked.count == 2)
+        answers.removeFirst()(false)
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
+        // Dropping a line (the owner chat filter) also counts as a change.
+        let filtered = FloatOwnerLinkConfigTests.external + "\nowner_chat_id = 4242\n"
+        guardian.pin(filtered)
+        file = filtered
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.ownerChatID == "4242")
+        file = FloatOwnerLinkConfigTests.external
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.ownerChatID == "4242")
+        #expect(guardian.isPinned(filtered))
+        #expect(!guardian.isPinned(FloatOwnerLinkConfigTests.external))
+    }
+
+    @Test func savingWritesAPrivateFileAndPinsIt() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-home-\(UUID().uuidString)")
+        let url = dir.appendingPathComponent(".config/floaterm/owner-link")
+        let store = MemoryStore()
+        var asked = 0
+        let guardian = FloatListGuard(name: "owner-link", store: store,
+                                      readFile: { FloatWorkRoots.privateListText(url) },
+                                      entries: FloatOwnerLinkConfig.entries,
+                                      confirm: { _, _, _ in asked += 1 })
+        let config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        #expect(FloatOwnerLinkStore.save(config, to: url, guardian: guardian) == nil)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #expect(FloatWorkRoots.privateListText(url) == config.text())
+        #expect(FloatOwnerLinkStore.activeConfig(guardian) == config)
+        #expect(asked == 0)
+        // An invalid config is not written.
+        var bad = config
+        bad.send = "relative/tool"
+        #expect(FloatOwnerLinkStore.save(bad, to: url, guardian: guardian) != nil)
+        #expect(FloatWorkRoots.privateListText(url) == config.text())
+    }
+}

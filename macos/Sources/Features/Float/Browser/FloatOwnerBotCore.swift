@@ -122,6 +122,14 @@ enum FloatOwnerBotError: Error, Equatable {
     case http(Int, String)
     case network(String)
     case invalidResponse
+    /// The external connection's send command failed (FloatOwnerLink).
+    case link(FloatOwnerLinkError)
+}
+
+/// An owner's reply and whether it came over the external link (FloatOwnerLink).
+struct FloatOwnerReply: Equatable {
+    let text: String
+    let viaLink: Bool
 }
 
 struct FloatOwnerBotAnswer: Equatable {
@@ -340,6 +348,7 @@ enum FloatOwnerBotText {
         case .http(let code, let text): redact("텔레그램 오류 \(code) \(text)", token: nil)
         case .network(let text): redact("네트워크 오류: \(text)", token: nil)
         case .invalidResponse: "텔레그램 응답 형식이 이상해"
+        case .link(let error): "외부 연결 실패: \(error.describe)"
         }
     }
 

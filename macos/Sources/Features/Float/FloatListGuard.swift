@@ -117,9 +117,30 @@ final class FloatListGuard {
         }
     }
 
+    /// Marks `text` as confirmed: the owner wrote it in the app (e.g. Settings ▸ 오너 봇 저장).
+    func pin(_ text: String) {
+        record(true, text: text, hash: Self.hash(text))
+    }
+
+    /// Whether `text` is the confirmed content (no question is raised).
+    func isPinned(_ text: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        loadIfNeeded()
+        return state?.confirmedHash == Self.hash(text)
+    }
+
+    /// Call with `lock` held.
+    private func loadIfNeeded() {
+        guard !loaded else { return }
+        state = store.load()
+        loaded = true
+    }
+
     private func record(_ yes: Bool, text: String, hash: String) {
         lock.lock()
         defer { lock.unlock() }
+        loadIfNeeded()
         asking = false
         if !yes { lastDeclineAt = now() }
         var next = state ?? FloatListPinState()
@@ -145,21 +166,30 @@ extension FloatListGuard {
     static let workRoots = FloatListGuard.forFile(FloatWorkRoots.listFile, name: "work-roots",
                                                   entries: FloatWorkRoots.roots(fromList:))
 
-    private static func forFile(_ relativePath: String, name: String, entries: @escaping (String) -> [String]) -> FloatListGuard {
+    /// `~/.config/floaterm/owner-link`: the owner bot's external connection (FloatOwnerLink).
+    static let ownerLink = FloatListGuard.forFile(
+        FloatOwnerLinkConfig.file, name: "owner-link", entries: FloatOwnerLinkConfig.entries,
+        title: "오너 봇 외부 연결 설정이 바뀌었어요. 허용할까요? / The owner bot connection changed. Allow it?")
+
+    static let workRootsTitle = "새 신뢰 경로가 추가됐어요. 허용할까요?"
+
+    private static func forFile(_ relativePath: String, name: String, entries: @escaping (String) -> [String],
+                                title: String = workRootsTitle) -> FloatListGuard {
         let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(relativePath)
         return FloatListGuard(name: name, store: FloatKeychainListPinStore(name: name),
                               readFile: { FloatWorkRoots.privateListText(url) },
-                              entries: entries, confirm: askOwnerInApp)
+                              entries: entries, confirm: { askOwnerInApp($0, $1, title: title, $2) })
     }
 
     /// One alert on the main thread listing the added entries. Never shown in the unit-test host,
     /// where the question just stays open (the new content stays unused).
-    static func askOwnerInApp(_ name: String, _ added: [String], _ answer: @escaping (Bool) -> Void) {
+    static func askOwnerInApp(_ name: String, _ added: [String], title: String = workRootsTitle,
+                              _ answer: @escaping (Bool) -> Void) {
         guard !FloatTerm.isUnitTestHost else { return }
         logger.notice("trust list \(name, privacy: .public) changed: asking the owner")
         DispatchQueue.main.async {
             let alert = NSAlert()
-            alert.messageText = "새 신뢰 경로가 추가됐어요. 허용할까요?"
+            alert.messageText = title
             alert.informativeText = "~/.config/floaterm/\(name) 에 추가된 항목:\n\n"
                 + added.map { "• \($0)" }.joined(separator: "\n")
                 + "\n\n직접 추가한 게 아니면 거부하세요. 거부하면 이 내용은 다시 묻지 않아요."

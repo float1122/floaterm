@@ -28,7 +28,7 @@ enum FloatOwnerAsk {
     /// What the owner's answer becomes for the pane. A skipped sheet or an empty field says so.
     static func answerText(_ answer: FloatOwnerQuestion.Answer) -> String {
         switch answer {
-        case .bot(let text): return text
+        case .bot(let text), .link(let text): return text
         case .typed(let text): return text.isEmpty ? "(오너가 답을 비워서 보냈어)" : String(text.prefix(FloatOwnerBotFilter.maxReplyLength))
         case .button, .dismissed: return "(오너가 모르겠다고 했어. 사용자에게 넘겨)"
         }

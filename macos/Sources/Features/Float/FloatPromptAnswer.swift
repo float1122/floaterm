@@ -604,7 +604,7 @@ enum FloatPromptAnswer {
                        currentOptions: [FloatPermissionPrompt.Option]) -> Int? {
         switch answer {
         case .button(let index): sheetOptions.indices.contains(index) ? sheetOptions[index].number : nil
-        case .bot(let text), .typed(let text): choice(fromReply: text, options: currentOptions)
+        case .bot(let text), .link(let text), .typed(let text): choice(fromReply: text, options: currentOptions)
         case .dismissed: nil
         }
     }

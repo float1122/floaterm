@@ -53,7 +53,52 @@ enum FloatAssistantTools {
         FloatOwnerQuestion.ask(paneID: paneID, inApp: inApp, botText: question,
                                timeout: min(max(timeout, 5), FloatOwnerAsk.maxReplyTimeout),
                                asked: { channels, error in via = FloatOwnerBotText.askedConfirm(channels: channels, botError: error) },
-                               done: { answer in done(isApproval(answer), via) })
+                               done: { answer in
+                                   switch plan(answer, kind: kind) {
+                                   case .grant: done(true, via)
+                                   case .deny: done(false, via)
+                                   case .confirmInApp:
+                                       confirmLinkAnswerInApp(paneID: paneID, kind: kind, summary: summary) { done($0, via) }
+                                   }
+                               })
+    }
+
+    /// Kinds whose yes over the external link (FloatOwnerLink) needs one more in-app confirmation:
+    /// any program of the user can write that inbox.
+    static let inAppConfirmKinds: Set<FloatAssistant.Kind> = [.purchase, .delete, .call]
+
+    enum Plan: Equatable {
+        case grant, deny, confirmInApp
+    }
+
+    /// Pure: what an answer means for `kind`.
+    static func plan(_ answer: FloatOwnerQuestion.Answer?, kind: FloatAssistant.Kind) -> Plan {
+        guard isApproval(answer) else { return .deny }
+        if case .link = answer, inAppConfirmKinds.contains(kind) { return .confirmInApp }
+        return .grant
+    }
+
+    /// The safe in-app confirmation for an external yes: Deny is the default (Return), Allow has no
+    /// key and waits a moment. No window or the unit-test host: denied.
+    private static func confirmLinkAnswerInApp(paneID: String, kind: FloatAssistant.Kind, summary: String,
+                                               done: @escaping (Bool) -> Void) {
+        guard !FloatTerm.isUnitTestHost else { return done(false) }
+        let alert = NSAlert()
+        alert.messageText = "외부 연결로 허락이 왔어요. 여기서 한 번 더 확인해 주세요 / Confirm the external yes here"
+        alert.informativeText = "\(kind.korean)(\(kind.rawValue))\n\(summary)\n\n"
+            + "오너 봇 외부 연결의 답은 다른 프로그램이 쓸 수도 있어서, 결제·삭제·전화는 이 앱에서 직접 허락해야 해요. / "
+            + "External answers can be written by other programs, so purchases, deletions and calls need your yes in Floaterm."
+        alert.alertStyle = .warning
+        let buttons = FloatSafeAlert.buttons(safe: "거절 / Deny", others: ["허락 / Allow"])
+        FloatSafeAlert.add(buttons, to: alert)
+        let yes: (NSApplication.ModalResponse) -> Bool = { $0 == .alertSecondButtonReturn }
+        if let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
+            alert.beginSheetModal(for: window) { done(yes($0)) }
+            FloatSafeAlert.arm(alert)
+        } else {
+            FloatSafeAlert.arm(alert)
+            done(yes(alert.runModal()))
+        }
     }
 
     /// The in-app sheet (pure): Deny is the neutral default (Return); Allow has no key.
@@ -66,7 +111,7 @@ enum FloatAssistantTools {
     static func isApproval(_ answer: FloatOwnerQuestion.Answer?) -> Bool {
         switch answer {
         case .button(let index): index == 0
-        case .bot(let text): FloatAssistant.isYes(text)
+        case .bot(let text), .link(let text): FloatAssistant.isYes(text)
         case .typed, .dismissed, .none: false
         }
     }

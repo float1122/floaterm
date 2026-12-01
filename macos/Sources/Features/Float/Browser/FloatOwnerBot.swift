@@ -149,7 +149,7 @@ final class FloatOwnerBot: ObservableObject {
     typealias ConfirmOwner = (_ user: FloatTelegram.User, _ answer: @escaping (Bool) -> Void) -> Void
 
     static let shared = FloatOwnerBot(secrets: FloatKeychainOwnerBotSecrets(), transport: FloatURLSessionBotTransport(),
-                                      confirmOwner: FloatOwnerBot.confirmInApp)
+                                      confirmOwner: FloatOwnerBot.confirmInApp, link: .shared)
 
     private static let logger = Logger(subsystem: "do.float.term", category: "owner-bot")
     static let maxBackoff: TimeInterval = 60
@@ -163,6 +163,9 @@ final class FloatOwnerBot: ObservableObject {
     private let pollGap: TimeInterval
     private let now: () -> Date
     private let makeCode: () -> String
+    /// The external connection; when it is active, questions go through it and the built-in bot
+    /// does not poll (one reader at a time).
+    let link: FloatOwnerLink?
 
     private var loaded = false
     private var config: (token: String, chat: Int64)?
@@ -180,16 +183,28 @@ final class FloatOwnerBot: ObservableObject {
 
     init(secrets: FloatOwnerBotSecrets, transport: FloatOwnerBotTransport, confirmOwner: @escaping ConfirmOwner,
          pollGap: TimeInterval = 0.5, now: @escaping () -> Date = Date.init,
-         makeCode: @escaping () -> String = FloatOwnerBotRegistration.makeCode) {
+         makeCode: @escaping () -> String = FloatOwnerBotRegistration.makeCode, link: FloatOwnerLink? = nil) {
         self.secrets = secrets
         self.transport = transport
         self.confirmOwner = confirmOwner
         self.pollGap = pollGap
         self.now = now
         self.makeCode = makeCode
+        self.link = link
     }
 
-    var isConfigured: Bool { loadConfig() != nil }
+    var usesLink: Bool { link?.isActive ?? false }
+
+    var isConfigured: Bool { usesLink || loadConfig() != nil }
+
+    /// Settings saved a new connection mode: the external link starts over, and when it is active
+    /// the built-in bot stops polling and forgets its open questions.
+    func linkChanged() {
+        link?.reload()
+        guard usesLink else { return }
+        generation += 1
+        stopAll()
+    }
 
     private func loadConfig() -> (token: String, chat: Int64)? {
         if !loaded {
@@ -232,6 +247,17 @@ final class FloatOwnerBot: ObservableObject {
     /// is configured (nothing is sent).
     func ask(text: String, photo: Data?, timeout: TimeInterval,
              sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void, reply: @escaping (String) -> Void) -> UUID? {
+        askReply(text: text, photo: photo, timeout: timeout, sent: sent, reply: { reply($0.text) })
+    }
+
+    /// `ask`, telling whether the reply came over the external link (FloatOwnerLink) or the
+    /// built-in bot. The external link sends text only (no photo).
+    func askReply(text: String, photo: Data?, timeout: TimeInterval,
+                  sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void,
+                  reply: @escaping (FloatOwnerReply) -> Void) -> UUID? {
+        if let link, link.isActive {
+            return link.ask(text: text, timeout: timeout, sent: sent, reply: { reply(FloatOwnerReply(text: $0, viaLink: true)) })
+        }
         guard let config = loadConfig() else { return nil }
         let id = UUID()
         guard rateLimit.allow(now: now()) else {
@@ -248,7 +274,7 @@ final class FloatOwnerBot: ObservableObject {
                 case .success(let message):
                     if self.cancelled.remove(id) == nil {
                         self.pending.add(ask: id, messageIDs: [message.messageID], until: self.now().addingTimeInterval(timeout))
-                        self.handlers[id] = reply
+                        self.handlers[id] = { reply(FloatOwnerReply(text: $0, viaLink: false)) }
                         self.startPolling()
                     }
                     sent(.success(()))
@@ -272,6 +298,7 @@ final class FloatOwnerBot: ObservableObject {
 
     /// The question was answered elsewhere (or dropped): a later bot reply is ignored.
     func cancel(_ id: UUID) {
+        link?.cancel(id)
         pending.cancel(ask: id)
         handlers[id] = nil
         if inFlight.contains(id) { cancelled.insert(id) }

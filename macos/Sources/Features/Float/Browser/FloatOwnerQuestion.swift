@@ -13,6 +13,9 @@ enum FloatOwnerQuestion {
         case typed(String)
         /// The owner's bot reply text (data, never run).
         case bot(String)
+        /// A reply from the external connection (FloatOwnerLink): another program wrote it to the
+        /// inbox, so risky approvals are confirmed in the app again.
+        case link(String)
         /// The sheet's neutral default button (`InApp.neutralButton`): nothing is chosen.
         case dismissed
     }
@@ -93,7 +96,7 @@ enum FloatOwnerQuestion {
             FloatSafeAlert.arm(alert)
         }
         if channels.usesBot {
-            botAsk = bot.ask(text: botText, photo: botPhoto, timeout: timeout, sent: { result in
+            botAsk = bot.askReply(text: botText, photo: botPhoto, timeout: timeout, sent: { result in
                 switch result {
                 case .success:
                     asked(channels, nil)
@@ -101,7 +104,7 @@ enum FloatOwnerQuestion {
                     asked(channels, error)
                     if !channels.usesInApp { finish(nil, true) }
                 }
-            }, reply: { text in finish(.bot(text), true) })
+            }, reply: { reply in finish(reply.viaLink ? .link(reply.text) : .bot(reply.text), true) })
             if botAsk == nil {
                 // Disconnected in between: the sheet alone asks.
                 DispatchQueue.main.async { asked(channels.usesInApp ? .inAppOnly : .none, nil) }
