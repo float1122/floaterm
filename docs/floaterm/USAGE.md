@@ -149,7 +149,7 @@ schedule_add(text: "아침 점검", at: "09:00", everyMinutes: 1440)
 - 지금 패널의 세션을 프리셋으로: `preset_save_session` → `claude --resume <id>`, 그 폴더, 그 프로필로 저장돼요.
 - 다시 열기: `presets_list` → `preset_launch`. 같은 세션이 이미 떠 있으면 중복으로 열지 마세요.
 - 앱은 재시작 때 레이아웃과 세션을 복구해요.
-- 예시 5개: [examples/presets.json](../../examples/presets.json).
+- 예시 8개: [examples/presets.json](../../examples/presets.json). `peer-requests`·`peer-code-review`·`peer-bug-pair` 는 다른 플로텀과의 협업(메신저, [PEERS.md](PEERS.md)) 일을 맡는 패널이야.
 
 ## 10. 무료 모델 패널
 

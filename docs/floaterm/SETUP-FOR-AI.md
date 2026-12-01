@@ -123,7 +123,7 @@ Check: `ls ~/.claude-profiles/`
 
 ## 7. Presets / 프리셋
 
-Presets live in `~/Library/Application Support/FloatTerm/presets.json`, written by the app's preset manager (menu **프리셋 ▸ 프리셋 관리…**) or by the MCP tools `preset_create` / `preset_save_session`. Start from [examples/presets.json](../../examples/presets.json): `control-room` (controller), `web-app` (resume a session), `qa-browser`, `free-dev`, `free-dev (screen)`. Replace folders and `REPLACE-WITH-SESSION-ID` with real values; drop presets the human does not need.
+Presets live in `~/Library/Application Support/FloatTerm/presets.json`, written by the app's preset manager (menu **프리셋 ▸ 프리셋 관리…**) or by the MCP tools `preset_create` / `preset_save_session`. Start from [examples/presets.json](../../examples/presets.json): `control-room` (controller), `web-app` (resume a session), `qa-browser`, `free-dev`, `free-dev (screen)`, and the messenger panes `peer-requests`, `peer-code-review`, `peer-bug-pair` (see [PEERS.md](PEERS.md)). Replace folders and `REPLACE-WITH-SESSION-ID` with real values; drop presets the human does not need.
 
 Check:
 

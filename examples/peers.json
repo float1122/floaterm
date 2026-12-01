@@ -1,0 +1,17 @@
+{
+  "peers": [
+    {
+      "alias": "partner",
+      "expiresAt": "2026-04-01T00:00:00Z",
+      "host": "partner-mac.example.ts.net",
+      "id": "0123456789abcdef",
+      "nodeKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+      "ownerReview": false,
+      "pairedAt": "2026-01-01T00:00:00Z",
+      "port": 47821,
+      "proto": 1,
+      "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    }
+  ],
+  "port": 47821
+}
