@@ -104,6 +104,8 @@ enum FloatRedact {
         // Command-line secrets memcore does not look for.
         #"(?i)--pass(word)?(=|\s+)\S+"#,
         #"(?i)\bmysql\b[^\n]*?\s-p\S+"#,
+        // memcore's env_secret is upper-case only; masking stays case-insensitive (db_password=...).
+        #"(?i)\b[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|_KEY|APIKEY)[A-Z0-9_]*\s*=\s*["']?[^\s"']{4,}"#,
         // Long opaque runs (keys, tokens, also hashes): a wrapped token may still leave a short tail.
         #"\b[A-Za-z0-9_-]{32,}\b"#,
     ].map { try! NSRegularExpression(pattern: $0) }

@@ -102,6 +102,8 @@ struct FloatPermissionPromptTests {
         #expect(!masked.detail.contains("hunter2secret"))
         #expect(!FloatRedact.redact("deploy --password=abc123").contains("abc123"))
         #expect(!FloatRedact.redact("login --pass hunter2x").contains("hunter2x"))
+        #expect(!FloatRedact.redact("export db_password_prod=hunter2x").contains("hunter2x"))
+        #expect(!FloatRedact.redact("my_api_key='abcd1234'").contains("abcd1234"))
         #expect(FloatRedact.redact("mkdir -p build/out") == "mkdir -p build/out")
     }
 
