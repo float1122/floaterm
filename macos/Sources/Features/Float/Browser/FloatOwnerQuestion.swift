@@ -46,6 +46,15 @@ enum FloatOwnerQuestion {
         return .button(index)
     }
 
+    /// Why the in-app sheet closed without the owner pressing one of its buttons.
+    enum CloseReason: String, Equatable {
+        /// The Telegram (or external link) answer came first.
+        case answeredElsewhere = "answered_elsewhere"
+        case timedOut = "timeout"
+        /// A newer question replaced it, or the asker closed it.
+        case replaced
+    }
+
     /// Closes the question without an answer (`done` is not called).
     final class Handle {
         fileprivate var close: () -> Void = {}
@@ -53,10 +62,13 @@ enum FloatOwnerQuestion {
     }
 
     /// `asked` runs once the question is out (after the bot send, when used); `done` once with the
-    /// answer, or nil after `timeout` or when nothing could ask. Both run on the main thread.
+    /// answer, or nil after `timeout`, when nothing could ask, or when the bot dropped a bot-only
+    /// question. Both run on the main thread. `check` reads Telegram replies first (an unclear one
+    /// keeps the question open and the owner is told).
     @discardableResult
     static func ask(paneID: String?, inApp: InApp, botText: String, botPhoto: Data? = nil, timeout: TimeInterval,
                     bot: FloatOwnerBot = .shared,
+                    check: ((String) -> FloatOwnerReplyCheck)? = nil,
                     asked: @escaping (FloatOwnerChannels, FloatOwnerBotError?) -> Void,
                     done: @escaping (Answer?) -> Void) -> Handle {
         let handle = Handle()
@@ -73,49 +85,60 @@ enum FloatOwnerQuestion {
         }
         var finished = false
         var sheet: (window: NSWindow, alert: NSAlert)?
+        var field: NSTextField?
         var botAsk: UUID?
-        let finish: (Answer?, Bool) -> Void = { answer, notify in
+        // `reason` is set when the sheet (if any) closes without the owner pressing a button.
+        let finish: (Answer?, Bool, CloseReason?) -> Void = { answer, notify, reason in
             guard !finished else { return }
             finished = true
             if let sheet, sheet.alert.window.sheetParent != nil { sheet.window.endSheet(sheet.alert.window, returnCode: .abort) }
-            if let botAsk { bot.cancel(botAsk) }
+            if let botAsk { bot.cancel(botAsk, reason: reason == .timedOut ? .expired : .closed) }
             if notify { done(answer) }
         }
-        handle.close = { finish(nil, false) }
+        handle.close = { finish(nil, false, .replaced) }
 
         if channels.usesInApp, let window {
             let alert = makeAlert(inApp)
             sheet = (window, alert)
-            let field = alert.accessoryView.flatMap { Self.textField(in: $0) }
+            field = alert.accessoryView.flatMap { Self.textField(in: $0) }
             alert.beginSheetModal(for: window) { code in
                 guard code != .abort else { return }
                 let index = code.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
                 let typed = field?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                finish(answer(button: index, inApp: inApp, typed: typed), true)
+                finish(answer(button: index, inApp: inApp, typed: typed), true, nil)
             }
             FloatSafeAlert.arm(alert)
         }
         if channels.usesBot {
-            botAsk = bot.askReply(text: botText, photo: botPhoto, timeout: timeout, sent: { result in
+            botAsk = bot.askReply(text: botText, photo: botPhoto, timeout: timeout, check: check, sent: { result in
                 switch result {
                 case .success:
                     asked(channels, nil)
                 case .failure(let error):
                     asked(channels, error)
-                    if !channels.usesInApp { finish(nil, true) }
+                    if !channels.usesInApp { finish(nil, true, nil) }
                 }
-            }, reply: { reply in finish(reply.viaLink ? .link(reply.text) : .bot(reply.text), true) })
+            }, reply: { reply in
+                finish(reply.viaLink ? .link(reply.text) : .bot(reply.text), true, .answeredElsewhere)
+            }, lost: { why in
+                // The bot dropped the open question (reconnect, disconnect): say so, and end a
+                // bot-only question now so the asker can ask again instead of waiting.
+                logger.notice("owner question dropped by the bot: \(why, privacy: .public)")
+                FloatEvents.record("owner_question_dropped", paneID: paneID ?? "",
+                                   fields: ["reason": why, "in_app": channels.usesInApp])
+                if !channels.usesInApp { finish(nil, true, nil) }
+            })
             if botAsk == nil {
                 // Disconnected in between: the sheet alone asks.
                 DispatchQueue.main.async { asked(channels.usesInApp ? .inAppOnly : .none, nil) }
-                if !channels.usesInApp { DispatchQueue.main.async { finish(nil, true) } }
+                if !channels.usesInApp { DispatchQueue.main.async { finish(nil, true, nil) } }
             }
         } else {
             DispatchQueue.main.async { asked(channels, nil) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
             if !finished { logger.notice("owner question timed out") }
-            finish(nil, true)
+            finish(nil, true, .timedOut)
         }
         return handle
     }

@@ -46,8 +46,10 @@ struct FloatTelegramBotClient {
         call(FloatTelegramRequest.make(token: token, method: "getMe", fields: [:], timeout: 20), done)
     }
 
-    func sendMessage(chatID: Int64, text: String, _ done: @escaping (Result<FloatTelegram.Sent, FloatOwnerBotError>) -> Void) {
-        let fields: [String: Any] = ["chat_id": chatID, "text": String(text.prefix(4000))]
+    func sendMessage(chatID: Int64, text: String, replyTo: Int? = nil,
+                     _ done: @escaping (Result<FloatTelegram.Sent, FloatOwnerBotError>) -> Void) {
+        var fields: [String: Any] = ["chat_id": chatID, "text": String(text.prefix(4000))]
+        if let replyTo { fields["reply_parameters"] = ["message_id": replyTo, "allow_sending_without_reply": true] }
         call(FloatTelegramRequest.make(token: token, method: "sendMessage", fields: fields, timeout: 30), done)
     }
 
@@ -56,7 +58,7 @@ struct FloatTelegramBotClient {
     }
 
     func getUpdates(offset: Int64?, _ done: @escaping (Result<[FloatTelegram.Update], FloatOwnerBotError>) -> Void) {
-        var fields: [String: Any] = ["timeout": Self.pollSeconds, "allowed_updates": ["message"]]
+        var fields: [String: Any] = ["timeout": Self.pollSeconds, "allowed_updates": ["message", "edited_message"]]
         if let offset { fields["offset"] = offset }
         call(FloatTelegramRequest.make(token: token, method: "getUpdates", fields: fields, timeout: TimeInterval(Self.pollSeconds + 15)), done)
     }
@@ -147,6 +149,8 @@ final class FloatOwnerBot: ObservableObject {
     }
 
     typealias ConfirmOwner = (_ user: FloatTelegram.User, _ answer: @escaping (Bool) -> Void) -> Void
+    /// One event for the feed (type, fields). Fields carry kinds and ids only, never message text.
+    typealias Event = (_ type: String, _ fields: [String: Any]) -> Void
 
     static let shared = FloatOwnerBot(secrets: FloatKeychainOwnerBotSecrets(), transport: FloatURLSessionBotTransport(),
                                       confirmOwner: FloatOwnerBot.confirmInApp, link: .shared)
@@ -163,6 +167,7 @@ final class FloatOwnerBot: ObservableObject {
     private let pollGap: TimeInterval
     private let now: () -> Date
     private let makeCode: () -> String
+    private let event: Event
     /// The external connection; when it is active, questions go through it and the built-in bot
     /// does not poll (one reader at a time).
     let link: FloatOwnerLink?
@@ -173,6 +178,12 @@ final class FloatOwnerBot: ObservableObject {
     private var registration: (token: String, info: FloatOwnerBotRegistration, declined: Set<Int64>, asking: Bool)?
     private var pending = FloatOwnerBotPending()
     private var handlers: [UUID: (String) -> Void] = [:]
+    /// The asker's reading of a reply; an unclear one keeps the question open.
+    private var checks: [UUID: (String) -> FloatOwnerReplyCheck] = [:]
+    /// Told when an open question is dropped without an answer (reconnect, disconnect, link change).
+    private var lostHandlers: [UUID: (String) -> Void] = [:]
+    private var closed = FloatOwnerBotClosed()
+    private var noticeLimit = FloatOwnerBotNoticeLimit()
     private var cancelled: Set<UUID> = []
     private var inFlight: Set<UUID> = []
     private var offset: Int64?
@@ -183,7 +194,8 @@ final class FloatOwnerBot: ObservableObject {
 
     init(secrets: FloatOwnerBotSecrets, transport: FloatOwnerBotTransport, confirmOwner: @escaping ConfirmOwner,
          pollGap: TimeInterval = 0.5, now: @escaping () -> Date = Date.init,
-         makeCode: @escaping () -> String = FloatOwnerBotRegistration.makeCode, link: FloatOwnerLink? = nil) {
+         makeCode: @escaping () -> String = FloatOwnerBotRegistration.makeCode, link: FloatOwnerLink? = nil,
+         event: @escaping Event = { FloatEvents.record($0, paneID: "", fields: $1) }) {
         self.secrets = secrets
         self.transport = transport
         self.confirmOwner = confirmOwner
@@ -191,6 +203,7 @@ final class FloatOwnerBot: ObservableObject {
         self.now = now
         self.makeCode = makeCode
         self.link = link
+        self.event = event
     }
 
     var usesLink: Bool { link?.isActive ?? false }
@@ -203,7 +216,7 @@ final class FloatOwnerBot: ObservableObject {
         link?.reload()
         guard usesLink else { return }
         generation += 1
-        stopAll()
+        stopAll(reason: "link_changed")
     }
 
     private func loadConfig() -> (token: String, chat: Int64)? {
@@ -251,12 +264,18 @@ final class FloatOwnerBot: ObservableObject {
     }
 
     /// `ask`, telling whether the reply came over the external link (FloatOwnerLink) or the
-    /// built-in bot. The external link sends text only (no photo).
+    /// built-in bot. The external link sends text only (no photo). `check` reads each reply first:
+    /// `retry` keeps the question open and tells the owner why. `lost(reason)` runs when the open
+    /// question is dropped without an answer (reconnect, disconnect, link change), so the asker
+    /// can fail or ask again instead of waiting in silence.
     func askReply(text: String, photo: Data?, timeout: TimeInterval,
+                  check: ((String) -> FloatOwnerReplyCheck)? = nil,
                   sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void,
-                  reply: @escaping (FloatOwnerReply) -> Void) -> UUID? {
+                  reply: @escaping (FloatOwnerReply) -> Void,
+                  lost: ((String) -> Void)? = nil) -> UUID? {
         if let link, link.isActive {
-            return link.ask(text: text, timeout: timeout, sent: sent, reply: { reply(FloatOwnerReply(text: $0, viaLink: true)) })
+            return link.ask(text: text, timeout: timeout, check: check, sent: sent,
+                            reply: { reply(FloatOwnerReply(text: $0, viaLink: true)) }, lost: lost)
         }
         guard let config = loadConfig() else { return nil }
         let id = UUID()
@@ -275,6 +294,8 @@ final class FloatOwnerBot: ObservableObject {
                     if self.cancelled.remove(id) == nil {
                         self.pending.add(ask: id, messageIDs: [message.messageID], until: self.now().addingTimeInterval(timeout))
                         self.handlers[id] = { reply(FloatOwnerReply(text: $0, viaLink: false)) }
+                        if let check { self.checks[id] = check }
+                        if let lost { self.lostHandlers[id] = lost }
                         self.startPolling()
                     }
                     sent(.success(()))
@@ -296,12 +317,20 @@ final class FloatOwnerBot: ObservableObject {
         return id
     }
 
-    /// The question was answered elsewhere (or dropped): a later bot reply is ignored.
-    func cancel(_ id: UUID) {
+    /// The question was answered elsewhere (or dropped): a later bot reply is not delivered, and
+    /// the owner hears why (`reason`: `.closed`, or `.expired` when its time ran out).
+    func cancel(_ id: UUID, reason: FloatOwnerBotMiss = .closed) {
         link?.cancel(id)
+        closed.close(pending.messageIDs(of: id), reason: reason, now: now())
         pending.cancel(ask: id)
-        handlers[id] = nil
+        forget(id)
         if inFlight.contains(id) { cancelled.insert(id) }
+    }
+
+    private func forget(_ id: UUID) {
+        handlers[id] = nil
+        checks[id] = nil
+        lostHandlers[id] = nil
     }
 
     // MARK: Connecting
@@ -315,7 +344,7 @@ final class FloatOwnerBot: ObservableObject {
         }
         generation += 1
         let gen = generation
-        stopAll()
+        stopAll(reason: "reconnect")
         state = .checking
         client(token).getMe { result in
             DispatchQueue.main.async {
@@ -346,7 +375,7 @@ final class FloatOwnerBot: ObservableObject {
     /// Forgets the token and the owner; questions go to the app only.
     func disconnect() {
         generation += 1
-        stopAll()
+        stopAll(reason: "disconnect")
         secrets.clear()
         loaded = true
         config = nil
@@ -354,15 +383,23 @@ final class FloatOwnerBot: ObservableObject {
         state = .off
     }
 
-    private func stopAll() {
+    /// Forgets every open question. Their askers are told (`lost`), never left waiting in silence.
+    private func stopAll(reason: String) {
+        let dropped = pending.asksOpen.compactMap { id in lostHandlers[id].map { (id, $0) } }
+        for id in pending.asksOpen {
+            Self.logger.notice("owner bot question dropped (\(reason, privacy: .public)) for message \(self.pending.messageIDs(of: id).first ?? 0, privacy: .public)")
+        }
         registration = nil
         pending = FloatOwnerBotPending()
         handlers = [:]
+        checks = [:]
+        lostHandlers = [:]
         cancelled = []
         inFlight = []
         offset = nil
         backoff = 0
         isPolling = false
+        for (_, lost) in dropped { DispatchQueue.main.async { lost(reason) } }
     }
 
     private func finishRegistration(_ user: FloatTelegram.User, yes: Bool, gen: Int) {
@@ -397,7 +434,11 @@ final class FloatOwnerBot: ObservableObject {
     }
 
     private func poll() {
-        for id in pending.expire(now: now()) { handlers[id] = nil }
+        let before = pending
+        for id in pending.expire(now: now()) {
+            closed.close(before.messageIDs(of: id), reason: .expired, now: now())
+            forget(id)
+        }
         if let registration, registration.info.isExpired(now: now()) { expireRegistration() }
         guard needsPolling, let token = activeToken else {
             isPolling = false
@@ -435,19 +476,57 @@ final class FloatOwnerBot: ObservableObject {
         offset = FloatOwnerBotOffset.next(after: offset, updates: updates)
         if case .failed = state, config != nil { state = .connected(bot: botName) }
         guard let owner = config?.chat else { return }
+        let time = now()
         for update in updates {
-            guard let answer = FloatOwnerBotFilter.answer(in: update, ownerID: owner, pending: pending.messageIDs),
-                  let ask = pending.resolve(messageID: answer.questionMessageID),
-                  let handler = handlers.removeValue(forKey: ask) else { continue }
-            Self.logger.notice("owner bot reply accepted for message \(answer.questionMessageID, privacy: .public)")
-            handler(answer.text)
+            switch FloatOwnerBotFilter.verdict(in: update, ownerID: owner, pending: pending.messageIDs,
+                                               closed: { self.closed.reason(for: $0, now: time) }) {
+            case .ignore:
+                continue
+            case .missed(let missed):
+                notMatched(missed, owner: owner)
+            case .answer(let answer, let messageID):
+                guard let ask = pending.ask(for: answer.questionMessageID) else { continue }
+                if let check = checks[ask], case .retry(let hint) = check(answer.text) {
+                    notMatched(.init(kind: .unclear, question: answer.questionMessageID, messageID: messageID), owner: owner, hint: hint)
+                    continue
+                }
+                closed.close(pending.messageIDs(of: ask), reason: .answered, now: time)
+                _ = pending.resolve(messageID: answer.questionMessageID)
+                let handler = handlers.removeValue(forKey: ask)
+                forget(ask)
+                Self.logger.notice("owner bot reply accepted for message \(answer.questionMessageID, privacy: .public)")
+                handler?(answer.text)
+            }
+        }
+    }
+
+    /// An owner message that was not taken as an answer: logged, recorded (kind and question id,
+    /// never the text), and the owner is told on Telegram why and how to resend (rate limited).
+    private func notMatched(_ missed: FloatOwnerBotMissed, owner: Int64, hint: String? = nil) {
+        let notify = noticeLimit.allow(missed, now: now()) && rateLimit.allow(now: now())
+        Self.logger.notice("owner bot reply not accepted: \(missed.kind.rawValue, privacy: .public) question \(missed.question ?? 0, privacy: .public) notified \(notify, privacy: .public)")
+        var fields: [String: Any] = ["kind": missed.kind.rawValue, "notified": notify, "via": "bot"]
+        if let question = missed.question { fields["question"] = question }
+        event("owner_reply_not_accepted", fields)
+        guard notify, let token = config?.token else { return }
+        let gen = generation
+        client(token).sendMessage(chatID: owner, text: FloatOwnerBotText.notice(missed.kind, hint: hint), replyTo: missed.messageID) { result in
+            guard case .failure(let error) = result else { return }
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                if case .rateLimited(let seconds) = error {
+                    self.rateLimit.block(until: self.now().addingTimeInterval(TimeInterval(seconds)))
+                }
+                Self.logger.error("owner bot notice failed: \(FloatOwnerBotText.describe(error), privacy: .public)")
+                self.event("owner_notice_failed", ["kind": missed.kind.rawValue, "question": missed.question ?? 0, "via": "bot"])
+            }
         }
     }
 
     /// The owner did not send the code in time: forget the token, ask to connect again.
     private func expireRegistration() {
         generation += 1
-        stopAll()
+        stopAll(reason: "registration_expired")
         secrets.clear()
         loaded = true
         config = nil

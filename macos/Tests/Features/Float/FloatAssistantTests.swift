@@ -247,6 +247,16 @@ struct FloatAssistantTests {
         for no in ["아니", "no", "", "nope", "싫어"] { #expect(!A.isYes(no)) }
     }
 
+    @Test func unclearRepliesAskAgainAndClearOnesAreTaken() {
+        // A clear yes or no is taken (no denies right away); anything else asks again, never approves.
+        for clear in ["예", "OK", "아니", "아니요.", "no", "거절"] { #expect(FloatAssistantTools.replyCheck(clear) == .accept, "\(clear)") }
+        for unclear in ["음 글쎄", "예 근데 잠깐", "1번", ""] {
+            #expect(FloatAssistantTools.replyCheck(unclear) == .retry(FloatAssistantTools.unclearHint), "\(unclear)")
+        }
+        #expect(FloatAssistantTools.unclearHint == "허락/거절로 다시 답해 주세요.")
+        for no in ["아니", "ㄴㄴ", "No", "싫어"] { #expect(A.isNo(no) && !A.isYes(no)) }
+    }
+
     @Test func instructionsMentionTheToolAndTheCallHook() {
         let text = A.instructions(config: .defaults, callHook: nil)
         #expect(text.contains("assistant_confirm"))

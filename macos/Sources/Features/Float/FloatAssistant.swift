@@ -314,6 +314,12 @@ enum FloatAssistant {
         }
     }
 
+    /// Pure: a messenger reply that clearly means no.
+    static func isNo(_ text: String) -> Bool {
+        let word = text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+        return ["아니", "아니요", "아뇨", "아니오", "ㄴㄴ", "ㄴ", "안돼", "안 돼", "싫어", "거절", "거부", "no", "n", "nope", "deny"].contains(word)
+    }
+
     /// Pure: a messenger reply that means yes.
     static func isYes(_ text: String) -> Bool {
         let word = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

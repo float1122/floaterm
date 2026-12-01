@@ -599,6 +599,14 @@ enum FloatPromptAnswer {
         return nil
     }
 
+    /// How a Telegram reply reads against the dialog's options: a clear choice is taken; anything
+    /// else keeps the question open and the owner is asked for just the number. Pure.
+    static func replyCheck(_ text: String, options: [FloatPermissionPrompt.Option]) -> FloatOwnerReplyCheck {
+        guard choice(fromReply: text, options: options) == nil else { return .accept }
+        let numbers = options.map { String($0.number) }.joined(separator: ", ")
+        return .retry(numbers.isEmpty ? "번호만 다시 보내 주세요." : "번호만 다시 보내 주세요: \(numbers)")
+    }
+
     /// The option number the owner picked: a sheet button by its option, a bot reply as `choice(fromReply:)`.
     static func choice(from answer: FloatOwnerQuestion.Answer, sheetOptions: [FloatPermissionPrompt.Option],
                        currentOptions: [FloatPermissionPrompt.Option]) -> Int? {
@@ -654,6 +662,11 @@ enum FloatPromptAnswer {
         let (inApp, sheetOptions) = ownerSheet(name: name, prompt: prompt, note: note)
         let question = FloatOwnerQuestion.ask(
             paneID: paneID, inApp: inApp, botText: telegramText(prompt: prompt, pane: name, note: note), timeout: ownerWait,
+            check: { text in
+                // The dialog as it is now; once it changed or closed the answer is taken and refused on press.
+                guard let now = FloatPermissionWatch.current(paneID: paneID), now.hash == hash else { return .accept }
+                return replyCheck(text, options: now.options)
+            },
             asked: { channels, error in
                 let text = FloatOwnerBotText.askedPrompt(channels: channels, botError: error)
                 guard channels != .none, !(channels == .botOnly && error != nil) else {

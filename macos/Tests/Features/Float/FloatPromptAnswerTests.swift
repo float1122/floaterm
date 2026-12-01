@@ -156,6 +156,14 @@ struct FloatPromptAnswerTests {
         #expect(FloatPromptAnswer.choice(fromReply: "글쎄", options: options) == nil)
     }
 
+    @Test func unclearRepliesKeepTheQuestionOpenWithTheValidNumbers() {
+        let options = prompt("npm test").options
+        #expect(FloatPromptAnswer.replyCheck("2번", options: options) == .accept)
+        #expect(FloatPromptAnswer.replyCheck("응", options: options) == .accept)
+        #expect(FloatPromptAnswer.replyCheck("1번 눌러줘", options: options) == .retry("번호만 다시 보내 주세요: 1, 2, 3"))
+        #expect(FloatPromptAnswer.replyCheck("9", options: options) == .retry("번호만 다시 보내 주세요: 1, 2, 3"))
+    }
+
     @Test func sheetButtonsAndBotRepliesBecomeChoices() {
         let options = prompt("npm test").options
         let sheet = Array(options.prefix(FloatPromptAnswer.maxSheetButtons))

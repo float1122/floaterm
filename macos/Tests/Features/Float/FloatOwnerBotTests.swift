@@ -430,6 +430,260 @@ struct FloatOwnerBotRuntimeTests {
     }
 }
 
+/// A message from the owner that is not taken as an answer is never dropped in silence: the owner
+/// hears why on Telegram (rate limited), the feed gets a kind and a question id, and strangers get
+/// nothing.
+@MainActor
+struct FloatOwnerBotNoticeTests {
+    typealias Fake = FloatOwnerBotRuntimeTests.FakeTransport
+    final class Events {
+        var items: [(type: String, fields: [String: Any])] = []
+        var kinds: [String] { items.filter { $0.type == "owner_reply_not_accepted" }.compactMap { $0.fields["kind"] as? String } }
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<300 where !condition() { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    private func connected(_ transport: Fake, events: Events, now: @escaping () -> Date = Date.init) -> FloatOwnerBot {
+        let secrets = FloatOwnerBotRuntimeTests.MemorySecrets()
+        secrets.storedToken = FloatOwnerBotFilterTests.token
+        secrets.storedChat = FloatOwnerBotFilterTests.owner
+        return FloatOwnerBot(secrets: secrets, transport: transport, confirmOwner: { _, answer in answer(false) },
+                             pollGap: 0.01, now: now, event: { events.items.append(($0, $1)) })
+    }
+
+    /// The bot's messages after the questions (the notices), oldest first.
+    private func notices(_ transport: Fake, questions: Int) -> [[String: Any]] {
+        transport.calls("sendMessage").dropFirst(questions).map { transport.json($0) }
+    }
+
+    private func update(_ id: Int64, replyTo: Int?, text: String?, chat: Int64 = FloatOwnerBotFilterTests.owner,
+                        key: String = "message") -> Data {
+        FloatOwnerBotFilterTests.update(id, chat: chat, from: chat, replyTo: replyTo, text: text, key: key)
+    }
+
+    @Test func verdictsSortEveryOwnerMessage() throws {
+        func verdict(_ data: Data, pending: Set<Int> = [77], closed: [Int: FloatOwnerBotMiss] = [:]) throws -> FloatOwnerBotFilter.Verdict {
+            let update = try #require(try FloatOwnerBotFilterTests.updates([data]).first)
+            return FloatOwnerBotFilter.verdict(in: update, ownerID: FloatOwnerBotFilterTests.owner, pending: pending, closed: { closed[$0] })
+        }
+        if case .answer(let answer, _) = try verdict(update(1, replyTo: 77, text: " 1 ")) {
+            #expect(answer.text == "1")
+        } else {
+            Issue.record("no answer")
+        }
+        func kind(_ verdict: FloatOwnerBotFilter.Verdict) -> FloatOwnerBotMiss? {
+            if case .missed(let missed) = verdict { return missed.kind }
+            return nil
+        }
+        #expect(kind(try verdict(update(2, replyTo: nil, text: "응"))) == .notReply)
+        #expect(kind(try verdict(update(3, replyTo: nil, text: nil))) == .noText)
+        #expect(kind(try verdict(update(4, replyTo: 77, text: nil))) == .noText)
+        #expect(kind(try verdict(update(5, replyTo: 77, text: "1", key: "edited_message"))) == .edited)
+        #expect(kind(try verdict(update(6, replyTo: 12, text: "1"))) == .notQuestion)
+        #expect(kind(try verdict(update(7, replyTo: 12, text: "1"), closed: [12: .expired])) == .expired)
+        #expect(kind(try verdict(update(8, replyTo: 12, text: "1"), closed: [12: .closed])) == .closed)
+        // Strangers, groups and bots are ignored: never answered, never notified.
+        #expect(try verdict(update(9, replyTo: 77, text: "1", chat: 9)) == .ignore)
+        #expect(try verdict(FloatOwnerBotFilterTests.update(10, chatType: "group", replyTo: nil, text: "x")) == .ignore)
+        #expect(try verdict(FloatOwnerBotFilterTests.update(11, isBot: true, replyTo: nil, text: "x")) == .ignore)
+        #expect(try verdict(update(12, replyTo: nil, text: "1", chat: 9, key: "edited_message")) == .ignore)
+    }
+
+    @Test func everyNoticeSaysWhyAndHowToResend() {
+        for kind in FloatOwnerBotMiss.allCases {
+            let text = FloatOwnerBotText.notice(kind, hint: "번호만 다시 보내 주세요: 1, 2")
+            #expect(text.contains("전달 안") || text.contains("받지 않아요") || text.contains("받아요"), "\(kind)")
+            #expect(text.hasSuffix("요.") || text.hasSuffix("2"), "\(kind): \(text)")
+        }
+        #expect(FloatOwnerBotText.notice(.unclear, hint: "번호만 다시 보내 주세요: 1, 2").hasSuffix("1, 2"))
+        #expect(FloatOwnerBotText.notice(.notReply).contains("답장(reply)"))
+        #expect(FloatOwnerBotText.notice(.expired).contains("시간이 지나"))
+        #expect(FloatOwnerBotText.notice(.closed).contains("앱에서 답했거나"))
+    }
+
+    @Test func unmatchedOwnerMessagesAreAnsweredAndStrangersAreNot() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var replies: [String] = []
+        var sent = false
+        _ = try #require(bot.ask(text: "q", photo: nil, timeout: 600, sent: { _ in sent = true }, reply: { replies.append($0) }))
+        await waitUntil { sent }
+        // The question is message 501.
+        transport.updateBatches = [
+            Self.batch([update(50, replyTo: nil, text: "예", chat: 9),
+                        update(51, replyTo: nil, text: "예"),
+                        update(52, replyTo: 501, text: nil),
+                        update(53, replyTo: 501, text: "예", key: "edited_message"),
+                        update(54, replyTo: 400, text: "예")]),
+        ]
+        await waitUntil { events.kinds.count == 4 }
+        #expect(events.kinds == ["not_reply", "no_text", "edited", "not_question"])
+        await waitUntil { notices(transport, questions: 1).count == 4 }
+        let sentNotices = notices(transport, questions: 1)
+        #expect(sentNotices.count == 4)
+        // Only the owner's chat, each threaded under the owner's own message.
+        #expect(sentNotices.allSatisfy { $0["chat_id"] as? Int == 4242 })
+        #expect(sentNotices.compactMap { ($0["reply_parameters"] as? [String: Any])?["message_id"] as? Int } == [951, 952, 953, 954])
+        #expect((sentNotices[0]["text"] as? String)?.contains("답장(reply)으로 다시 보내") == true)
+        // The feed carries kinds and ids, never the owner's text.
+        for item in events.items { #expect(!item.fields.values.contains { ($0 as? String) == "예" }) }
+        #expect(replies.isEmpty)
+        #expect(bot.isPolling)
+    }
+
+    @Test func noticesAreRateLimited() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var sent = false
+        _ = try #require(bot.ask(text: "q", photo: nil, timeout: 600, sent: { _ in sent = true }, reply: { _ in }))
+        await waitUntil { sent }
+        transport.updateBatches = [Self.batch((60..<70).map { update(Int64($0), replyTo: nil, text: "hi \($0)") })]
+        await waitUntil { events.kinds.count == 10 }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        // The same kind is told once; every miss is still recorded.
+        #expect(notices(transport, questions: 1).count == 1)
+        #expect(events.items.filter { $0.fields["notified"] as? Bool == true }.count == 1)
+        #expect(events.kinds.count == 10)
+    }
+
+    @Test func lateRepliesHearTheQuestionClosedOrExpired() async throws {
+        let transport = Fake()
+        let events = Events()
+        var clock = Date(timeIntervalSince1970: 3_000_000)
+        let bot = connected(transport, events: events, now: { clock })
+        var sent = 0
+        var replies: [String] = []
+        // 501 stays open (keeps polling); 502 is answered in the app; 503 expires.
+        _ = try #require(bot.ask(text: "keep", photo: nil, timeout: 6000, sent: { _ in sent += 1 }, reply: { replies.append($0) }))
+        let inApp = try #require(bot.ask(text: "app", photo: nil, timeout: 6000, sent: { _ in sent += 1 }, reply: { replies.append($0) }))
+        _ = try #require(bot.ask(text: "short", photo: nil, timeout: 60, sent: { _ in sent += 1 }, reply: { replies.append($0) }))
+        await waitUntil { sent == 3 }
+        bot.cancel(inApp)
+        clock = clock.addingTimeInterval(61)
+        transport.updateBatches = [Self.batch([update(70, replyTo: 502, text: "예"), update(71, replyTo: 503, text: "예")])]
+        await waitUntil { events.kinds.count == 2 }
+        #expect(events.kinds == ["closed", "expired"])
+        #expect(events.items.compactMap { $0.fields["question"] as? Int } == [502, 503])
+        await waitUntil { notices(transport, questions: 3).count == 2 }
+        let texts = notices(transport, questions: 3).compactMap { $0["text"] as? String }
+        #expect(texts.first?.contains("이미 닫혔어요") == true)
+        #expect(texts.last?.contains("시간이 지나") == true)
+        #expect(replies.isEmpty)
+        // A second reply to an answered question says so.
+        transport.updateBatches = [Self.batch([update(72, replyTo: 501, text: "1"), update(73, replyTo: 501, text: "2")])]
+        await waitUntil { replies == ["1"] }
+        _ = bot.ask(text: "more", photo: nil, timeout: 6000, sent: { _ in sent += 1 }, reply: { _ in })
+        await waitUntil { events.kinds.count == 3 }
+        #expect(events.kinds.last == "answered")
+    }
+
+    @Test func anUnclearAnswerKeepsTheQuestionOpenAndAsksAgain() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var replies: [String] = []
+        var sent = false
+        let check: (String) -> FloatOwnerReplyCheck = { Int($0) != nil ? .accept : .retry("번호만 다시 보내 주세요: 1, 2, 3") }
+        _ = try #require(bot.askReply(text: "q", photo: nil, timeout: 600, check: check, sent: { _ in sent = true },
+                                      reply: { replies.append($0.text) }))
+        await waitUntil { sent }
+        transport.updateBatches = [Self.batch([update(80, replyTo: 501, text: "1번 눌러줘")])]
+        await waitUntil { events.kinds == ["unclear"] }
+        await waitUntil { notices(transport, questions: 1).count == 1 }
+        let notice = try #require(notices(transport, questions: 1).first)
+        #expect((notice["text"] as? String)?.hasSuffix("번호만 다시 보내 주세요: 1, 2, 3") == true)
+        #expect(replies.isEmpty)
+        #expect(bot.isPolling)
+        // Still open: the clear answer goes through.
+        transport.updateBatches = [Self.batch([update(81, replyTo: 501, text: "2")])]
+        await waitUntil { replies == ["2"] }
+        #expect(replies == ["2"])
+    }
+
+    @Test func disconnectingTellsTheAskerInsteadOfDroppingTheQuestion() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var lost: [String] = []
+        var sent = 0
+        _ = try #require(bot.askReply(text: "q", photo: nil, timeout: 600, sent: { _ in sent += 1 }, reply: { _ in },
+                                      lost: { lost.append($0) }))
+        await waitUntil { sent == 1 }
+        bot.connect(token: FloatOwnerBotFilterTests.token)
+        await waitUntil { lost == ["reconnect"] }
+        #expect(lost == ["reconnect"])
+        bot.disconnect()
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        // Told once: the reconnect already dropped it.
+        #expect(lost == ["reconnect"])
+    }
+
+    @Test func anOwnerQuestionWithOnlyTheBotEndsWhenTheBotDropsIt() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var answers: [FloatOwnerQuestion.Answer?] = []
+        var asked: FloatOwnerChannels?
+        FloatOwnerQuestion.ask(paneID: nil, inApp: .init(title: "t", message: "m", buttons: ["a"]), botText: "q", timeout: 600,
+                               bot: bot, asked: { channels, _ in asked = channels }, done: { answers.append($0) })
+        await waitUntil { asked != nil }
+        #expect(asked == .botOnly)
+        bot.disconnect()
+        await waitUntil { !answers.isEmpty }
+        #expect(answers == [nil])
+    }
+
+    @Test func aPermissionQuestionStaysOpenOnAnUnclearAnswer() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        let options = [FloatPermissionPrompt.Option(number: 1, label: "Yes"),
+                       FloatPermissionPrompt.Option(number: 2, label: "Yes, and don't ask again"),
+                       FloatPermissionPrompt.Option(number: 3, label: "No")]
+        var answers: [FloatOwnerQuestion.Answer?] = []
+        var asked = false
+        FloatOwnerQuestion.ask(paneID: nil, inApp: .init(title: "t", message: "m", buttons: ["1"]), botText: "q", timeout: 600, bot: bot,
+                               check: { FloatPromptAnswer.replyCheck($0, options: options) },
+                               asked: { _, _ in asked = true }, done: { answers.append($0) })
+        await waitUntil { asked }
+        transport.updateBatches = [Self.batch([update(90, replyTo: 501, text: "1번 눌러줘")])]
+        await waitUntil { events.kinds == ["unclear"] }
+        await waitUntil { notices(transport, questions: 1).count == 1 }
+        #expect((notices(transport, questions: 1).first?["text"] as? String)?.contains("번호만 다시 보내 주세요: 1, 2, 3") == true)
+        #expect(answers.isEmpty)
+        transport.updateBatches = [Self.batch([update(91, replyTo: 501, text: "3")])]
+        await waitUntil { !answers.isEmpty }
+        #expect(answers == [.bot("3")])
+    }
+
+    @Test func anAssistantConfirmAsksAgainOnUnclearAndDeniesOnNo() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var answers: [FloatOwnerQuestion.Answer?] = []
+        var asked = false
+        FloatOwnerQuestion.ask(paneID: nil, inApp: FloatAssistantTools.confirmSheet(kind: .send, summary: "메일"), botText: "q",
+                               timeout: 600, bot: bot, check: FloatAssistantTools.replyCheck,
+                               asked: { _, _ in asked = true }, done: { answers.append($0) })
+        await waitUntil { asked }
+        transport.updateBatches = [Self.batch([update(95, replyTo: 501, text: "음 글쎄")])]
+        await waitUntil { events.kinds == ["unclear"] }
+        await waitUntil { notices(transport, questions: 1).count == 1 }
+        #expect((notices(transport, questions: 1).first?["text"] as? String)?.hasSuffix(FloatAssistantTools.unclearHint) == true)
+        #expect(answers.isEmpty)
+        transport.updateBatches = [Self.batch([update(96, replyTo: 501, text: "아니")])]
+        await waitUntil { !answers.isEmpty }
+        #expect(answers == [.bot("아니")])
+        #expect(FloatAssistantTools.plan(answers[0], kind: .send) == .deny)
+    }
+
+    static func batch(_ items: [Data]) -> String { FloatOwnerBotRuntimeTests.batch(items) }
+}
+
 /// The token and owner chat live in a self-only Keychain item (a throwaway TEST service here).
 struct FloatOwnerBotKeychainTests {
     @Test(.enabled(if: FloatKeychainGate.realKeychainAllowed && ProcessInfo.processInfo.environment["FLOATTERM_SKIP_KEYCHAIN_TESTS"] == nil))

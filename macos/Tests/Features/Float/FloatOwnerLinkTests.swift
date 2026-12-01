@@ -401,6 +401,32 @@ struct FloatOwnerLinkRuntimeTests {
         #expect(runner.calls.isEmpty)
     }
 
+    @Test func anUnclearLinkAnswerKeepsTheQuestionOpenAndReloadTellsTheAsker() async throws {
+        let (inbox, config) = try setup()
+        let runner = FakeRunner()
+        var logs: [String] = []
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { logs.append($0) })
+        var replies: [String] = []
+        var lost: [String] = []
+        var sent = false
+        _ = link.ask(text: "q", timeout: 60, check: { Int($0) != nil ? .accept : .retry("번호만 다시 보내 주세요: 1, 2") },
+                     sent: { _ in sent = true }, reply: { replies.append($0) }, lost: { lost.append($0) })
+        await waitUntil { sent }
+        try append(#"{"message_id":7,"chat_id":4242,"text":"SECRET 1번 눌러","reply_to":501}"#, to: inbox)
+        await waitUntil { runner.calls.count == 2 }
+        // The owner is told through the send command (no button); nothing is delivered.
+        #expect(runner.calls.last?.input.hasSuffix("번호만 다시 보내 주세요: 1, 2") == true)
+        #expect(runner.calls.last?.arguments == ["send", "--to", "owner", "--json"])
+        #expect(replies.isEmpty)
+        #expect(link.isPolling)
+        #expect(logs.allSatisfy { !$0.contains("SECRET") })
+        // A settings reload drops the open question and tells the asker.
+        link.reload()
+        await waitUntil { !lost.isEmpty }
+        #expect(lost == ["link_reloaded"])
+        #expect(replies.isEmpty)
+    }
+
     @Test func theBotUsesTheLinkInsteadOfTelegram() async throws {
         let (inbox, config) = try setup()
         let runner = FakeRunner()

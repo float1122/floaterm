@@ -50,20 +50,24 @@ enum FloatTelegram {
     }
 
     /// One update. `update_id` is required; a `message` of an unexpected shape is dropped (nil) so
-    /// the update still moves the offset. Edited messages, channel posts and the rest are never read.
+    /// the update still moves the offset. An edited message is read only to tell the owner it does
+    /// not count as an answer; channel posts and the rest are never read.
     struct Update: Decodable, Equatable {
         let updateID: Int64
         let message: Message?
+        let editedMessage: Message?
 
         enum CodingKeys: String, CodingKey {
             case updateID = "update_id"
             case message
+            case editedMessage = "edited_message"
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             updateID = try container.decode(Int64.self, forKey: .updateID)
             message = (try? container.decodeIfPresent(Message.self, forKey: .message)) ?? nil
+            editedMessage = (try? container.decodeIfPresent(Message.self, forKey: .editedMessage)) ?? nil
         }
     }
 
@@ -137,6 +141,41 @@ struct FloatOwnerBotAnswer: Equatable {
     let text: String
 }
 
+/// What the asker makes of a reply to its open question. `retry` keeps the question open and
+/// tells the owner `hint` (unclear answers are never taken as a yes).
+enum FloatOwnerReplyCheck: Equatable {
+    case accept
+    case retry(String)
+}
+
+/// Why an owner message was not taken as an answer. The raw value goes to logs and events.
+enum FloatOwnerBotMiss: String, Equatable, CaseIterable {
+    /// Text that quotes no message.
+    case notReply = "not_reply"
+    /// Quotes a message that was never an open question.
+    case notQuestion = "not_question"
+    /// The question timed out.
+    case expired
+    /// Answered in the app, replaced by a newer question, or dropped.
+    case closed
+    /// Already answered on Telegram.
+    case answered
+    /// An edited message.
+    case edited
+    /// A photo, sticker, file or empty text.
+    case noText = "no_text"
+    /// The asker could not read the answer; the question stays open.
+    case unclear
+}
+
+/// One owner message that was not taken as an answer: what kind, which question (bot message id)
+/// it quoted, and the owner's own message id (for a threaded notice).
+struct FloatOwnerBotMissed: Equatable {
+    let kind: FloatOwnerBotMiss
+    let question: Int?
+    let messageID: Int
+}
+
 /// Which updates count.
 enum FloatOwnerBotFilter {
     /// Longest reply text kept (Telegram's own message limit).
@@ -154,6 +193,87 @@ enum FloatOwnerBotFilter {
         let text = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxReplyLength))
         guard !text.isEmpty else { return nil }
         return FloatOwnerBotAnswer(questionMessageID: replyTo, text: text)
+    }
+
+    enum Verdict: Equatable {
+        /// Not the owner's private message: no answer and never a reply from the bot.
+        case ignore
+        case answer(FloatOwnerBotAnswer, messageID: Int)
+        /// The owner wrote, but it is not an answer; the owner is told why.
+        case missed(FloatOwnerBotMissed)
+    }
+
+    /// Sent by the registered owner (a person) in the private chat with the bot.
+    static func isOwner(_ message: FloatTelegram.Message, ownerID: Int64) -> Bool {
+        guard message.chat.type == "private", message.chat.id == ownerID,
+              let from = message.from, from.id == ownerID, !from.isBot else { return false }
+        return true
+    }
+
+    /// Every update sorted: an answer (`answer(in:)`), an owner message that missed (with the
+    /// reason, `closed` naming questions that are no longer open), or something to ignore.
+    static func verdict(in update: FloatTelegram.Update, ownerID: Int64, pending: Set<Int>,
+                        closed: (Int) -> FloatOwnerBotMiss?) -> Verdict {
+        if let edited = update.editedMessage, isOwner(edited, ownerID: ownerID) {
+            return .missed(.init(kind: .edited, question: edited.replyTo?.messageID, messageID: edited.messageID))
+        }
+        guard let message = update.message, isOwner(message, ownerID: ownerID) else { return .ignore }
+        let text = message.text.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxReplyLength)) } ?? ""
+        guard let replyTo = message.replyTo?.messageID else {
+            return .missed(.init(kind: text.isEmpty ? .noText : .notReply, question: nil, messageID: message.messageID))
+        }
+        if pending.contains(replyTo) {
+            guard !text.isEmpty else { return .missed(.init(kind: .noText, question: replyTo, messageID: message.messageID)) }
+            return .answer(FloatOwnerBotAnswer(questionMessageID: replyTo, text: text), messageID: message.messageID)
+        }
+        return .missed(.init(kind: closed(replyTo) ?? .notQuestion, question: replyTo, messageID: message.messageID))
+    }
+}
+
+/// Questions that closed recently, by their bot message ids, so a late reply hears why it did not
+/// count. Kept a day (Telegram keeps unread updates that long), at most `maxEntries`.
+struct FloatOwnerBotClosed {
+    static let keep: TimeInterval = 24 * 60 * 60
+    static let maxEntries = 500
+    private var entries: [Int: (reason: FloatOwnerBotMiss, at: Date)] = [:]
+
+    mutating func close(_ ids: [Int], reason: FloatOwnerBotMiss, now: Date) {
+        for id in ids { entries[id] = (reason, now) }
+        entries = entries.filter { now.timeIntervalSince($0.value.at) < Self.keep }
+        if entries.count > Self.maxEntries {
+            let oldest = entries.sorted { $0.value.at < $1.value.at }.prefix(entries.count - Self.maxEntries).map(\.key)
+            for id in oldest { entries[id] = nil }
+        }
+    }
+
+    func reason(for id: Int, now: Date) -> FloatOwnerBotMiss? {
+        guard let entry = entries[id], now.timeIntervalSince(entry.at) < Self.keep else { return nil }
+        return entry.reason
+    }
+}
+
+/// How often the owner hears that a message did not count: once per key (kind and question, or the
+/// owner message for an unclear answer) per `repeatAfter`, and at most `perMinute` in all.
+struct FloatOwnerBotNoticeLimit {
+    static let perMinute = 5
+    static let repeatAfter: TimeInterval = 10 * 60
+    private var sent: [String: Date] = [:]
+    private var stamps: [Date] = []
+
+    static func key(_ missed: FloatOwnerBotMissed) -> String {
+        missed.kind == .unclear || missed.kind == .edited
+            ? "\(missed.kind.rawValue):m\(missed.messageID)"
+            : "\(missed.kind.rawValue):q\(missed.question.map(String.init) ?? "-")"
+    }
+
+    mutating func allow(_ missed: FloatOwnerBotMissed, now: Date) -> Bool {
+        sent = sent.filter { now.timeIntervalSince($0.value) < Self.repeatAfter }
+        stamps.removeAll { now.timeIntervalSince($0) >= 60 }
+        let key = Self.key(missed)
+        guard sent[key] == nil, stamps.count < Self.perMinute else { return false }
+        sent[key] = now
+        stamps.append(now)
+        return true
     }
 }
 
@@ -204,6 +324,16 @@ struct FloatOwnerBotPending {
 
     var isEmpty: Bool { asks.isEmpty }
     var messageIDs: Set<Int> { Set(asks.values.flatMap(\.messageIDs)) }
+    var asksOpen: [UUID] { Array(asks.keys) }
+
+    /// The question `messageID` belongs to, left open.
+    func ask(for messageID: Int) -> UUID? {
+        asks.first(where: { $0.value.messageIDs.contains(messageID) })?.key
+    }
+
+    func messageIDs(of ask: UUID) -> [Int] {
+        asks[ask]?.messageIDs ?? []
+    }
 
     mutating func add(ask: UUID, messageIDs: [Int], until: Date) {
         asks[ask] = (messageIDs, until)
@@ -379,6 +509,22 @@ enum FloatOwnerBotText {
 
     static func askedConfirm(channels: FloatOwnerChannels, botError: FloatOwnerBotError?) -> String {
         via(channels, botError: botError)
+    }
+
+    /// The Telegram notice for an owner message that was not taken as an answer (`hint` for an
+    /// unclear one comes from the asker).
+    static func notice(_ kind: FloatOwnerBotMiss, hint: String? = nil) -> String {
+        let resend = "질문 메시지에 답장(reply)으로 다시 보내 주세요."
+        switch kind {
+        case .notReply: return "이 메시지는 질문에 대한 답장이 아니라서 전달 안 됐어요. \(resend)"
+        case .notQuestion: return "답장한 메시지가 열린 질문이 아니라서 전달 안 됐어요. \(resend)"
+        case .expired: return "이 질문은 시간이 지나 닫혔어요. 이 답은 전달 안 됐어요."
+        case .closed: return "이 질문은 이미 닫혔어요(앱에서 답했거나 새 질문으로 바뀜). 이 답은 전달 안 됐어요."
+        case .answered: return "이 질문은 이미 답을 받았어요. 이 답은 전달 안 됐어요."
+        case .edited: return "고친 메시지는 답으로 받지 않아요. 열린 질문이면 \(resend)"
+        case .noText: return "글자로 된 답만 받아요. 질문 메시지에 글자로 답장해 주세요."
+        case .unclear: return "답을 알아듣지 못해서 아직 전달 안 했어요. " + (hint ?? resend)
+        }
     }
 
     static func status(_ state: FloatOwnerBot.State) -> String {

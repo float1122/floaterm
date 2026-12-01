@@ -52,6 +52,7 @@ enum FloatAssistantTools {
         let question = "[Floaterm 비서] \(kind.korean)(\(kind.rawValue)) 해도 돼?\n\(summary)\n(이 메시지에 예/아니 로 답장)"
         FloatOwnerQuestion.ask(paneID: paneID, inApp: inApp, botText: question,
                                timeout: min(max(timeout, 5), FloatOwnerAsk.maxReplyTimeout),
+                               check: replyCheck,
                                asked: { channels, error in via = FloatOwnerBotText.askedConfirm(channels: channels, botError: error) },
                                done: { answer in
                                    switch plan(answer, kind: kind) {
@@ -105,6 +106,14 @@ enum FloatAssistantTools {
     static func confirmSheet(kind: FloatAssistant.Kind, summary: String) -> FloatOwnerQuestion.InApp {
         FloatOwnerQuestion.InApp(title: "비서 확인 / Assistant confirm: \(kind.korean)", message: summary,
                                  buttons: ["허락 / Allow"], neutralButton: "거절 / Deny")
+    }
+
+    static let unclearHint = "허락/거절로 다시 답해 주세요."
+
+    /// Pure: a Telegram reply is taken only when it is a clear yes or a clear no. Anything else
+    /// keeps the question open (it never approves) and the owner is asked again until the timeout.
+    static func replyCheck(_ text: String) -> FloatOwnerReplyCheck {
+        FloatAssistant.isYes(text) || FloatAssistant.isNo(text) ? .accept : .retry(unclearHint)
     }
 
     /// Pure: the Allow button, or a yes word in the bot reply. Deny, closing and silence refuse.

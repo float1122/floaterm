@@ -115,6 +115,9 @@ final class FloatOwnerLink {
     private var questionChats: [Int: String?] = [:]
     private var withButton: Set<UUID> = []
     private var handlers: [UUID: (String) -> Void] = [:]
+    private var checks: [UUID: (String) -> FloatOwnerReplyCheck] = [:]
+    private var lostHandlers: [UUID: (String) -> Void] = [:]
+    private var noticeLimit = FloatOwnerBotNoticeLimit()
     private var cancelled: Set<UUID> = []
     private var inFlight: Set<UUID> = []
     private var rateLimit = FloatOwnerBotRateLimit(limit: 20, window: 60)
@@ -140,8 +143,11 @@ final class FloatOwnerLink {
     var isActive: Bool { config != nil }
 
     /// Sends `text` through the send command. nil when the link is not active (nothing runs).
+    /// `check` and `lost` work as in FloatOwnerBot.askReply.
     func ask(text: String, button: (label: String, url: String)? = nil, timeout: TimeInterval,
-             sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void, reply: @escaping (String) -> Void) -> UUID? {
+             check: ((String) -> FloatOwnerReplyCheck)? = nil,
+             sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void, reply: @escaping (String) -> Void,
+             lost: ((String) -> Void)? = nil) -> UUID? {
         guard let config else { return nil }
         let id = UUID()
         guard rateLimit.allow(now: now()) else {
@@ -164,6 +170,8 @@ final class FloatOwnerLink {
                         self.pending.add(ask: id, messageIDs: [message.messageID], until: self.now().addingTimeInterval(timeout))
                         self.questionChats[message.messageID] = message.chatID
                         self.handlers[id] = reply
+                        if let check { self.checks[id] = check }
+                        if let lost { self.lostHandlers[id] = lost }
                         if button != nil { self.withButton.insert(id) }
                         self.startPolling()
                     }
@@ -190,13 +198,19 @@ final class FloatOwnerLink {
     func cancel(_ id: UUID) {
         pending.cancel(ask: id)
         handlers[id] = nil
+        checks[id] = nil
+        lostHandlers[id] = nil
         withButton.remove(id)
         if inFlight.contains(id) { cancelled.insert(id) }
         pruneChats()
     }
 
-    /// The config changed (Settings saved): open questions are dropped and the inbox is read anew.
+    /// The config changed (Settings saved): open questions are dropped (their askers are told) and
+    /// the inbox is read anew.
     func reload() {
+        let dropped = pending.asksOpen.compactMap { lostHandlers[$0] }
+        if !dropped.isEmpty { log("owner link dropped \(dropped.count) open question(s) on reload") }
+        defer { for lost in dropped { DispatchQueue.main.async { lost("link_reloaded") } } }
         generation += 1
         tail = nil
         loggedRefusal = nil
@@ -204,6 +218,8 @@ final class FloatOwnerLink {
         questionChats = [:]
         withButton = []
         handlers = [:]
+        checks = [:]
+        lostHandlers = [:]
         cancelled = []
         inFlight = []
         isPolling = false
@@ -220,6 +236,8 @@ final class FloatOwnerLink {
     private func poll() {
         for id in pending.expire(now: now()) {
             handlers[id] = nil
+            checks[id] = nil
+            lostHandlers[id] = nil
             withButton.remove(id)
         }
         pruneChats()
@@ -236,8 +254,15 @@ final class FloatOwnerLink {
         for line in lines {
             guard let message = FloatOwnerLinkMessage.parse(line, fields: config.fields),
                   let answer = FloatOwnerLinkFilter.answer(message, ownerChatID: config.ownerChatID, questions: questionChats),
-                  let ask = pending.resolve(messageID: answer.questionMessageID),
+                  let open = pending.ask(for: answer.questionMessageID) else { continue }
+            if let check = checks[open], case .retry(let hint) = check(answer.text) {
+                notUnderstood(question: answer.questionMessageID, messageID: message.messageID, hint: hint, config: config)
+                continue
+            }
+            guard let ask = pending.resolve(messageID: answer.questionMessageID),
                   let handler = handlers.removeValue(forKey: ask) else { continue }
+            checks[ask] = nil
+            lostHandlers[ask] = nil
             questionChats[answer.questionMessageID] = nil
             log("owner link reply accepted for message \(answer.questionMessageID)")
             if withButton.remove(ask) != nil { removeKeyboard(config) }
@@ -247,6 +272,28 @@ final class FloatOwnerLink {
         DispatchQueue.main.asyncAfter(deadline: .now() + pollInterval) {
             guard gen == self.generation else { return }
             self.poll()
+        }
+    }
+
+    /// An unclear answer: the question stays open and the owner is told, through the send command,
+    /// how to answer (rate limited). Recorded as owner_reply_not_accepted (kind and question id only).
+    private func notUnderstood(question: Int, messageID: Int?, hint: String, config: FloatOwnerLinkConfig) {
+        let missed = FloatOwnerBotMissed(kind: .unclear, question: question, messageID: messageID ?? question)
+        let notify = noticeLimit.allow(missed, now: now()) && rateLimit.allow(now: now())
+        log("owner link reply not accepted: unclear for message \(question), notified \(notify)")
+        FloatEvents.record("owner_reply_not_accepted", paneID: "",
+                           fields: ["kind": missed.kind.rawValue, "question": question, "notified": notify, "via": "link"])
+        guard notify else { return }
+        let log = log
+        let text = FloatOwnerBotText.notice(.unclear, hint: hint)
+        runner.run(executable: config.send, arguments: config.sendArguments(button: nil), input: Data(String(text.prefix(Self.maxText)).utf8),
+                   timeout: Self.sendTimeout, maxOutput: FloatOwnerLinkSent.maxOutputBytes) { result in
+            if case .failure(let error) = result {
+                DispatchQueue.main.async {
+                    log("owner link notice failed: \(error.describe)")
+                    FloatEvents.record("owner_notice_failed", paneID: "", fields: ["kind": "unclear", "question": question, "via": "link"])
+                }
+            }
         }
     }
 
