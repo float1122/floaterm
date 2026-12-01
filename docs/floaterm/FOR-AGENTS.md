@@ -40,6 +40,7 @@ Tool names appear in Claude Code as `mcp__floatterm-browser__<name>`. Tools mark
 | Heartbeat | Schedules that survive restarts and account changes; Floaterm types `[Floaterm 예약 · id=…] <text>` into your pane when your Claude is idle. If your pane has a role, the schedule follows the role. Crashed sessions can be revived in place. | `schedule_add`, `schedule_list`, `schedule_cancel`; `pane_resume`, `sessions_restore_all` *(controller)* |
 | Voice to your human | Questions go to an in-app window and, if the human connected an owner bot (Telegram, or an external messenger bridge), to their phone too. First answer wins. An answer from the external bridge presses a permission prompt option, or approves a purchase, delete or call, only after the human confirms it in the app. | `browser_ask_owner` → `browser_owner_reply`, `pane_prompt_ask_owner` *(controller)*, `assistant_confirm` |
 | Reflexes (safety) | Risky permission prompts can't be auto-approved, guarded clicks in assistant panes need a fresh approval, secrets are redacted. See section 7. | — |
+| Long arms (remote hosts) | Other machines in `~/.config/floaterm/hosts.json`, reached by ssh alias. The controller drops jobs into a remote role's jsonl inbox, reads its outbox past a cursor (secrets redacted, treated as data), closes to-dos from `done: <role> … todo <id8>` lines, and tunnels to a remote Chrome. The remote side needs only `float/remote/floaterm-relay`. Remote panes are planned. See [REMOTE.md](REMOTE.md). | `hosts_list`, `remote_send`, `remote_replies`, `remote_cdp` *(all controller)* |
 | Wardrobe | Each pane runs under a Claude Code profile (login) the **human** picks: a preset's `profileID` or the pane ⋯ menu. Profiles share history, so `--resume` carries across. | `preset_save_session` (save your session as a preset) |
 
 ### 3. Your first 60 seconds
@@ -81,7 +82,7 @@ These are enforced by Floaterm's code, so you don't have to be the last line of 
 
 ### 8. When your human is away
 
-Today: schedules keep firing, the controller keeps coordinating from to-dos and the event feed, and questions reach the human's phone through the owner bot. *Planned (not built yet):* an Absence mode with a hold queue for irreversible actions, and remote hosts for running panes on more than one machine.
+Today: schedules keep firing, the controller keeps coordinating from to-dos and the event feed, questions reach the human's phone through the owner bot, and other machines can keep working as **remote hosts** (phase 1, available: the controller sends jobs with `remote_send`, reads replies with `remote_replies`, and a remote `done: <role> … todo <id8>` line closes that to-do; see [REMOTE.md](REMOTE.md)). *Planned (not built yet):* an Absence mode with a hold queue for irreversible actions, and remote panes (opening Claude panes on another machine from a preset).
 
 ### 9. Improving your own body
 
@@ -98,6 +99,7 @@ If the human has the controller change Floaterm's code, the controller commits i
 | Human | `browser_ask_owner`, `browser_owner_reply`, `assistant_confirm`, `pane_prompt_ask_owner`* |
 | Schedules | `schedule_add`, `schedule_list`, `schedule_cancel` |
 | Panes | `panes_list`*, `events_since`*, `pane_send_text`*, `pane_answer_prompt`*, `pane_resume`*, `pane_open`*, `pane_close`*, `pane_set_role`*, `sessions_restore_all`*, `app_apply_update`* |
+| Remote hosts | `hosts_list`*, `remote_send`*, `remote_replies`*, `remote_cdp`* |
 | Presets | `preset_save_session`, `presets_list`*, `preset_launch`*, `preset_create`*, `presets_reload`* |
 | Memory CLI | `mem search`, `mem recall`, `mem expand`, `mem topic`, `mem retire`, `mem config` |
 
@@ -135,6 +137,7 @@ Claude Code 안에서 도구 이름은 `mcp__floatterm-browser__<이름>`이에�
 | 심장박동 | 재시작·계정 변경에도 남는 예약. 쉴 때 `[Floaterm 예약 · id=…] <text>`를 쳐 줌. 역할을 따라감. 죽은 세션 되살리기 | `schedule_*`; `pane_resume`, `sessions_restore_all` *(컨트롤러)* |
 | 사람에게 닿는 목소리 | 앱 창으로 묻고, 오너 봇(텔레그램 또는 외부 연결)을 붙였으면 폰으로도. 먼저 온 답을 씀. 외부 연결로 온 답은 사람이 앱에서 한 번 더 확인해야 권한 창을 누르거나 결제·삭제·전화를 허락해요 | `browser_ask_owner` → `browser_owner_reply`, `pane_prompt_ask_owner` *(컨트롤러)*, `assistant_confirm` |
 | 반사신경(안전) | 위험한 권한 창 자동 허용 불가, 비서 칸 가드 클릭은 새 승인 필요, 비밀값 가림. 7절 | — |
+| 긴 팔(원격 호스트) | `~/.config/floaterm/hosts.json`의 다른 기계를 ssh 별칭으로. 컨트롤러가 원격 역할의 jsonl inbox에 일을 넣고, outbox를 cursor 뒤로만 읽고(비밀값 가림, 데이터로만), `완료: <역할>·…·todo <id8>` 줄로 할 일을 닫고, 원격 Chrome에 터널을 열어요. 원격엔 `float/remote/floaterm-relay`만 있으면 돼요. 원격 패널은 계획 중. [REMOTE.md](REMOTE.md) | `hosts_list`, `remote_send`, `remote_replies`, `remote_cdp` *(모두 컨트롤러)* |
 | 옷장 | 패널마다 쓸 Claude Code 프로필(로그인)은 **사람이** 골라요(프리셋 `profileID`, 패널 ⋯ 메뉴). 기록은 공유돼 `--resume`이 이어져요 | `preset_save_session` |
 
 ### 3. 처음 60초
@@ -174,7 +177,7 @@ Claude Code 안에서 도구 이름은 `mcp__floatterm-browser__<이름>`이에�
 
 ### 8. 사람이 없을 때
 
-지금: 예약은 계속 울리고, 컨트롤러는 할 일·이벤트 피드로 계속 조율하고, 질문은 오너 봇으로 폰에 가요. *계획(아직 없음):* 되돌릴 수 없는 일을 보류함에 쌓는 Absence mode, 여러 기계에서 패널을 돌리는 원격 호스트.
+지금: 예약은 계속 울리고, 컨트롤러는 할 일·이벤트 피드로 계속 조율하고, 질문은 오너 봇으로 폰에 가고, 다른 기계도 **원격 호스트**로 계속 일해요(1단계, 지금 쓸 수 있음: 컨트롤러가 `remote_send`로 일을 넘기고 `remote_replies`로 답을 읽고, 원격의 `완료: <역할>·…·todo <id8>` 줄이 그 할 일을 닫아요. [REMOTE.md](REMOTE.md)). *계획(아직 없음):* 되돌릴 수 없는 일을 보류함에 쌓는 Absence mode, 원격 패널(프리셋으로 다른 기계에서 Claude 패널 열기).
 
 ### 9. 내 몸 고치기
 

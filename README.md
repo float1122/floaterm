@@ -43,6 +43,7 @@ Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 조율하
 - **할 일 · 기억 칸** — 컨트롤러가 받은 요청을 할 일로 등록하고 담당 세션에 맡기면, 세션이 시작·진행·완료·막힘을 직접 갱신해요. 세션마다 `task`(지금 일의 남은 단계)·`carry`(다음 세션에 넘길 사실) 메모 칸이 있어 압축·재시작 뒤에도 다시 보여요.
 - **패널마다 붙는 브라우저** — 터미널 옆에 브라우저가 붙고 Claude Code가 스냅샷·클릭·입력으로 직접 다뤄요. `browser_fill_secret`은 비밀번호를 모델에 보여 주지 않고 앱이 직접 채우고, 정해진 사이트(origin)에서만 채워요.
 - **예약 알림** — 재시작해도 안 사라지는 예약. 때가 되면 그 패널의 Claude가 쉴 때 한 줄을 쳐 줘요.
+- **원격 호스트 / Remote hosts** — tailnet·LAN의 다른 기계를 `~/.config/floaterm/hosts.json`에 ssh 별칭으로 등록하면, 컨트롤러가 jsonl 우체통으로 원격 Claude 세션에 일을 넘기고(`remote_send`), 답을 읽고(`remote_replies`, 완료 줄은 할 일 완료로), 원격 Chrome을 ssh 터널로 써요(`remote_cdp`). 원격 패널은 계획 중. Register other machines by ssh alias; the controller sends jobs through a jsonl mailbox, reads replies and tunnels to a remote Chrome. 안내 / Guide: [docs/floaterm/REMOTE.md](docs/floaterm/REMOTE.md)
 
 ## 빌드
 
