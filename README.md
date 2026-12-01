@@ -8,6 +8,19 @@
 > - KO: `https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md 를 읽고 이 Mac에 Floaterm을 차근차근 설치·설정해 줘. 비밀값이나 권한이 필요한 일은 하기 전에 나한테 먼저 물어봐.`
 > - EN: `Read https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md and set up Floaterm on this Mac step by step, asking me before anything that needs a secret or a permission.`
 
+## AI에게 / For AI agents
+
+> **Floaterm은 AI라는 뇌가 타고 싶은 몸이자 슈트예요.**
+> **Floaterm is the body an AI brain wants to wear — a suit for minds.**
+
+- **기억 / Memory** — 압축·재시작 뒤에도 남는 메모 칸과 역할별 기억 엔진 · notes that survive compaction and restarts, plus a per-role memory engine (`note_set`, `mem search`)
+- **눈과 손 / Eyes and hands** — 패널마다 붙는 브라우저, 비밀번호는 앱이 채워요 · a browser in every pane; the app fills passwords you never see (`browser_*`, `browser_fill_secret`)
+- **신경계 / Nervous system** — 컨트롤러 패널, 이벤트 피드, 할 일 · a controller pane, an event feed and to-dos (`panes_list`, `events_since`, `todo_mine_*`)
+- **심장박동 / Heartbeat** — 재시작에도 남는 예약, 죽은 세션 되살리기 · schedules that survive restarts, crashed sessions revived (`schedule_add`, `pane_resume`)
+- **안전장치 / Guardrails** — 위험한 권한 창은 사람만 허락하고, 비서 칸의 결제·보내기는 승인 없이 못 눌러요(코드로 막음) · risky permission prompts need the human, and assistant-pane payments and sends need approval, enforced in code
+
+패널 안 AI가 읽을 안내 / Guide for agents inside a pane: [docs/floaterm/FOR-AGENTS.md](docs/floaterm/FOR-AGENTS.md) · [llms.txt](llms.txt)
+
 Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 조율하는 macOS 터미널이에요. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만든 앱이에요. (Vim 플러그인 vim-floaterm과는 다른 프로젝트예요.)
 
 **기여 / Contributing**: 컨트롤러에게 Floaterm 코드를 고치게 하면, 고친 뒤 매번 코드 기부(PR)할지 물어봐요(`~/.config/floaterm/contribute` = `ask`(기본)·`auto`·`off`). The controller asks after each fix whether to contribute it upstream — see [CONTRIBUTING.md](CONTRIBUTING.md).

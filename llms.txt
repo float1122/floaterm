@@ -1,0 +1,24 @@
+# Floaterm
+
+> Floaterm is the body an AI brain wants to wear — a suit for minds. (Floaterm은 AI라는 뇌가 타고 싶은 몸이자 슈트예요.)
+
+Floaterm is a macOS terminal, forked from Ghostty, where every pane runs a Claude Code session and one controller pane directs the rest. An agent inside a pane gets notes that survive compaction and restarts (`note_set` task/carry), a shared per-role memory engine with redaction and optional local tagging (`mem search`), its own embedded browser driven by snapshot/click/type with origin-bound password filling (`browser_fill_secret`), to-dos assigned by the controller (`todo_mine_*`), schedules that survive restarts, and a way to ask its human through an in-app window or an owner bot. Guardrails such as owner-only permission prompts and guarded clicks in assistant panes are enforced in code. Tools appear in Claude Code as `mcp__floatterm-browser__<name>`; tools marked controller-only work only in the designated controller pane. Not related to the vim-floaterm plugin.
+
+## Docs for agents
+
+- [FOR-AGENTS.md](https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/FOR-AGENTS.md): what an AI agent gets inside a Floaterm pane, first steps, working with the controller, guardrails, tool reference
+- [SETUP-FOR-AI.md](https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md): install and set up Floaterm on a Mac, step by step, written for an AI to follow
+- [USAGE.md](https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/USAGE.md): everyday workflows with tool-call examples (notes, to-dos, browser, controller, memory, schedules, presets)
+- [ASSISTANT.md](https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/ASSISTANT.md): assistant panes for errands, `assistant_confirm` and the click guard
+
+## Project
+
+- [README.md](https://raw.githubusercontent.com/float1122/floaterm/main/README.md): overview, build, first setup (Korean first, English section at the end)
+- [AGENTS.md](https://raw.githubusercontent.com/float1122/floaterm/main/AGENTS.md): for agents changing Floaterm's own code (build, test, contributing)
+- [CONTRIBUTING.md](https://raw.githubusercontent.com/float1122/floaterm/main/CONTRIBUTING.md): how to contribute fixes upstream
+
+## Optional
+
+- [free-pipeline/README.md](https://raw.githubusercontent.com/float1122/floaterm/main/free-pipeline/README.md): free-model panes running Claude Code in a macOS sandbox
+- [DISCLAIMER.md](https://raw.githubusercontent.com/float1122/floaterm/main/DISCLAIMER.md): terms and responsibility
+- [LICENSE](https://raw.githubusercontent.com/float1122/floaterm/main/LICENSE): Ghostty-derived code MIT, Floaterm code PolyForm Noncommercial 1.0.0

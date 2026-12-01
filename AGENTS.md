@@ -1,3 +1,7 @@
+> **Using Floaterm, not developing it?** If you are an AI agent running inside a Floaterm pane
+> (rather than changing Floaterm's code), start at [docs/floaterm/FOR-AGENTS.md](docs/floaterm/FOR-AGENTS.md).
+> This file is the development guide.
+
 # Agent Development Guide
 
 A file for [guiding coding agents](https://agents.md/).
