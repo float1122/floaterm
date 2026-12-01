@@ -150,7 +150,8 @@ final class FloatTodoDeliveryController {
         }
     }
 
-    /// Sends what can go out now. A queue is removed and stamped before it is typed, so it never goes out twice.
+    /// Sends what can go out now. A queue is removed and stamped right before it is typed, so it never
+    /// goes out twice; when typing fails it is put back, so it is never lost either.
     func tick(now: Date = Date(), store: FloatTodoStore = .shared) {
         guard !store.pending.isEmpty else { return }
         let live = FloatTodoSessions.live()
@@ -160,11 +161,29 @@ final class FloatTodoDeliveryController {
             paneFor: { FloatTodoDelivery.paneID(for: $0, live: live, controllerPaneID: controllerPane) },
             canTakeInput: { FloatControllerTools.liveNudgeRefusal(paneID: $0) == nil })
         for target in ready {
+            // No pane or surface: the queue stays as it is and is tried again on a later tick.
             guard let paneID = FloatTodoDelivery.paneID(for: target, live: live, controllerPaneID: controllerPane),
-                  let surface = FloatControllerTools.surface(paneID),
-                  let entry = store.take(target: target, now: now) else { continue }
-            FloatControllerTools.typeAndSubmit(FloatTodoDelivery.joined(entry.items), to: surface)
-            FloatEvents.record("todo_delivered", paneID: paneID, fields: ["target": target, "count": entry.items.count], now: now)
+                  let surface = FloatControllerTools.surface(paneID) else { continue }
+            Self.deliver(target: target, paneID: paneID, store: store, now: now) {
+                FloatControllerTools.typeAndSubmit($0, to: surface)
+            }
         }
+    }
+
+    /// Takes the target's queue, types it with `type`, and records todo_delivered only when typing
+    /// worked. A failed type puts the queue back (todo_delivery_failed) and nothing is marked delivered.
+    @discardableResult
+    static func deliver(target: String, paneID: String, store: FloatTodoStore, now: Date,
+                        type: (String) -> Bool) -> Bool {
+        guard let entry = store.take(target: target, now: now) else { return false }
+        guard type(FloatTodoDelivery.joined(entry.items)) else {
+            let restored = store.putBack(entry, stampedAt: now)
+            FloatEvents.record("todo_delivery_failed", paneID: paneID,
+                               fields: ["target": target, "count": entry.items.count, "kind": "type_failed", "requeued": restored],
+                               now: now)
+            return false
+        }
+        FloatEvents.record("todo_delivered", paneID: paneID, fields: ["target": target, "count": entry.items.count], now: now)
+        return true
     }
 }

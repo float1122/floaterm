@@ -510,6 +510,27 @@ final class FloatTodoStore {
         return entry
     }
 
+    /// Puts a queue taken with `take` back after its typing failed: its items return to the front
+    /// (a newer edit queued meanwhile for the same to-do wins) and the deliveredAt stamp `take` set
+    /// is cleared. False when the save fails.
+    @discardableResult
+    func putBack(_ entry: FloatTodoPending, stampedAt: Date) -> Bool {
+        var next = pending
+        let index = next.firstIndex { $0.target == entry.target }
+        var merged = index.map { next[$0] } ?? FloatTodoPending(target: entry.target, items: [])
+        let newer = Set(merged.items.map(\.todoID))
+        merged.items = entry.items.filter { !newer.contains($0.todoID) } + merged.items
+        if let index { next[index] = merged } else { next.append(merged) }
+        let ids = Set(entry.items.map(\.todoID))
+        let nextTodos = todos.map { todo -> FloatTodo in
+            guard ids.contains(todo.id), todo.deliveredAt == stampedAt else { return todo }
+            var unstamped = todo
+            unstamped.deliveredAt = nil
+            return unstamped
+        }
+        return commit(todos: nextTodos, deleted: deleted, pending: next)
+    }
+
     /// True while an edit to this to-do still waits for the controller.
     func isPending(todoID: String) -> Bool {
         pending.contains { $0.items.contains { $0.todoID == todoID } }

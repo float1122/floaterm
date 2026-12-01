@@ -43,6 +43,23 @@ struct FloatMemoryRow: Identifiable, Equatable {
     var headline: String { text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? text }
 }
 
+/// How an owner edit of a memory ended.
+enum FloatMemoryEditResult: Equatable {
+    /// Nothing to save (empty or the same text).
+    case unchanged
+    case saved
+    /// `mem` exited with `code`; the editor stays open with the text.
+    case failed(code: Int32)
+
+    var status: String? {
+        switch self {
+        case .unchanged: nil
+        case .saved: "저장했어요."
+        case .failed(let code): "저장 실패 (mem \(code)). 적은 내용은 그대로 있어요."
+        }
+    }
+}
+
 /// Search, filter, edit (= a new row that supersedes the old) and hide memories.
 @MainActor
 final class FloatMemoryModel: ObservableObject {
@@ -103,15 +120,32 @@ final class FloatMemoryModel: ObservableObject {
         }
     }
 
-    /// The owner's edit: a new row on the owner channel that supersedes the old one.
-    func save(_ row: FloatMemoryRow, text: String) {
+    /// The owner's edit: a new row on the owner channel that supersedes the old one. `done` gets the
+    /// result; the editor closes only on `.saved` or `.unchanged`.
+    func save(_ row: FloatMemoryRow, text: String, done: @escaping (FloatMemoryEditResult) -> Void) {
+        status = "저장 중…"
+        Self.submitEdit(row, text: text) { [weak self] result in
+            if let self {
+                if let status = result.status { self.status = status }
+                if case .failed(let code) = result {
+                    FloatEvents.record("memory_edit_failed", paneID: "", fields: ["row": row.id, "code": Int(code)])
+                } else {
+                    self.reload()
+                }
+            }
+            done(result)
+        }
+    }
+
+    /// Runs `mem add` for the edit (`FloatMemoryCLI.runner`, so tests swap it). Main thread.
+    static func submitEdit(_ row: FloatMemoryRow, text: String, done: @escaping (FloatMemoryEditResult) -> Void) {
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty, body != row.text else { return }
+        guard !body.isEmpty, body != row.text else { return done(.unchanged) }
         var args = ["add", "--scope", row.scope, "--source", "owner-ui:\(row.id)", "--supersedes", String(row.id),
                     "--from", "owner", "--channel", "owner-ui"]
-        if Self.kinds.contains(row.kind) { args += ["--kind", row.kind] }
-        FloatMemoryCLI.run(args + ["-"], stdin: body, ownerToken: true) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.reload() }
+        if kinds.contains(row.kind) { args += ["--kind", row.kind] }
+        FloatMemoryCLI.run(args + ["-"], stdin: body, ownerToken: true) { code, _ in
+            MainActor.assumeIsolated { done(code == 0 ? .saved : .failed(code: code)) }
         }
     }
 
@@ -185,6 +219,8 @@ private struct FloatMemoryRoot: View {
     @ObservedObject var model: FloatMemoryModel
     @State private var editing: FloatMemoryRow?
     @State private var draft = ""
+    @State private var saving = false
+    @State private var editError: String?
     @State private var expanded: Set<Int> = []
 
     var body: some View {
@@ -287,7 +323,7 @@ private struct FloatMemoryRoot: View {
                 }
                 Spacer()
                 if !row.isSuperseded {
-                    Button("수정") { draft = row.text; editing = row }.controlSize(.mini)
+                    Button("수정") { draft = row.text; editError = nil; editing = row }.controlSize(.mini)
                     Button("숨기기") { model.hide(row) }.controlSize(.mini)
                 }
             }
@@ -304,13 +340,25 @@ private struct FloatMemoryRoot: View {
                 .frame(minWidth: 520, minHeight: 260)
                 .border(Color.secondary.opacity(0.3))
             HStack {
+                if let editError {
+                    Text(editError).font(.caption).foregroundStyle(.red)
+                }
                 Spacer()
                 Button("취소") { editing = nil }
                 Button("저장") {
-                    model.save(row, text: draft)
-                    editing = nil
+                    saving = true
+                    editError = nil
+                    model.save(row, text: draft) { result in
+                        saving = false
+                        if case .failed = result {
+                            editError = result.status
+                        } else {
+                            editing = nil
+                        }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(saving)
             }
         }
         .padding(16)

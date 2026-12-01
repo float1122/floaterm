@@ -715,7 +715,10 @@ enum FloatControllerTools {
                                fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": refusal]) { $1 })
             return .success(.init(text: verdict("refused", refusal)))
         }
-        typeAndSubmit(text, to: pane)
+        guard typeAndSubmit(text, to: pane) else {
+            FloatEvents.record("nudge_failed", paneID: paneID, fields: ["kind": "no_surface", "length": text.count])
+            return .success(.init(text: verdict("failed", "패널에 입력할 터미널이 없어서 못 보냈어. 텍스트는 안 들어갔어")))
+        }
         FloatEvents.record("controller_nudge", paneID: paneID, fields: ["length": text.count])
         if let callerPaneID {
             MainActor.assumeIsolated { FloatMemory.shared.recordPeer(fromPaneID: callerPaneID, toPaneID: paneID, text: text) }
@@ -743,13 +746,16 @@ enum FloatControllerTools {
 
     /// Paste semantics: Ghostty wraps the text in bracketed paste when the terminal enabled mode 2004.
     /// Then exactly one Enter key press. Callers must pass `liveNudgeRefusal` first.
-    static func typeAndSubmit(_ text: String, to pane: Ghostty.SurfaceView) {
-        guard let model = pane.surfaceModel else { return }
+    /// False when the pane has no terminal surface to type into (nothing was sent).
+    @discardableResult
+    static func typeAndSubmit(_ text: String, to pane: Ghostty.SurfaceView) -> Bool {
+        guard let model = pane.surfaceModel else { return false }
         MainActor.assumeIsolated {
             model.sendText(text)
             model.sendKeyEvent(.init(key: .enter, action: .press, mods: []))
             model.sendKeyEvent(.init(key: .enter, action: .release, mods: []))
         }
+        return true
     }
 
     /// Opens a preset in a new pane. Runs on the main thread (FloatBrowserControl.run is main-only).

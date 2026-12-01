@@ -2,6 +2,97 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// Why an owner edit typed in the to-do window was not saved. The text stays in its field.
+enum FloatTodoInputError: Error, Equatable {
+    case empty
+    case tooLong(limit: Int)
+    case notFound
+    case saveFailed
+
+    /// Shown under the field. Empty input needs no message.
+    var message: String {
+        switch self {
+        case .empty: ""
+        case .tooLong(let limit): "\(limit)자를 넘어서 저장 안 했어요."
+        case .notFound: "그 할 일을 찾지 못했어요. 적은 내용은 그대로 있어요."
+        case .saveFailed: "저장하지 못했어요. 적은 내용은 그대로 있어요."
+        }
+    }
+
+    var kind: String {
+        switch self {
+        case .empty: "empty"
+        case .tooLong: "too_long"
+        case .notFound: "not_found"
+        case .saveFailed: "save_failed"
+        }
+    }
+
+    /// What the field holds after a submit: emptied only when it was saved (`error` nil). Pure.
+    static func draft(_ draft: String, after error: FloatTodoInputError?) -> String {
+        error == nil ? "" : draft
+    }
+}
+
+/// The owner's edits from the to-do window, against a given store (tested without the window).
+@MainActor
+enum FloatTodoOwnerEdits {
+    struct Saved: Equatable {
+        let todo: FloatTodo
+        /// False when the line for the controller could not be queued (the to-do itself is saved).
+        let queued: Bool
+    }
+
+    static func add(_ raw: String, store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<Saved, FloatTodoInputError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .failure(.empty) }
+        guard let title = FloatTodoRules.validTitle(raw) else { return .failure(.tooLong(limit: FloatTodoRules.maxTitle)) }
+        let todo = FloatTodoRules.make(title: title, assignee: nil, source: "직접 입력", by: .owner, now: now)
+        guard store.add(todo) else { return .failure(.saveFailed) }
+        FloatTodoTools.recordEvents(old: nil, new: todo, by: .owner, live: live, now: now)
+        let queued = deliver(FloatTodoDelivery.summary(old: nil, new: todo), todo, store: store, now: now)
+        return .success(Saved(todo: todo, queued: queued))
+    }
+
+    /// The owner's answer: stored as ownerReply, status back to the assignee's flow, logged as todo_owner_reply.
+    static func answer(_ id: String, reply raw: String, store: FloatTodoStore, live: [FloatLiveSession],
+                       now: Date) -> Result<Saved, FloatTodoInputError> {
+        guard let reply = FloatTodoRules.validText(raw, limit: FloatTodoRules.maxNote) else {
+            return .failure(.tooLong(limit: FloatTodoRules.maxNote))
+        }
+        guard !reply.isEmpty else { return .failure(.empty) }
+        guard let current = store.todo(id: id) else { return .failure(.notFound) }
+        let next = FloatTodoRules.answer(current, reply: reply, now: now)
+        guard store.replace(next) else { return .failure(.saveFailed) }
+        FloatTodoTools.recordEvents(old: current, new: next, by: .owner, live: live, now: now)
+        FloatTodoTools.recordOwnerReply(next, live: live, now: now)
+        let queued = deliver("답 보내기", next, reply: reply, store: store, now: now)
+        return .success(Saved(todo: next, queued: queued))
+    }
+
+    /// Queues one line about an owner edit for the controller (and the owning session). False when
+    /// a queue could not be saved; that is recorded as todo_enqueue_failed (target and id only).
+    @discardableResult
+    static func deliver(_ action: String, _ todo: FloatTodo, reply: String? = nil, store: FloatTodoStore, now: Date) -> Bool {
+        // Only this window is the owner: MCP calls from sessions never reach this path.
+        let text = FloatTodoDelivery.line(author: .ownerUI, action: action, todo: todo, reply: reply)
+        var ok = true
+        for target in FloatTodoDelivery.targets(for: todo.assignee) where !store.enqueue(target: target, todoID: todo.id, text: text, now: now) {
+            ok = false
+            FloatEvents.record("todo_enqueue_failed", paneID: "", fields: ["target": target, "todo": todo.id])
+        }
+        return ok
+    }
+
+    /// "send failed, text kept": the kind and the to-do id, never the text.
+    static func recordKept(_ error: FloatTodoInputError, field: String, todoID: String?) {
+        guard error != .empty else { return }
+        var fields: [String: Any] = ["field": field, "kind": error.kind]
+        if let todoID { fields["todo"] = todoID }
+        FloatEvents.record("todo_input_kept", paneID: "", fields: fields)
+    }
+}
+
 /// Main-thread model behind the to-do window. Every change goes through the pure rules,
 /// is saved by the store, and is logged to the event feed.
 @MainActor
@@ -10,6 +101,8 @@ final class FloatTodoModel: ObservableObject {
     /// Finished to-dos from the archive, newest finished first (the 「완료(보관)」 tab).
     @Published private(set) var archived: [FloatTodo] = []
     @Published private(set) var live: [FloatLiveSession] = []
+    /// Set when an edit was saved but its line for the controller could not be queued.
+    @Published private(set) var deliveryError: String?
 
     private let store: FloatTodoStore
     private var cancellables = Set<AnyCancellable>()
@@ -39,20 +132,25 @@ final class FloatTodoModel: ObservableObject {
 
     /// Queues one line about an owner edit for the controller (and the owning session). Sent when the pane can take it.
     private func deliver(_ action: String, _ todo: FloatTodo, reply: String? = nil) {
-        // Only this window is the owner: MCP calls from sessions never reach this path.
-        let text = FloatTodoDelivery.line(author: .ownerUI, action: action, todo: todo, reply: reply)
-        for target in FloatTodoDelivery.targets(for: todo.assignee) {
-            store.enqueue(target: target, todoID: todo.id, text: text, now: Date())
-        }
+        noteQueued(FloatTodoOwnerEdits.deliver(action, todo, reply: reply, store: store, now: Date()))
     }
 
-    func add(_ raw: String) {
-        guard let title = FloatTodoRules.validTitle(raw) else { return }
-        let todo = FloatTodoRules.make(title: title, assignee: nil, source: "직접 입력", by: .owner, now: Date())
-        guard store.add(todo) else { return }
-        FloatTodoTools.recordEvents(old: nil, new: todo, by: .owner, live: live, now: Date())
-        deliver(FloatTodoDelivery.summary(old: nil, new: todo), todo)
-        reload()
+    private func noteQueued(_ queued: Bool) {
+        deliveryError = queued ? nil : "저장은 했지만 컨트롤러 전달 대기열에 넣지 못했어요."
+    }
+
+    /// Adds a to-do from the field. nil on success (clear the field); otherwise why, and the text stays.
+    @discardableResult
+    func add(_ raw: String) -> FloatTodoInputError? {
+        switch FloatTodoOwnerEdits.add(raw, store: store, live: live, now: Date()) {
+        case .success(let saved):
+            noteQueued(saved.queued)
+            reload()
+            return nil
+        case .failure(let error):
+            FloatTodoOwnerEdits.recordKept(error, field: "new", todoID: nil)
+            return error
+        }
     }
 
     func setStatus(_ id: String, _ status: FloatTodoStatus) {
@@ -88,15 +186,18 @@ final class FloatTodoModel: ObservableObject {
     }
 
     /// Sends the owner's answer: stored as ownerReply, status back to the assignee's flow, logged as todo_owner_reply.
-    func answer(_ id: String, reply raw: String) {
-        guard let reply = FloatTodoRules.validText(raw, limit: FloatTodoRules.maxNote), !reply.isEmpty,
-              let current = store.todo(id: id) else { return }
-        let next = FloatTodoRules.answer(current, reply: reply, now: Date())
-        guard store.replace(next) else { return }
-        FloatTodoTools.recordEvents(old: current, new: next, by: .owner, live: live, now: Date())
-        FloatTodoTools.recordOwnerReply(next, live: live, now: Date())
-        deliver("답 보내기", next, reply: reply)
-        reload()
+    /// nil on success (clear the field); otherwise why, and the text stays.
+    @discardableResult
+    func answer(_ id: String, reply raw: String) -> FloatTodoInputError? {
+        switch FloatTodoOwnerEdits.answer(id, reply: raw, store: store, live: live, now: Date()) {
+        case .success(let saved):
+            noteQueued(saved.queued)
+            reload()
+            return nil
+        case .failure(let error):
+            FloatTodoOwnerEdits.recordKept(error, field: "reply", todoID: id)
+            return error
+        }
     }
 
     private func change(_ id: String, _ transform: (FloatTodo) -> FloatTodo) {
@@ -173,6 +274,7 @@ final class FloatTodoWindowController: NSWindowController, NSWindowDelegate {
 private struct FloatTodoRoot: View {
     @ObservedObject var model: FloatTodoModel
     @State private var draft = ""
+    @State private var draftError: String?
     @State private var showDone = false
     @State private var tab = Tab.open
     @State private var archiveQuery = ""
@@ -197,9 +299,18 @@ private struct FloatTodoRoot: View {
                     .font(.system(size: 14))
                     .padding(12)
                     .onSubmit {
-                        model.add(draft)
-                        draft = ""
+                        let error = model.add(draft)
+                        draft = FloatTodoInputError.draft(draft, after: error)
+                        draftError = error.map(\.message).flatMap { $0.isEmpty ? nil : $0 }
                     }
+                if let message = draftError ?? model.deliveryError {
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                }
             } else {
                 TextField("완료된 할 일 찾기", text: $archiveQuery)
                     .textFieldStyle(.roundedBorder)
@@ -286,6 +397,7 @@ private struct FloatTodoRowView: View {
     @State private var detailDraft = ""
     @State private var noteDraft = ""
     @State private var replyDraft = ""
+    @State private var replyError: String?
     @State private var confirmDelete = false
 
     /// The assignee's live pane: a session by ID, or the controller pane for "controller" (drives the busy dot).
@@ -399,10 +511,16 @@ private struct FloatTodoRowView: View {
                         TextField("오너 답 (한 줄, 보내면 담당에게 돌아가)", text: $replyDraft)
                             .textFieldStyle(.roundedBorder)
                         Button("보내기") {
-                            model.answer(todo.id, reply: replyDraft)
-                            replyDraft = ""
+                            let error = model.answer(todo.id, reply: replyDraft)
+                            replyDraft = FloatTodoInputError.draft(replyDraft, after: error)
+                            replyError = error.map(\.message).flatMap { $0.isEmpty ? nil : $0 }
                         }
                         .disabled(replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if let replyError {
+                        Text(replyError)
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.red)
                     }
                     HStack {
                         Button(role: .destructive) {
