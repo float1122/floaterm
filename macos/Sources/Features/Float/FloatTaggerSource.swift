@@ -75,6 +75,43 @@ enum FloatTaggerURLCheck: Equatable, Sendable {
 }
 
 enum FloatTaggerSource {
+    /// The outcome of 「저장」 for the external tagger (pure; `saveKey` stores the key).
+    struct ExternalApply: Equatable {
+        /// The address to save, when everything checked out.
+        var url: String?
+        /// What the API key field holds now: emptied only once the key is stored.
+        var keyDraft: String
+        var keyStored: Bool
+        var note: String
+        var saved: Bool { url != nil }
+        /// Set when a typed key could not be stored ("send failed, text kept").
+        var keyFailed = false
+    }
+
+    /// Checks the address, stores a typed key, and says what happened. The key field is cleared
+    /// only after the key was stored; a bad address or a failed save keep it. The note never
+    /// contains the key.
+    static func applyExternal(urlDraft: String, keyDraft: String, keyStored: Bool,
+                              saveKey: (String) -> Bool) -> ExternalApply {
+        let typed = !keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch checkExternal(urlDraft) {
+        case .invalid(let reason):
+            return ExternalApply(url: nil, keyDraft: keyDraft, keyStored: keyStored,
+                                 note: typed ? reason + ". 입력한 키는 그대로 있어요." : reason)
+        case .valid(let url):
+            var stored = keyStored
+            if typed {
+                guard saveKey(keyDraft) else {
+                    return ExternalApply(url: nil, keyDraft: keyDraft, keyStored: keyStored,
+                                         note: "API 키를 저장하지 못했어요 (한 줄로 된 키만 돼요). 입력한 키는 그대로 있어요.",
+                                         keyFailed: true)
+                }
+                stored = true
+            }
+            guard stored else { return ExternalApply(url: nil, keyDraft: "", keyStored: false, note: "API 키를 넣어 줘.") }
+            return ExternalApply(url: url, keyDraft: "", keyStored: true, note: "저장했어.")
+        }
+    }
     static let loopbackHosts: Set<String> = ["127.0.0.1", "::1", "localhost"]
 
     /// 로컬 태거: http(s) on this Mac only (127.0.0.1, ::1, localhost). Returns the base URL without a

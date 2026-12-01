@@ -527,6 +527,16 @@ enum FloatOwnerBotText {
         }
     }
 
+    /// What the token field holds once the bot reaches `state`: emptied when the token is stored
+    /// (waiting for /start, or connected); kept while checking, when refused or failed, so the
+    /// owner can fix and resend it. Pure.
+    static func tokenDraft(_ draft: String, after state: FloatOwnerBot.State) -> String {
+        switch state {
+        case .waitingForStart, .connected: ""
+        case .off, .checking, .failed: draft
+        }
+    }
+
     static func status(_ state: FloatOwnerBot.State) -> String {
         switch state {
         case .off: "연결 안 됨 — 질문은 앱 창으로만 와요 / Not connected: questions appear only in the app"

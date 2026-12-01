@@ -143,24 +143,16 @@ struct FloatTaggerSection: View {
 
     private func applyExternal() {
         health = nil
-        let typedKey = keyDraft
-        // Do not keep the key in view state.
-        keyDraft = ""
-        guard case .valid(let url) = FloatTaggerSource.checkExternal(externalDraft) else {
-            if case .invalid(let reason) = FloatTaggerSource.checkExternal(externalDraft) { note = reason }
-            return
+        // The key leaves view state only once it is stored; on failure it stays in the field.
+        let result = FloatTaggerSource.applyExternal(urlDraft: externalDraft, keyDraft: keyDraft, keyStored: keyStored,
+                                                     saveKey: { FloatTaggerExternalKey().save($0) })
+        keyDraft = result.keyDraft
+        keyStored = result.keyStored
+        note = result.note
+        if result.keyFailed {
+            FloatEvents.record("secret_save_failed", paneID: "", fields: ["field": "tagger_key", "kind": "store"])
         }
-        if !typedKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard FloatTaggerExternalKey().save(typedKey) else {
-                note = "API 키를 저장하지 못했어 (한 줄로 된 키만 돼)."
-                return
-            }
-            keyStored = true
-        }
-        guard keyStored else {
-            note = "API 키를 넣어 줘."
-            return
-        }
+        guard let url = result.url else { return }
         externalDraft = url
         settings.externalURL = url
         settings.save()

@@ -144,6 +144,50 @@ struct FloatMemoryEditKeepTests {
     }
 }
 
+/// Secret fields keep the value until it is saved or verified; nothing secret reaches a log.
+struct FloatSecretFieldKeepTests {
+    static let key = "sk-test-KEEP-0000000000000000"
+
+    @Test func theTaggerKeyStaysWhenItCannotBeSaved() {
+        let failed = FloatTaggerSource.applyExternal(urlDraft: "https://tagger.example.test", keyDraft: Self.key,
+                                                     keyStored: false, saveKey: { _ in false })
+        #expect(!failed.saved)
+        #expect(failed.keyDraft == Self.key)
+        #expect(failed.note == "API 키를 저장하지 못했어요 (한 줄로 된 키만 돼요). 입력한 키는 그대로 있어요.")
+        #expect(!failed.note.contains(Self.key))
+        // A bad address keeps the typed key too.
+        let badURL = FloatTaggerSource.applyExternal(urlDraft: "http://tagger.example.test", keyDraft: Self.key,
+                                                     keyStored: false, saveKey: { _ in true })
+        #expect(!badURL.saved)
+        #expect(badURL.keyDraft == Self.key)
+        // Saved: the field is cleared.
+        var stored: String?
+        let ok = FloatTaggerSource.applyExternal(urlDraft: "https://tagger.example.test", keyDraft: Self.key,
+                                                 keyStored: false, saveKey: { stored = $0; return true })
+        #expect(ok.saved && ok.keyStored)
+        #expect(ok.keyDraft.isEmpty)
+        #expect(stored == Self.key)
+        #expect(ok.url == "https://tagger.example.test")
+    }
+
+    @Test func theBotTokenIsClearedOnlyOnceItIsStored() {
+        let token = FloatOwnerBotFilterTests.token
+        #expect(FloatOwnerBotText.tokenDraft(token, after: .checking) == token)
+        #expect(FloatOwnerBotText.tokenDraft(token, after: .failed("텔레그램이 봇 토큰을 거부했어")) == token)
+        #expect(FloatOwnerBotText.tokenDraft(token, after: .off) == token)
+        #expect(FloatOwnerBotText.tokenDraft(token, after: .waitingForStart(bot: "b", code: "K7P2QX9M")) == "")
+        #expect(FloatOwnerBotText.tokenDraft(token, after: .connected(bot: "b")) == "")
+    }
+
+    @Test func aPastedClaudeTokenIsKeptWhenItCannotBeStored() {
+        let token = "sk-ant-oat01-" + String(repeating: "A", count: 90)
+        #expect(FloatTokenPasteSheet.submit("nope", save: { _ in true }) == .retry(message: FloatTokenPasteSheet.formatMessage, keep: "nope"))
+        #expect(FloatTokenPasteSheet.submit(token, save: { _ in false }) == .retry(message: FloatTokenPasteSheet.storeMessage, keep: token))
+        #expect(FloatTokenPasteSheet.submit(token, save: { _ in true }) == .saved)
+        #expect(!FloatTokenPasteSheet.storeMessage.contains("sk-ant"))
+    }
+}
+
 extension Result {
     var failure: Failure? {
         if case .failure(let error) = self { return error }

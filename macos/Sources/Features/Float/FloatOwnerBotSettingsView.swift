@@ -46,6 +46,13 @@ struct FloatOwnerBotSettingsView: View {
             link.load()
             bot.refresh()
         }
+        .onChange(of: bot.state) { state in
+            // The token leaves view state only once it is stored; a refused or failed connect keeps it.
+            if case .failed = state, !token.isEmpty {
+                FloatEvents.record("secret_save_failed", paneID: "", fields: ["field": "bot_token", "kind": "connect_failed"])
+            }
+            token = FloatOwnerBotText.tokenDraft(token, after: state)
+        }
     }
 
     @ViewBuilder
@@ -127,9 +134,8 @@ struct FloatOwnerBotSettingsView: View {
     }
 
     private func connect() {
-        let value = token
-        // Do not keep the token in view state.
-        token = ""
-        bot.connect(token: value)
+        // Kept in the field until the bot stores it (see onChange); a bad token stays to be fixed.
+        bot.connect(token: token)
+        token = FloatOwnerBotText.tokenDraft(token, after: bot.state)
     }
 }
