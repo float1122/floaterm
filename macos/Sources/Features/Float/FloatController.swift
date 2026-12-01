@@ -249,6 +249,7 @@ enum FloatControllerTools {
         .union(FloatPaneOpenTools.names)
         .union(FloatPaneCloseTools.names)
         .union(FloatPaneRoleTools.names)
+        .union(FloatRemoteTools.names)
 
     static func handles(_ tool: String) -> Bool {
         names.contains(tool)
@@ -302,6 +303,8 @@ enum FloatControllerTools {
             completion(.success(.init(text: applyUpdate(callerPaneID: callerPaneID, args: args))))
         case "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore":
             completion(FloatTodoTools.run(tool: tool, args: args).map { FloatBrowserControl.Output(text: $0) })
+        case "hosts_list", "remote_send", "remote_replies", "remote_cdp":
+            FloatRemoteTools.run(tool: tool, args: args, completion: completion)
         default:
             completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
         }

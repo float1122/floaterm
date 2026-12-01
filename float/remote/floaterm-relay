@@ -1,0 +1,108 @@
+#!/bin/sh
+# floaterm-relay: the remote end of Floaterm's remote-hosts mailbox. POSIX sh, no Floaterm needed here.
+#
+# Usage:
+#   floaterm-relay follow <role> [--from-start]   Print inbox lines addressed to <role> as they arrive
+#                                                  (one JSON line each; runs until stopped). --from-start
+#                                                  also prints the lines already in the inbox.
+#   floaterm-relay reply <role> [message ...]      Append a reply to the outbox. With no message, or "-",
+#                                                  the message is read from stdin.
+#   floaterm-relay init                            Create the relay directory (700) and both files (600).
+#
+# Environment:
+#   FLOATERM_RELAY_DIR   relay directory (default: ~/.floaterm-relay; match relayDir in the Mac's hosts.json)
+#   FLOATERM_RELAY_TO    who replies are addressed to (default: controller)
+#
+# Files, one JSON object per line:
+#   inbox.jsonl   {"ts","to","from","msg"[,"todo"]}  appended by the controller's Mac over ssh stdin
+#   outbox.jsonl  {"ts","to","from","msg"}           appended here; the Mac reads new lines (remote_replies)
+#
+# With Claude Code on this machine, watch the inbox with the Monitor tool:
+#   Monitor: floaterm-relay follow builder
+# and report back with a reply. A line "done: <role> ... todo <id8>" (or "완료: <role>·…·todo <id8>")
+# marks that to-do done on the Mac:
+#   floaterm-relay reply builder "done: builder - release notes - todo 1a2b3c4d"
+#
+# Nothing here evaluates message text; the Mac treats outbox lines as data, never as commands.
+set -eu
+
+DIR=${FLOATERM_RELAY_DIR:-$HOME/.floaterm-relay}
+INBOX=$DIR/inbox.jsonl
+OUTBOX=$DIR/outbox.jsonl
+
+die() {
+  printf 'floaterm-relay: %s\n' "$1" >&2
+  exit 2
+}
+
+usage() {
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+# Same charset Floaterm accepts: letters, digits, . _ - (first one a letter or digit), at most 40.
+check_role() {
+  case $1 in
+    '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) die "invalid role: use letters, digits, . _ - (40 max)" ;;
+  esac
+  [ ${#1} -le 40 ] || die "invalid role: use letters, digits, . _ - (40 max)"
+}
+
+init() {
+  umask 077
+  mkdir -p "$DIR"
+  [ -f "$INBOX" ] || : > "$INBOX"
+  [ -f "$OUTBOX" ] || : > "$OUTBOX"
+}
+
+follow() {
+  [ $# -ge 1 ] || usage
+  role=$1
+  check_role "$role"
+  start=0
+  if [ "${2:-}" = "--from-start" ]; then start=+1; fi
+  init
+  pattern=$(printf '%s' "$role" | sed 's/\./\\./g')
+  # The line's own "to" key follows { or , ; a quote inside msg is always escaped, so text can't fake it.
+  tail -n "$start" -F "$INBOX" 2>/dev/null |
+    grep --line-buffered -E "[{,][[:space:]]*\"to\"[[:space:]]*:[[:space:]]*\"$pattern\"[[:space:]]*[,}]"
+}
+
+json_escape() {
+  tab=$(printf '\t')
+  cr=$(printf '\r')
+  # Drop other control characters, escape \ " tab CR, then join lines with a literal \n.
+  tr -d '\000-\010\013\014\016-\037' |
+    sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$tab/\\\\t/g" -e "s/$cr/\\\\r/g" |
+    awk 'NR > 1 { printf "%s", "\\n" } { printf "%s", $0 }'
+}
+
+reply() {
+  [ $# -ge 1 ] || usage
+  role=$1
+  shift
+  check_role "$role"
+  to=${FLOATERM_RELAY_TO:-controller}
+  check_role "$to"
+  if [ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = "-" ]; }; then
+    msg=$(cat)
+  else
+    msg=$*
+  fi
+  [ -n "$msg" ] || die "empty message"
+  escaped=$(printf '%s' "$msg" | json_escape)
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  init
+  printf '{"ts":"%s","to":"%s","from":"%s","msg":"%s"}\n' "$ts" "$to" "$role" "$escaped" >> "$OUTBOX"
+}
+
+[ $# -ge 1 ] || usage
+command=$1
+shift
+case $command in
+  follow) follow "$@" ;;
+  reply) reply "$@" ;;
+  init) init ;;
+  -h | --help | help) usage ;;
+  *) usage ;;
+esac

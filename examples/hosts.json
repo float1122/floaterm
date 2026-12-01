@@ -1,0 +1,21 @@
+{
+  "hosts": [
+    {
+      "name": "studio",
+      "ssh": "studio",
+      "os": "macos",
+      "capabilities": ["panes", "browser", "build"],
+      "roles": ["builder", "mail-desk"],
+      "relayDir": "~/.floaterm-relay"
+    },
+    {
+      "name": "gpu-pc",
+      "ssh": "gpu-pc",
+      "os": "windows",
+      "capabilities": ["gpu", "phone", "browser"],
+      "roles": ["voice"],
+      "relayDir": "~/.floaterm-relay",
+      "cdpPort": 9223
+    }
+  ]
+}

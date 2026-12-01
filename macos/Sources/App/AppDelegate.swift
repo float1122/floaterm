@@ -469,6 +469,8 @@ class AppDelegate: NSObject,
 
         // FloatTerm: the layout is saved synchronously so quit never loses the last change.
         FloatLayoutStore.shared.saveNow()
+        // FloatTerm: remote_cdp ssh tunnels never outlive the app.
+        FloatRemoteTunnels.shared.closeAll()
     }
 
     /// This is called when the application is already open and someone double-clicks the icon

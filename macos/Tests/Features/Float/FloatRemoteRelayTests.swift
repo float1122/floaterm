@@ -1,0 +1,390 @@
+import Foundation
+import Testing
+@testable import Ghostty
+
+struct FloatRemoteRelayTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private var config: FloatRemoteHostsConfig {
+        FloatRemoteHosts.parse(Data("""
+        [{"name": "studio", "ssh": "studio-box", "os": "macos", "capabilities": ["browser"], "roles": ["builder"]},
+         {"name": "gpu-pc", "ssh": "gpu-pc", "os": "windows", "roles": ["voice"], "relayDir": "~/relay"},
+         {"name": "plain", "ssh": "plain", "os": "linux", "roles": ["batch"]}]
+        """.utf8))
+    }
+
+    private func text(_ result: Result<String, FloatBrowserControl.ControlError>) -> [String: Any]? {
+        guard case .success(let body) = result else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
+    }
+
+    private func refusal(_ result: Result<String, FloatBrowserControl.ControlError>) -> String? {
+        guard case .failure(let error) = result else { return nil }
+        return error.message
+    }
+
+    // MARK: remote_send
+
+    @Test func inboxLineIsOneJSONLineWithTheConventionKeys() throws {
+        let data = FloatRemoteRelay.inboxLine(to: "builder", from: "controller", msg: "line one\nline \"two\"", todoID: "ABCD1234-0000", now: now)
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(text.hasSuffix("\n"))
+        #expect(text.dropLast().contains("\n") == false)
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["to"] as? String == "builder")
+        #expect(object["from"] as? String == "controller")
+        #expect(object["msg"] as? String == "line one\nline \"two\"")
+        #expect(object["todo"] as? String == "ABCD1234-0000")
+        #expect(object["ts"] as? String == "2027-01-15T08:00:00Z")
+    }
+
+    @Test func sendDeliversTheMessageOnStdinNeverInTheArguments() throws {
+        let runner = FakeRemoteRunner()
+        let message = "build it; rm -rf ~ $(touch /tmp/pwn) `id` 'quote'"
+        let result = FloatRemoteTools.send(["role": "builder", "msg": message], config: config, runner: runner,
+                                           secrets: [], now: now)
+        let body = try #require(text(result))
+        #expect(body["host"] as? String == "studio")
+        let call = try #require(runner.calls.first)
+        #expect(call.executable.path == "/usr/bin/ssh")
+        #expect(call.arguments.prefix(5) == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "studio-box"])
+        #expect(call.arguments.count == 6)
+        for argument in call.arguments {
+            #expect(!argument.contains("rm -rf"))
+            #expect(!argument.contains("build it"))
+        }
+        #expect(call.arguments[5].contains("cat >> \"$HOME\"/.floaterm-relay/inbox.jsonl"))
+        let stdin = try #require(call.stdin)
+        let object = try #require(try JSONSerialization.jsonObject(with: stdin) as? [String: Any])
+        #expect(object["msg"] as? String == message)
+        #expect(object["to"] as? String == "builder")
+    }
+
+    @Test func windowsSendUsesAnEncodedFixedScript() throws {
+        let runner = FakeRemoteRunner()
+        _ = FloatRemoteTools.send(["role": "voice", "msg": "call me"], config: config, runner: runner, secrets: [], now: now)
+        let call = try #require(runner.calls.first)
+        let remote = call.arguments[5]
+        #expect(remote.hasPrefix("powershell -NoProfile -NonInteractive -EncodedCommand "))
+        let encoded = String(remote.split(separator: " ").last ?? "")
+        let decoded = try #require(Data(base64Encoded: encoded).flatMap { String(data: $0, encoding: .utf16LittleEndian) })
+        #expect(decoded.contains("$HOME+'/relay'"))
+        #expect(decoded.contains("inbox.jsonl"))
+        #expect(!decoded.contains("call me"))
+        #expect(call.stdin.map { String(decoding: $0, as: UTF8.self) }?.contains("call me") == true)
+    }
+
+    @Test func sendRefusals() {
+        let runner = FakeRemoteRunner()
+        let long = String(repeating: "x", count: FloatRemoteRelay.maxMessage + 1)
+        let cases: [[String: Any]] = [
+            ["role": "bad role", "msg": "hi"],
+            ["role": "$(id)", "msg": "hi"],
+            ["role": "nobody", "msg": "hi"],
+            ["role": "builder", "msg": ""],
+            ["role": "builder", "msg": long],
+            ["role": "builder", "msg": "hi", "todoID": "x; y"],
+            ["role": "builder", "msg": "the password is hunter2-secret"],
+        ]
+        for args in cases {
+            let result = FloatRemoteTools.send(args, config: config, runner: runner, secrets: ["hunter2-secret"], now: now)
+            #expect(refusal(result) != nil, "\(args)")
+        }
+        #expect(runner.calls.isEmpty)
+    }
+
+    @Test func sendReportsSSHFailureWithoutEchoingTheMessage() throws {
+        let runner = FakeRemoteRunner { _ in .init(status: 255, stdout: Data(), stderr: Data("Permission denied".utf8)) }
+        let result = FloatRemoteTools.send(["role": "builder", "msg": "top secret plan"], config: config, runner: runner,
+                                           secrets: [], now: now)
+        let message = try #require(refusal(result))
+        #expect(!message.contains("top secret plan"))
+    }
+
+    // MARK: remote_replies
+
+    @Test func repliesCommandReadsPastTheCursorOnly() {
+        let host = config.hosts[0]
+        let arguments = FloatRemoteRelay.repliesArguments(host, skip: 12, limit: 50)
+        #expect(arguments.prefix(5) == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "studio-box"])
+        #expect(arguments[5].contains("tail -n +13"))
+        #expect(arguments[5].contains("head -n 50"))
+        #expect(arguments[5].contains("\"$HOME\"/.floaterm-relay/outbox.jsonl"))
+    }
+
+    @Test func parsesNewLinesAndAdvancesTheCursor() throws {
+        let output = """
+        5
+        {"ts":"t4","to":"controller","from":"builder","msg":"built"}
+        not json at all
+        {"ts":"t6","to":"controller","from":"builder","msg":"partial
+        """
+        let batch = try #require(FloatRemoteRelay.parseReplies(output, host: "studio", skip: 3, limit: 50) { $0 })
+        // total 5, skip 3: only lines 4 and 5 are complete; a third line is an unfinished write.
+        #expect(batch.items.count == 2)
+        #expect(batch.next == 5)
+        #expect(!batch.rotated)
+        #expect(batch.items[0]["msg"] as? String == "built")
+        #expect(batch.items[0]["line"] as? Int == 4)
+        #expect(batch.items[1]["invalid"] as? Bool == true)
+        #expect(batch.items[1]["raw"] as? String == "not json at all")
+    }
+
+    @Test func limitCapsTheBatch() throws {
+        let output = "3\n{\"msg\":\"a\"}\n{\"msg\":\"b\"}\n{\"msg\":\"c\"}\n"
+        let batch = try #require(FloatRemoteRelay.parseReplies(output, host: "h", skip: 0, limit: 2) { $0 })
+        #expect(batch.items.count == 2)
+        #expect(batch.next == 2)
+    }
+
+    @Test func aShorterFileMeansRotated() throws {
+        let batch = try #require(FloatRemoteRelay.parseReplies("2\n", host: "h", skip: 9, limit: 50) { $0 })
+        #expect(batch.rotated)
+        #expect(batch.next == 0)
+        #expect(batch.items.isEmpty)
+        #expect(FloatRemoteRelay.parseReplies("garbage", host: "h", skip: 0, limit: 5) { $0 } == nil)
+    }
+
+    @Test func repliesAreRedacted() throws {
+        let output = "1\n{\"from\":\"builder\",\"msg\":\"key sk-ant-abcdefghijklmnopqrstuvwxyz0123 and pw hunter2-secret\"}\n"
+        let registry = ["hunter2-secret"]
+        let batch = try #require(FloatRemoteRelay.parseReplies(output, host: "h", skip: 0, limit: 5) {
+            FloatRedact.redact(FloatSecretSource.scrub($0, secrets: registry))
+        })
+        let msg = try #require(batch.items.first?["msg"] as? String)
+        #expect(!msg.contains("sk-ant-"))
+        #expect(!msg.contains("hunter2-secret"))
+        #expect(msg.contains(FloatRedact.mask))
+    }
+
+    @Test func cursorAcceptsObjectsAndJSONStrings() {
+        #expect(FloatRemoteRelay.parseCursor(nil) == [:])
+        #expect(FloatRemoteRelay.parseCursor(["studio": 4, "gpu-pc": NSNumber(value: 2)]) == ["studio": 4, "gpu-pc": 2])
+        #expect(FloatRemoteRelay.parseCursor(#"{"studio": 7}"#) == ["studio": 7])
+        #expect(FloatRemoteRelay.parseCursor(["studio": -3]) == ["studio": 0])
+        #expect(FloatRemoteRelay.parseCursor("nonsense") == [:])
+    }
+
+    @Test func repliesToolFetchesEveryHostFromItsCursor() throws {
+        let runner = FakeRemoteRunner { call in
+            let out = call.arguments[4] == "studio-box"
+                ? "2\n{\"from\":\"builder\",\"to\":\"controller\",\"msg\":\"done building\"}\n"
+                : "0\n"
+            return .init(status: 0, stdout: Data(out.utf8), stderr: Data())
+        }
+        let fetches = FloatRemoteTools.fetchReplies(["cursor": ["studio": 1]], config: config, runner: runner)
+        #expect(runner.calls.count == 3)
+        #expect(runner.calls[0].arguments[5].contains("tail -n +2"))
+        let store = FloatTodoStore(file: tempTodos())
+        let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now)
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        let replies = try #require(object["replies"] as? [[String: Any]])
+        #expect(replies.count == 1)
+        #expect(replies[0]["host"] as? String == "studio")
+        #expect((object["next"] as? [String: Any])?["studio"] as? Int == 2)
+        #expect((object["notice"] as? String)?.isEmpty == false)
+    }
+
+    @Test func unreachableHostIsReportedAndKeepsItsCursor() throws {
+        let runner = FakeRemoteRunner { _ in .init(status: 255, stdout: Data(), stderr: Data()) }
+        let fetches = FloatRemoteTools.fetchReplies(["cursor": ["studio": 4], "host": "studio"], config: config, runner: runner)
+        #expect(runner.calls.count == 1)
+        let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: FloatTodoStore(file: tempTodos()),
+                                                  live: [], now: now)
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        #expect((object["next"] as? [String: Any])?["studio"] as? Int == 4)
+        #expect((object["errors"] as? [String: Any])?["studio"] != nil)
+    }
+
+    // MARK: Done lines → to-do done
+
+    @Test func doneMarkParsing() {
+        #expect(FloatRemoteRelay.doneMark(in: "완료: builder·release notes·todo 1a2b3c4d") == .init(role: "builder", id8: "1a2b3c4d"))
+        #expect(FloatRemoteRelay.doneMark(in: "done: builder - shipped - todo ABCDEF12") == .init(role: "builder", id8: "abcdef12"))
+        #expect(FloatRemoteRelay.doneMark(in: "완료: builder·no id here") == nil)
+        #expect(FloatRemoteRelay.doneMark(in: "not finished, todo 1a2b3c4d later") == nil)
+        #expect(FloatRemoteRelay.doneMark(in: "완료: builder·todo 1a2b3c") == nil)
+    }
+
+    @Test func doneMarkOnlyCountsAtTheStart() {
+        #expect(FloatRemoteRelay.doneMark(in: "  done: builder todo 1a2b3c4d") == .init(role: "builder", id8: "1a2b3c4d"))
+        #expect(FloatRemoteRelay.doneMark(in: "you said 'done: builder · todo 1a2b3c4d' but not yet") == nil)
+        #expect(FloatRemoteRelay.doneMark(in: "progress\n완료: builder·todo 1a2b3c4d") == nil)
+    }
+
+    @Test func hugeCursorsAreClampedNotTrapped() throws {
+        let cursor = FloatRemoteRelay.parseCursor(["studio": NSNumber(value: Int.max)])
+        #expect(cursor["studio"] == FloatRemoteRelay.maxCursor)
+        let arguments = FloatRemoteRelay.repliesArguments(config.hosts[0], skip: Int.max, limit: 5)
+        #expect(arguments[5].contains("tail -n +\(FloatRemoteRelay.maxCursor + 1)"))
+        let batch = try #require(FloatRemoteRelay.parseReplies("3\n", host: "h", skip: Int.max, limit: 5) { $0 })
+        #expect(batch.rotated)
+        #expect(FloatRemoteRelay.parseReplies("\(Int.max)\n", host: "h", skip: 0, limit: 5) { $0 } == nil)
+    }
+
+    @Test func remoteLinesAreCutBeforeTransfer() throws {
+        #expect(FloatRemoteRelay.repliesArguments(config.hosts[0], skip: 0, limit: 5)[5].contains("cut -b 1-\(FloatRemoteRelay.maxLineBytes)"))
+        let windows = FloatRemoteRelay.repliesArguments(config.hosts[1], skip: 3, limit: 5)[5]
+        let encoded = String(windows.split(separator: " ").last ?? "")
+        let script = try #require(Data(base64Encoded: encoded).flatMap { String(data: $0, encoding: .utf16LittleEndian) })
+        // Counts newline-terminated lines only, like wc -l, so a half-written line waits for the next read.
+        #expect(script.contains("LastIndexOf(\"`n\")"))
+        #expect(script.contains("-Skip 3 -First 5"))
+    }
+
+    @Test func doneReplyClosesTheMatchingTodo() throws {
+        let store = FloatTodoStore(file: tempTodos())
+        let todo = FloatTodoRules.make(id: "1A2B3C4D-1111-2222-3333-444455556666", title: "release notes", assignee: .controller,
+                                       source: nil, by: .controller, now: now)
+        let other = FloatTodoRules.make(id: "9A2B3C4D-1111-2222-3333-444455556666", title: "other", assignee: .controller,
+                                        source: nil, by: .controller, now: now)
+        #expect(store.add(todo))
+        #expect(store.add(other))
+        let output = "1\n{\"from\":\"builder\",\"to\":\"controller\",\"msg\":\"완료: builder·release notes·todo 1a2b3c4d\"}\n"
+        let fetches = [FloatRemoteTools.HostFetch(host: "studio", skip: 0, output: output, error: nil)]
+        let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now)
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        #expect(object["todosDone"] as? [String] == [todo.id])
+        #expect(store.todo(id: todo.id)?.status == .done)
+        #expect(store.todo(id: other.id)?.status != .done)
+    }
+
+    @Test func doneFromARoleOfAnotherHostIsIgnored() throws {
+        let store = FloatTodoStore(file: tempTodos())
+        let todo = FloatTodoRules.make(id: "1A2B3C4D-1111-2222-3333-444455556666", title: "t", assignee: .controller,
+                                       source: nil, by: .controller, now: now)
+        #expect(store.add(todo))
+        // "voice" lives on gpu-pc, so a line on studio claiming it is not trusted.
+        let output = "1\n{\"from\":\"voice\",\"msg\":\"완료: voice·x·todo 1a2b3c4d\"}\n"
+        let fetches = [FloatRemoteTools.HostFetch(host: "studio", skip: 0, output: output, error: nil)]
+        _ = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now)
+        #expect(store.todo(id: todo.id)?.status != .done)
+    }
+
+    @Test func ambiguousPrefixClosesNothing() {
+        let a = FloatTodoRules.make(id: "1A2B3C4D-AAAA", title: "a", assignee: .controller, source: nil, by: .controller, now: now)
+        let b = FloatTodoRules.make(id: "1A2B3C4D-BBBB", title: "b", assignee: .controller, source: nil, by: .controller, now: now)
+        #expect(FloatRemoteRelay.matchTodo(id8: "1a2b3c4d", in: [a, b]) == nil)
+        #expect(FloatRemoteRelay.matchTodo(id8: "1a2b3c4d", in: [a])?.id == a.id)
+    }
+
+    // MARK: remote_cdp
+
+    final class FakeTunnel: FloatTunnelHandle {
+        var isRunning = true
+        private(set) var terminated = false
+        func terminate() { terminated = true; isRunning = false }
+    }
+
+    @Test func tunnelArgumentsForwardLoopbackOnly() {
+        let host = config.hosts[0]
+        let arguments = FloatRemoteTunnels.arguments(host: host, localPort: 54321)
+        #expect(arguments == ["-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ExitOnForwardFailure=yes",
+                              "-L", "127.0.0.1:54321:127.0.0.1:9222", "studio-box"])
+    }
+
+    @Test func tunnelsOpenOnceAndCloseOnQuit() throws {
+        var launched: [[String]] = []
+        var handles: [FakeTunnel] = []
+        let tunnels = FloatRemoteTunnels(
+            launcher: { args in
+                launched.append(args)
+                let handle = FakeTunnel()
+                handles.append(handle)
+                return handle
+            },
+            portPicker: { 40001 },
+            waitReady: { _, _ in true })
+        let host = config.hosts[0]
+        #expect(try tunnels.open(host).get() == 40001)
+        #expect(try tunnels.open(host).get() == 40001)
+        #expect(launched.count == 1)
+        #expect(tunnels.openCount == 1)
+        tunnels.closeAll()
+        let allClosed = handles.allSatisfy { $0.terminated }
+        #expect(allClosed)
+        #expect(tunnels.openCount == 0)
+    }
+
+    @Test func aDeadTunnelIsReplacedAndAFailedOneCleanedUp() throws {
+        var handles: [FakeTunnel] = []
+        var ready = true
+        let tunnels = FloatRemoteTunnels(
+            launcher: { _ in let h = FakeTunnel(); handles.append(h); return h },
+            portPicker: { 40002 },
+            waitReady: { _, _ in ready })
+        let host = config.hosts[0]
+        _ = try tunnels.open(host).get()
+        handles[0].isRunning = false
+        _ = try tunnels.open(host).get()
+        #expect(handles.count == 2)
+        ready = false
+        handles[1].isRunning = false
+        #expect(throws: FloatBrowserControl.ControlError.self) { try tunnels.open(host).get() }
+        #expect(handles[2].terminated)
+        #expect(tunnels.openCount == 0)
+    }
+
+    @Test func aTunnelFinishingAfterQuitIsClosed() throws {
+        var handles: [FakeTunnel] = []
+        var tunnels: FloatRemoteTunnels!
+        tunnels = FloatRemoteTunnels(
+            launcher: { _ in let h = FakeTunnel(); handles.append(h); return h },
+            portPicker: { 40004 },
+            waitReady: { _, _ in tunnels.closeAll(); return true })
+        #expect(throws: FloatBrowserControl.ControlError.self) { try tunnels.open(config.hosts[0]).get() }
+        #expect(handles.first?.terminated == true)
+        #expect(tunnels.openCount == 0)
+    }
+
+    @Test func cdpToolNeedsABrowserHost() {
+        let tunnels = FloatRemoteTunnels(launcher: { _ in FakeTunnel() }, portPicker: { 40003 }, waitReady: { _, _ in true })
+        #expect(refusal(FloatRemoteTools.cdp(["host": "plain"], config: config, tunnels: tunnels)) != nil)
+        #expect(refusal(FloatRemoteTools.cdp(["host": "nope"], config: config, tunnels: tunnels)) != nil)
+        let body = text(FloatRemoteTools.cdp(["host": "studio"], config: config, tunnels: tunnels))
+        #expect(body?["endpoint"] as? String == "http://127.0.0.1:40003")
+        tunnels.closeAll()
+    }
+
+    // MARK: hosts_list
+
+    @Test func hostsListShowsAliasesStatusAndSuggestions() throws {
+        let runner = FakeRemoteRunner { call in
+            .init(status: call.arguments.contains("gpu-pc") ? 255 : 0, stdout: Data(), stderr: Data())
+        }
+        let body = FloatRemoteTools.hostsList(["check": true], config: config, runner: runner, tailscale: nil)
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        let hosts = try #require(object["hosts"] as? [[String: Any]])
+        #expect(hosts.count == 3)
+        #expect(hosts.first { $0["name"] as? String == "gpu-pc" }?["alive"] as? Bool == false)
+        #expect(hosts.first { $0["name"] as? String == "studio" }?["alive"] as? Bool == true)
+        #expect(object["tailscale"] == nil)
+
+        let quiet = FakeRemoteRunner()
+        _ = FloatRemoteTools.hostsList(["check": false], config: config, runner: quiet, tailscale: nil)
+        #expect(quiet.calls.isEmpty)
+    }
+
+    // MARK: Wiring
+
+    @Test func mcpServerDeclaresTheRemoteToolsAsControllerTools() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let mcp = testFile
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("float/mcp/main.swift")
+        let source = try String(contentsOf: mcp, encoding: .utf8)
+        let declared = Set(source.components(separatedBy: "\"name\": \"").compactMap { chunk -> String? in
+            let name = String(chunk.prefix { $0 != "\"" })
+            return name.hasPrefix("remote_") || name == "hosts_list" ? name : nil
+        })
+        #expect(declared == FloatRemoteTools.names)
+        #expect(FloatRemoteTools.names.allSatisfy { FloatControllerTools.handles($0) })
+    }
+
+    private func tempTodos() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("floatterm-tests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("todos.json")
+    }
+}
