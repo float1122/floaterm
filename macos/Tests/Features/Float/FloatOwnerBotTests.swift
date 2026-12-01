@@ -374,16 +374,21 @@ struct FloatOwnerBotRuntimeTests {
     @Test func registrationAsksInTheAppBeforeStoringTheOwner() async throws {
         let secrets = MemorySecrets()
         let transport = FakeTransport()
-        var shown: [FloatTelegram.User] = []
-        var answers = [false, true]
-        let bot = bot(secrets, transport) { user, answer in
-            shown.append(user)
-            answer(answers.removeFirst())
-        }
+        // The in-app question is held open until the test answers it, so every state checked
+        // below is one the bot cannot leave on its own (no race with the poll loop).
+        let (asked, ask) = AsyncStream.makeStream(of: (user: FloatTelegram.User, answer: (Bool) -> Void).self)
+        let bot = bot(secrets, transport) { user, answer in ask.yield((user, answer)) }
+        var questions = asked.makeAsyncIterator()
         // A malformed token is refused before any request.
         bot.connect(token: "nope")
         #expect(transport.requests.isEmpty)
         #expect(secrets.storedToken == nil)
+        // No updates yet: the bot stays waiting for /start until the test queues them.
+        bot.connect(token: FloatOwnerBotFilterTests.token)
+        await waitUntil { bot.state != .checking }
+        #expect(bot.state == .waitingForStart(bot: "owner_test_bot", code: "K7P2QX9M"))
+        #expect(secrets.storedToken == FloatOwnerBotFilterTests.token)
+        #expect(transport.calls("getMe").count == 1)
         transport.updateBatches = [
             // A bare /start and a wrong code are not even shown.
             Self.batch([FloatOwnerBotFilterTests.update(1, chat: 888, from: 888, replyTo: nil, text: "/start"),
@@ -392,14 +397,20 @@ struct FloatOwnerBotRuntimeTests {
             Self.batch([FloatOwnerBotFilterTests.update(4, chat: 777, from: 777, replyTo: nil, text: "/start K7P2QX9M"),
                         FloatOwnerBotFilterTests.update(5, chat: 4242, from: 4242, replyTo: nil, text: "/start K7P2QX9M")]),
         ]
-        bot.connect(token: FloatOwnerBotFilterTests.token)
-        await waitUntil { bot.state != .checking }
+        // While the app is asking, nothing about the owner is stored.
+        let first = try #require(await questions.next())
+        #expect(first.user.id == 777)
+        #expect(secrets.storedChat == nil)
         #expect(bot.state == .waitingForStart(bot: "owner_test_bot", code: "K7P2QX9M"))
-        await waitUntil { secrets.storedChat != nil }
-        #expect(secrets.storedToken == FloatOwnerBotFilterTests.token)
-        #expect(transport.calls("getMe").count == 1)
-        // The declined sender is not asked about again; the owner is confirmed.
-        #expect(shown.map(\.id) == [777, 4242])
+        first.answer(false)
+        #expect(secrets.storedChat == nil)
+        // The declined sender is not asked about again; the next one is.
+        let second = try #require(await questions.next())
+        #expect(second.user.id == 4242)
+        #expect(secrets.storedChat == nil)
+        #expect(bot.state == .waitingForStart(bot: "owner_test_bot", code: "K7P2QX9M"))
+        second.answer(true)
+        ask.finish()
         #expect(secrets.storedChat == 4242)
         #expect(bot.state == .connected(bot: "owner_test_bot"))
         bot.disconnect()
