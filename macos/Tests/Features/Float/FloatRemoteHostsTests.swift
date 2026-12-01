@@ -245,12 +245,8 @@ struct FloatRemoteHostsTests {
         #expect(result.status == -1)
     }
 
-    @Test func exampleFileParsesClean() throws {
-        let testFile = URL(fileURLWithPath: #filePath)
-        let example = testFile
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("examples/hosts.json")
+    @Test(.needsSourceTree) func exampleFileParsesClean() throws {
+        let example = try FloatTestSource.url("examples/hosts.json")
         let config = FloatRemoteHosts.load(file: example)
         #expect(config.errors.isEmpty)
         #expect(config.warnings.isEmpty)

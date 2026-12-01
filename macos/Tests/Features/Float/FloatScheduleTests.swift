@@ -109,11 +109,8 @@ struct FloatScheduleTests {
         #expect(FloatScheduleStore(fileURL: url).entries.map(\.target) == ["role:appa"])
     }
 
-    @Test func serverDeclaresTheTools() throws {
-        let mcp = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("float/mcp/main.swift")
+    @Test(.needsSourceTree) func serverDeclaresTheTools() throws {
+        let mcp = try FloatTestSource.url("float/mcp/main.swift")
         let source = try String(contentsOf: mcp, encoding: .utf8)
         for name in FloatScheduleTools.names { #expect(source.contains("\"name\": \"\(name)\"")) }
         #expect(FloatScheduleTools.names.allSatisfy { !FloatControllerTools.handles($0) })

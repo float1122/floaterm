@@ -12,6 +12,10 @@
 #   - signs with your Apple Development / Developer ID identity when there is one, so
 #     the app's designated requirement is certificate-based and a permission granted
 #     once survives rebuilds (ad-hoc signatures change with every build's cdhash);
+#   - mirrors the source files the tests read (macos/Sources, float/, examples/, ...) to the
+#     internal disk (FLOAT_TEST_SRC, default ~/Library/Developer/floaterm-test-src) and hands
+#     that path to the test host as FLOAT_SOURCE_ROOT, so the test app never reads the checkout
+#     and never needs removable-volume access when the checkout lives under /Volumes;
 #   - stops after FLOAT_TEST_TIMEOUT seconds (default 900);
 #   - afterwards stops any test host still running from that derived-data path.
 set -u
@@ -19,6 +23,8 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DD="${FLOAT_TEST_DD:-$HOME/Library/Developer/floaterm-test-dd}"
 DD="${DD%/}"
+SRC="${FLOAT_TEST_SRC:-$HOME/Library/Developer/floaterm-test-src}"
+SRC="${SRC%/}"
 TIMEOUT="${FLOAT_TEST_TIMEOUT:-900}"
 JOBS="${FLOAT_JOBS:-4}"
 ACTION=test
@@ -86,11 +92,32 @@ stop_test_hosts() {
 }
 
 mkdir -p "$DD"
+
+# Mirror only what the source-reading tests need. Excluded paths are never deleted from the
+# mirror (no --delete-excluded), so a mistaken FLOAT_TEST_SRC cannot lose unrelated files.
+if [ "$ACTION" = test ]; then
+  case "$SRC" in
+    ""|/|"$HOME") echo "error: FLOAT_TEST_SRC ('$SRC') must be a dedicated folder" >&2; exit 2 ;;
+  esac
+  mkdir -p "$SRC"
+  if ! rsync -a --delete --prune-empty-dirs \
+      --exclude='.build/' --exclude='.zig-cache/' --exclude='zig-out/' --exclude='*.xcframework/' \
+      --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.DS_Store' \
+      --include='/macos/' --include='/macos/Sources/***' --include='/macos/Tests/***' \
+      --include='/macos/Ghostty.xcodeproj/' --include='/macos/Ghostty.xcodeproj/project.pbxproj' \
+      --include='/float/***' --include='/examples/***' --exclude='*' \
+      "$ROOT/" "$SRC/"; then
+    echo "error: could not mirror the test sources to $SRC" >&2
+    exit 2
+  fi
+fi
+
 TIMED_OUT="$DD/.xctest-timed-out"
 rm -f "$TIMED_OUT"
 
 # Clean environment like float/build.sh, low priority so live sessions keep running smoothly.
-env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+# xcodebuild strips the TEST_RUNNER_ prefix and hands FLOAT_SOURCE_ROOT to the test host.
+env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin TEST_RUNNER_FLOAT_SOURCE_ROOT="$SRC" \
   nice -n 10 xcodebuild -jobs "$JOBS" -project "$ROOT/macos/Ghostty.xcodeproj" -scheme Ghostty \
   -configuration Debug -derivedDataPath "$DD" -skip-testing GhosttyUITests \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=YES "$@" "$ACTION" &

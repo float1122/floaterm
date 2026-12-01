@@ -64,13 +64,10 @@ struct FloatPaneRoleTests {
         #expect(reloaded.roles.role(of: mail) == "mailbox")
     }
 
-    @Test func toolIsControllerOnlyAndTheServerDeclaresIt() throws {
+    @Test(.needsSourceTree) func toolIsControllerOnlyAndTheServerDeclaresIt() throws {
         #expect(FloatControllerTools.handles("pane_set_role"))
         #expect(FloatPaneRoleTools.names == ["pane_set_role"])
-        let mcp = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("float/mcp/main.swift")
+        let mcp = try FloatTestSource.url("float/mcp/main.swift")
         let source = try String(contentsOf: mcp, encoding: .utf8)
         #expect(source.contains("\"name\": \"pane_set_role\""))
     }

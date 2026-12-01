@@ -32,6 +32,12 @@ A file for [guiding coding agents](https://agents.md/).
 - It builds into one fixed derived-data path (`FLOAT_TEST_DD`, default
   `~/Library/Developer/floaterm-test-dd`), times out after `FLOAT_TEST_TIMEOUT` seconds (900) and
   stops any test host left running from that path. `float/build.sh --test` / `--quick` use it too.
+- Tests that read the source tree (`float/mcp/main.swift`, `macos/Sources`, `examples/`) read a
+  copy that `float/xctest.sh` mirrors to the internal disk first (`FLOAT_TEST_SRC`, default
+  `~/Library/Developer/floaterm-test-src`, passed as `FLOAT_SOURCE_ROOT`), through
+  `FloatTestSource` in `macos/Tests/Helpers`. The test app never reads the checkout, so it never
+  needs removable-volume access even when the checkout lives under `/Volumes/`. Run any other way
+  with the checkout on a volume, those tests skip.
 
 ## libghostty-vt
 

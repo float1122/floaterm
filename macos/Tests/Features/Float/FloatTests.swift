@@ -4556,13 +4556,9 @@ struct FloatTodoToolsTests {
         #expect(FloatTodoTools.assigneeArg(["assigneeSessionID": "sess-9"], live: live) == .invalid)
     }
 
-    @Test func mcpServerDeclaresTheSameTodoToolsAsTheApp() throws {
-        // The MCP server is a standalone script; read it from the source tree next to this test.
-        let testFile = URL(fileURLWithPath: #filePath)
-        let mcp = testFile
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("float/mcp/main.swift")
+    @Test(.needsSourceTree) func mcpServerDeclaresTheSameTodoToolsAsTheApp() throws {
+        // The MCP server is a standalone script; read it from the (mirrored) source tree.
+        let mcp = try FloatTestSource.url("float/mcp/main.swift")
         let source = try String(contentsOf: mcp, encoding: .utf8)
         let declared = Set(source.components(separatedBy: "\"name\": \"").compactMap { chunk -> String? in
             let name = chunk.prefix { $0 != "\"" }

@@ -396,11 +396,8 @@ struct FloatSecretSourceTests {
         #expect(!FloatBrowserControl.evalMayRun(tokenAtCheck: 3, tokenNow: 3, isLoading: false, checkedOrigin: o, currentOrigin: "https://console.example.com"))
     }
 
-    @Test func toolDescriptionIsRegisteredAndSaysTheValueStays() throws {
-        let mcp = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("float/mcp/main.swift")
+    @Test(.needsSourceTree) func toolDescriptionIsRegisteredAndSaysTheValueStays() throws {
+        let mcp = try FloatTestSource.url("float/mcp/main.swift")
         let source = try String(contentsOf: mcp, encoding: .utf8)
         #expect(source.contains("\"name\": \"browser_fill_secret\""))
         #expect(source.contains("never leaves the app"))

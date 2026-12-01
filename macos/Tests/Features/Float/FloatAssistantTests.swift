@@ -262,14 +262,11 @@ struct FloatAssistantTests {
         #expect(item.action != nil)
     }
 
-    @Test func serverDeclaresTheToolAndAppendsTheInstructions() throws {
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        let source = try String(contentsOf: root.appendingPathComponent("float/mcp/main.swift"), encoding: .utf8)
+    @Test(.needsSourceTree) func serverDeclaresTheToolAndAppendsTheInstructions() throws {
+        let source = try String(contentsOf: FloatTestSource.url("float/mcp/main.swift"), encoding: .utf8)
         #expect(source.contains("\"name\": \"assistant_confirm\""))
         #expect(source.contains("FloatAssistant.instructions("))
-        let build = try String(contentsOf: root.appendingPathComponent("float/build.sh"), encoding: .utf8)
+        let build = try String(contentsOf: FloatTestSource.url("float/build.sh"), encoding: .utf8)
         #expect(build.contains("FloatAssistant.swift"))
         #expect(FloatAssistantTools.handles("assistant_confirm"))
         #expect(!FloatControllerTools.handles("assistant_confirm"))

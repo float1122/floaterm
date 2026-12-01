@@ -367,12 +367,8 @@ struct FloatRemoteRelayTests {
 
     // MARK: Wiring
 
-    @Test func mcpServerDeclaresTheRemoteToolsAsControllerTools() throws {
-        let testFile = URL(fileURLWithPath: #filePath)
-        let mcp = testFile
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("float/mcp/main.swift")
+    @Test(.needsSourceTree) func mcpServerDeclaresTheRemoteToolsAsControllerTools() throws {
+        let mcp = try FloatTestSource.url("float/mcp/main.swift")
         let source = try String(contentsOf: mcp, encoding: .utf8)
         let declared = Set(source.components(separatedBy: "\"name\": \"").compactMap { chunk -> String? in
             let name = String(chunk.prefix { $0 != "\"" })

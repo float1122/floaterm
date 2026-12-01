@@ -77,10 +77,8 @@ struct FloatKeychainGateTests {
 
     /// Every source file that calls SecItem* goes through the gate. FloatClaudeLogin is the one
     /// exception: it reads attributes only, with UI disabled, and never returns item data.
-    @Test func everySecItemCallSiteIsGated() throws {
-        let sources = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources")
+    @Test(.needsSourceTree) func everySecItemCallSiteIsGated() throws {
+        let sources = try FloatTestSource.url("macos/Sources")
         let call = try Regex(#"SecItem(Add|Update|Delete|CopyMatching)\("#)
         var ungated: [String] = []
         let files = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)
