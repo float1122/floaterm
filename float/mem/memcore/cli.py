@@ -742,6 +742,8 @@ def build_parser() -> argparse.ArgumentParser:
     nt.add_argument("--pane")
     nt.add_argument("--scope")
 
+    sub.add_parser("secret-check", help="peer messenger check 1: JSON {texts, secrets} on stdin -> {ok, blocked, rule}")
+
     rt = sub.add_parser("retire", help="hide a memory (superseded_by=0)")
     rt.add_argument("id", type=int, nargs="?")
     rt.add_argument("--source")
@@ -754,11 +756,32 @@ def cmd_init(args, conn, roles) -> None:
     print("%s (%d memories)" % (args.db, count))
 
 
+def cmd_secret_check(raw: str) -> int:
+    """Peer messenger check 1. Reads {"texts": [...], "secrets": [...]} and prints {"ok", "blocked", "rule"}.
+    Only the rule id comes out, never the text or where the match sits. Bad input is blocked (fail closed)."""
+    from . import peer_check
+    try:
+        body = json.loads(raw or "{}")
+        texts = body.get("texts")
+        secrets = body.get("secrets") or []
+        if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts) \
+                or not isinstance(secrets, list) or not all(isinstance(s, str) for s in secrets):
+            raise ValueError("bad shape")
+    except (ValueError, AttributeError):
+        _out(json.dumps({"ok": False, "blocked": True, "rule": "bad_input"}))
+        return 0
+    rule = peer_check.check(texts, secrets)
+    _out(json.dumps({"ok": True, "blocked": rule is not None, "rule": rule}))
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="mem: %(message)s")
     args = build_parser().parse_args(argv)
     if args.cmd == "dream" and args.action and "MEM_DB" not in os.environ and args.db == store.DEFAULT_DB:
         args.db = os.path.expanduser(FLOATTERM_DB)  # a pane's own `mem dream …` uses FloatTerm's db and packet folder
+    if args.cmd == "secret-check":  # never opens the memory database
+        return cmd_secret_check(sys.stdin.read())
     roles = roles_mod.load()
     conn = store.connect(args.db)
     try:
