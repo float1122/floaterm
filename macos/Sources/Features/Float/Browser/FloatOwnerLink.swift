@@ -109,6 +109,8 @@ final class FloatOwnerLink {
     private let log: Log
 
     private var tail: FloatOwnerLinkTail?
+    /// The last inbox refusal logged, so each one is logged once.
+    private var loggedRefusal: FloatOwnerLinkTail.Refusal?
     private var pending = FloatOwnerBotPending()
     private var questionChats: [Int: String?] = [:]
     private var withButton: Set<UUID> = []
@@ -197,6 +199,7 @@ final class FloatOwnerLink {
     func reload() {
         generation += 1
         tail = nil
+        loggedRefusal = nil
         pending = FloatOwnerBotPending()
         questionChats = [:]
         withButton = []
@@ -226,6 +229,10 @@ final class FloatOwnerLink {
         }
         let lines = tail.next()
         self.tail = tail
+        if tail.refusal != loggedRefusal {
+            loggedRefusal = tail.refusal
+            if let why = tail.refusal { log("owner link inbox not read: \(why.rawValue)") }
+        }
         for line in lines {
             guard let message = FloatOwnerLinkMessage.parse(line, fields: config.fields),
                   let answer = FloatOwnerLinkFilter.answer(message, ownerChatID: config.ownerChatID, questions: questionChats),

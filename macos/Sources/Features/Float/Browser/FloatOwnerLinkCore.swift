@@ -254,41 +254,101 @@ enum FloatOwnerLinkFilter {
 
 /// Reads lines appended to the inbox after it was created. A shorter or replaced file is read
 /// again from the start; a line without its newline waits; overlong lines are skipped.
+///
+/// The inbox counts only as a private file, like FloatWorkRoots.privateListText: opened with
+/// O_NOFOLLOW (no symlink), a regular file owned by this user that group and others cannot write,
+/// in a folder owned by this user that group and others cannot write. Otherwise nothing is read and
+/// `refusal` says why.
 struct FloatOwnerLinkTail {
     static let maxReadBytes = 1 << 20
 
+    enum Refusal: String, Equatable {
+        case symlink = "the inbox is a symbolic link"
+        case notRegular = "the inbox is not a regular file"
+        case notPrivate = "the inbox is not owned by this user or others can write it"
+        case folderNotPrivate = "the inbox folder is not owned by this user or others can write it"
+    }
+
     let url: URL
     private(set) var offset: UInt64
+    private(set) var refusal: Refusal?
     private var fileID: UInt64?
     private var partial = Data()
     private var skipping = false
 
     init(url: URL) {
         self.url = url
-        let info = Self.info(url)
-        offset = info?.size ?? 0
-        fileID = info?.id
+        offset = 0
+        switch Self.open(url) {
+        case .open(let handle, let size, let id):
+            try? handle.close()
+            offset = size
+            fileID = id
+        case .refused(let why):
+            // Lines already there stay old even if the file is made private later.
+            refusal = why
+            var info = stat()
+            if lstat(url.path, &info) == 0 {
+                offset = UInt64(info.st_size)
+                fileID = UInt64(info.st_ino)
+            }
+        case .missing:
+            break
+        }
     }
 
-    /// (size, inode) of a regular file, else nil.
-    static func info(_ url: URL) -> (size: UInt64, id: UInt64)? {
-        var st = stat()
-        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return (UInt64(st.st_size), UInt64(st.st_ino))
+    enum Opened {
+        case missing
+        case refused(Refusal)
+        case open(FileHandle, size: UInt64, id: UInt64)
+    }
+
+    /// Opens `url` for reading when it is a private inbox (see the type's comment).
+    static func open(_ url: URL) -> Opened {
+        var folder = stat()
+        let parent = url.deletingLastPathComponent().path
+        guard stat(parent, &folder) == 0 else { return .missing }
+        guard folder.st_uid == getuid(), (folder.st_mode & 0o022) == 0 else { return .refused(.folderNotPrivate) }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return errno == ELOOP ? .refused(.symlink) : .missing }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            close(fd)
+            return .missing
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return .refused(.notRegular)
+        }
+        guard info.st_uid == getuid(), (info.st_mode & 0o022) == 0 else {
+            close(fd)
+            return .refused(.notPrivate)
+        }
+        return .open(FileHandle(fileDescriptor: fd, closeOnDealloc: true), size: UInt64(info.st_size), id: UInt64(info.st_ino))
     }
 
     mutating func next() -> [String] {
-        guard let info = Self.info(url) else {
+        let handle: FileHandle, size: UInt64, id: UInt64
+        switch Self.open(url) {
+        case .missing:
             // Gone: whatever appears later is new.
             reset()
             fileID = nil
+            refusal = nil
             return []
+        case .refused(let why):
+            // Nothing is read; the position is kept so fixing the file does not replay old lines.
+            refusal = why
+            return []
+        case .open(let h, let s, let i):
+            (handle, size, id) = (h, s, i)
         }
-        if info.size < offset || (fileID != nil && fileID != info.id) { reset() }
-        fileID = info.id
-        guard info.size > offset, let handle = try? FileHandle(forReadingFrom: url) else { return [] }
         defer { try? handle.close() }
-        let count = Int(min(info.size - offset, UInt64(Self.maxReadBytes)))
+        refusal = nil
+        if size < offset || (fileID != nil && fileID != id) { reset() }
+        fileID = id
+        guard size > offset else { return [] }
+        let count = Int(min(size - offset, UInt64(Self.maxReadBytes)))
         guard (try? handle.seek(toOffset: offset)) != nil, let data = try? handle.read(upToCount: count), !data.isEmpty else { return [] }
         offset += UInt64(data.count)
         return split(data)

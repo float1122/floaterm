@@ -93,7 +93,7 @@ struct FloatOwnerLinkSections: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("질문 글은 표준 입력으로 보내요. 셸 없이 실행하고 15초 안에 끝나야 해요. 출력 마지막 줄은 {\"message_id\": …, \"chat_id\": …} JSON이어야 해요.")
                 Text("답은 받은 답 파일에 한 줄씩 JSON으로 붙여 써 주세요. 그 질문의 message_id 에 reply_to 로 답한 줄만 받아요.")
-                Text("결제·삭제·전화 허락은 외부 답만으로는 안 되고 이 앱에서 한 번 더 확인해요. / The text goes on stdin (no shell, 15 s limit). Replies count only when reply_to is the question's message_id. Purchases, deletions and calls are confirmed in the app again.")
+                Text("권한 창 답과 결제·삭제·전화 허락은 외부 답만으로는 안 되고 이 앱에서 한 번 더 확인해요. 받은 답 파일은 본인만 쓸 수 있는 파일일 때만 읽어요. / The text goes on stdin (no shell, 15 s limit). Replies count only when reply_to is the question's message_id, from a private inbox file. Prompt answers, purchases, deletions and calls are confirmed in the app again.")
             }
             .font(.caption)
             .foregroundStyle(.secondary)

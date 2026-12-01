@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Ghostty
@@ -172,6 +173,103 @@ struct FloatOwnerLinkInboxTests {
     }
 }
 
+/// The inbox is read only as a private file in a private folder, never through a symlink.
+struct FloatOwnerLinkInboxPrivacyTests {
+    private func folder() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-dir-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return dir
+    }
+
+    private func chmod(_ url: URL, _ mode: Int) throws {
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+    }
+
+    private func append(_ text: String, to url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(text.utf8))
+    }
+
+    @Test func aWritableBySomeoneElseInboxIsNotRead() throws {
+        let dir = try folder()
+        let inbox = dir.appendingPathComponent("inbox.jsonl")
+        try Data("{\"old\":1}\n".utf8).write(to: inbox)
+        try chmod(inbox, 0o600)
+        var tail = FloatOwnerLinkTail(url: inbox)
+        try chmod(inbox, 0o666)
+        try append("{\"new\":1}\n", to: inbox)
+        #expect(tail.next().isEmpty)
+        #expect(tail.refusal == .notPrivate)
+        // Made private again: lines written meanwhile are read, nothing older replays.
+        try chmod(inbox, 0o600)
+        #expect(tail.next() == ["{\"new\":1}"])
+        #expect(tail.refusal == nil)
+        // A folder others can write.
+        try chmod(dir, 0o777)
+        try append("{\"new\":2}\n", to: inbox)
+        #expect(tail.next().isEmpty)
+        #expect(tail.refusal == .folderNotPrivate)
+        try chmod(dir, 0o700)
+        #expect(tail.next() == ["{\"new\":2}"])
+    }
+
+    @Test func aSymlinkedInboxIsNotRead() throws {
+        let dir = try folder()
+        let real = dir.appendingPathComponent("real.jsonl")
+        try Data().write(to: real)
+        let link = dir.appendingPathComponent("inbox.jsonl")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        var tail = FloatOwnerLinkTail(url: link)
+        try append("{\"x\":1}\n", to: real)
+        #expect(tail.next().isEmpty)
+        #expect(tail.refusal == .symlink)
+    }
+}
+
+/// External answers to pane prompts press nothing until confirmed in the app.
+struct FloatOwnerLinkPromptTests {
+    @Test func aLinkAnswerWaitsForTheInAppConfirmation() {
+        var pressed: [Int] = []
+        var asked: [Int] = []
+        var answer: ((Bool) -> Void)?
+        FloatPromptAnswer.deliver(.link("1"), choice: 1,
+                                  confirmLink: { choice, done in asked.append(choice); answer = done },
+                                  press: { pressed.append($0) })
+        #expect(asked == [1])
+        #expect(pressed.isEmpty)
+        answer?(false)
+        #expect(pressed.isEmpty)
+        FloatPromptAnswer.deliver(.link("2"), choice: 2,
+                                  confirmLink: { _, done in done(true) }, press: { pressed.append($0) })
+        #expect(pressed == [2])
+    }
+
+    @Test func builtInTypedAndButtonAnswersPressDirectly() {
+        for answer in [FloatOwnerQuestion.Answer.bot("1"), .typed("1"), .button(0)] {
+            var pressed: [Int] = []
+            var asked = false
+            FloatPromptAnswer.deliver(answer, choice: 1, confirmLink: { _, _ in asked = true }, press: { pressed.append($0) })
+            #expect(pressed == [1], "\(answer)")
+            #expect(!asked, "\(answer)")
+        }
+    }
+
+    @Test func theConfirmSheetDeniesByDefaultAndReturnPressesNothing() {
+        let buttons = FloatPromptAnswer.linkConfirmButtons
+        #expect(buttons.count == 2)
+        #expect(buttons[0].title.contains("Deny"))
+        #expect(buttons[0].keyEquivalent == "\u{1b}")
+        #expect(buttons.allSatisfy { $0.keyEquivalent != "\r" })
+        #expect(buttons[1].keyEquivalent == "")
+        #expect(FloatPromptAnswer.isLinkConfirmed(.alertSecondButtonReturn))
+        #expect(!FloatPromptAnswer.isLinkConfirmed(.alertFirstButtonReturn))
+        #expect(!FloatPromptAnswer.isLinkConfirmed(.abort))
+        #expect(!FloatPromptAnswer.isLinkConfirmed(.cancel))
+    }
+}
+
 /// The app side against a fake send command and a real temp inbox.
 @MainActor
 struct FloatOwnerLinkRuntimeTests {
@@ -257,6 +355,24 @@ struct FloatOwnerLinkRuntimeTests {
         try append(#"{"chat_id":4242,"text":"owner","reply_to":501}"#, to: inbox)
         await waitUntil { !replies.isEmpty }
         #expect(replies == ["owner"])
+    }
+
+    @Test func aNonPrivateInboxIsRefusedAndLoggedOnce() async throws {
+        let (inbox, config) = try setup()
+        try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: inbox.path)
+        let runner = FakeRunner()
+        var logs: [String] = []
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { logs.append($0) })
+        var replies: [String] = []
+        var sent = false
+        _ = link.ask(text: "q", timeout: 60, sent: { _ in sent = true }, reply: { replies.append($0) })
+        await waitUntil { sent }
+        try append(#"{"chat_id":4242,"text":"SECRET-FORGED","reply_to":501}"#, to: inbox)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        #expect(replies.isEmpty)
+        let refusals = logs.filter { $0.contains("inbox not read") }
+        #expect(refusals.count == 1)
+        #expect(logs.allSatisfy { !$0.contains("SECRET") })
     }
 
     @Test func aFailedSendIsReportedAndNothingWaits() async throws {

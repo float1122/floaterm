@@ -683,6 +683,53 @@ enum FloatPromptAnswer {
             FloatEvents.record("permission_owner_unclear", paneID: paneID, fields: ["hash": hash])
             return
         }
-        _ = self.answer(paneID: paneID, choice: choice, hash: hash, by: .owner)
+        let label = current?.options.first { $0.number == choice }?.label ?? ""
+        deliver(answer, choice: choice,
+                confirmLink: { choice, done in
+                    confirmLinkAnswerInApp(paneID: paneID, choice: choice, label: label) { yes in
+                        FloatEvents.record("permission_owner_link_confirm", paneID: paneID,
+                                           fields: ["hash": hash, "choice": choice, "granted": yes])
+                        done(yes)
+                    }
+                },
+                press: { _ = self.answer(paneID: paneID, choice: $0, hash: hash, by: .owner) })
+    }
+
+    /// Pure routing of the owner's answer: an answer from the external connection (`.link`, which any
+    /// same-user program can write) presses nothing until the owner confirms it in the app; built-in
+    /// bot, typed and button answers press right away. The hash is checked again when pressing.
+    static func deliver(_ answer: FloatOwnerQuestion.Answer, choice: Int,
+                        confirmLink: (Int, @escaping (Bool) -> Void) -> Void, press: @escaping (Int) -> Void) {
+        guard case .link = answer else { return press(choice) }
+        confirmLink(choice) { yes in if yes { press(choice) } }
+    }
+
+    /// The confirm sheet's buttons: Deny first, on Escape; Press has no key. Return presses nothing.
+    static let linkConfirmButtons = [
+        FloatSafeAlert.Button(title: "거절 / Deny", keyEquivalent: "\u{1b}"),
+        FloatSafeAlert.Button(title: "누르기 / Press", keyEquivalent: ""),
+    ]
+
+    /// Only the Press button confirms; Deny, Escape and a closed sheet deny.
+    static func isLinkConfirmed(_ response: NSApplication.ModalResponse) -> Bool {
+        response == .alertSecondButtonReturn
+    }
+
+    private static func confirmLinkAnswerInApp(paneID: String, choice: Int, label: String, done: @escaping (Bool) -> Void) {
+        guard !FloatTerm.isUnitTestHost else { return done(false) }
+        let alert = NSAlert()
+        alert.messageText = "외부 연결로 답이 왔어요. 이 옵션을 누를까요? / Press the option answered over the external connection?"
+        alert.informativeText = "\(choice). \(FloatRedact.redact(label))\n\n"
+            + "오너 봇 외부 연결의 답은 다른 프로그램이 쓸 수도 있어서, 권한 창은 이 앱에서 직접 확인해야 눌러요. / "
+            + "External answers can be written by other programs, so Floaterm presses a prompt option only after you confirm here."
+        alert.alertStyle = .warning
+        FloatSafeAlert.add(linkConfirmButtons, to: alert)
+        if let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
+            alert.beginSheetModal(for: window) { done(isLinkConfirmed($0)) }
+            FloatSafeAlert.arm(alert)
+        } else {
+            FloatSafeAlert.arm(alert)
+            done(isLinkConfirmed(alert.runModal()))
+        }
     }
 }

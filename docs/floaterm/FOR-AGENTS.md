@@ -38,7 +38,7 @@ Tool names appear in Claude Code as `mcp__floatterm-browser__<name>`. Tools mark
 | Nervous system | A controller pane that lists panes (role, folder, state, profile, running subagents, quota), follows an event feed with a cursor, sends one line to an idle pane, opens / closes panes, launches presets, and gives panes fixed role names. | `panes_list`, `events_since`, `pane_send_text`, `pane_open`, `pane_close`, `pane_set_role`, `presets_list`, `preset_launch` *(all controller)* |
 | To-dos | The controller registers requests and assigns them; you update your own. Every change becomes a `todo_updated` event the controller sees. | `todo_mine_list`, `todo_mine_add`, `todo_mine_update`; `todo_add`, `todo_update`, `todo_list`, … *(controller)* |
 | Heartbeat | Schedules that survive restarts and account changes; Floaterm types `[Floaterm 예약 · id=…] <text>` into your pane when your Claude is idle. If your pane has a role, the schedule follows the role. Crashed sessions can be revived in place. | `schedule_add`, `schedule_list`, `schedule_cancel`; `pane_resume`, `sessions_restore_all` *(controller)* |
-| Voice to your human | Questions go to an in-app window and, if the human connected an owner bot (Telegram, or an external messenger bridge), to their phone too. First answer wins. | `browser_ask_owner` → `browser_owner_reply`, `pane_prompt_ask_owner` *(controller)*, `assistant_confirm` |
+| Voice to your human | Questions go to an in-app window and, if the human connected an owner bot (Telegram, or an external messenger bridge), to their phone too. First answer wins. An answer from the external bridge presses a permission prompt option, or approves a purchase, delete or call, only after the human confirms it in the app. | `browser_ask_owner` → `browser_owner_reply`, `pane_prompt_ask_owner` *(controller)*, `assistant_confirm` |
 | Reflexes (safety) | Risky permission prompts can't be auto-approved, guarded clicks in assistant panes need a fresh approval, secrets are redacted. See section 7. | — |
 | Wardrobe | Each pane runs under a Claude Code profile (login) the **human** picks: a preset's `profileID` or the pane ⋯ menu. Profiles share history, so `--resume` carries across. | `preset_save_session` (save your session as a preset) |
 
@@ -133,7 +133,7 @@ Claude Code 안에서 도구 이름은 `mcp__floatterm-browser__<이름>`이에�
 | 신경계 | 컨트롤러가 패널 목록(역할·폴더·상태·프로필·서브에이전트 수·한도), 이벤트 피드, 한 줄 보내기, 패널 열기·닫기, 프리셋, 고정 역할 이름 | `panes_list`, `events_since`, `pane_send_text`, `pane_open`, `pane_close`, `pane_set_role`, `preset_launch` *(컨트롤러)* |
 | 할 일 | 컨트롤러가 등록·배정, 세션이 직접 갱신. 바뀔 때마다 `todo_updated` 이벤트 | `todo_mine_*`; `todo_add`·`todo_update`·`todo_list` 등 *(컨트롤러)* |
 | 심장박동 | 재시작·계정 변경에도 남는 예약. 쉴 때 `[Floaterm 예약 · id=…] <text>`를 쳐 줌. 역할을 따라감. 죽은 세션 되살리기 | `schedule_*`; `pane_resume`, `sessions_restore_all` *(컨트롤러)* |
-| 사람에게 닿는 목소리 | 앱 창으로 묻고, 오너 봇(텔레그램 또는 외부 연결)을 붙였으면 폰으로도. 먼저 온 답을 씀 | `browser_ask_owner` → `browser_owner_reply`, `pane_prompt_ask_owner` *(컨트롤러)*, `assistant_confirm` |
+| 사람에게 닿는 목소리 | 앱 창으로 묻고, 오너 봇(텔레그램 또는 외부 연결)을 붙였으면 폰으로도. 먼저 온 답을 씀. 외부 연결로 온 답은 사람이 앱에서 한 번 더 확인해야 권한 창을 누르거나 결제·삭제·전화를 허락해요 | `browser_ask_owner` → `browser_owner_reply`, `pane_prompt_ask_owner` *(컨트롤러)*, `assistant_confirm` |
 | 반사신경(안전) | 위험한 권한 창 자동 허용 불가, 비서 칸 가드 클릭은 새 승인 필요, 비밀값 가림. 7절 | — |
 | 옷장 | 패널마다 쓸 Claude Code 프로필(로그인)은 **사람이** 골라요(프리셋 `profileID`, 패널 ⋯ 메뉴). 기록은 공유돼 `--resume`이 이어져요 | `preset_save_session` |
 
