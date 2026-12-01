@@ -155,6 +155,32 @@ What counts as an answer: only a new message in the private chat with the regist
 
 Check (the human looks at the app): 설정 ▸ 오너 봇 shows 「연결됨 @<bot>」. Then in the controller pane, a `pane_prompt_ask_owner` result says 「앱 창과 오너 봇으로 물었어」.
 
+### External connection (optional) / 외부 연결
+
+If the human already runs a messenger bridge, Floaterm can use it instead of its built-in bot: 설정 ▸ 오너 봇 ▸ 연결 방식 **외부 연결 / External**, fill in the fields and press **저장 / Save**. Only one reader runs at a time: with the external connection active, the built-in bot does not poll.
+이미 쓰는 메신저 연동 프로그램이 있으면 내장 봇 대신 그걸 붙일 수 있어요.
+
+- **Send command**: an absolute path plus arguments, one per line. Floaterm runs it without a shell, writes the question text on **stdin**, appends the JSON arguments (default `--json`) and waits at most 15 s. The last line of its output must be `{"message_id": <id>, "chat_id": <id>}` (`chat_id` optional). When a question carries a button, the button arguments (default `--webapp-button <label> <url>`) go before the JSON arguments; after it is answered, the command runs once more with `--remove-keyboard`. Page questions go out as text only (no screenshot).
+- **Inbox JSONL**: the bridge appends one JSON object per line for each incoming message. Default fields: `message_id`, `chat_id`, `text`, `reply_to`, and `web_app_data` (`data`, `button_text`) used when there is no `text`; every name can be changed under 고급 / Advanced. Only lines written after Floaterm starts reading count (a truncated file is read again from the start), and a line is an answer only when its `reply_to` is the `message_id` the send command returned for that question (and its `chat_id` matches that question's, and the optional owner `chat_id` filter).
+- The settings live in `~/.config/floaterm/owner-link` (a private file, never in app preferences). Saving in Settings pins that content; if any other program changes the file, the change is unused until the human allows it in the app's own alert.
+- **Forgery risk**: any program running as the same user can append to the inbox, so an external answer is only as trustworthy as that file. Floaterm therefore asks again in the app (Deny is the default) before an external "yes" approves an assistant purchase, delete or call.
+
+Generic example (paths are placeholders):
+
+```text
+# ~/.config/floaterm/owner-link (written by 설정 ▸ 오너 봇 ▸ 저장)
+mode = external
+send = /usr/local/bin/my-notify
+send_args = ["send"]
+inbox = /Users/me/.local/state/my-notify/inbox.jsonl
+```
+
+```sh
+echo 'test question' | /usr/local/bin/my-notify send --json   # prints {"message_id": 101, "chat_id": 42}
+# the bridge then appends a reply line like:
+# {"message_id": 102, "chat_id": 42, "text": "1", "reply_to": 101}
+```
+
 **Alerts are separate and one-way.** Login expiry, crashed sessions and duplicate sessions are sent through an **alert relay** executable you may provide (`~/.local/bin/floaterm-alert`, or `FLOATTERM_ALERT_BIN`): Floaterm runs `<relay> send` with the message on **stdin** (never argv). The same alert goes at most once per 30 minutes. The relay never carries answers; its own bot token and chat id stay in its own config, typed by the human.
 
 ```sh
