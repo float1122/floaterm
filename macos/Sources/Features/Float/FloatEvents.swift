@@ -231,6 +231,7 @@ final class FloatEventRecorder {
         FloatClaudeWatch.shared.start()
         FloatAutoCompact.shared.start()
         FloatPermissionWatch.shared.start()
+        FloatPaneAutoCloser.shared.start()
         let monitor = FloatUsageMonitor.shared
         monitor.stateChanges
             .sink { [weak self] change in self?.handleState(change.paneID, change.new) }

@@ -128,3 +128,4 @@ FloatTodoArchiveTests
 FloatResumePlanTests
 FloatAgentDownloadTests
 FloatTaggerTests
+FloatPaneAutoCloseTests
