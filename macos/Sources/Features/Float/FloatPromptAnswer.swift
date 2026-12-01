@@ -45,7 +45,7 @@ enum FloatPromptAnswer {
     /// (tokens, hook scripts, state). Any mention counts, whatever the tool (`defaults` in any form,
     /// `plutil`, `PlistBuddy`, `cp`/`mv`, a script), so these run on `settingsText(_:)`, where quotes
     /// and backslashes are taken out. Everyday commands never name these places.
-    static let appSettingsReason = "FloatTerm 설정"
+    static let appSettingsReason = "Floaterm 설정"
     static let appSettingsPatterns: [NSRegularExpression] = [
         // The preference domain in any spelling: do.float.term, do?float*, float.term, do.{float,x}.term.
         #"(?i)\bdo[^a-z0-9\s]{1,3}float|\bfloat[^a-z0-9\s]{1,3}term\b"#,

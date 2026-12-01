@@ -126,7 +126,7 @@ final class FloatDownloads: NSObject, ObservableObject {
     static func markQuarantined(_ file: URL, origin: URL?) {
         var properties: [String: Any] = [
             "LSQuarantineType": "LSQuarantineTypeWebDownload",
-            "LSQuarantineAgentName": "FloatTerm",
+            "LSQuarantineAgentName": "Floaterm",
             "LSQuarantineAgentBundleIdentifier": Bundle.main.bundleIdentifier ?? "do.float.term",
         ]
         if let origin {

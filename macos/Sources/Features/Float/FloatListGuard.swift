@@ -184,7 +184,7 @@ final class FloatKeychainListPinStore: FloatListPinStore {
     let item: FloatKeychainSecretStore
 
     init(name: String, service: String = defaultService) {
-        item = FloatKeychainSecretStore(service: service, account: name, label: "FloatTerm trust list pin")
+        item = FloatKeychainSecretStore(service: service, account: name, label: "Floaterm trust list pin")
     }
 
     private var isOwnItem: Bool {

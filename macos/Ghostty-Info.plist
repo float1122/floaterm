@@ -6,6 +6,10 @@
 	<true/>
 	<key>NSDockTilePlugIn</key>
 	<string>DockTilePlugin.plugin</string>
+	<key>CFBundleDisplayName</key>
+	<string>FloatTerm</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
 	<key>CFBundleName</key>
 	<string>Floaterm</string>
 	<key>CFBundleDocumentTypes</key>
@@ -71,7 +75,7 @@
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
-				<string>New $(INFOPLIST_KEY_CFBundleDisplayName) Tab Here</string>
+				<string>New Floaterm Tab Here</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>openTab</string>
@@ -90,7 +94,7 @@
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
-				<string>New $(INFOPLIST_KEY_CFBundleDisplayName) Window Here</string>
+				<string>New Floaterm Window Here</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>openWindow</string>

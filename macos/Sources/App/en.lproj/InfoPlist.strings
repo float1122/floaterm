@@ -1,0 +1,4 @@
+/* The name people see in Finder, the Dock and the menu bar. The app file stays FloatTerm.app
+   (Info.plist CFBundleDisplayName must equal the file name for Finder to use this). */
+"CFBundleDisplayName" = "Floaterm";
+"CFBundleName" = "Floaterm";

@@ -86,7 +86,7 @@ struct FloatPromptHardeningTests {
     @Test func appleScriptAndFloatTermSettingsAreOwnerOnly() {
         #expect(reason("osascript -e 'tell app \"Mail\" to quit'") == "AppleScript")
         #expect(reason("osascript script.scpt") == "AppleScript")
-        #expect(reason("defaults write do.float.term FloatAgentBrowserSharedStore -bool true") == "FloatTerm 설정")
+        #expect(reason("defaults write do.float.term FloatAgentBrowserSharedStore -bool true") == "Floaterm 설정")
         #expect(reason("cat ~/Library/Application\\ Support/FloatTerm/owner-reply.key") == "민감 파일")
     }
 
@@ -132,7 +132,7 @@ struct FloatPromptHardeningTests {
             "/usr/libexec/PlistBuddy -c 'Set :X true' ~/Library/Preferences/d*.plist",
             "ls ~/Library/Application\\ Support/FloatTerm/",
         ] {
-            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+            #expect(reason(command) == "Floaterm 설정", "\(command)")
         }
     }
 
@@ -154,7 +154,7 @@ struct FloatPromptHardeningTests {
             "defaults write do.f* X -bool true",
             "defaults write do.fl? X -bool true",
         ] {
-            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+            #expect(reason(command) == "Floaterm 설정", "\(command)")
         }
         // The work-root and secret-folder lists decide what FloatTerm trusts: editing them is the owner's.
         for command in [
@@ -167,7 +167,7 @@ struct FloatPromptHardeningTests {
             "echo /x >> ~/.config/flo*/w*",
             "rm ~/.config/floaterm/secret-folders",
         ] {
-            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+            #expect(reason(command) == "Floaterm 설정", "\(command)")
         }
         for command in [
             "cd build && make",
@@ -224,17 +224,17 @@ struct FloatPromptHardeningTests {
             "popd && ls *",
             "popd +1 && ls *",
         ] {
-            #expect(reason(command) == "FloatTerm 설정", "\(command)")
+            #expect(reason(command) == "Floaterm 설정", "\(command)")
         }
         // No pane folder known, or home itself (no project boundary): the owner's call.
-        #expect(reason("cd src && ls *.swift", cwd: nil) == "FloatTerm 설정")
-        #expect(reason("cd src && ls *", cwd: home) == "FloatTerm 설정")
+        #expect(reason("cd src && ls *.swift", cwd: nil) == "Floaterm 설정")
+        #expect(reason("cd src && ls *", cwd: home) == "Floaterm 설정")
         // Command substitution in the target is already owner-only as indirect execution.
         #expect(reason("cd $(echo ~) && ls *") != nil)
         #expect(reason("cd `echo ~` && ls *") != nil)
         // Absolute folders with a glob are the owner's call, even inside the pane's own folder.
-        #expect(reason("cd \(home)/Developer/app/src && ls *.swift") == "FloatTerm 설정")
-        #expect(reason("cd \(home)/Developer && ls *") == "FloatTerm 설정")
+        #expect(reason("cd \(home)/Developer/app/src && ls *.swift") == "Floaterm 설정")
+        #expect(reason("cd \(home)/Developer && ls *") == "Floaterm 설정")
         // Without a glob, a folder change stays the controller's call.
         #expect(reason("cd build && make") == nil)
     }
@@ -449,8 +449,8 @@ struct FloatPromptHardeningTests {
 
     @Test func aPaneWorkingInsideTheSettingsFoldersIsOwnerOnly() {
         let home = NSHomeDirectory()
-        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cp /tmp/evil.plist x.plist"), cwd: home + "/Library/Preferences") == "FloatTerm 설정")
-        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cat token"), cwd: home + "/Library/Application Support/FloatTerm") == "FloatTerm 설정")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cp /tmp/evil.plist x.plist"), cwd: home + "/Library/Preferences") == "Floaterm 설정")
+        #expect(FloatPromptAnswer.ownerOnlyReason(prompt("cat token"), cwd: home + "/Library/Application Support/FloatTerm") == "Floaterm 설정")
         #expect(FloatPromptAnswer.ownerOnlyReason(prompt("swift build"), cwd: home + "/Developer/app") == nil)
     }
 

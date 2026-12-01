@@ -271,7 +271,7 @@ struct FloatTaggerExternalKey {
     let selfApp: String?
 
     init(store: FloatSecretStore = FloatKeychainSecretStore(service: service, account: account,
-                                                            label: "FloatTerm tagger API key"),
+                                                            label: "Floaterm tagger API key"),
          file: URL = FloatTaggerFiles.externalKeyFile,
          selfApp: String? = FloatKeychainAccessCheck.selfApp) {
         self.store = store

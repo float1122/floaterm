@@ -95,8 +95,8 @@ final class FloatKeychainOwnerBotSecrets: FloatOwnerBotSecrets {
     private let chatItem: FloatKeychainSecretStore
 
     init(service: String = defaultService) {
-        tokenItem = FloatKeychainSecretStore(service: service, account: Self.tokenAccount, label: "FloatTerm owner bot token")
-        chatItem = FloatKeychainSecretStore(service: service, account: Self.chatAccount, label: "FloatTerm owner chat")
+        tokenItem = FloatKeychainSecretStore(service: service, account: Self.tokenAccount, label: "Floaterm owner bot token")
+        chatItem = FloatKeychainSecretStore(service: service, account: Self.chatAccount, label: "Floaterm owner chat")
     }
 
     func token() -> String? {
