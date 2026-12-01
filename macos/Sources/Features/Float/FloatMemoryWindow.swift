@@ -345,6 +345,7 @@ private struct FloatMemoryRoot: View {
                 }
                 Spacer()
                 Button("취소") { editing = nil }
+                    .disabled(saving)
                 Button("저장") {
                     saving = true
                     editError = nil

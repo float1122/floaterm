@@ -275,6 +275,12 @@ struct FloatOwnerBotNoticeLimit {
         stamps.append(now)
         return true
     }
+
+    /// Takes back an `allow` whose notice was then not sent, so the owner can still be told later.
+    mutating func undo(_ missed: FloatOwnerBotMissed) {
+        guard let at = sent.removeValue(forKey: Self.key(missed)), let index = stamps.lastIndex(of: at) else { return }
+        stamps.remove(at: index)
+    }
 }
 
 /// Owner registration: the app shows a one-time code and takes only `/start <code>` sent in a

@@ -151,7 +151,15 @@ enum FloatOwnerQuestion {
                 logger.notice("owner question dropped by the bot: \(why, privacy: .public)")
                 FloatEvents.record("owner_question_dropped", paneID: paneID ?? "",
                                    fields: ["reason": why, "in_app": channels.usesInApp])
-                if !channels.usesInApp { finish(nil, true, nil) }
+                if channels.usesInApp {
+                    // The sheet still asks; the Telegram copy is gone, so say where to answer.
+                    if !FloatTerm.isUnitTestHost {
+                        FloatNotifier.postApp(id: "owner-question-dropped", title: "텔레그램 질문이 끊겼어요",
+                                              body: "봇 연결이 바뀌어서 텔레그램 답은 전달 안 돼요. 앱 창에서 답해 주세요.")
+                    }
+                } else {
+                    finish(nil, true, nil)
+                }
             })
             if botAsk == nil {
                 // Disconnected in between: the sheet alone asks.

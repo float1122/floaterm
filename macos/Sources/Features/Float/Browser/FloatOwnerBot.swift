@@ -184,6 +184,10 @@ final class FloatOwnerBot: ObservableObject {
     private var lostHandlers: [UUID: (String) -> Void] = [:]
     private var closed = FloatOwnerBotClosed()
     private var noticeLimit = FloatOwnerBotNoticeLimit()
+    /// Notices have their own send budget, so they never starve the questions.
+    private var noticeRate = FloatOwnerBotRateLimit(limit: 10, window: 60)
+    /// Bumped by each connect, so a stale getMe answer is dropped.
+    private var connectAttempt = 0
     private var cancelled: Set<UUID> = []
     private var inFlight: Set<UUID> = []
     private var offset: Int64?
@@ -327,6 +331,11 @@ final class FloatOwnerBot: ObservableObject {
         if inFlight.contains(id) { cancelled.insert(id) }
     }
 
+    /// Why a question message no longer takes answers (nil when unknown or still open).
+    func closedReason(for messageID: Int) -> FloatOwnerBotMiss? {
+        closed.reason(for: messageID, now: now())
+    }
+
     private func forget(_ id: UUID) {
         handlers[id] = nil
         checks[id] = nil
@@ -342,15 +351,18 @@ final class FloatOwnerBot: ObservableObject {
             state = .failed(FloatOwnerBotText.describe(.badToken))
             return
         }
-        generation += 1
+        // Open questions keep going on the current bot until the new token checks out.
+        connectAttempt += 1
+        let attempt = connectAttempt
         let gen = generation
-        stopAll(reason: "reconnect")
         state = .checking
         client(token).getMe { result in
             DispatchQueue.main.async {
-                guard gen == self.generation else { return }
+                guard attempt == self.connectAttempt, gen == self.generation else { return }
                 switch result {
                 case .success(let user) where user.isBot:
+                    self.generation += 1
+                    self.stopAll(reason: "reconnect")
                     self.secrets.clear()
                     guard self.secrets.setToken(token) else {
                         self.state = .failed("키체인에 토큰을 저장하지 못했어 / Could not store the token in the Keychain")
@@ -387,6 +399,8 @@ final class FloatOwnerBot: ObservableObject {
     private func stopAll(reason: String) {
         let dropped = pending.asksOpen.compactMap { id in lostHandlers[id].map { (id, $0) } }
         for id in pending.asksOpen {
+            // A late reply to a dropped question hears it was closed.
+            closed.close(pending.messageIDs(of: id), reason: .closed, now: now())
             Self.logger.notice("owner bot question dropped (\(reason, privacy: .public)) for message \(self.pending.messageIDs(of: id).first ?? 0, privacy: .public)")
         }
         registration = nil
@@ -503,7 +517,9 @@ final class FloatOwnerBot: ObservableObject {
     /// An owner message that was not taken as an answer: logged, recorded (kind and question id,
     /// never the text), and the owner is told on Telegram why and how to resend (rate limited).
     private func notMatched(_ missed: FloatOwnerBotMissed, owner: Int64, hint: String? = nil) {
-        let notify = noticeLimit.allow(missed, now: now()) && rateLimit.allow(now: now())
+        let fresh = noticeLimit.allow(missed, now: now())
+        let notify = fresh && noticeRate.allow(now: now())
+        if fresh && !notify { noticeLimit.undo(missed) }
         Self.logger.notice("owner bot reply not accepted: \(missed.kind.rawValue, privacy: .public) question \(missed.question ?? 0, privacy: .public) notified \(notify, privacy: .public)")
         var fields: [String: Any] = ["kind": missed.kind.rawValue, "notified": notify, "via": "bot"]
         if let question = missed.question { fields["question"] = question }
@@ -515,7 +531,9 @@ final class FloatOwnerBot: ObservableObject {
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }
                 if case .rateLimited(let seconds) = error {
-                    self.rateLimit.block(until: self.now().addingTimeInterval(TimeInterval(seconds)))
+                    let until = self.now().addingTimeInterval(TimeInterval(seconds))
+                    self.rateLimit.block(until: until)
+                    self.noticeRate.block(until: until)
                 }
                 Self.logger.error("owner bot notice failed: \(FloatOwnerBotText.describe(error), privacy: .public)")
                 self.event("owner_notice_failed", ["kind": missed.kind.rawValue, "question": missed.question ?? 0, "via": "bot"])

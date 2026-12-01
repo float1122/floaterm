@@ -261,10 +261,14 @@ struct FloatOwnerBotRuntimeTests {
         var requests: [URLRequest] = []
         var updateBatches: [String] = []
         var nextMessageID = 500
+        var refuseGetMe = false
 
         func perform(_ request: URLRequest, completion: @escaping (Result<(Data, Int), Error>) -> Void) {
             requests.append(request)
             let method = request.url?.lastPathComponent ?? ""
+            if refuseGetMe, method == "getMe" {
+                return completion(.success((Data(#"{"ok":false,"error_code":401}"#.utf8), 401)))
+            }
             let body: String
             switch method {
             case "getMe":
@@ -548,6 +552,53 @@ struct FloatOwnerBotNoticeTests {
         #expect(notices(transport, questions: 1).count == 1)
         #expect(events.items.filter { $0.fields["notified"] as? Bool == true }.count == 1)
         #expect(events.kinds.count == 10)
+    }
+
+    @Test func aRefusedSendDoesNotUseUpTheNoticeKey() {
+        var limit = FloatOwnerBotNoticeLimit()
+        let now = Date(timeIntervalSince1970: 5_000_000)
+        let missed = FloatOwnerBotMissed(kind: .notReply, question: nil, messageID: 1)
+        let first = limit.allow(missed, now: now)
+        limit.undo(missed)
+        // The send was refused elsewhere: the next one may still tell the owner.
+        let retried = limit.allow(missed, now: now)
+        let repeated = limit.allow(missed, now: now)
+        #expect(first)
+        #expect(retried)
+        #expect(!repeated)
+    }
+
+    @Test func aFailedReconnectKeepsTheOpenQuestions() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var lost: [String] = []
+        var replies: [String] = []
+        var sent = false
+        _ = try #require(bot.askReply(text: "q", photo: nil, timeout: 600, sent: { _ in sent = true },
+                                      reply: { replies.append($0.text) }, lost: { lost.append($0) }))
+        await waitUntil { sent }
+        transport.refuseGetMe = true
+        bot.connect(token: "987654321:BBH-other_token_value_0123456789abcdefXYZ")
+        await waitUntil { if case .failed = bot.state { true } else { false } }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(lost.isEmpty)
+        // The old bot still answers the open question.
+        transport.updateBatches = [Self.batch([update(99, replyTo: 501, text: "예")])]
+        await waitUntil { !replies.isEmpty }
+        #expect(replies == ["예"])
+    }
+
+    @Test func aDroppedQuestionHearsItWasClosed() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var sent = 0
+        _ = try #require(bot.askReply(text: "q", photo: nil, timeout: 600, sent: { _ in sent += 1 }, reply: { _ in }, lost: { _ in }))
+        await waitUntil { sent == 1 }
+        // Dropped questions count as closed, so a late reply hears that rather than "not a question".
+        bot.disconnect()
+        #expect(bot.closedReason(for: 501) == .closed)
     }
 
     @Test func lateRepliesHearTheQuestionClosedOrExpired() async throws {

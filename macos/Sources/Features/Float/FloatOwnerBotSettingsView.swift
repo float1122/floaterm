@@ -8,6 +8,8 @@ struct FloatOwnerBotSettingsView: View {
     @ObservedObject private var bot: FloatOwnerBot = .shared
     @StateObject private var link = FloatOwnerLinkDraft()
     @State private var token = ""
+    /// True from a connect click until that connect settles, so later state flips leave the field alone.
+    @State private var submitted = false
 
     var body: some View {
         Form {
@@ -47,6 +49,8 @@ struct FloatOwnerBotSettingsView: View {
             bot.refresh()
         }
         .onChange(of: bot.state) { state in
+            guard submitted, state != .checking else { return }
+            submitted = false
             // The token leaves view state only once it is stored; a refused or failed connect keeps it.
             if case .failed = state, !token.isEmpty {
                 FloatEvents.record("secret_save_failed", paneID: "", fields: ["field": "bot_token", "kind": "connect_failed"])
@@ -135,7 +139,7 @@ struct FloatOwnerBotSettingsView: View {
 
     private func connect() {
         // Kept in the field until the bot stores it (see onChange); a bad token stays to be fixed.
+        submitted = true
         bot.connect(token: token)
-        token = FloatOwnerBotText.tokenDraft(token, after: bot.state)
     }
 }

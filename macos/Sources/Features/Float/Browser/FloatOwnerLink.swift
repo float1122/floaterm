@@ -118,6 +118,7 @@ final class FloatOwnerLink {
     private var checks: [UUID: (String) -> FloatOwnerReplyCheck] = [:]
     private var lostHandlers: [UUID: (String) -> Void] = [:]
     private var noticeLimit = FloatOwnerBotNoticeLimit()
+    private var noticeRate = FloatOwnerBotRateLimit(limit: 10, window: 60)
     private var cancelled: Set<UUID> = []
     private var inFlight: Set<UUID> = []
     private var rateLimit = FloatOwnerBotRateLimit(limit: 20, window: 60)
@@ -279,7 +280,9 @@ final class FloatOwnerLink {
     /// how to answer (rate limited). Recorded as owner_reply_not_accepted (kind and question id only).
     private func notUnderstood(question: Int, messageID: Int?, hint: String, config: FloatOwnerLinkConfig) {
         let missed = FloatOwnerBotMissed(kind: .unclear, question: question, messageID: messageID ?? question)
-        let notify = noticeLimit.allow(missed, now: now()) && rateLimit.allow(now: now())
+        let fresh = noticeLimit.allow(missed, now: now())
+        let notify = fresh && noticeRate.allow(now: now())
+        if fresh && !notify { noticeLimit.undo(missed) }
         log("owner link reply not accepted: unclear for message \(question), notified \(notify)")
         FloatEvents.record("owner_reply_not_accepted", paneID: "",
                            fields: ["kind": missed.kind.rawValue, "question": question, "notified": notify, "via": "link"])

@@ -303,6 +303,7 @@ private struct FloatTodoRoot: View {
                         draft = FloatTodoInputError.draft(draft, after: error)
                         draftError = error.map(\.message).flatMap { $0.isEmpty ? nil : $0 }
                     }
+                    .onChange(of: draft) { _ in draftError = nil }
                 if let message = draftError ?? model.deliveryError {
                     Text(message)
                         .font(.system(size: 11))
