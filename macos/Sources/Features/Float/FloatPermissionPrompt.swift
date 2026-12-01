@@ -95,24 +95,13 @@ struct FloatPermissionPrompt: Equatable {
     }
 }
 
-/// Masks common secret shapes in text shown to sessions (a Swift subset of memcore/redact.py).
+/// Masks secret shapes in text shown to sessions: every memcore/redact.py rule (FloatSecretDetector, same
+/// rules and order) plus a few command-line forms and a catch-all for long opaque runs.
 enum FloatRedact {
     static let mask = "[REDACTED]"
 
-    private static let patterns: [NSRegularExpression] = [
-        #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"#,
-        #"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"#,
-        #"\bsk-(ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}"#,
-        #"\b(live|test)_(sk|ck|gck|gsk)_[A-Za-z0-9]{10,}"#,
-        #"\b(sk|rk|pk)_(live|test)_[A-Za-z0-9]{10,}"#,
-        #"\b(AKIA|ASIA)[A-Z0-9]{16}\b"#,
-        #"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"#,
-        #"\bxox[abprs]-[A-Za-z0-9-]{10,}"#,
-        #"\bAIza[0-9A-Za-z_-]{30,}"#,
-        #"\b\d{8,10}:[A-Za-z0-9_-]{30,40}\b"#,
-        #"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"#,
-        #"(?i)\b[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|_KEY|APIKEY)[A-Z0-9_]*\s*=\s*["']?[^\s"']{4,}"#,
-        #"(?i)\b[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s@/]+@"#,
+    private static let extra: [NSRegularExpression] = [
+        // Command-line secrets memcore does not look for.
         #"(?i)--pass(word)?(=|\s+)\S+"#,
         #"(?i)\bmysql\b[^\n]*?\s-p\S+"#,
         // Long opaque runs (keys, tokens, also hashes): a wrapped token may still leave a short tail.
@@ -120,9 +109,22 @@ enum FloatRedact {
     ].map { try! NSRegularExpression(pattern: $0) }
 
     static func redact(_ text: String) -> String {
-        patterns.reduce(text) { current, regex in
+        let patterns = FloatSecretDetector.rules.map(\.regex) + extra
+        let masked = patterns.reduce(text) { current, regex in
             regex.stringByReplacingMatches(in: current, range: NSRange(current.startIndex..., in: current), withTemplate: mask)
         }
+        return maskCards(masked)
+    }
+
+    /// Luhn-valid card numbers become the mask; other digit runs (order numbers, dates) stay.
+    private static func maskCards(_ text: String) -> String {
+        var out = text
+        for match in FloatSecretDetector.card.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: out),
+                  FloatSecretDetector.isCard(out[range].filter { $0.isASCII && $0.isNumber }) else { continue }
+            out.replaceSubrange(range, with: mask)
+        }
+        return out
     }
 }
 

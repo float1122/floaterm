@@ -63,22 +63,42 @@ def _is_blob(run: str) -> bool:
     return (any(c.isupper() for c in run) and any(c.islower() for c in run) and any(c.isdigit() for c in run))
 
 
-def secret_reason(text: str, secrets: Iterable[str] = ()) -> Optional[str]:
-    """Why `text` looks like a secret ("KEY=값 꼴: 'FLOAT_' 뒤"), or None. Never echoes the secret itself."""
+def secret_match(text: str, secrets: Iterable[str] = ()) -> Optional[tuple]:
+    """(rule id, start offset or None) of the first secret-looking value in `text`, or None.
+
+    Rule ids are the redact.py pattern names plus "card", "blob" and "filled". The Swift
+    FloatSecretDetector applies the same rules in the same order (shared corpus:
+    tests/fixtures/secret_corpus.json)."""
     if not text:
         return None
     for name, pat in _PATTERNS:
         m = pat.search(text)
         if m:
-            return "%s: %s" % (_LABELS.get(name, name), _where(text, m.start()))
+            return name, m.start()
     if redact(text) != text:
-        return _LABELS["card"]
+        return "card", None
     for m in _BLOB.finditer(text):
         if _is_blob(m.group(0)):
-            return "%s: %s" % (_LABELS["blob"], _where(text, m.start()))
+            return "blob", m.start()
     if any(_holds_filled(text, s) for s in secrets):
-        return _LABELS["filled"]
+        return "filled", None
     return None
+
+
+def secret_rule(text: str, secrets: Iterable[str] = ()) -> Optional[str]:
+    """The rule id that flags `text` as holding a secret, or None. Never the value itself."""
+    hit = secret_match(text, secrets)
+    return hit[0] if hit else None
+
+
+def secret_reason(text: str, secrets: Iterable[str] = ()) -> Optional[str]:
+    """Why `text` looks like a secret ("KEY=값 꼴: 'FLOAT_' 뒤"), or None. Never echoes the secret itself."""
+    hit = secret_match(text, secrets)
+    if not hit:
+        return None
+    name, start = hit
+    label = _LABELS.get(name, name)
+    return label if start is None else "%s: %s" % (label, _where(text, start))
 
 
 def _holds_filled(text: str, secret: str) -> bool:
