@@ -123,6 +123,11 @@ mkdir -p "$MEM_DEST/memcore"
 cp "$ROOT/float/mem/mem" "$ROOT"/float/mem/*.json "$MEM_DEST/"
 cp "$ROOT"/float/mem/memcore/*.py "$MEM_DEST/memcore/"
 chmod 755 "$MEM_DEST/mem"
+# Bytecode in the bundle breaks the seal later (macOS then re-asks for volume access).
+if find "$MEM_DEST" \( -name __pycache__ -o -name '*.pyc' \) | grep -q .; then
+  echo "error: __pycache__ inside $MEM_DEST; it would break the code signature" >&2
+  exit 1
+fi
 
 echo "==> floatterm-mcp (pane browser tools for Claude Code)"
 xcrun swiftc -O -target arm64-apple-macos13.0 \

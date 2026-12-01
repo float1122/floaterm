@@ -313,6 +313,7 @@ enum FloatMemoryCLI {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
             "LANG": "en_US.UTF-8",
             "MEM_DB": FloatMemoryPaths.database.path,
+            "PYTHONDONTWRITEBYTECODE": "1",
         ]
         if let token { env["MEM_OWNER_TOKEN"] = token }
         // The embedded tagger (or the user's own MEM_TAGGER_URL); nothing while neither is up.
@@ -329,7 +330,8 @@ enum FloatMemoryCLI {
             }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = ["python3", cli.path] + args
+            // -B: never write __pycache__ into the signed bundle (it breaks the code signature).
+            process.arguments = ["python3", "-B", cli.path] + args
             process.environment = environment(token: ownerToken ? FloatMemory.ownerToken() : nil)
             let input = Pipe()
             let output = Pipe()
@@ -791,19 +793,19 @@ enum FloatMemoryBridge {
         [ -e "$cli" ] || exit 0
         py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
         if [ -e "$dir/recall-on" ]; then
-          MEM_DB="$dir/mem.db" "$py" "$cli" recall --scope "$role" 2>/dev/null
+          MEM_DB="$dir/mem.db" "$py" -B "$cli" recall --scope "$role" 2>/dev/null
         else
           printf '[기억] 자동 주입은 꺼져 있어. 필요할 때만 찾아: MEM_DB="%s/mem.db" python3 "%s" search "키워드" --scope %s\n' "$dir" "$cli" "$role"
         fi
         # The session's own notes (note_set): task for this pane, carry for its role.
-        MEM_DB="$dir/mem.db" "$py" "$cli" note render --pane "$id" --scope "$role" 2>/dev/null
+        MEM_DB="$dir/mem.db" "$py" -B "$cli" note render --pane "$id" --scope "$role" 2>/dev/null
         ;;
       UserPromptSubmit)
         # Newest memories on this prompt's rare words; prints nothing for short or common prompts.
         cli="$dir/bin/mem"
         [ -e "$cli" ] || exit 0
         py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
-        printf '%s' "$input" | MEM_DB="$dir/mem.db" "$py" "$cli" topic --hook-json --scope "$role" 2>/dev/null
+        printf '%s' "$input" | MEM_DB="$dir/mem.db" "$py" -B "$cli" topic --hook-json --scope "$role" 2>/dev/null
         ;;
       Stop)
         tp=$(printf '%s' "$input" | tr '\n' ' ' | sed -n 's/.*"transcript_path" *: *"\([^"]*\)".*/\1/p')
