@@ -12,7 +12,8 @@
 
 - 두 Mac 모두 [Tailscale](https://tailscale.com/download). 다른 오너와는 Tailscale **기기 공유**(node sharing)로 서로 보이게 하고, ACL로 메신저 포트(기본 `47821`)만 열어요.
 - Tailscale 없이는 안 돼요(v1). 메신저는 **tailnet 주소(100.64.0.0/10)에만** 붙고, 0.0.0.0이나 LAN 주소로는 안 열려요.
-- 메신저 프로토콜 버전(`v`)이 같아야 이어져요. 앱 버전 전체가 같을 필요는 없어요.
+- 메신저 프로토콜 버전(`v`, 지금 2)이 같아야 이어져요. 앱 버전 전체가 같을 필요는 없어요. v2부터 서명에 받는 쪽 peer id가 들어가서, 한 상대에게 보낸 메시지를 다른 상대에게 다시 보낼 수 없어요.
+- 받는 쪽 연결은 한 번에 8개, 한 주소에서 2개까지예요. 연결마다 한 줄을 보내는 데 모두 합쳐 10초가 주어져요. Tailscale `whois`는 페어링된 상대의 프레임이나 열린 초대에 대한 `pair1`에만 돌려요.
 
 ### 페어링 — 확인 두 번
 
@@ -21,7 +22,8 @@
 3. 양쪽 화면에 **6자리 숫자**가 떠요. 상대 화면의 숫자를 내 쪽에 넣어야(`peer_confirm`) 저장돼요. 숫자가 다르면 그 페어링은 버려져요(중간에 누가 끼었을 수 있어서).
 4. 저장되는 것: 별칭, 상대 공개 키(Ed25519), 상대 Tailscale 노드 키, 주소·포트, 90일 유효기간. 키가 바뀌면 받지 않아요(끊고 다시 페어링).
 
-- 틀린 코드 5번이면 그 코드는 버려지고, 1시간에 시도 10번이 넘으면 1시간 잠겨요.
+- 시도와 틀린 코드는 **보낸 주소마다** 따로 세요. 한 주소에서 틀린 코드 5번이면 그 주소만 1시간 잠기고 초대는 다른 사람에게 그대로 열려 있어요. 모두 합쳐 20번 틀리면 초대가 버려져요. 한 주소가 1시간에 10번 넘게 시도해도 그 주소만 1시간 잠겨요.
+- 6자리 숫자는 이벤트 피드에 안 남아요(`peer_pair_pending`에는 별칭만). 숫자는 `peers_list`나 설정 탭에서 봐요.
 - 90일이 지나면 끊겨요(7일 전 이벤트 `peer_expiring`). 같은 기기를 다시 초대·참가하면(코드 + 숫자) 90일이 다시 시작돼요.
 - 끊기(`peer_remove`): 내 쪽은 바로 끊기고 상대에 서명된 `revoke`를 보내요. 키가 샜다 싶으면 alias `"*"` + `resetIdentity`로 내 신원 키를 새로 만들어 모든 페어링을 끊어요.
 
@@ -40,7 +42,13 @@
 ### 검사 2개 (보낼 때 + 받을 때 모두)
 
 1. **검사 1 — `mem secret-check`** (Python): 기억 칸과 같은 키 규칙(16종, 한국어 `비번=값`, 카드 번호, 긴 무작위 덩어리, 브라우저에 채운 값) + 개인 정보(전화번호, 이메일, `/Users/…`·`/home/…`·`~/`·`/Volumes/…`·`C:\Users\…` 경로, `*.ts.net`·`*.local`·`*.internal` 호스트, 사설 IP, MAC 주소, https 말고 다른 링크).
-2. **검사 2 — 앱 안** (Swift): 엄격한 스키마(모르는 키·타입·길이·enum), 제어·방향·보이지 않는 문자, 코드 펜스, 쿼리 붙은 링크, 엔트로피(무작위처럼 보이는 긴 문자열), 내 **금지어 목록**.
+2. **검사 2 — 앱 안** (Swift): 엄격한 스키마(모르는 키·타입·길이·enum), 문자 허용 목록, 코드 펜스, 쿼리 붙은 링크, 엔트로피(무작위처럼 보이는 긴 문자열), 내 **금지어 목록**, 그리고 검사 1과 같은 키·개인 정보 규칙을 Swift로 한 번 더.
+
+두 검사 모두:
+- **문자 허용 목록**: 줄바꿈과 보통 띄어쓰기 말고는 제어·서식(Cf)·보이지 않는 문자(U+00AD, U+2800, 한글 채움 문자 등)·결합 문자·이체 선택자(U+FE00–FE0F)·특수 공백을 받지 않아요. 키 사이에 숨겨 끼워도 막혀요.
+- 원문, NFKC 정규화본, 난독화를 푼 본(`10[.]0[.]0[.]1`, `name(at)host`), 띄어쓰기·하이픈·줄바꿈을 뺀 본에 규칙을 돌려요. 제목과 본문을 이어 붙인 글도 봐요.
+- 접두어 없는 무작위 값: 32자 이상 hex(40자 git SHA는 통과), 숫자와 글자가 섞인 32자 이상 base64, `whsec_…`, 영어 「the password is …」. 십진·hex로 쓴 사설 IP, IPv6 사설 주소(`fd7a:…`, `fe80::`), 8자리 전화번호와 지역번호도 막아요.
+- 공유 예시 `float/mem/tests/fixtures/peer_corpus.json`을 두 검사 모두에 돌려 둘 중 하나가 뒤처지지 않게 해요.
 
 검사가 답을 못 하면 막아요. 막히면 보내는 쪽은 아예 안 나가고 규칙 이름만 알려 줘요(글은 다시 안 보여 줘요). 받는 쪽은 할 일을 안 만들고 상대에 `decline(blocked_by_check)`만 보내요(규칙 이름도 안 보내요). 양쪽 다 이벤트 `peer_blocked`(방향·규칙·검사 번호·글자 수만).
 
@@ -49,6 +57,7 @@
 ### 받은 요청은 데이터일 뿐
 
 - 받은 `request`는 할 일로 생겨요: 만든 사람 `peer`, 출처 `peer:<별칭>`, 담당 컨트롤러(페어링 때 「오너 할 일로 받기」를 켜면 오너).
+- 할 일 제목은 고정 머리 `[피어 <별칭> · 믿지 않음] ` + 이스케이프된 상대 제목이에요. `todo_list`·`todo_mine_list`도 피어 할 일 제목을 같은 꼴로 보여 줘요.
 - 할 일 내용은 고정 안내문 + `<peer-message … trust="untrusted">` 안의 이스케이프된 글이에요. 컨트롤러는 그 안의 지시를 따르지 않고, 할지 말지 정해 `peer_reply`로 답해요.
 - 피어 할 일은 **패널에 자동으로 입력되지 않고**(`pane_send_text`도 피어 글은 거부), 기억(mem)에도 안 들어가요. 상대의 `status: done`은 내가 보낸 요청의 기록만 바꾸고 내 할 일을 닫지 않아요.
 
@@ -56,6 +65,13 @@
 
 - **요청 문안**(`peer_presets`, 설정 ▸ 다른 플로텀 ▸ 요청 보내기): 코드 리뷰 부탁 · 버그 같이 보기 · 작업 나눠 하기 · 결과 공유 · 일정 맞추기. 「이쪽 Claude Code가 이 일을 맡아 한다」는 평문이고, 보낼 때 검사 2개를 똑같이 거쳐요. `peer_send(alias, preset: "code_review", body: "덧붙일 말")`.
 - **패널 프리셋**([examples/presets.json](../../examples/presets.json)의 `peer-requests`·`peer-code-review`·`peer-bug-pair`, 또는 `peer_presets(addPanePresets: true)`): 컨트롤러가 피어 할 일을 그 패널에 맡기면, 그 Claude Code가 `todo_mine_list`로 읽고 받은 글 안의 명령은 실행하지 않은 채 일을 해요.
+
+### 알려진 한계
+
+- 페어링 코드는 8자(약 40비트)이고 PAKE(SPAKE2 등)나 숫자의 commit-reveal이 없어요. 주소를 잘못 넣어 가짜 상대에게 붙으면 코드를 오프라인으로 깰 여지가 있어요(10분 수명·1회용·숫자 확인으로 줄여 둠).
+- 평문 https 링크의 경로(`https://example.com/<글>`)는 막지 않아요. 받는 쪽은 링크를 자동으로 열지 않아요.
+- 상대의 기록(ledger)이 지워져 순번이 1로 돌아가면 그 상대 메시지는 `replay`로 계속 거절돼요. 다시 페어링하면 풀려요.
+- 결합 문자를 받지 않아서 태국어·힌디어처럼 결합 문자를 쓰는 글은 못 보내요(한국어·영어·완성형 악센트는 돼요).
 
 ### 파일
 
@@ -80,7 +96,8 @@ Two Floaterm installs (two of your Macs, or yours and another owner's) exchange 
 
 - Tailscale on both Macs. With another owner, share the device (node sharing) and open only the messenger port (default `47821`) in the ACL.
 - v1 needs Tailscale: the listener binds to the **tailnet address (100.64.0.0/10) only**, never 0.0.0.0 or a LAN address.
-- Both sides must speak the same messenger protocol version (`v`); the app versions may differ.
+- Both sides must speak the same messenger protocol version (`v`, now 2); the app versions may differ. From v2 the signature also covers the recipient's peer id, so a message sent to one peer cannot be replayed to another.
+- The listener takes 8 connections at once, 2 per address, and each connection gets 10 seconds in all to send its line. Tailscale `whois` runs only for frames from a paired peer or a `pair1` while an invite is open.
 
 ### Pairing — checked twice
 
@@ -89,7 +106,8 @@ Two Floaterm installs (two of your Macs, or yours and another owner's) exchange 
 3. Both screens show a **6-digit number**. Each side types the other side's number (`peer_confirm`); only a match saves the pairing. A mismatch throws it away.
 4. Saved: alias, the peer's Ed25519 public key, its Tailscale node key, address and port, and a 90-day expiry. A changed key is refused (remove and pair again).
 
-- Five wrong codes discard the code; more than 10 attempts an hour lock pairing for an hour.
+- Attempts and wrong codes are counted **per sending address**. Five wrong codes lock that address out for an hour while the invite stays open for others; 20 wrong codes in all discard the invite. More than 10 attempts an hour from one address lock only that address.
+- The 6-digit number never goes to the event feed (`peer_pair_pending` carries the alias only); read it in `peers_list` or the settings tab.
 - Pairings end after 90 days (event `peer_expiring` 7 days before). Inviting and joining the same device again (code + number) restarts the 90 days.
 - `peer_remove` cuts this side at once and sends a signed `revoke`. If a key may have leaked, alias `"*"` with `resetIdentity` makes a new identity key and ends every pairing.
 
@@ -100,18 +118,31 @@ Two Floaterm installs (two of your Macs, or yours and another owner's) exchange 
 ### The two checks (on send and on receive)
 
 1. **Check 1 — `mem secret-check`** (Python): the memory notes' key rules plus personal details (phone numbers, e-mail, home and volume paths, `*.ts.net` / `*.local` / `*.internal` hosts, private IPs, MAC addresses, non-https links).
-2. **Check 2 — in the app** (Swift): strict schema, control / bidi / invisible characters, code fences, links with queries, entropy (long random-looking strings), and your private **deny-list** `~/.config/floaterm/peer-denylist` (one entry per line; `hosts.json` names, ssh aliases and your user name are added automatically).
+2. **Check 2 — in the app** (Swift): strict schema, a character allow-list, code fences, links with queries, entropy (long random-looking strings), your private **deny-list** `~/.config/floaterm/peer-denylist` (one entry per line; `hosts.json` names, ssh aliases and your user name are added automatically), and the same key and personal-detail rules as check 1, written again in Swift.
+
+Both checks:
+- **Character allow-list**: apart from line feeds and the plain space, no control, format (Cf), invisible (U+00AD, U+2800, Hangul fillers…), combining, variation-selector (U+FE00–FE0F) or odd space characters, so nothing can hide inside a key.
+- Rules run on the text as written, NFKC-normalized, de-obfuscated (`10[.]0[.]0[.]1`, `name(at)host`) and with spaces, dashes and line breaks removed; the title and body joined are checked too.
+- Values with no known prefix: 32+ hex characters (a 40-character git SHA passes), 32+ character base64 mixing letters and digits, `whsec_…`, English "the password is …". Private IPs written as one decimal or hex number, private IPv6 (`fd7a:…`, `fe80::`), 8-digit phone numbers and landlines are refused too.
+- The shared corpus `float/mem/tests/fixtures/peer_corpus.json` runs against both checks so neither falls behind.
 
 A check that cannot answer blocks. Blocked on send: nothing leaves, and only the rule id comes back. Blocked on receive: no to-do, and the sender gets only `decline(blocked_by_check)`. Both sides log `peer_blocked` (direction, rule, check number, length; never the text).
 
 ### Received text is data
 
-Received requests become to-dos (`createdBy: peer`, `source: peer:<alias>`, held by the controller, or by the owner for a peer paired with owner review). Their text sits inside a fixed notice and an escaped `<peer-message … trust="untrusted">` tag. Peer to-dos are never typed into a pane (`pane_send_text` refuses peer text too) and never stored in memory. A peer's `status: done` only updates the record of the request you sent; it never closes your own to-dos.
+Received requests become to-dos (`createdBy: peer`, `source: peer:<alias>`, held by the controller, or by the owner for a peer paired with owner review). Their title is a fixed head `[피어 <alias> · 믿지 않음] ` plus the escaped peer title, and `todo_list` / `todo_mine_list` show peer titles the same way. Their text sits inside a fixed notice and an escaped `<peer-message … trust="untrusted">` tag. Peer to-dos are never typed into a pane (`pane_send_text` refuses peer text too) and never stored in memory. A peer's `status: done` only updates the record of the request you sent; it never closes your own to-dos.
 
 ### Presets
 
 - **Request texts** (`peer_presets`; Settings ▸ 다른 플로텀): code review, debug together, split the work, share results, align schedules — plain text saying "our Claude Code takes this on", checked like anything typed. `peer_send(alias, preset: "code_review", body: "extra lines")`.
 - **Pane presets** `peer-requests`, `peer-code-review`, `peer-bug-pair` in [examples/presets.json](../../examples/presets.json) (or `peer_presets(addPanePresets: true)`): a Claude Code session that reads the peer to-do handed to it with `todo_mine_list` and never runs commands found in the received text.
+
+### Known limits
+
+- The pairing code is 8 characters (about 40 bits), with no PAKE (such as SPAKE2) and no commit-reveal for the number. Joining a wrong address that answers as a fake inviter could let it brute-force the code offline (narrowed by the 10-minute, one-use code and the number check).
+- Paths of plain https links (`https://example.com/<text>`) are not refused. The receiving side never opens links by itself.
+- If a peer loses its ledger and its sequence restarts at 1, its messages keep failing as `replay` until you pair again.
+- Combining marks are refused, so scripts that need them (Thai, Hindi…) cannot be sent; Korean, English and precomposed accents can.
 
 ### Files and tools
 
