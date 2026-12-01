@@ -1009,7 +1009,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 0.1;
 				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
-				PRODUCT_BUNDLE_IDENTIFIER = do.float.term;
+				PRODUCT_BUNDLE_IDENTIFIER = do.float.term.debug;
 				PRODUCT_MODULE_NAME = Ghostty;
 				PRODUCT_NAME = FloatTerm;
 				SWIFT_EMIT_LOC_STRINGS = YES;

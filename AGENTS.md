@@ -20,6 +20,19 @@ A file for [guiding coding agents](https://agents.md/).
 - **Formatting (Swift)**: `swiftlint lint --strict --fix`
 - **Formatting (other)**: `prettier -w .`
 
+## Running tests (Floaterm macOS app)
+
+- Always run the macOS unit tests through `float/xctest.sh`, never a bare `xcodebuild test`:
+  `float/xctest.sh` (all GhosttyTests) or `float/xctest.sh -only-testing:GhosttyTests/<Suite>`.
+  `float/xctest.sh --build-only` compiles without launching anything.
+- The test host is the Debug app "Floaterm Test" (bundle id `do.float.term.debug`), never the
+  live app (`do.float.term`). macOS privacy prompts from tests go to "Floaterm Test"; the user
+  grants them once and never to the live app. The script signs with the local Apple Development /
+  Developer ID identity when there is one, so that grant survives rebuilds.
+- It builds into one fixed derived-data path (`FLOAT_TEST_DD`, default
+  `~/Library/Developer/floaterm-test-dd`), times out after `FLOAT_TEST_TIMEOUT` seconds (900) and
+  stops any test host left running from that path. `float/build.sh --test` / `--quick` use it too.
+
 ## libghostty-vt
 
 - Build: `zig build -Demit-lib-vt`

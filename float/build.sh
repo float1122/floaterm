@@ -3,7 +3,7 @@
 # macOS privacy grants (Accessibility, Screen Recording, ...) survive rebuilds.
 #
 # Usage: float/build.sh [--test | --quick] [--install] [--preflight-only]
-#   --test            run every GhosttyTests suite (UI tests aside) before building; fails if one never ran
+#   --test            run every GhosttyTests suite (UI tests aside, via float/xctest.sh) before building; fails if one never ran
 #   --quick           run only the suites in float/test-quick.txt (a fast check, not the whole suite)
 #   --install         copy the signed app to /Applications/FloatTerm.app
 #   --preflight-only  run only the disk/memory guard (used by tests)
@@ -101,7 +101,8 @@ if [ "$run_tests" = 1 ]; then
   # Live output, xcodebuild's status kept in a file (a pipe would report tee's).
   rm -f "$TEST_LOG.status"
   # `a && b || c` keeps set -e from ending the group before the status is written.
-  { xcode -configuration Debug -skip-testing GhosttyUITests "$@" test 2>&1 && echo 0 > "$TEST_LOG.status" || echo $? > "$TEST_LOG.status"; } | tee "$TEST_LOG"
+  # float/xctest.sh: Debug test app (own bundle id), stable derived data, stable signing, timeout.
+  { FLOATTERM_SIGN_IDENTITY="$SIGN_IDENTITY" FLOAT_JOBS="$JOBS" "$ROOT/float/xctest.sh" "$@" 2>&1 && echo 0 > "$TEST_LOG.status" || echo $? > "$TEST_LOG.status"; } | tee "$TEST_LOG"
   # Output lines of listed suites overcount; count distinct tests and suites/all instead.
   python3 -B "$ROOT/float/test_summary.py" "$TEST_LOG" "$ROOT/macos/Tests" $summary_flag --status "$(cat "$TEST_LOG.status")"
   echo "==> mem CLI tests (python)"

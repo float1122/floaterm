@@ -8,11 +8,11 @@ class DockTilePlugin: NSObject, NSDockTilePlugIn {
     private let pluginBundle = Bundle(for: DockTilePlugin.self)
 
     // Separate defaults based on debug vs release builds so we can test icons
-    // without messing up releases.
+    // without messing up releases. These are the app bundle ids (Debug vs Release).
     #if DEBUG
-    private let ghosttyUserDefaults = UserDefaults(suiteName: "com.mitchellh.ghostty.debug")
+    private let ghosttyUserDefaults = UserDefaults(suiteName: "do.float.term.debug")
     #else
-    private let ghosttyUserDefaults = UserDefaults(suiteName: "com.mitchellh.ghostty")
+    private let ghosttyUserDefaults = UserDefaults(suiteName: "do.float.term")
     #endif
 
     private var iconChangeObserver: Any?

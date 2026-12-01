@@ -68,6 +68,8 @@ float/build.sh --test      # optional: unit tests + mem tests first
 float/build.sh --install   # copy to /Applications/FloatTerm.app
 ```
 
+Tests only / 테스트만: always `float/xctest.sh` (or `float/xctest.sh -only-testing:GhosttyTests/<Suite>`), never a bare `xcodebuild test`. Tests run in the Debug app "Floaterm Test" (bundle id `do.float.term.debug`), not the live app (`do.float.term`), so the human grants macOS permissions to "Floaterm Test" once and never to the live app. 테스트는 항상 `float/xctest.sh`로. 테스트 앱은 「Floaterm Test」(`do.float.term.debug`)라 권한 창이 떠도 실제 앱 권한과 섞이지 않아요.
+
 Check / 확인:
 
 ```sh
