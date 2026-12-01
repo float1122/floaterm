@@ -207,7 +207,7 @@ enum FloatTodoTools {
         if case .session(let id) = todo.assignee { sessionID = id } else { sessionID = NSNull() }
         return [
             "id": todo.id,
-            "title": todo.title,
+            "title": todo.createdBy == .peer ? FloatPeerWrap.listedTitle(todo.title, source: todo.source) : todo.title,
             "detail": todo.detail,
             "status": todo.status.rawValue,
             "assignee": todo.assignee?.stored ?? NSNull(),

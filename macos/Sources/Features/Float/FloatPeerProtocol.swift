@@ -6,7 +6,8 @@ import Foundation
 /// Plain text only; secrets and personal details are refused by two independent checks on both ends.
 enum FloatPeerProtocol {
     /// The messenger protocol version. Peers with another version never connect ("코드가 맞으면").
-    static let version = 1
+    /// 2: the signature also covers the recipient's peer id.
+    static let version = 2
     static let maxFrame = 8 * 1024
     static let maxTitle = 80
     static let maxBody = 2000
@@ -110,12 +111,13 @@ struct FloatPeerMessage: Equatable {
         self.sig = sig
     }
 
-    /// What the signature covers: every field but `sig`, in a fixed order, each as `key=<utf8 length>:<value>\n`
-    /// (absent fields as `key=-\n`), so no two different messages share signing bytes.
-    var signingBytes: Data {
+    /// What the signature covers: every field but `sig`, plus the recipient's peer id (never sent: each side knows
+    /// it), in a fixed order, each as `key=<utf8 length>:<value>\n` (absent fields as `key=-\n`), so no two
+    /// different messages share signing bytes and a frame signed for one peer cannot be replayed to another.
+    func signingBytes(to recipient: String) -> Data {
         var out = "floaterm-peer-msg\n"
         let fields: [(String, String?)] = [
-            ("v", String(v)), ("id", id), ("from", from), ("seq", String(seq)), ("ts", ts), ("type", type.rawValue),
+            ("v", String(v)), ("id", id), ("from", from), ("to", recipient), ("seq", String(seq)), ("ts", ts), ("type", type.rawValue),
             ("ref", ref), ("title", title), ("body", body), ("state", state), ("reason", reason),
         ]
         for (key, value) in fields {
@@ -128,15 +130,15 @@ struct FloatPeerMessage: Equatable {
         return Data(out.utf8)
     }
 
-    func signed(with key: Curve25519.Signing.PrivateKey) -> FloatPeerMessage {
+    func signed(with key: Curve25519.Signing.PrivateKey, to recipient: String) -> FloatPeerMessage {
         var copy = self
-        copy.sig = (try? key.signature(for: signingBytes))?.base64EncodedString()
+        copy.sig = (try? key.signature(for: signingBytes(to: recipient)))?.base64EncodedString()
         return copy
     }
 
-    func verify(publicKey: Curve25519.Signing.PublicKey) -> Bool {
+    func verify(publicKey: Curve25519.Signing.PublicKey, to recipient: String) -> Bool {
         guard let sig, let raw = Data(base64Encoded: sig) else { return false }
-        return publicKey.isValidSignature(raw, for: signingBytes)
+        return publicKey.isValidSignature(raw, for: signingBytes(to: recipient))
     }
 
     /// The text both checks look at.
@@ -161,6 +163,23 @@ enum FloatPeerWrap {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    /// The fixed head every peer to-do title starts with.
+    static func titlePrefix(alias: String) -> String {
+        "[피어 \(escape(alias)) · 믿지 않음] "
+    }
+
+    /// A received request's title as a to-do title: fixed head + the escaped text, cut to the to-do limit.
+    static func todoTitle(alias: String, title: String) -> String {
+        String((titlePrefix(alias: alias) + escape(title)).prefix(FloatTodoRules.maxTitle))
+    }
+
+    /// A peer to-do's title as tools show it: stored titles already carry the head; anything else is wrapped now.
+    static func listedTitle(_ title: String, source: String?) -> String {
+        let alias = source.map { $0.hasPrefix("peer:") ? String($0.dropFirst(5)) : $0 } ?? ""
+        let head = titlePrefix(alias: alias)
+        return title.hasPrefix(head) ? title : String((head + escape(title)).prefix(FloatTodoRules.maxTitle))
     }
 
     static func message(alias: String, id: String, type: String, ref: String?, state: String?, reason: String?,

@@ -4,10 +4,12 @@ import Foundation
 /// arrives (the receiver never trusts the sender's checks). It works differently from check 1
 /// (`mem secret-check`, pattern rules in Python) on purpose:
 ///   1. strict schema: no unknown keys, right types, lengths and enum values per message type;
-///   2. character allow-list: no control, bidi, zero-width or tag characters, no code fences;
+///   2. character allow-list: no control, format, invisible, combining, variation-selector or odd space
+///      characters, no code fences;
 ///   3. entropy: a long random-looking chunk is refused even when no pattern knows its shape;
 ///   4. a local, private deny-list: hosts.json names, ssh aliases, the home folder's user name and
-///      ~/.config/floaterm/peer-denylist (names, services, numbers the owner never wants to leave).
+///      ~/.config/floaterm/peer-denylist (names, services, numbers the owner never wants to leave);
+///   5. FloatPeerRules: keys, personal details and plain tokens, also split or obfuscated (peer_check.py's twin).
 /// Text is NFKC-normalized before 2-4, so full-width or compatibility look-alikes match too.
 /// Only rule ids come out, never the text.
 enum FloatPeerGuard {
@@ -83,21 +85,35 @@ enum FloatPeerGuard {
             if isHighEntropy(form) { return "entropy" }
             if denylisted(form, denylist: denylist) { return "denylist" }
         }
-        return nil
+        // Keys, personal details, plain tokens and their split or obfuscated forms (the peer_check.py twin).
+        return FloatPeerRules.rule(text)
     }
 
-    /// Every scalar must be printable: line feed is the only control allowed (bodies may have lines).
+    /// Hangul fillers, the braille blank and other characters that render as nothing.
+    static let invisible: Set<UInt32> = [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800, 0x3164, 0xFEFF, 0xFFA0,
+                                         0x200B, 0x200C, 0x200D, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064]
+
+    /// Allow-list on the text as sent (not normalized, so a combining mark cannot hide by composing): line feed
+    /// and the ordinary space are the only control or space characters; no format (Cf), private-use, unassigned,
+    /// separator, combining-mark or variation-selector characters. Mirrors peer_check.char_rule.
     static func characterRule(_ text: String) -> String? {
         for scalar in text.unicodeScalars {
-            switch scalar.value {
-            case 0x0A: continue
-            case 0x00...0x1F, 0x7F...0x9F: return "char_control"
+            let value = scalar.value
+            if value == 0x0A || value == 0x20 { continue }
+            switch value {
             case 0x202A...0x202E, 0x2066...0x2069, 0x061C, 0x200E, 0x200F: return "char_bidi"
-            case 0x200B...0x200D, 0x2060...0x2064, 0xFEFF, 0x180E, 0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0: return "char_invisible"
             case 0xE0000...0xE007F: return "char_tag"
-            case 0x2028, 0x2029, 0xFFF9...0xFFFB: return "char_control"
-            case 0xD800...0xDFFF, 0xFFFE, 0xFFFF: return "char_control"
-            case 0xE000...0xF8FF, 0xF0000...0x10FFFF: return "char_private_use"
+            case 0xFE00...0xFE0F, 0xE0100...0xE01EF: return "char_variation"
+            default: break
+            }
+            if invisible.contains(value) { return "char_invisible" }
+            switch scalar.properties.generalCategory {
+            case .control, .surrogate, .lineSeparator, .paragraphSeparator: return "char_control"
+            case .privateUse: return "char_private_use"
+            case .unassigned: return "char_unassigned"
+            case .format: return "char_format"
+            case .spaceSeparator: return "char_space"
+            case .nonspacingMark, .enclosingMark: return "char_combining"
             default: continue
             }
         }
@@ -184,8 +200,15 @@ enum FloatPeerGuard {
     /// Check 2 on a wire object: schema first, then every text field. Returns the rule id that blocks it, or nil.
     static func check(_ object: [String: Any], denylist: [String]) -> String? {
         if let rule = schemaRule(object) { return rule }
-        for key in ["title", "body"] {
-            if let text = object[key] as? String, let rule = textRule(text, denylist: denylist) { return rule }
+        return textsRule(["title", "body"].compactMap { object[$0] as? String }, denylist: denylist)
+    }
+
+    /// Each text, then all of them joined by a line break (a value split between title and body joins up).
+    static func textsRule(_ texts: [String], denylist: [String]) -> String? {
+        var all = texts.filter { !$0.isEmpty }
+        if all.count > 1 { all.append(all.joined(separator: "\n")) }
+        for text in all {
+            if let rule = textRule(text, denylist: denylist) { return rule }
         }
         return nil
     }

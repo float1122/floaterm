@@ -123,12 +123,13 @@ enum PeerFixture {
     }
 
     /// A signed wire line, built by hand to bypass the sender's own checks.
-    static func frame(_ key: Curve25519.Signing.PrivateKey, seq: Int, ts: Date, type: FloatPeerKind = .request,
+    static func frame(_ key: Curve25519.Signing.PrivateKey, to recipient: String, seq: Int, ts: Date, type: FloatPeerKind = .request,
                       id: String = UUID().uuidString.lowercased(), ref: String? = nil, title: String? = "제목",
                       body: String? = nil, state: String? = nil, reason: String? = nil, v: Int = FloatPeerProtocol.version) -> Data {
         let message = FloatPeerMessage(v: v, id: id, from: FloatPeerIdentity.peerID(key.publicKey.rawRepresentation), seq: seq,
                                        ts: FloatPeerProtocol.timestamp(ts), type: type, ref: ref,
-                                       title: type == .request ? title : nil, body: body, state: state, reason: reason).signed(with: key)
+                                       title: type == .request ? title : nil, body: body, state: state, reason: reason)
+            .signed(with: key, to: recipient)
         var data = try! JSONSerialization.data(withJSONObject: message.object, options: [.sortedKeys])
         if data.last == 0x0A { data.removeLast() }
         return data
@@ -145,7 +146,7 @@ enum PeerFixture {
         let key = Curve25519.Signing.PrivateKey()
         return FloatPeerMessage(id: UUID().uuidString.lowercased(), from: FloatPeerIdentity.peerID(key.publicKey.rawRepresentation),
                                 seq: 1, ts: FloatPeerProtocol.timestamp(Date()), type: type, ref: ref, title: title, body: body,
-                                state: state, reason: reason).signed(with: key).object
+                                state: state, reason: reason).signed(with: key, to: "0123456789abcdef").object
     }
 }
 
@@ -176,7 +177,7 @@ private let bIP = "100.64.0.2"
         #expect(rule { $0["type"] = "command" } == "schema_type")
         #expect(rule { $0["sig"] = nil } == "schema_missing")
         #expect(rule { $0["title"] = nil } == "schema_missing")
-        #expect(rule { $0["v"] = 2 } == "schema_version")
+        #expect(rule { $0["v"] = FloatPeerProtocol.version - 1 } == "schema_version")
         #expect(rule { $0["v"] = true } == "schema_version")
         #expect(rule { $0["seq"] = 0 } == "schema_seq")
         #expect(rule { $0["seq"] = 1.5 } == "schema_seq")
@@ -209,6 +210,62 @@ private let bIP = "100.64.0.2"
         #expect(FloatPeerGuard.textRule("a\u{E000}b", denylist: []) == "char_private_use")
         #expect(FloatPeerGuard.textRule("line\u{2028}sep", denylist: []) == "char_control")
         #expect(FloatPeerGuard.textRule("첫 줄\n둘째 줄", denylist: []) == nil)
+    }
+
+    /// float/mem/tests/fixtures/peer_corpus.json: the cases check 1 (python) is tested with.
+    static func corpus(_ kind: String) throws -> [(why: String, texts: [String])] {
+        let url = try FloatTestSource.url("float/mem/tests/fixtures/peer_corpus.json")
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try #require(root[kind] as? [[String: Any]])
+        return cases.map { item in
+            (why: item["why"] as? String ?? "", texts: (item["texts"] as? [[String]] ?? []).map { $0.joined() })
+        }
+    }
+
+    @Test(.needsSourceTree) func everyCorpusBlockCaseIsBlockedByCheckTwo() throws {
+        let cases = try Self.corpus("block")
+        #expect(cases.count >= 40)
+        for item in cases {
+            #expect(FloatPeerGuard.textsRule(item.texts, denylist: []) != nil, "\(item.why)")
+        }
+    }
+
+    @Test(.needsSourceTree) func everyCorpusPassCasePassesCheckTwo() throws {
+        let cases = try Self.corpus("pass")
+        #expect(cases.count >= 8)
+        for item in cases {
+            #expect(FloatPeerGuard.textsRule(item.texts, denylist: []) == nil, "\(item.why)")
+        }
+    }
+
+    @Test func hiddenCharactersInsideAKeyAreRefused() {
+        let head = "sk-" + "ant-" + "api03-FAKE1fa", tail = "ke2FAKE3fake4FAKE5fake6"
+        let expected: [(UInt32, String)] = [
+            (0x00AD, "char_format"), (0x2800, "char_invisible"), (0xFE00, "char_variation"), (0xFE0F, "char_variation"),
+            (0x17B4, "char_invisible"), (0x17B5, "char_invisible"), (0x0301, "char_combining"), (0x20E3, "char_combining"),
+            (0x00A0, "char_space"), (0x3000, "char_space"), (0x2029, "char_control"), (0xE0100, "char_variation"),
+            (0x0378, "char_unassigned"), (0xFFF9, "char_format"),
+        ]
+        for (value, rule) in expected {
+            let text = head + String(Character(Unicode.Scalar(value)!)) + tail
+            #expect(FloatPeerGuard.characterRule(text) == rule, "U+\(String(value, radix: 16))")
+            #expect(FloatPeerGuard.textRule(text, denylist: []) != nil)
+        }
+        // A precomposed letter is fine; the same letter built from a combining mark is not.
+        #expect(FloatPeerGuard.characterRule("caf\u{00E9}") == nil)
+        #expect(FloatPeerGuard.characterRule("cafe\u{0301}") == "char_combining")
+    }
+
+    @Test func splitAndObfuscatedValuesAreRefused() {
+        let tail = "FAKE1fake2FAKE3fake4FAKE5fake6"
+        #expect(FloatPeerGuard.textsRule(["제목 sk-" + "ant-api03", tail], denylist: []) == "split_key")
+        #expect(FloatPeerGuard.textsRule(["제목 sk-" + "ant-api03"], denylist: []) == nil)
+        #expect(FloatPeerGuard.textRule("a" + String(repeating: "0", count: 39), denylist: []) == nil)
+        #expect(FloatPeerGuard.textRule(String(repeating: "a", count: 39), denylist: []) == "token_hex")
+        #expect(FloatPeerGuard.textRule("주소 100[.]101[.]2[.]3", denylist: []) == "private_ip")
+        #expect(FloatPeerGuard.textRule("3232235530", denylist: []) == "private_ip")
+        #expect(FloatPeerGuard.textRule("the password is expired", denylist: []) == nil)
+        #expect(FloatPeerGuard.textRule("2025-2026 계획", denylist: []) == nil)
     }
 
     @Test func fencesUrlsEntropyAndDenylist() {
@@ -254,14 +311,67 @@ private let bIP = "100.64.0.2"
     }
 }
 
+// MARK: Listener limits
+
+@Suite struct FloatPeerListenerLimitTests {
+    @Test func gateCapsTotalAndPerAddress() {
+        let gate = FloatPeerConnectionGate(total: 3, perAddress: 2)
+        #expect(gate.enter("100.64.0.1") && gate.enter("100.64.0.1"))
+        #expect(!gate.enter("100.64.0.1"))
+        #expect(gate.enter("100.64.0.2"))
+        #expect(!gate.enter("100.64.0.3"))
+        gate.leave("100.64.0.1")
+        #expect(gate.enter("100.64.0.3"))
+        #expect(gate.count == 3)
+        #expect(FloatPeerConnectionGate.total == 8)
+    }
+
+    @Test func aSlowSenderHitsTheWholeLineDeadline() throws {
+        var fds: [Int32] = [0, 0]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer { close(fds[0]); close(fds[1]) }
+        // One byte every 200 ms, never a line break: a per-read timeout would wait forever.
+        // The writer owns its own descriptor (closed by itself) and never raises SIGPIPE.
+        let writer = dup(fds[1])
+        var on: Int32 = 1
+        setsockopt(writer, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        let stop = FloatPeerBox<Bool>()
+        stop.set(false)
+        DispatchQueue.global().async {
+            for _ in 0..<10 where stop.get() == false {
+                _ = write(writer, "x", 1)
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            close(writer)
+        }
+        let started = Date()
+        let line = FloatPeerListener.readLine(fds[0], limit: FloatPeerProtocol.maxFrame, deadline: Date().addingTimeInterval(1))
+        stop.set(true)
+        #expect(line == nil)
+        #expect(Date().timeIntervalSince(started) < 2)
+    }
+
+    @Test func aLineBeforeTheDeadlineIsRead() {
+        var fds: [Int32] = [0, 0]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer { close(fds[0]); close(fds[1]) }
+        _ = write(fds[1], "{\"a\":1}\n", 8)
+        let line = FloatPeerListener.readLine(fds[0], limit: FloatPeerProtocol.maxFrame, deadline: Date().addingTimeInterval(1))
+        #expect(line == Data("{\"a\":1}".utf8))
+    }
+}
+
 // MARK: Protocol, wrapping, pairing math
 
 @Suite struct FloatPeerProtocolTests {
     @Test func signatureCoversEveryField() {
         let key = Curve25519.Signing.PrivateKey()
         let message = FloatPeerMessage(id: UUID().uuidString.lowercased(), from: FloatPeerIdentity.peerID(key.publicKey.rawRepresentation),
-                                       seq: 3, ts: FloatPeerProtocol.timestamp(Date()), type: .request, title: "t", body: "b").signed(with: key)
-        #expect(message.verify(publicKey: key.publicKey))
+                                       seq: 3, ts: FloatPeerProtocol.timestamp(Date()), type: .request, title: "t", body: "b")
+            .signed(with: key, to: "1111111111111111")
+        #expect(message.verify(publicKey: key.publicKey, to: "1111111111111111"))
+        // Signed for one recipient, it never verifies for another (no cross-peer replay).
+        #expect(!message.verify(publicKey: key.publicKey, to: "2222222222222222"))
         var changes: [FloatPeerMessage] = []
         var m = message; m.title = "T"; changes.append(m)
         m = message; m.body = "B"; changes.append(m)
@@ -270,14 +380,15 @@ private let bIP = "100.64.0.2"
         m = message; m.type = .reply; changes.append(m)
         m = message; m.ref = UUID().uuidString.lowercased(); changes.append(m)
         m = message; m.from = "0000000000000000"; changes.append(m)
-        for changed in changes { #expect(!changed.verify(publicKey: key.publicKey)) }
-        #expect(!message.verify(publicKey: Curve25519.Signing.PrivateKey().publicKey))
+        for changed in changes { #expect(!changed.verify(publicKey: key.publicKey, to: "1111111111111111")) }
+        #expect(!message.verify(publicKey: Curve25519.Signing.PrivateKey().publicKey, to: "1111111111111111"))
     }
 
     @Test func signingBytesAreLengthPrefixed() {
         let a = FloatPeerMessage(id: "i", from: "f", seq: 1, ts: "t", type: .request, title: "a", body: "bc")
         let b = FloatPeerMessage(id: "i", from: "f", seq: 1, ts: "t", type: .request, title: "ab", body: "c")
-        #expect(a.signingBytes != b.signingBytes)
+        #expect(a.signingBytes(to: "r") != b.signingBytes(to: "r"))
+        #expect(a.signingBytes(to: "r") != a.signingBytes(to: "s"))
     }
 
     @Test func frameIsCappedAt8KB() {
@@ -376,7 +487,7 @@ private let bIP = "100.64.0.2"
         #expect(todo.createdBy == .peer)
         #expect(todo.source == "peer:bee")
         #expect(todo.assignee == .controller)
-        #expect(todo.title.hasPrefix("[피어 bee]"))
+        #expect(todo.title.hasPrefix("[피어 bee · 믿지 않음] "))
         #expect(todo.detail.hasPrefix(FloatPeerWrap.notice))
         #expect(todo.detail.contains("&lt;/peer-message&gt;"))
         #expect(todo.detail.components(separatedBy: "</peer-message>").count == 2)
@@ -412,7 +523,7 @@ private let bIP = "100.64.0.2"
         await PeerFixture.drain()
         #expect(b.service.ledger.sent.first { $0.id == requestID }?.replies.count == 2)
         // An answer to a request B never sent is recorded as unmatched and goes nowhere.
-        let stray = PeerFixture.frame(a.key, seq: 50, ts: clock.now, type: .reply, ref: UUID().uuidString.lowercased(), body: "엉뚱한 답")
+        let stray = PeerFixture.frame(a.key, to: b.peerID, seq: 50, ts: clock.now, type: .reply, ref: UUID().uuidString.lowercased(), body: "엉뚱한 답")
         #expect(PeerFixture.deliver(stray, to: b, from: aIP, net: net)["kind"] as? String == "ack")
         #expect(b.events.types().contains("peer_reply_unmatched"))
     }
@@ -429,15 +540,24 @@ private let bIP = "100.64.0.2"
         await PeerFixture.drain()
         #expect(result.map { if case .failure(let f) = $0 { f.text } else { "" } } == "코드가 틀렸어")
         #expect(a.service.pending.isEmpty && b.service.pending.isEmpty)
-        // Five wrong codes throw the invite away.
+        // Five wrong codes lock that address out; the invite stays open for everyone else.
         for _ in 0..<4 {
             b.service.join(host: a.ip, port: nil, code: wrong, alias: "ay") { result = $0 }
             await PeerFixture.drain()
         }
-        #expect(a.service.invite == nil)
-        #expect(a.events.types().contains("peer_invite_discarded"))
+        #expect(a.service.invite != nil)
+        #expect(a.events.types().contains("peer_pair_locked"))
+        #expect(!a.events.types().contains("peer_invite_discarded"))
         b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { result = $0 }
         await PeerFixture.drain()
+        #expect(a.service.pending.isEmpty)
+        #expect(result.map { if case .failure(let f) = $0 { f.text.contains("잠겨") } else { false } } == true)
+        let d = PeerFixture.node("100.64.0.4", net: net, clock: clock)
+        d.service.join(host: a.ip, port: nil, code: code, alias: "ay") { result = $0 }
+        await PeerFixture.drain()
+        #expect(a.service.pending.count == 1)
+        let sasD = try #require(a.service.pending.first?.sas)
+        _ = a.service.confirm(alias: "bee", sas: sasD == "000000" ? "111111" : "000000", ownerReview: false)
         #expect(a.service.pending.isEmpty)
 
         // Expired after 10 minutes.
@@ -465,6 +585,91 @@ private let bIP = "100.64.0.2"
         #expect(net.frames.count == before)
         b.service.join(host: "example.com", port: nil, code: third, alias: "ay") { result = $0 }
         #expect(net.frames.count == before)
+    }
+
+    @Test func wrongCodesFromManyAddressesThrowTheInviteAway() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let code = try #require(try a.service.makeInvite(alias: "bee").get()["code"] as? String)
+        let wrong = code == "AAAAAAAA" ? "BBBBBBBB" : "AAAAAAAA"
+        var result: Result<[String: Any], FloatPeerService.Failure>?
+        for host in 10..<14 {
+            let node = PeerFixture.node("100.64.0.\(host)", net: net, clock: clock)
+            for _ in 0..<FloatPeerPairing.maxWrongCodes {
+                node.service.join(host: a.ip, port: nil, code: wrong, alias: "ay") { result = $0 }
+                await PeerFixture.drain()
+            }
+        }
+        #expect(a.service.invite == nil)
+        #expect(a.events.types().contains("peer_invite_discarded"))
+    }
+
+    @Test func pairingAttemptsAreCountedPerSource() {
+        var book = FloatPeerAttemptBook()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for i in 0...FloatPeerPairing.hourlyAttempts { book.record(FloatPeerAttemptBook.remote("100.64.0.9"), now: now.addingTimeInterval(Double(i))) }
+        #expect(book.isLocked(FloatPeerAttemptBook.remote("100.64.0.9"), now: now.addingTimeInterval(20)))
+        #expect(!book.isLocked(FloatPeerAttemptBook.remote("100.64.0.8"), now: now.addingTimeInterval(20)))
+        #expect(!book.isLocked(FloatPeerAttemptBook.local, now: now.addingTimeInterval(20)))
+        book.prune(now: now.addingTimeInterval(7200))
+        #expect(book.bySource.isEmpty)
+    }
+
+    @Test func pendingEventNeverCarriesTheNumber() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        let code = try #require(try a.service.makeInvite(alias: "bee").get()["code"] as? String)
+        var result: Result<[String: Any], FloatPeerService.Failure>?
+        b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { result = $0 }
+        await PeerFixture.drain()
+        _ = try #require(try result?.get())
+        for node in [a, b] {
+            let pending = node.events.items.filter { $0.0 == "peer_pair_pending" }.map(\.1)
+            #expect(pending.count == 1 && pending.allSatisfy { $0["sas"] == nil })
+        }
+    }
+
+    @Test func whoisRunsOnlyForFramesThatCouldGetIn() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        let pair1 = try JSONSerialization.data(withJSONObject: ["kind": "pair1", "v": FloatPeerProtocol.version])
+        // No invite open, garbage, wrong version, unknown sender: answered without whois.
+        #expect(!a.service.needsWhois(pair1, remoteIP: bIP))
+        #expect(!a.service.needsWhois(Data("not json".utf8), remoteIP: bIP))
+        #expect(!a.service.needsWhois(PeerFixture.frame(b.key, to: a.peerID, seq: 1, ts: clock.now), remoteIP: bIP))
+        try await PeerFixture.pair(a, b)
+        #expect(a.service.needsWhois(PeerFixture.frame(b.key, to: a.peerID, seq: 1, ts: clock.now), remoteIP: bIP))
+        #expect(!a.service.needsWhois(PeerFixture.frame(b.key, to: a.peerID, seq: 1, ts: clock.now, v: FloatPeerProtocol.version - 1), remoteIP: bIP))
+        #expect(!a.service.needsWhois(PeerFixture.frame(.init(), to: a.peerID, seq: 1, ts: clock.now), remoteIP: bIP))
+        _ = try a.service.makeInvite(alias: "cee").get()
+        #expect(a.service.needsWhois(pair1, remoteIP: "100.64.0.7"))
+        // An address locked out for wrong codes no longer costs a whois.
+        let wrong = try JSONSerialization.data(withJSONObject: ["kind": "pair1", "v": FloatPeerProtocol.version, "pub": "AA==", "nonce": "AA==",
+                                                                "mac": "AA==", "port": 1])
+        for _ in 0..<FloatPeerPairing.maxWrongCodes { _ = PeerFixture.deliver(wrong, to: a, from: "100.64.0.7", net: net) }
+        #expect(!a.service.needsWhois(pair1, remoteIP: "100.64.0.7"))
+        #expect(a.service.needsWhois(pair1, remoteIP: "100.64.0.6"))
+    }
+
+    @Test func peerTodoTitleIsEscapedAndMarked() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        try await PeerFixture.pair(a, b)
+        let title = "<b>리뷰</b> & \"지금\" 해"
+        _ = PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 1, ts: clock.now, title: title), to: a, from: bIP, net: net)
+        let todo = try #require(a.todos.todos.first)
+        #expect(todo.title == "[피어 bee · 믿지 않음] &lt;b&gt;리뷰&lt;/b&gt; &amp; &quot;지금&quot; 해")
+        // todo_list shows the stored title as is, and wraps a peer to-do whose title lost its head.
+        #expect(FloatTodoTools.row(todo, live: [], controllerPaneID: nil)["title"] as? String == todo.title)
+        var edited = todo
+        edited.title = "<x>"
+        #expect(FloatTodoTools.row(edited, live: [], controllerPaneID: nil)["title"] as? String == "[피어 bee · 믿지 않음] &lt;x&gt;")
+        let mine = FloatTodo(id: todo.id, title: "<x>", detail: "", status: .todo, assignee: nil, createdBy: .controller, source: nil,
+                             createdAt: todo.createdAt, updatedAt: todo.updatedAt, doneAt: nil, note: "", history: [])
+        #expect(FloatTodoTools.row(mine, live: [], controllerPaneID: nil)["title"] as? String == "<x>")
     }
 
     @Test func sasMismatchDiscardsAndKeyChangeIsRefused() async throws {
@@ -530,24 +735,24 @@ private let bIP = "100.64.0.2"
         #expect(b.service.ledger.sent.last?.failure == "bad_sig")
         #expect(a.events.last("peer_rejected")?["reason"] as? String == "bad_sig")
 
-        let good = PeerFixture.frame(b.key, seq: 10, ts: clock.now, title: "결과 공유")
+        let good = PeerFixture.frame(b.key, to: a.peerID, seq: 10, ts: clock.now, title: "결과 공유")
         #expect(PeerFixture.deliver(good, to: a, from: bIP, net: net)["kind"] as? String == "ack")
         #expect(a.todos.todos.count == 1)
         // The same frame again: acknowledged as a duplicate, never handled twice.
         let again = PeerFixture.deliver(good, to: a, from: bIP, net: net)
         #expect(again["dup"] as? Bool == true && a.todos.todos.count == 1)
         // A new id with an old sequence number is a replay.
-        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, seq: 9, ts: clock.now), to: a, from: bIP, net: net)["code"] as? String == "replay")
+        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 9, ts: clock.now), to: a, from: bIP, net: net)["code"] as? String == "replay")
         // Outside ±10 minutes.
-        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, seq: 11, ts: clock.now.addingTimeInterval(-660)), to: a, from: bIP, net: net)["code"] as? String == "stale")
-        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, seq: 11, ts: clock.now.addingTimeInterval(660)), to: a, from: bIP, net: net)["code"] as? String == "stale")
+        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 11, ts: clock.now.addingTimeInterval(-660)), to: a, from: bIP, net: net)["code"] as? String == "stale")
+        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 11, ts: clock.now.addingTimeInterval(660)), to: a, from: bIP, net: net)["code"] as? String == "stale")
         // A key nobody paired.
-        #expect(PeerFixture.deliver(PeerFixture.frame(.init(), seq: 1, ts: clock.now), to: a, from: bIP, net: net)["code"] as? String == "unknown_peer")
+        #expect(PeerFixture.deliver(PeerFixture.frame(.init(), to: a.peerID, seq: 1, ts: clock.now), to: a, from: bIP, net: net)["code"] as? String == "unknown_peer")
         // Right key, wrong Tailscale node.
-        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, seq: 12, ts: clock.now), to: a, from: "100.64.0.9", net: net)["code"] as? String == "node")
+        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 12, ts: clock.now), to: a, from: "100.64.0.9", net: net)["code"] as? String == "node")
         // Another protocol version never gets in.
-        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, seq: 13, ts: clock.now, v: 2), to: a, from: bIP, net: net)["code"] as? String == "version")
-        let pair = try JSONSerialization.data(withJSONObject: ["kind": "pair1", "v": 2])
+        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 13, ts: clock.now, v: FloatPeerProtocol.version - 1), to: a, from: bIP, net: net)["code"] as? String == "version")
+        let pair = try JSONSerialization.data(withJSONObject: ["kind": "pair1", "v": FloatPeerProtocol.version - 1])
         #expect(PeerFixture.deliver(pair, to: a, from: bIP, net: net)["code"] as? String == "version")
         // Garbage and oversize frames.
         #expect(PeerFixture.deliver(Data("not json".utf8), to: a, from: bIP, net: net)["code"] as? String == "bad_frame")
@@ -564,7 +769,7 @@ private let bIP = "100.64.0.2"
         var sent: Result<[String: Any], FloatPeerService.Failure>?
         b.service.compose(alias: "ay", type: .request, title: "t", body: nil, ref: nil, state: nil, reason: nil) { sent = $0 }
         #expect(sent.map { if case .failure(let f) = $0 { f.text.contains("만료") } else { false } } == true)
-        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, seq: 5, ts: clock.now), to: a, from: bIP, net: net)["code"] as? String == "expired")
+        #expect(PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: 5, ts: clock.now), to: a, from: bIP, net: net)["code"] as? String == "expired")
         #expect(a.service.peersList()["peers"].flatMap { ($0 as? [[String: Any]])?.first?["expired"] as? Bool } == true)
     }
 
@@ -611,7 +816,7 @@ private let bIP = "100.64.0.2"
         var seq = 0
         func send() -> [String: Any] {
             seq += 1
-            return PeerFixture.deliver(PeerFixture.frame(b.key, seq: seq, ts: clock.now, title: "요청 \(seq)"), to: a, from: bIP, net: net)
+            return PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: seq, ts: clock.now, title: "요청 \(seq)"), to: a, from: bIP, net: net)
         }
         for _ in 0..<30 { #expect(send()["kind"] as? String == "ack") }
         #expect(send()["code"] as? String == "rate")
@@ -663,7 +868,7 @@ private let bIP = "100.64.0.2"
         // Built by hand: the sender's checks are skipped, the receiver's still run.
         let cases: [(String, Int)] = [("```\nx\n```", 2), ("acme-box 열어 줘", 2), ("a\u{202E}b", 2), ("값 BLOCK1", 1)]
         for (index, item) in cases.enumerated() {
-            let reply = PeerFixture.deliver(PeerFixture.frame(b.key, seq: index + 1, ts: clock.now, body: item.0), to: a, from: bIP, net: net)
+            let reply = PeerFixture.deliver(PeerFixture.frame(b.key, to: a.peerID, seq: index + 1, ts: clock.now, body: item.0), to: a, from: bIP, net: net)
             #expect(reply["kind"] as? String == "ack")
         }
         #expect(a.todos.todos.isEmpty && a.service.ledger.inbox.isEmpty)
@@ -728,7 +933,7 @@ private let bIP = "100.64.0.2"
             for body in [preset.body, FloatPeerPresets.body(preset, extra: "범위는 로그인 화면이야")] {
                 let message = FloatPeerMessage(id: UUID().uuidString.lowercased(), from: FloatPeerIdentity.peerID(key.publicKey.rawRepresentation),
                                                seq: 1, ts: FloatPeerProtocol.timestamp(Date()), type: .request,
-                                               title: preset.title, body: body).signed(with: key)
+                                               title: preset.title, body: body).signed(with: key, to: "0123456789abcdef")
                 #expect(FloatPeerGuard.check(message.object, denylist: []) == nil, "\(preset.id)")
             }
         }
@@ -783,7 +988,7 @@ private let bIP = "100.64.0.2"
         FloatPeerTools.run(tool: "peer_send", args: ["alias": "ay", "preset": "code_review"], service: b.service) { out = $0 }
         await PeerFixture.drain()
         #expect((try? out?.get())?.text.contains("queued") == true)
-        #expect(a.todos.todos.first?.title == "[피어 bee] 코드 리뷰 부탁")
+        #expect(a.todos.todos.first?.title == "[피어 bee · 믿지 않음] 코드 리뷰 부탁")
         FloatPeerTools.run(tool: "peer_send", args: ["alias": "ay", "preset": "code_review", "body": "acme-box 봐"], service: b.service) { out = $0 }
         await PeerFixture.drain()
         #expect(out.map { if case .failure(let e) = $0 { e.message.contains("denylist") } else { false } } == true)
@@ -881,7 +1086,7 @@ private let bIP = "100.64.0.2"
         let nextSeq = (b.ledger.mySeq[a.identity!.peerID] ?? 0) + 1
         let message = FloatPeerMessage(id: UUID().uuidString.lowercased(), from: b.identity!.peerID, seq: nextSeq,
                                        ts: FloatPeerProtocol.timestamp(Date()), type: .request, title: "메일", body: "주소 \(email)")
-            .signed(with: b.identity!.privateKey)
+            .signed(with: b.identity!.privateKey, to: a.identity!.peerID)
         var answer: Result<(reply: Data, remoteIP: String), FloatPeerNetError>?
         FloatPeerNWTransport().exchange(host: address, port: portA, frame: message.frame()!, verify: { _ in true }) { answer = $0 }
         await Self.wait { answer != nil && eventsA.types().contains("peer_blocked") }

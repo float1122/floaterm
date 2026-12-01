@@ -150,7 +150,7 @@ final class FloatPeerService {
     private(set) var pins: FloatPeerPinFile
     private(set) var ledger: FloatPeerLedger
     private(set) var invite: FloatPeerInvite?
-    private(set) var attempts = FloatPeerAttempts()
+    private(set) var attempts = FloatPeerAttemptBook()
     private(set) var pending: [FloatPeerPending] = []
     private var identityCache: FloatPeerIdentity?
     private var listener: FloatPeerListener?
@@ -233,7 +233,7 @@ final class FloatPeerService {
     func makeInvite(alias: String) -> Result<[String: Any], Failure> {
         let now = env.now()
         guard FloatPeerPinFile.isValidAlias(alias) else { return .failure(.message("alias 는 영문·숫자·. _ - 32자야")) }
-        guard !attempts.isLocked(now: now) else { return .failure(.message("페어링 시도가 너무 많아서 1시간 잠겼어")) }
+        guard !attempts.isLocked(FloatPeerAttemptBook.local, now: now) else { return .failure(.message("페어링 시도가 너무 많아서 1시간 잠겼어")) }
         guard identity != nil else { return .failure(.message("신원 키를 Keychain 에서 열지 못했어")) }
         guard let address = env.localAddress() else { return .failure(.message("Tailscale 이 꺼져 있어 (tailnet 주소가 없어)")) }
         let code = FloatPeerPairing.makeCode()
@@ -251,27 +251,31 @@ final class FloatPeerService {
         return .success(body)
     }
 
-    /// pair1 → pair2 (or an error code). The code is single-use; 5 wrong codes throw it away.
+    /// pair1 → pair2 (or an error code). The code is single-use. Attempts and wrong codes count per remote
+    /// address: 5 wrong codes lock that address out, 20 in all throw the invite away.
     func handlePair(_ object: [String: Any], remoteIP: String, nodeKey: String?) -> [String: Any] {
         let now = env.now()
+        let source = FloatPeerAttemptBook.remote(remoteIP)
         guard (object["v"] as? NSNumber)?.intValue == FloatPeerProtocol.version else {
             return ["kind": "error", "code": "version", "v": FloatPeerProtocol.version]
         }
-        guard !attempts.isLocked(now: now) else { return ["kind": "error", "code": "locked"] }
         guard var current = invite, !current.isExpired(now: now) else {
             invite = nil
             return ["kind": "error", "code": "no_invite"]
         }
-        attempts.record(now: now)
+        guard !attempts.isLocked(source, now: now) else { return ["kind": "error", "code": "locked"] }
+        attempts.record(source, now: now)
         guard let pubB = (object["pub"] as? String).flatMap({ Data(base64Encoded: $0) }), pubB.count == 32,
               (try? Curve25519.Signing.PublicKey(rawRepresentation: pubB)) != nil,
               let nonceB = (object["nonce"] as? String).flatMap({ Data(base64Encoded: $0) }), nonceB.count == 16,
               let mac = (object["mac"] as? String).flatMap({ Data(base64Encoded: $0) }),
               let port = (object["port"] as? NSNumber)?.intValue, (1...65_535).contains(port) else {
-            return wrongCode(&current)
+            return wrongCode(&current, source: source, now: now)
         }
         let key = FloatPeerPairing.key(code: current.code)
-        guard FloatPeerPairing.validJoinerMAC(mac, key: key, pubB: pubB, nonceB: nonceB) else { return wrongCode(&current) }
+        guard FloatPeerPairing.validJoinerMAC(mac, key: key, pubB: pubB, nonceB: nonceB) else {
+            return wrongCode(&current, source: source, now: now)
+        }
         guard let me = identity, let nodeKey else { return ["kind": "error", "code": "node"] }
         let pubA = me.publicKey.rawRepresentation
         guard pubA != pubB else { return ["kind": "error", "code": "self"] }
@@ -282,15 +286,21 @@ final class FloatPeerService {
         pending.append(FloatPeerPending(alias: current.alias, publicKey: pubB, nodeKey: nodeKey, host: remoteIP, port: UInt16(port),
                                         sas: sas, expiresAt: now.addingTimeInterval(FloatPeerPairing.codeLifetime), proto: FloatPeerProtocol.version))
         changed()
-        env.record("peer_pair_pending", ["alias": current.alias, "sas": sas])
+        // The number is never in the event feed: the owner reads it from peers_list or the settings tab.
+        env.record("peer_pair_pending", ["alias": current.alias])
         return ["kind": "pair2", "v": FloatPeerProtocol.version, "pub": pubA.base64EncodedString(), "nonce": nonceA.base64EncodedString(),
                 "port": Int(pins.port),
                 "mac": FloatPeerPairing.inviterMAC(key: key, pubA: pubA, nonceA: nonceA, pubB: pubB, nonceB: nonceB).base64EncodedString()]
     }
 
-    private func wrongCode(_ current: inout FloatPeerInvite) -> [String: Any] {
+    private func wrongCode(_ current: inout FloatPeerInvite, source: String, now: Date) -> [String: Any] {
         current.wrong += 1
-        if current.wrong >= FloatPeerPairing.maxWrongCodes {
+        current.wrongBy[source, default: 0] += 1
+        if current.wrongBy[source, default: 0] >= FloatPeerPairing.maxWrongCodes {
+            attempts.lock(source, now: now)
+            env.record("peer_pair_locked", ["alias": current.alias, "reason": "wrong_codes"])
+        }
+        if current.wrong >= FloatPeerPairing.maxWrongTotal {
             invite = nil
             ensureListener()
             env.record("peer_invite_discarded", ["alias": current.alias, "reason": "wrong_codes"])
@@ -310,9 +320,11 @@ final class FloatPeerService {
             return completion(.failure(.message("host 는 Tailscale 주소(100.64.0.0/10)나 MagicDNS 이름(*.ts.net)만 돼")))
         }
         guard FloatPeerPairing.isWellFormedCode(code) else { return completion(.failure(.message("코드는 8자야 (0·O·1·I·L 없음)"))) }
-        guard !attempts.isLocked(now: now) else { return completion(.failure(.message("페어링 시도가 너무 많아서 1시간 잠겼어"))) }
+        guard !attempts.isLocked(FloatPeerAttemptBook.local, now: now) else {
+            return completion(.failure(.message("페어링 시도가 너무 많아서 1시간 잠겼어")))
+        }
         guard let me = identity else { return completion(.failure(.message("신원 키를 Keychain 에서 열지 못했어"))) }
-        attempts.record(now: now)
+        attempts.record(FloatPeerAttemptBook.local, now: now)
         let key = FloatPeerPairing.key(code: code)
         let pubB = me.publicKey.rawRepresentation
         let nonceB = FloatPeerPairing.nonce()
@@ -373,7 +385,7 @@ final class FloatPeerService {
         pending.append(FloatPeerPending(alias: alias, publicKey: pubA, nodeKey: nodeKey, host: answer.remoteIP, port: UInt16(port),
                                         sas: sas, expiresAt: now.addingTimeInterval(FloatPeerPairing.codeLifetime), proto: FloatPeerProtocol.version))
         changed()
-        env.record("peer_pair_pending", ["alias": alias, "sas": sas])
+        env.record("peer_pair_pending", ["alias": alias])
         return .success(["alias": alias, "sas": sas,
                          "next": "이 숫자와 상대 화면 숫자가 같은지 확인하고, 상대 숫자를 peer_confirm(alias, sas) 에 넣어"])
     }
@@ -441,7 +453,7 @@ final class FloatPeerService {
                 let seq = (ledger.mySeq[pin.id] ?? 0) + 1
                 ledger.mySeq[pin.id] = seq
                 let message = FloatPeerMessage(id: UUID().uuidString.lowercased(), from: me.peerID, seq: seq,
-                                               ts: FloatPeerProtocol.timestamp(now), type: .revoke).signed(with: me.privateKey)
+                                               ts: FloatPeerProtocol.timestamp(now), type: .revoke).signed(with: me.privateKey, to: pin.id)
                 if let frame = message.frame() { frames.append((pin, frame)) }
             }
         }
@@ -491,7 +503,7 @@ final class FloatPeerService {
         guard !pin.isExpired(now: now) else { return completion(.failure(.message("\(pin.alias) 페어링이 만료됐어 (90일). 다시 페어링해"))) }
         guard let me = identity else { return completion(.failure(.message("신원 키를 Keychain 에서 열지 못했어"))) }
         let draft = FloatPeerMessage(id: UUID().uuidString.lowercased(), from: me.peerID, seq: 1, ts: FloatPeerProtocol.timestamp(now),
-                                     type: type, ref: ref, title: title, body: body, state: state, reason: reason).signed(with: me.privateKey)
+                                     type: type, ref: ref, title: title, body: body, state: state, reason: reason).signed(with: me.privateKey, to: pin.id)
         if let rule = FloatPeerGuard.check(draft.object, denylist: env.denylist()) {
             blocked(direction: "out", rule: rule, check: 2, chars: draft.characterCount, alias: pin.alias)
             return completion(.failure(.message("검사 2에서 막혀서 안 보냈어 (\(rule))")))
@@ -552,7 +564,7 @@ final class FloatPeerService {
                   item.nextAt <= now else { continue }
             let message = FloatPeerMessage(id: item.id, from: me.peerID, seq: item.seq, ts: FloatPeerProtocol.timestamp(now),
                                            type: FloatPeerKind(rawValue: item.type) ?? .request, ref: item.ref, title: item.title,
-                                           body: item.body, state: item.state, reason: item.reason).signed(with: me.privateKey)
+                                           body: item.body, state: item.state, reason: item.reason).signed(with: me.privateKey, to: pin.id)
             guard let frame = message.frame() else {
                 finish(item, delivery: "failed", failure: "too_large")
                 continue
@@ -643,8 +655,12 @@ final class FloatPeerService {
 
     // MARK: Receiving
 
-    /// A line from the listener. whois runs off the main thread first; everything else happens here.
+    /// A line from the listener. whois (a process) runs off the main thread first, but only for a frame that
+    /// could be let in; everything else is answered at once. Everything after whois happens here.
     func receive(frame: Data, remoteIP: String, reply: @escaping (Data) -> Void) {
+        guard needsWhois(frame, remoteIP: remoteIP) else {
+            return process(frame: frame, remoteIP: remoteIP, nodeKey: nil) { reply(Self.answer($0)) }
+        }
         let whois = env.whois
         env.background {
             let nodeKey = whois(remoteIP)
@@ -653,6 +669,21 @@ final class FloatPeerService {
                 self.process(frame: frame, remoteIP: remoteIP, nodeKey: nodeKey) { reply(Self.answer($0)) }
             }
         }
+    }
+
+    /// True for a pair1 frame while an invite is open and its address is not locked out, or a frame of this
+    /// protocol version from a pinned, unexpired peer. Anything else is refused without running whois.
+    func needsWhois(_ frame: Data, remoteIP: String) -> Bool {
+        let now = env.now()
+        guard frame.count <= FloatPeerProtocol.maxFrame,
+              let object = (try? JSONSerialization.jsonObject(with: frame)) as? [String: Any] else { return false }
+        if object["kind"] as? String == "pair1" {
+            guard let invite, !invite.isExpired(now: now) else { return false }
+            return !attempts.isLocked(FloatPeerAttemptBook.remote(remoteIP), now: now)
+        }
+        guard (object["v"] as? NSNumber)?.intValue == FloatPeerProtocol.version, let from = object["from"] as? String,
+              let pin = pins.pin(id: from) else { return false }
+        return !pin.isExpired(now: now)
     }
 
     static func answer(_ object: [String: Any]) -> Data {
@@ -679,7 +710,8 @@ final class FloatPeerService {
             env.record("peer_rejected", ["alias": pin.alias, "reason": "node"])
             return answer(nack("node"))
         }
-        guard let message = FloatPeerMessage(object: object), message.verify(publicKey: publicKey) else {
+        // The signature names this install as the recipient: a frame signed for another peer never verifies here.
+        guard let me = identity, let message = FloatPeerMessage(object: object), message.verify(publicKey: publicKey, to: me.peerID) else {
             env.record("peer_rejected", ["alias": pin.alias, "reason": "bad_sig"])
             return answer(nack("bad_sig"))
         }
@@ -799,7 +831,8 @@ final class FloatPeerService {
     /// A received request becomes a local to-do only: actor `peer`, source `peer:<alias>`, held by the controller
     /// (or the owner for an ownerReview peer). Never delivered into a pane (FloatTodoDelivery skips peer to-dos).
     private func addTodo(for message: FloatPeerMessage, pin: FloatPeerPin, now: Date) -> String? {
-        let title = String(("[피어 \(pin.alias)] " + (message.title ?? "")).prefix(FloatTodoRules.maxTitle))
+        // The peer's title is data: a fixed untrusted head, then the text escaped like peer_inbox shows it.
+        let title = FloatPeerWrap.todoTitle(alias: pin.alias, title: message.title ?? "")
         let todo = FloatTodoRules.make(title: title, detail: Self.todoDetail(message, alias: pin.alias),
                                        assignee: pin.ownerReview ? .owner : .controller, source: "peer:\(pin.alias)", by: .peer, now: now)
         guard env.todos.add(todo) else { return nil }

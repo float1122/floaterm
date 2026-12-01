@@ -165,16 +165,57 @@ final class FloatPeerOnce {
     }
 }
 
+/// How many connections may be open at once, in all and per remote address. Thread-safe.
+final class FloatPeerConnectionGate {
+    static let total = 8
+    static let perAddress = 2
+
+    private let lock = NSLock()
+    private var open: [String: Int] = [:]
+    let total: Int
+    let perAddress: Int
+
+    init(total: Int = FloatPeerConnectionGate.total, perAddress: Int = FloatPeerConnectionGate.perAddress) {
+        self.total = total
+        self.perAddress = perAddress
+    }
+
+    /// True (and counted) when there is room for one more connection from `address`.
+    func enter(_ address: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard open.values.reduce(0, +) < total, open[address, default: 0] < perAddress else { return false }
+        open[address, default: 0] += 1
+        return true
+    }
+
+    func leave(_ address: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let count = open[address] else { return }
+        open[address] = count > 1 ? count - 1 : nil
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return open.values.reduce(0, +)
+    }
+}
+
 /// Listens on the tailnet address only (never 0.0.0.0) and hands each line to `handler`, which answers once.
 /// A plain BSD socket bound to that one address: Network.framework's listener with a required local endpoint
 /// cannot complete inbound connections, and an interface-bound one never sees connections from this Mac.
+/// Each connection gets `readDeadline` in all to send its line (not per read, so a slow sender cannot hold a
+/// thread), and at most `FloatPeerConnectionGate.total` connections (`perAddress` per address) are open at once.
 final class FloatPeerListener {
     private static let logger = Logger(subsystem: "do.float.term", category: "peers")
-    static let readTimeout: TimeInterval = 10
+    static let readDeadline: TimeInterval = 10
     static let answerTimeout: TimeInterval = 30
 
     let address: String
     let port: UInt16
+    let gate = FloatPeerConnectionGate()
     private let queue = DispatchQueue(label: "do.float.term.peers.listener")
     private let workers = DispatchQueue(label: "do.float.term.peers.connections", attributes: .concurrent)
     private var source: DispatchSourceRead?
@@ -232,54 +273,78 @@ final class FloatPeerListener {
             guard client >= 0 else { return }
             var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             let ip = inet_ntop(AF_INET, &peer.sin_addr, &text, socklen_t(INET_ADDRSTRLEN)).map { _ in String(cString: text) } ?? ""
-            // Tailnet peers only: anything else is dropped before a byte is read.
-            guard FloatPeerTailnet.isTailnetIPv4(ip) else {
+            // Tailnet peers only, and only while there is room: anything else is closed before a byte is read.
+            guard FloatPeerTailnet.isTailnetIPv4(ip), gate.enter(ip) else {
                 close(client)
                 continue
             }
-            workers.async { [handler] in Self.serve(client, ip: ip, handler: handler) }
+            let gate = self.gate
+            workers.async { [handler] in Self.serve(client, ip: ip, gate: gate, handler: handler) }
         }
     }
 
-    /// Reads one line (blocking, with a timeout), hands it over, writes the single answer and closes.
-    private static func serve(_ client: Int32, ip: String, handler: (_ frame: Data, _ remoteIP: String, _ reply: @escaping (Data) -> Void) -> Void) {
-        _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
+    /// Reads one line before the deadline, hands it over, writes the single answer and closes.
+    private static func serve(_ client: Int32, ip: String, gate: FloatPeerConnectionGate,
+                              handler: (_ frame: Data, _ remoteIP: String, _ reply: @escaping (Data) -> Void) -> Void) {
         var on: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: Int(readTimeout), tv_usec: 0)
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        guard let frame = readLine(client, limit: FloatPeerProtocol.maxFrame) else {
-            close(client)
-            return
-        }
+        _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK)
         let once = FloatPeerOnce()
-        DispatchQueue.global().asyncAfter(deadline: .now() + answerTimeout) { if once.claim() { close(client) } }
-        handler(frame, ip) { answer in
+        let finish: (Data?) -> Void = { answer in
             guard once.claim() else { return }
-            var line = answer
-            line.append(0x0A)
-            line.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let sent = write(client, raw.baseAddress! + offset, raw.count - offset)
-                    if sent <= 0 { break }
-                    offset += sent
-                }
+            if var line = answer {
+                line.append(0x0A)
+                write(all: line, to: client, deadline: Date().addingTimeInterval(readDeadline))
             }
             close(client)
+            gate.leave(ip)
         }
+        guard let frame = readLine(client, limit: FloatPeerProtocol.maxFrame, deadline: Date().addingTimeInterval(readDeadline)) else {
+            return finish(nil)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + answerTimeout) { finish(nil) }
+        handler(frame, ip) { finish($0) }
     }
 
-    static func readLine(_ fd: Int32, limit: Int) -> Data? {
+    /// Milliseconds left before `deadline` (0 when it has passed).
+    private static func remaining(_ deadline: Date) -> Int32 {
+        Int32(max(0, min(Double(Int32.max), deadline.timeIntervalSinceNow * 1000)).rounded(.up))
+    }
+
+    /// One line from a non-blocking socket, or nil when the deadline passes, the peer closes first or the
+    /// line is longer than `limit`. The deadline covers the whole line, however the bytes trickle in.
+    static func readLine(_ fd: Int32, limit: Int, deadline: Date) -> Data? {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 2048)
         while data.count <= limit {
+            let wait = remaining(deadline)
+            guard wait > 0 else { return nil }
+            var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&poller, 1, wait)
+            if ready < 0, errno == EINTR { continue }
+            guard ready > 0 else { return nil }
             let count = read(fd, &buffer, buffer.count)
-            guard count > 0 else { return data.isEmpty ? nil : data }
+            if count < 0, errno == EAGAIN || errno == EINTR { continue }
+            guard count > 0 else { return nil }
             data.append(contentsOf: buffer[0..<count])
             if let newline = data.firstIndex(of: 0x0A) { return Data(data.prefix(upTo: newline)) }
         }
         return nil
+    }
+
+    private static func write(all data: Data, to fd: Int32, deadline: Date) {
+        data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let wait = remaining(deadline)
+                guard wait > 0 else { return }
+                var poller = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                guard poll(&poller, 1, wait) > 0 else { return }
+                let sent = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                if sent < 0, errno == EAGAIN || errno == EINTR { continue }
+                guard sent > 0 else { return }
+                offset += sent
+            }
+        }
     }
 }

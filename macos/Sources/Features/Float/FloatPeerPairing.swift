@@ -137,7 +137,10 @@ enum FloatPeerFiles {
 /// keys and nonces, and each owner (or controller) types the other side's number before the pin is saved.
 enum FloatPeerPairing {
     static let codeLifetime: TimeInterval = 10 * 60
+    /// Wrong codes from one address before that address is locked out (the invite stays open for others).
     static let maxWrongCodes = 5
+    /// Wrong codes in all before the invite is thrown away (bounds guessing across many addresses).
+    static let maxWrongTotal = 20
     static let hourlyAttempts = 10
     static let lockout: TimeInterval = 3600
 
@@ -201,12 +204,14 @@ enum FloatPeerPairing {
     }
 }
 
-/// The inviter's open code: one use, 10 minutes, thrown away after 5 wrong codes.
+/// The inviter's open code: one use, 10 minutes. An address with 5 wrong codes is locked out; 20 wrong codes in
+/// all throw the invite away, so no single tailnet node can burn someone else's invite.
 struct FloatPeerInvite: Equatable {
     let code: String
     let alias: String
     let startedAt: Date
     var wrong = 0
+    var wrongBy: [String: Int] = [:]
 
     var expiresAt: Date { startedAt.addingTimeInterval(FloatPeerPairing.codeLifetime) }
     func isExpired(now: Date) -> Bool { now >= expiresAt }
@@ -225,6 +230,32 @@ struct FloatPeerAttempts: Equatable {
     }
 }
 
+/// Pairing attempts kept per source: "local" for this install's own invite and join calls, "ip:<address>" for
+/// pair1 frames from the tailnet. One noisy node locks only itself, never pairing for everyone.
+struct FloatPeerAttemptBook: Equatable {
+    static let local = "local"
+    static func remote(_ address: String) -> String { "ip:" + address }
+
+    private(set) var bySource: [String: FloatPeerAttempts] = [:]
+
+    func isLocked(_ source: String, now: Date) -> Bool { bySource[source]?.isLocked(now: now) ?? false }
+
+    mutating func record(_ source: String, now: Date) {
+        prune(now: now)
+        bySource[source, default: FloatPeerAttempts()].record(now: now)
+    }
+
+    mutating func lock(_ source: String, now: Date) {
+        bySource[source, default: FloatPeerAttempts()].lockedUntil = now.addingTimeInterval(FloatPeerPairing.lockout)
+    }
+
+    /// Forgets sources with no attempt in the last hour and no lock.
+    mutating func prune(now: Date) {
+        bySource = bySource.filter { _, value in
+            value.isLocked(now: now) || value.stamps.contains { now.timeIntervalSince($0) < 3600 }
+        }
+    }
+}
 /// A pairing whose code matched, waiting for the owner to type the other side's number.
 struct FloatPeerPending: Equatable {
     let alias: String
