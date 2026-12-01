@@ -106,7 +106,7 @@ floaterm-relay reply builder "완료: builder·릴리스 노트·todo 1a2b3c4d"
 | 도구 | 하는 일 |
 |---|---|
 | `hosts_list` | 호스트·역할·capabilities, `alive`(ssh BatchMode 5초), 파일 경고·오류, Tailscale 피어 이름 제안 |
-| `remote_send(role, msg, todoID?)` | 그 역할의 호스트 inbox에 한 줄 붙이기 (4000자, 비밀값이 들어 있으면 거부) |
+| `remote_send(role, msg, todoID?)` | 그 역할의 호스트 inbox에 한 줄 붙이기 (4000자, 키·토큰·비번 모양 값이나 브라우저에 채운 값이 들어 있으면 거부 — 기억 칸과 같은 탐지기) |
 | `remote_replies(cursor, host?, limit?)` | 호스트별 cursor 뒤의 새 outbox 줄만, 비밀값을 가려서. 응답의 `next`가 다음 cursor |
 | `remote_cdp(host)` | `ssh -N -L 127.0.0.1:<로컬>:127.0.0.1:<cdpPort>` 터널을 열고 로컬 endpoint만 돌려줘요. 앱을 끄면 닫혀요 |
 
@@ -220,7 +220,7 @@ Mailbox convention (one JSON object per line):
 | Tool | What it does |
 |---|---|
 | `hosts_list` | Hosts, roles, capabilities, `alive` (ssh BatchMode, 5 s), file warnings and errors, Tailscale peer-name suggestions |
-| `remote_send(role, msg, todoID?)` | Appends one line to the inbox of the host with that role (4000 chars; refused if it contains a stored secret) |
+| `remote_send(role, msg, todoID?)` | Appends one line to the inbox of the host with that role (4000 chars; refused if it holds a key, token or password shaped value or a value filled into the browser — the same detector as memory notes) |
 | `remote_replies(cursor, host?, limit?)` | Only new outbox lines past each host's cursor, with secrets redacted. Use `next` as the next cursor |
 | `remote_cdp(host)` | Opens `ssh -N -L 127.0.0.1:<local>:127.0.0.1:<cdpPort>` and returns only the local endpoint. Closed when the app quits |
 

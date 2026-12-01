@@ -98,4 +98,34 @@ struct FloatSecretDetectorTests {
         #expect(!FloatRedact.redact("deploy --password=abc123").contains("abc123"))
         #expect(!FloatRedact.redact("mysql -u root -pabc123 db").contains("abc123"))
     }
+
+    // remote_send now refuses key shapes (REMOTE.md: "비밀값이 들어 있으면 거부"), not only filled values.
+
+    @Test func remoteSendRefusesEveryKeyShape() {
+        let config = FloatRemoteHosts.parse(Data(#"[{"name": "studio", "ssh": "studio-box", "os": "macos", "roles": ["builder"]}]"#.utf8))
+        let shapes = [
+            "sk-" + "ant-" + "api03-Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8",
+            "gh" + "p_" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv",
+            "DB_PASS" + "WORD=" + "fakefake9",
+            "비번은 " + "fake2222x",
+            "카드 4111 1111 " + "1111 1111",
+            "Authorization: Bas" + "ic " + "ZmFrZTpmYWtlZmFrZQ==",
+            "Ab1Cd2Ef3Gh4Ij5" + "Kl6Mn7Op8Qr9St0Uv",
+        ]
+        let runner = FakeRemoteRunner()
+        for shape in shapes {
+            let result = FloatRemoteTools.send(["role": "builder", "msg": "deploy with " + shape], config: config, runner: runner,
+                                               secrets: [], now: Date())
+            guard case .failure(let error) = result else {
+                Issue.record("sent a key shape: \(shape.prefix(4))")
+                continue
+            }
+            #expect(!error.message.contains(String(shape.suffix(6))))
+        }
+        #expect(runner.calls.isEmpty)
+        let ok = FloatRemoteTools.send(["role": "builder", "msg": "merge a94a8fe5ccb19ba61c4c0873d391e987982fbbd3 please"],
+                                       config: config, runner: runner, secrets: [], now: Date())
+        if case .failure = ok { Issue.record("a plain git SHA was refused") }
+        #expect(runner.calls.count == 1)
+    }
 }

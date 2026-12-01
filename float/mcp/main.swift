@@ -223,7 +223,7 @@ let tools: [[String: Any]] = [
         "check": ["type": "boolean", "description": "접속 확인 (기본 true)"],
         "tailscale": ["type": "boolean", "description": "Tailscale 피어 이름 제안 (기본 true, 없으면 조용히 건너뜀)"],
      ])],
-    ["name": "remote_send", "description": "[컨트롤러 전용] 원격 호스트의 역할(role)에게 한 줄 일을 보내. hosts.json 에서 그 역할을 가진 호스트의 <relayDir>/inbox.jsonl 에 {\"ts\",\"to\",\"from\",\"msg\"[,\"todo\"]} 한 줄을 ssh 표준 입력으로 붙여 (메시지는 원격 명령에 안 들어가). 원격 쪽은 floaterm-relay follow <role> 로 받아. msg 4000자까지, 비밀값이 들어 있으면 거부. todoID 를 주면 줄에 todo 로 실려서 원격이 「완료: <role>·…·todo <id8>」로 답하면 remote_replies 가 그 할 일을 done 으로 바꿔.",
+    ["name": "remote_send", "description": "[컨트롤러 전용] 원격 호스트의 역할(role)에게 한 줄 일을 보내. hosts.json 에서 그 역할을 가진 호스트의 <relayDir>/inbox.jsonl 에 {\"ts\",\"to\",\"from\",\"msg\"[,\"todo\"]} 한 줄을 ssh 표준 입력으로 붙여 (메시지는 원격 명령에 안 들어가). 원격 쪽은 floaterm-relay follow <role> 로 받아. msg 4000자까지, 키·토큰·비번 모양 값(기억 칸과 같은 탐지기)이나 브라우저에 채운 값이 들어 있으면 거부. todoID 를 주면 줄에 todo 로 실려서 원격이 「완료: <role>·…·todo <id8>」로 답하면 remote_replies 가 그 할 일을 done 으로 바꿔.",
      "inputSchema": schema([
         "role": ["type": "string", "description": "받을 역할 (hosts.json roles, 글자·숫자·. _ - 40자)"],
         "msg": ["type": "string", "description": "보낼 내용 (4000자 이하)"],

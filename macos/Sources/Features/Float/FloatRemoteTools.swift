@@ -106,6 +106,11 @@ enum FloatRemoteTools {
             return refuse("todoID 는 todo_list 의 id 야")
         }
         let filled = secrets.filter { !$0.isEmpty }
+        // Key-shaped values (the same detector as note_set, memcore notes.secret_rule) and filled values
+        // in any encoding: only the kind of value is named, never the value or where it sits.
+        if let rule = FloatSecretDetector.rule(msg, secrets: filled) {
+            return refuse("msg 에 비밀값(\(FloatSecretDetector.label(rule)))이 들어 있어서 보내지 않았어")
+        }
         if !filled.isEmpty, FloatSecretSource.scrub(msg, secrets: filled) != msg {
             return refuse("msg 에 비밀값이 들어 있어서 보내지 않았어")
         }
