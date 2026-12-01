@@ -1,6 +1,7 @@
 """Peer messenger check 1 (`mem secret-check`, memcore.peer_check): one regression case per rule,
 plus ordinary sentences that must pass. Phone numbers and keys are assembled at runtime."""
 import io
+import os
 import json
 
 import pytest
@@ -95,3 +96,49 @@ def test_cli_passes_clean_text(monkeypatch, capsys):
 def test_cli_bad_input_fails_closed(monkeypatch, capsys, raw):
     out = _cli(monkeypatch, capsys, raw)
     assert out["ok"] is False and out["blocked"] is True
+
+
+# Shared with check 2 (FloatPeerGuard, Swift): every "block" case must be blocked and every "pass" case pass.
+CORPUS = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "peer_corpus.json"), encoding="utf-8"))
+
+
+def _texts(case):
+    return ["".join(parts) for parts in case["texts"]]
+
+
+@pytest.mark.parametrize("case", CORPUS["block"], ids=lambda c: c["why"])
+def test_corpus_block_cases_are_blocked(case):
+    assert peer_check.check(_texts(case)) is not None
+
+
+@pytest.mark.parametrize("case", CORPUS["pass"], ids=lambda c: c["why"])
+def test_corpus_pass_cases_pass(case):
+    assert peer_check.check(_texts(case)) is None
+
+
+def test_corpus_has_every_hidden_character_from_the_review():
+    whys = " ".join(c["why"] for c in CORPUS["block"])
+    for cp in ("00AD", "2800", "FE00", "FE0F", "17B4", "17B5", "0301"):
+        assert "U+" + cp in whys
+
+
+def test_combining_mark_is_refused_even_when_it_composes():
+    assert peer_check.char_rule("café") == "char_combining"
+    assert peer_check.char_rule("café") is None
+
+
+def test_split_key_needs_both_texts_joined():
+    head, tail = "sk-" + "ant-api03", "FAKE1fake2FAKE3fake4FAKE5fake6"
+    assert peer_check.check([head]) is None and peer_check.check([tail]) is None
+    assert peer_check.check([head, tail]) == "split_key"
+
+
+def test_forty_hex_sha_passes_but_other_lengths_do_not():
+    assert peer_check.check(["a" * 40]) is None
+    assert peer_check.check(["a" * 39]) == "token_hex"
+    assert peer_check.check(["a" * 41]) == "token_hex"
+
+
+def test_kv_english_ignores_plain_state_words():
+    assert peer_check.check(["the password is expired"]) is None
+    assert peer_check.check(["the password is " + "s3cretValue"]) is not None

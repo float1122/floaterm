@@ -1,0 +1,630 @@
+{
+ "block": [
+  {
+   "why": "hidden U+00AD inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u00ad",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+2800 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u2800",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+FE00 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\ufe00",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+FE0F inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\ufe0f",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+17B4 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u17b4",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+17B5 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u17b5",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+0301 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u0301",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+034F inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u034f",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+200B inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u200b",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+2060 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u2060",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+180E inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u180e",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+061C inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u061c",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+00A0 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u00a0",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+3000 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u3000",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+2028 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u2028",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+1160 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u1160",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+3164 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\u3164",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+FFA0 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\uffa0",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+E0041 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\udb40\udc41",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+E0100 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\udb40\udd00",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+E000 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\ue000",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "hidden U+FFF9 inside a key",
+   "texts": [
+    [
+     "\ud0a4 ",
+     "sk-",
+     "ant-",
+     "api03-",
+     "FAKE1fa",
+     "\ufff9",
+     "ke2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "32 hex",
+   "texts": [
+    [
+     "\ud1a0\ud070 ",
+     "0123456789abcdef",
+     "0123456789abcdef"
+    ]
+   ]
+  },
+  {
+   "why": "64 hex",
+   "texts": [
+    [
+     "sha ",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ]
+   ]
+  },
+  {
+   "why": "whsec hex",
+   "texts": [
+    [
+     "whsec_",
+     "0123456789abcdef",
+     "0123456789abcdef"
+    ]
+   ]
+  },
+  {
+   "why": "url-safe token",
+   "texts": [
+    [
+     "\uac12 ",
+     "Xy3_k9Lm2Qp8-Rt5Vw1Za7Bc4De6Fg0Hj"
+    ]
+   ]
+  },
+  {
+   "why": "key split by spaces",
+   "texts": [
+    [
+     "\ud0a4\ub294 sk-",
+     "ant- api03-",
+     "FAKE1fake2 FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "key split by a line break",
+   "texts": [
+    [
+     "sk-",
+     "ant-api03\n",
+     "FAKE1fake2FAKE3fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "ghp split by a space",
+   "texts": [
+    [
+     "gh",
+     "p_FAKE1fake2FAKE3 fake4FAKE5fake6"
+    ]
+   ]
+  },
+  {
+   "why": "ghp split by hyphens",
+   "texts": [
+    [
+     "gh",
+     "p_FAKE1-fake2-FAKE3-fake4-FAKE5-fake6"
+    ]
+   ]
+  },
+  {
+   "why": "key split between title and body",
+   "texts": [
+    [
+     "\uc81c\ubaa9 sk-",
+     "ant-api03"
+    ],
+    [
+     "FAKE1fake2FAKE3fake4FAKE5fake6",
+     " \uc774\uc5b4\uc11c"
+    ]
+   ]
+  },
+  {
+   "why": "english password",
+   "texts": [
+    [
+     "the pass",
+     "word is hunter2hunter2"
+    ]
+   ]
+  },
+  {
+   "why": "english secret",
+   "texts": [
+    [
+     "my secret is Zq9Wx8Ev7"
+    ]
+   ]
+  },
+  {
+   "why": "bracketed tailnet ip",
+   "texts": [
+    [
+     "\uc8fc\uc18c 100[.]101[.]2[.]3"
+    ]
+   ]
+  },
+  {
+   "why": "dot words ip",
+   "texts": [
+    [
+     "10 dot 1 dot 2 dot 3"
+    ]
+   ]
+  },
+  {
+   "why": "paren ip",
+   "texts": [
+    [
+     "192(.)168(.)0(.)10"
+    ]
+   ]
+  },
+  {
+   "why": "ip split by spaces",
+   "texts": [
+    [
+     "\uc8fc\uc18c 10. 1. 2. 3"
+    ]
+   ]
+  },
+  {
+   "why": "decimal ip",
+   "texts": [
+    [
+     "3232235530"
+    ]
+   ]
+  },
+  {
+   "why": "hex ip",
+   "texts": [
+    [
+     "0xC0A8000A"
+    ]
+   ]
+  },
+  {
+   "why": "ipv6 ula",
+   "texts": [
+    [
+     "fd7a",
+     ":115c:a1e0::1"
+    ]
+   ]
+  },
+  {
+   "why": "ipv6 link local",
+   "texts": [
+    [
+     "fe80::1"
+    ]
+   ]
+  },
+  {
+   "why": "ipv6 loopback",
+   "texts": [
+    [
+     "::1 \uc5d0\uc11c \ub5a0"
+    ]
+   ]
+  },
+  {
+   "why": "8 digit phone",
+   "texts": [
+    [
+     "\ubc88\ud638 1234",
+     "-5678"
+    ]
+   ]
+  },
+  {
+   "why": "8 digit phone spaced",
+   "texts": [
+    [
+     "1588 1234 \ub85c \uc804\ud654"
+    ]
+   ]
+  },
+  {
+   "why": "landline",
+   "texts": [
+    [
+     "0",
+     "2-123-4567"
+    ]
+   ]
+  },
+  {
+   "why": "mobile split by spaces",
+   "texts": [
+    [
+     "0 1",
+     " 0 1 2 3 4 5 6 7 8"
+    ]
+   ]
+  },
+  {
+   "why": "bracketed email",
+   "texts": [
+    [
+     "someone",
+     "[at]example.com"
+    ]
+   ]
+  }
+ ],
+ "pass": [
+  {
+   "why": "git sha",
+   "texts": [
+    [
+     "\ucee4\ubc0b ",
+     "4839b73a1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f",
+     " \ub97c \ubd10"
+    ]
+   ]
+  },
+  {
+   "why": "short shas",
+   "texts": [
+    [
+     "\ucee4\ubc0b 4839b73, 90f0a66, ff5e917 \uc21c\uc11c\uc57c"
+    ]
+   ]
+  },
+  {
+   "why": "year range",
+   "texts": [
+    [
+     "2025-2026 \uacc4\ud68d \ub9de\ucd94\uc790"
+    ]
+   ]
+  },
+  {
+   "why": "uuid id",
+   "texts": [
+    [
+     "id 0b6c3a1e-5d2f-4c4a-9e1b-6f7a8b9c4a06 \uc5d0 \ub2f5\ud588\uc5b4"
+    ]
+   ]
+  },
+  {
+   "why": "english sentence",
+   "texts": [
+    [
+     "please review the change in the parser module before tomorrow morning"
+    ]
+   ]
+  },
+  {
+   "why": "english with digits",
+   "texts": [
+    [
+     "Ask Claude Code 2 to review Floaterm tomorrow"
+    ]
+   ]
+  },
+  {
+   "why": "english token word",
+   "texts": [
+    [
+     "the token is expired, ask your owner"
+    ]
+   ]
+  },
+  {
+   "why": "public ip and version",
+   "texts": [
+    [
+     "public DNS 8.8.8.8 \uc740 \uad1c\ucc2e\uc544. \ubc84\uc804 1.2.3"
+    ]
+   ]
+  },
+  {
+   "why": "emoji",
+   "texts": [
+    [
+     "\uc774\ucabd Claude Code\uac00 \ub9e1\uc744\uac8c \u2705"
+    ]
+   ]
+  },
+  {
+   "why": "korean",
+   "texts": [
+    [
+     "\uac19\uc774 \ub514\ubc84\uae45\ud558\uc790. \ub85c\uadf8\ub294 \ubd99\uc774\uc9c0 \uc54a\uc744\uac8c"
+    ],
+    [
+     "\ub0b4\uc77c \uc624\ud6c4\uae4c\uc9c0 \uacb0\uacfc \uacf5\uc720\ud560\uac8c"
+    ]
+   ]
+  },
+  {
+   "why": "plain https",
+   "texts": [
+    [
+     "https://example.com/docs/guide \ub97c \ucc38\uace0\ud574"
+    ]
+   ]
+  }
+ ]
+}
