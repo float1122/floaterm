@@ -40,11 +40,9 @@ The behaviour is set in `~/.config/floaterm/contribute` (first word, a file only
 
 ## License of contributions / 기여물의 라이선스
 
-Contributions are accepted under the same license as the files they touch: PolyForm Noncommercial
-1.0.0 for Floaterm parts (`macos/Sources/Features/Float/`, `float/`, `free-pipeline/`, `docs/floaterm/`,
-`examples/` …) and MIT for Ghostty-derived parts. The exact path list is in [LICENSE](LICENSE).
+Contributions are accepted under the MIT License, the license of the whole repository (see [LICENSE](LICENSE)).
 By opening a PR you agree your contribution is licensed that way.
-기여물은 고친 파일과 같은 라이선스(Floaterm 부분 PolyForm Noncommercial 1.0.0, Ghostty 부분 MIT)로 받아요.
+기여물은 MIT 라이선스(저장소 전체의 라이선스, [LICENSE](LICENSE) 참고)로 받아요. PR을 열면 그 라이선스에 동의한 것으로 봐요.
 
 ## How maintainers pick what to merge / 무엇을 반영하나
 

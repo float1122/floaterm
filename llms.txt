@@ -21,4 +21,4 @@ Floaterm is a macOS terminal, forked from Ghostty, where every pane runs a Claud
 
 - [free-pipeline/README.md](https://raw.githubusercontent.com/float1122/floaterm/main/free-pipeline/README.md): free-model panes running Claude Code in a macOS sandbox
 - [DISCLAIMER.md](https://raw.githubusercontent.com/float1122/floaterm/main/DISCLAIMER.md): terms and responsibility
-- [LICENSE](https://raw.githubusercontent.com/float1122/floaterm/main/LICENSE): Ghostty-derived code MIT, Floaterm code PolyForm Noncommercial 1.0.0
+- [LICENSE](https://raw.githubusercontent.com/float1122/floaterm/main/LICENSE): MIT for the whole repository, commercial use allowed

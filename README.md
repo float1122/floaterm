@@ -28,7 +28,7 @@ Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 조율하
 > **먼저 읽어 주세요 — 면책**
 >
 > - 여러 계정·프로필을 쓰는 것과 각 AI 제공자(무료 파이프라인이 쓰는 LLM 제공자 포함)의 약관을 지키는 것은 **전적으로 사용자 책임**이에요. 한 사람이 여러 계정을 쓰는 것은 제공자 약관에 어긋날 수 있어요.
-> - 계정 정지·이용 제한·약관 위반 판정·데이터 손실·비용 등 **어떤 불이익에도 개발자·기여자는 책임지지 않아요.** 소프트웨어는 라이선스(Ghostty 부분 MIT, Floaterm 부분 PolyForm Noncommercial 1.0.0)대로 "있는 그대로" 제공돼요.
+> - 계정 정지·이용 제한·약관 위반 판정·데이터 손실·비용 등 **어떤 불이익에도 개발자·기여자는 책임지지 않아요.** 소프트웨어는 MIT 라이선스대로 "있는 그대로" 제공돼요.
 > - Floaterm은 **공식 제품이 아니고 Anthropic과 제휴 관계가 없어요.** Claude, Claude Code, Anthropic은 각 소유자의 상표예요.
 > - 무료 등급 중엔 입력을 학습에 쓰는 곳이 있어요. 비밀값·고객 데이터는 무료 모델에 보내지 마세요.
 >
@@ -138,9 +138,9 @@ bin/flh start && bin/flh status    # 로컬 라우터(127.0.0.1:3001)와 모델�
 
 ## 라이선스
 
-**상업적 판매·유료 재배포 금지, 개인·비영리 사용 가능.**
+**라이선스: MIT — 상업적 사용 가능.** 저장소 전체가 MIT 라이선스예요(Ghostty에서 온 코드와 Floaterm contributors 코드 모두). 자세한 건 [LICENSE](LICENSE).
 
-두 라이선스가 경로별로 나뉘어요 — Ghostty에서 온 코드는 MIT, Floaterm contributors 코드(`macos/Sources/Features/Float/`, `float/`, `free-pipeline/`, `docs/floaterm/`, `examples/` 등)는 PolyForm Noncommercial 1.0.0. 자세한 경로 목록과 전문은 [LICENSE](LICENSE). 이전에 공개된 버전은 MIT로 나갔고 그 사본은 그대로 MIT예요. Ghostty 원래 README: [README.ghostty.md](README.ghostty.md).
+Ghostty 원래 README: [README.ghostty.md](README.ghostty.md).
 Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Anthropic과 관계없는 독립 프로젝트예요.
 
 ---
@@ -149,7 +149,7 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Floaterm: Float AGI Project** is a macOS terminal for coordinating many Claude Code sessions. It is a fork of Ghostty where every pane runs a Claude Code session and one controller pane directs the rest. (Not related to the vim-floaterm plugin.)
 
-> **Disclaimer.** Using several accounts or profiles, and complying with each AI provider's terms (including the LLM providers used by the free pipeline), is entirely your responsibility; one person using several accounts may violate a provider's terms. The developers and contributors accept no liability for account suspension or restriction, terms-violation findings, data loss, costs or any other harm. Provided "as is" under the licenses in [LICENSE](LICENSE) (Ghostty parts MIT, Floaterm parts PolyForm Noncommercial 1.0.0). Floaterm is not an official product and is not affiliated with or endorsed by Anthropic; Claude, Claude Code and Anthropic are trademarks of their owners. Do not send secrets to free models. Full text: [DISCLAIMER.md](DISCLAIMER.md).
+> **Disclaimer.** Using several accounts or profiles, and complying with each AI provider's terms (including the LLM providers used by the free pipeline), is entirely your responsibility; one person using several accounts may violate a provider's terms. The developers and contributors accept no liability for account suspension or restriction, terms-violation findings, data loss, costs or any other harm. Provided "as is" under the MIT License, see [LICENSE](LICENSE). Floaterm is not an official product and is not affiliated with or endorsed by Anthropic; Claude, Claude Code and Anthropic are trademarks of their owners. Do not send secrets to free models. Full text: [DISCLAIMER.md](DISCLAIMER.md).
 
 **Highlights**
 
@@ -171,4 +171,4 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 
 **Free pipeline:** [free-pipeline/README.md](free-pipeline/README.md). **Daily workflows:** [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md). **Assistant mode** (errands: log in, buy, mail, social, calls; asks before money or anything going out): [docs/floaterm/ASSISTANT.md](docs/floaterm/ASSISTANT.md).
 
-License: Ghostty-derived code under MIT, Floaterm contributors' code under PolyForm Noncommercial 1.0.0 — see [LICENSE](LICENSE) for the path list. No commercial sale or paid redistribution; personal and noncommercial use is fine.
+License: MIT for the whole repository (Ghostty-derived code and Floaterm contributors' code). Commercial use is allowed. See [LICENSE](LICENSE).
