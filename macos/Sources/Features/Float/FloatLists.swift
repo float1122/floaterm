@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import OSLog
 
@@ -24,6 +25,8 @@ enum FloatListRules {
     static let minTTL = 30
     static let maxTTL = 7 * 24 * 3600
     static let builtIn = ["accounts", "jobs", "panes", "todos"]
+    /// Built-ins only the controller pane may read or refresh (like panes_list and accounts_rank).
+    static let controllerOnly: Set<String> = ["accounts", "panes"]
     /// Names a collector may not take: the built-ins and the define queue folder.
     static let reserved = Set(builtIn + ["pending"])
     /// Field names dropped from every row (case-insensitive substring).
@@ -435,17 +438,43 @@ enum FloatListDefine {
         let object: [String: Any] = ["name": name, "command": trimmed, "ttlSec": FloatListRules.clampTTL(ttlSec),
                                      "requestedBy": String(requestedBy.prefix(64)), "requestedAt": FloatMobileProtocol.timestamp(now)]
         let url = pending.appendingPathComponent(name + ".json")
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-              (try? FloatPeerFiles.writePrivate(data, to: url)) != nil else { return .failure(.init("write")) }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+            return .failure(.init("write"))
+        }
+        return createOnce(data, at: url)
+    }
+
+    /// Writes a whole temp file, then hard-links it to `url`: link(2) fails if `url` exists, so a pending
+    /// request is never replaced, and a reader never sees half a file.
+    private static func createOnce(_ data: Data, at url: URL) -> Result<URL, FloatListProblem> {
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return .failure(.init("write")) }
+        defer { unlink(temp.path) }
+        let written = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+        fchmod(fd, 0o600)
+        close(fd)
+        guard written == data.count else { return .failure(.init("write")) }
+        guard link(temp.path, url.path) == 0 else { return .failure(.init(errno == EEXIST ? "already_pending" : "write")) }
         return .success(url)
     }
 
-    /// Queued requests, by name.
-    static func pending(folder: URL) -> [[String: Any]] {
+    /// Hex SHA-256 of the command's UTF-8: what the controller reviewed and passes back to list_approve.
+    static func hash(_ command: String) -> String {
+        SHA256.hash(data: Data(command.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Queued requests, by name, for the controller: the command masked (redacted and scrubbed), plus the
+    /// sha256 of the command as stored, which list_approve must be given back.
+    static func pending(folder: URL, scrub: (String) -> String) -> [[String: Any]] {
         let pending = pendingFolder(folder)
         let names = (try? FileManager.default.contentsOfDirectory(atPath: pending.path)) ?? []
-        return names.filter { $0.hasSuffix(".json") }.sorted().compactMap { file in
-            load(String(file.dropLast(5)), folder: folder)
+        return names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted().compactMap { file in
+            guard let request = load(String(file.dropLast(5)), folder: folder), let command = request["command"] as? String else { return nil }
+            var entry: [String: Any] = ["name": request["name"] ?? "", "command": FloatListRules.masked(command, scrub: scrub),
+                                        "sha256": hash(command)]
+            for key in ["ttlSec", "requestedBy", "requestedAt"] { entry[key] = request[key] }
+            return entry
         }
     }
 
@@ -458,10 +487,14 @@ enum FloatListDefine {
     }
 
     /// Installs a queued request as `lists.d/<name>` (mode 700) plus `<name>.conf` with its TTL.
-    static func approve(name: String, folder: URL, uid: uid_t = getuid()) -> Result<URL, FloatListProblem> {
+    /// `sha256` is the hash from the pending listing; the command is read once and installed only if its hash
+    /// still matches, so a request swapped after review is refused.
+    static func approve(name: String, sha256: String?, folder: URL, uid: uid_t = getuid()) -> Result<URL, FloatListProblem> {
         guard let request = load(name, folder: folder), let command = request["command"] as? String else {
             return .failure(.init("no_request"))
         }
+        guard let reviewed = sha256?.lowercased(), !reviewed.isEmpty else { return .failure(.init("missing_sha256")) }
+        guard hash(command) == reviewed else { return .failure(.init("sha256_mismatch")) }
         guard FloatCollectorRunner.folderIsPrivate(folder, uid: uid) else { return .failure(.init("folder_not_private")) }
         let target = folder.appendingPathComponent(name)
         var info = stat()

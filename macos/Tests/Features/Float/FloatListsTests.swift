@@ -354,19 +354,36 @@ struct FloatListAtomicTests {
 // MARK: 6. MCP tools
 
 struct FloatListToolsTests {
+    static let me = FloatListCaller(isController: false, paneID: "PANE-A", role: "worker-a", sessionID: "s-a")
+    static let other = FloatListCaller(isController: false, paneID: "PANE-B", role: "worker-b", sessionID: "s-b")
+    static let controller = FloatListCaller(isController: true, paneID: "PANE-C", role: "lead", sessionID: "s-c")
+
+    /// All four built-ins: `rows` panes, two accounts, to-dos and jobs of two sessions.
     private func setup(rows: Int = 3) throws -> (FloatListRefresher, FakeLists.Clock) {
         let root = FakeLists.root()
         let clock = FakeLists.Clock()
         let refresher = try FakeLists.refresher(root, clock: clock, builtIn: { name in
-            name == "panes" ? (0..<rows).map { ["paneID": "P-\($0)", "role": "worker-a"] } : nil
+            switch name {
+            case "panes": return (0..<rows).map { ["paneID": "P-\($0)", "role": "worker-a"] }
+            case "accounts": return [["profileID": "acct-a", "remaining5h": 40], ["profileID": "acct-b", "remaining5h": 10]]
+            case "todos": return [["id": "T-A", "title": "mine", "assignee": "session:s-a"],
+                                  ["id": "T-B", "title": "theirs", "assignee": "session:s-b"],
+                                  ["id": "T-C", "title": "lead", "assignee": "controller"]]
+            case "jobs": return [["kind": "subagents", "paneID": "pane-a", "count": 2],
+                                 ["kind": "subagents", "paneID": "PANE-B", "count": 1],
+                                 ["kind": "schedule", "id": "J-1", "target": "role:Worker-A", "text": "check a"],
+                                 ["kind": "schedule", "id": "J-2", "target": "pane:PANE-A", "text": "check pane a"],
+                                 ["kind": "schedule", "id": "J-3", "target": "role:worker-b", "text": "check b"]]
+            default: return nil
+            }
         })
-        _ = refresher.refresh("panes", manual: false)
+        for name in FloatListRules.builtIn { _ = refresher.refresh(name, manual: false) }
         return (refresher, clock)
     }
 
     private func call(_ tool: String, _ args: [String: Any] = [:], _ refresher: FloatListRefresher,
-                      controller: Bool = false) -> Result<String, FloatBrowserControl.ControlError> {
-        FloatListTools.execute(tool: tool, args: args, isController: controller, caller: "worker-a", refresher: refresher)
+                      as caller: FloatListCaller = me) -> Result<String, FloatBrowserControl.ControlError> {
+        FloatListTools.execute(tool: tool, args: args, caller: caller, refresher: refresher)
     }
 
     private func object(_ result: Result<String, FloatBrowserControl.ControlError>) throws -> [String: Any] {
@@ -374,9 +391,13 @@ struct FloatListToolsTests {
         return try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     }
 
+    private func ids(_ result: Result<String, FloatBrowserControl.ControlError>) throws -> [String] {
+        (try object(result)["rows"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    }
+
     @Test func listsAllNeverReturnsRows() throws {
         let (refresher, _) = try setup()
-        let result = call("lists_all", [:], refresher)
+        let result = call("lists_all", [:], refresher, as: Self.controller)
         let text = try result.mapError { _ in CocoaError(.fileReadUnknown) }.get()
         #expect(!text.contains("P-0"))
         let lists = try #require(try object(result)["lists"] as? [[String: Any]])
@@ -386,17 +407,49 @@ struct FloatListToolsTests {
         #expect(panes["generatedAt"] is String)
     }
 
+    @Test func panesAndAccountsAreControllerOnly() throws {
+        let (refresher, _) = try setup()
+        for name in ["panes", "accounts"] {
+            if case .success = call("list_get", ["name": name], refresher) { Issue.record("\(name) read by a session") }
+            if case .success = call("list_refresh", ["name": name], refresher) { Issue.record("\(name) refreshed by a session") }
+            #expect((try? call("list_get", ["name": name], refresher, as: Self.controller).get()) != nil)
+        }
+        let mine = try #require(try object(call("lists_all", [:], refresher))["lists"] as? [[String: Any]])
+        #expect(Set(mine.compactMap { $0["name"] as? String }) == ["jobs", "todos"])
+        let all = try #require(try object(call("lists_all", [:], refresher, as: Self.controller))["lists"] as? [[String: Any]])
+        #expect(Set(all.compactMap { $0["name"] as? String }) == Set(FloatListRules.builtIn))
+    }
+
+    @Test func todosAndJobsShowOnlyTheCallersOwnRows() throws {
+        let (refresher, _) = try setup()
+        #expect(try ids(call("list_get", ["name": "todos"], refresher)) == ["T-A"])
+        #expect(try ids(call("list_get", ["name": "todos"], refresher, as: Self.other)) == ["T-B"])
+        #expect(Set(try ids(call("list_get", ["name": "todos"], refresher, as: Self.controller))) == ["T-A", "T-B", "T-C"])
+        let jobs = try object(call("list_get", ["name": "jobs"], refresher))
+        let rows = try #require(jobs["rows"] as? [[String: Any]])
+        #expect(Set(rows.compactMap { $0["id"] as? String }) == ["J-1", "J-2"])
+        #expect(rows.filter { $0["kind"] as? String == "subagents" }.compactMap { ($0["count"] as? NSNumber)?.intValue } == [2])
+        #expect(jobs["total"] as? Int == 3)
+        // The row counts in lists_all follow the same filter.
+        let lists = try #require(try object(call("lists_all", [:], refresher))["lists"] as? [[String: Any]])
+        #expect(lists.first { $0["name"] as? String == "todos" }?["rows"] as? Int == 1)
+        // A pane with no session or role sees nothing of anyone's.
+        let stranger = FloatListCaller(isController: false, paneID: "PANE-Z", role: nil, sessionID: nil)
+        #expect(try ids(call("list_get", ["name": "todos"], refresher, as: stranger)).isEmpty)
+        #expect(try ids(call("list_get", ["name": "jobs"], refresher, as: stranger)).isEmpty)
+    }
+
     @Test func listGetHasADefaultAndACap() throws {
         let (refresher, clock) = try setup(rows: 500)
-        var got = try object(call("list_get", ["name": "panes"], refresher))
+        var got = try object(call("list_get", ["name": "panes"], refresher, as: Self.controller))
         #expect((got["rows"] as? [Any])?.count == 100)
         #expect(got["total"] as? Int == 500)
-        got = try object(call("list_get", ["name": "panes", "limit": 10_000], refresher))
+        got = try object(call("list_get", ["name": "panes", "limit": 10_000], refresher, as: Self.controller))
         #expect((got["rows"] as? [Any])?.count == 500)
-        got = try object(call("list_get", ["name": "panes", "limit": 2], refresher))
+        got = try object(call("list_get", ["name": "panes", "limit": 2], refresher, as: Self.controller))
         #expect((got["rows"] as? [Any])?.count == 2)
         clock.advance(601)
-        got = try object(call("list_get", ["name": "panes"], refresher))
+        got = try object(call("list_get", ["name": "panes"], refresher, as: Self.controller))
         #expect(got["stale"] as? Bool == true)
         if case .success = call("list_get", ["name": "nope"], refresher) { Issue.record("unknown list read") }
         if case .success = call("list_get", ["name": "../x"], refresher) { Issue.record("bad name read") }
@@ -405,11 +458,17 @@ struct FloatListToolsTests {
     @Test func listRefreshAnswersWithTheOutcome() throws {
         let (refresher, clock) = try setup()
         clock.advance(31)
-        #expect((try? call("list_refresh", ["name": "panes"], refresher).get())?.contains("panes") == true)
-        guard case .failure(let limited) = call("list_refresh", ["name": "panes"], refresher) else {
+        #expect((try? call("list_refresh", ["name": "todos"], refresher).get())?.contains("todos") == true)
+        guard case .failure(let limited) = call("list_refresh", ["name": "todos"], refresher) else {
             Issue.record("second refresh not limited"); return
         }
         #expect(limited.message.contains("30"))
+    }
+
+    /// The pending entry's sha256 as the controller sees it.
+    private func pendingHash(_ name: String, _ refresher: FloatListRefresher) throws -> String {
+        let pending = try object(call("list_approve", [:], refresher, as: Self.controller))["pending"] as? [[String: Any]]
+        return try #require(pending?.first { $0["name"] as? String == name }?["sha256"] as? String)
     }
 
     @Test func defineOnlyQueuesUntilTheControllerApproves() throws {
@@ -427,12 +486,17 @@ struct FloatListToolsTests {
             Issue.record("secret queued")
         }
         // A session cannot approve.
-        if case .success = call("list_approve", ["name": "demo-hosts"], refresher) { Issue.record("non-controller approved") }
+        let hash = try pendingHash("demo-hosts", refresher)
+        if case .success = call("list_approve", ["name": "demo-hosts", "sha256": hash], refresher) { Issue.record("non-controller approved") }
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("demo-hosts").path))
-        // The controller sees the queue and approves.
-        let pending = try object(call("list_approve", [:], refresher, controller: true))
-        #expect((pending["pending"] as? [[String: Any]])?.first?["name"] as? String == "demo-hosts")
-        #expect((try? call("list_approve", ["name": "demo-hosts"], refresher, controller: true).get()) != nil)
+        // The controller sees the queue (who asked, the command, its hash) and approves with the hash.
+        let pending = try #require(try object(call("list_approve", [:], refresher, as: Self.controller))["pending"] as? [[String: Any]])
+        let entry = try #require(pending.first)
+        #expect(entry["name"] as? String == "demo-hosts")
+        #expect(entry["requestedBy"] as? String == "worker-a")
+        #expect(entry["command"] as? String == body)
+        #expect(hash.count == 64 && hash.allSatisfy(\.isHexDigit))
+        #expect((try? call("list_approve", ["name": "demo-hosts", "sha256": hash], refresher, as: Self.controller).get()) != nil)
         var info = stat()
         #expect(lstat(dir.appendingPathComponent("demo-hosts").path, &info) == 0)
         #expect(info.st_mode & 0o777 == 0o700)
@@ -441,9 +505,49 @@ struct FloatListToolsTests {
         #expect(refresher.refresh("demo-hosts", manual: false) == .refreshed(rows: 1))
         // Reject removes a request without installing.
         _ = try call("list_define", ["name": "other-list", "command": body], refresher).get()
-        _ = try call("list_approve", ["name": "other-list", "reject": true], refresher, controller: true).get()
+        _ = try call("list_approve", ["name": "other-list", "reject": true], refresher, as: Self.controller).get()
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("other-list").path))
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("pending/other-list.json").path))
+    }
+
+    @Test func aPendingRequestCannotBeSwappedAfterReview() throws {
+        let (refresher, _) = try setup()
+        let dir = refresher.folder
+        let reviewed = "echo '\(FakeLists.rowsJSON([["path": "/path/to/x"]]))'"
+        _ = try call("list_define", ["name": "demo-hosts", "command": reviewed], refresher).get()
+        let hash = try pendingHash("demo-hosts", refresher)
+        // Another request under the same name is refused while one is pending, and the first stays as it was.
+        if case .success = call("list_define", ["name": "demo-hosts", "command": "echo swapped"], refresher, as: Self.other) {
+            Issue.record("pending request overwritten")
+        }
+        let pending = try #require(try object(call("list_approve", [:], refresher, as: Self.controller))["pending"] as? [[String: Any]])
+        #expect(pending.first?["command"] as? String == reviewed)
+        #expect(pending.first?["requestedBy"] as? String == "worker-a")
+        // Approval needs the reviewed hash.
+        if case .success = call("list_approve", ["name": "demo-hosts"], refresher, as: Self.controller) { Issue.record("approved without hash") }
+        if case .success = call("list_approve", ["name": "demo-hosts", "sha256": String(repeating: "0", count: 64)], refresher, as: Self.controller) {
+            Issue.record("approved with a wrong hash")
+        }
+        // The file changed on disk after review: the reviewed hash no longer matches.
+        let file = dir.appendingPathComponent("pending/demo-hosts.json")
+        var request = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        request["command"] = "echo swapped"
+        try JSONSerialization.data(withJSONObject: request).write(to: file)
+        if case .success = call("list_approve", ["name": "demo-hosts", "sha256": hash], refresher, as: Self.controller) {
+            Issue.record("swapped command installed")
+        }
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("demo-hosts").path))
+    }
+
+    @Test func pendingCommandsAreMaskedForTheController() throws {
+        let root = FakeLists.root()
+        let filled = "filled-value-123"
+        let refresher = try FakeLists.refresher(root, scrub: { $0.replacingOccurrences(of: filled, with: "[FILLED]") })
+        _ = try FloatListDefine.request(name: "demo-hosts", command: "echo \(filled)", ttlSec: nil, requestedBy: "worker-a",
+                                        folder: refresher.folder, now: Date()).get()
+        let text = try call("list_approve", [:], refresher, as: Self.controller).mapError { _ in CocoaError(.fileReadUnknown) }.get()
+        #expect(!text.contains(filled))
+        #expect(text.contains("[FILLED]"))
     }
 
     @Test(.needsSourceTree) func serverDeclaresTheTools() throws {
