@@ -11,6 +11,9 @@ final class AppModel: ObservableObject {
         case connecting
         case connected
         case unreachable(String)
+        /// The Mac said it no longer knows this phone. That answer is unauthenticated, so the keys stay
+        /// until the user confirms (`forgetMac`).
+        case needsRepair(String)
     }
 
     enum ChatMode: String { case talk, screens }
@@ -25,6 +28,11 @@ final class AppModel: ObservableObject {
     @Published var locked = false
 
     private(set) var client: RemoteClient?
+    /// Removes the stored pairing and keys; replaced in tests.
+    var forgetStored: () -> Void = {
+        PairedMac.forget()
+        RemoteKeyStore.forget()
+    }
     let fakeData: Bool
     private static let logger = Logger(subsystem: "floaterm-remote", category: "app")
     /// Lines of tail on each card of 화면으로 보기.
@@ -97,11 +105,7 @@ final class AppModel: ObservableObject {
                     self.link = .connected
                     self.subscribe()
                 } catch {
-                    Self.logger.error("connect failed: \(String(describing: error), privacy: .public)")
-                    self.link = .unreachable(Self.describe(error))
-                    if case RemoteClientError.server(_, let code) = error, ["unknown_device", "device_expired"].contains(code) {
-                        self.forgetMac()
-                    }
+                    self.connectFailed(error)
                 }
             }
         } catch {
@@ -109,16 +113,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Never deletes anything: an unknown or expired device only asks the user to pair again.
+    func connectFailed(_ error: Error) {
+        Self.logger.error("connect failed: \(String(describing: error), privacy: .public)")
+        if case RemoteClientError.server(_, let code) = error, ["unknown_device", "device_expired"].contains(code) {
+            link = .needsRepair(code == "device_expired" ? "이 폰의 연결이 만료됐대. 다시 연결해야 해" : "맥이 이 폰을 모른대. 다시 연결해야 해")
+        } else {
+            link = .unreachable(Self.describe(error))
+        }
+    }
+
     func disconnect() {
         client?.closeSocket()
         client = nil
-        if mac != nil, !fakeData { link = .unreachable("앱이 뒤로 가서 연결을 닫았어") }
+        if mac != nil, !fakeData, !isNeedsRepair { link = .unreachable("앱이 뒤로 가서 연결을 닫았어") }
     }
 
     func forgetMac() {
         disconnect()
-        PairedMac.forget()
-        RemoteKeyStore.forget()
+        forgetStored()
         mac = nil
         panes = []
         link = .unpaired
@@ -129,6 +142,11 @@ final class AppModel: ObservableObject {
         self.mac = mac
         locked = false
         connect()
+    }
+
+    var isNeedsRepair: Bool {
+        if case .needsRepair = link { return true }
+        return false
     }
 
     static func describe(_ error: Error) -> String {

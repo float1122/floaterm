@@ -10,14 +10,24 @@ struct ScreensView: View {
                 ContentUnavailableView("보이는 패널이 없어", systemImage: "rectangle.on.rectangle",
                                        description: Text("맥에 연결되면 모든 세션의 화면이 여기에 나와."))
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(sortedPanes) { pane in
-                            NavigationLink(value: pane.id) { PaneCard(pane: pane) }
-                                .buttonStyle(.plain)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(sortedPanes) { pane in
+                                NavigationLink(value: pane.id) { PaneCard(pane: pane) }
+                                    .buttonStyle(.plain)
+                                    .id(pane.id)
+                            }
+                        }
+                        .padding()
+                    }
+                    .tabBarClearance()
+                    .onAppear {
+                        // Screenshots only (`-ScrollToBottom YES` with fake data): show the last card.
+                        if model.fakeData, UserDefaults.standard.bool(forKey: "ScrollToBottom"), let last = sortedPanes.last {
+                            DispatchQueue.main.async { proxy.scrollTo(last.id, anchor: .bottom) }
                         }
                     }
-                    .padding()
                 }
             }
         }
@@ -89,6 +99,14 @@ struct StateBadge: View {
     }
 }
 
+extension View {
+    /// Extra room after the last row of a scroll list so it clears the floating tab bar. The tab bar's own
+    /// height comes from the safe area; this margin only adds breathing room on top of it.
+    func tabBarClearance() -> some View {
+        contentMargins(.bottom, 24, for: .scrollContent)
+    }
+}
+
 /// Monospaced, read-only, selectable terminal text.
 struct TerminalText: View {
     let text: String
@@ -132,6 +150,7 @@ struct PaneDetailView: View {
                 ProgressView().padding(.top, 40)
             }
         }
+        .tabBarClearance()
         .navigationTitle(model.panes.first { $0.id == paneID }?.displayName ?? "화면")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

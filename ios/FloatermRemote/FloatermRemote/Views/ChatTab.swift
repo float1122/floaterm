@@ -31,6 +31,7 @@ struct ChatTab: View {
 /// One line about the connection when it is not simply connected.
 struct LinkBanner: View {
     @EnvironmentObject private var model: AppModel
+    @State private var confirmForget = false
 
     var body: some View {
         switch model.link {
@@ -42,6 +43,16 @@ struct LinkBanner: View {
             Label("연결된 맥이 없어. 설정에서 연결해", systemImage: "link").banner()
         case .unreachable(let reason):
             Label(reason, systemImage: "exclamationmark.triangle").banner()
+        case .needsRepair(let reason):
+            VStack(spacing: 6) {
+                Label(reason, systemImage: "exclamationmark.triangle")
+                Button("연결 정보 지우고 다시 연결") { confirmForget = true }.font(.footnote.bold())
+            }
+            .banner()
+            .confirmationDialog("이 폰의 키와 연결 정보를 지울까? 지운 뒤 맥에서 새 QR로 다시 연결해.", isPresented: $confirmForget,
+                                titleVisibility: .visible) {
+                Button("지우기", role: .destructive) { model.forgetMac() }
+            }
         }
     }
 }
@@ -57,5 +68,6 @@ struct ConversationView: View {
     var body: some View {
         ContentUnavailableView("대화 기록이 없어", systemImage: "bubble.left",
                                description: Text("컨트롤러와 주고받은 말이 여기에 쌓여."))
+            .tabBarClearance()
     }
 }

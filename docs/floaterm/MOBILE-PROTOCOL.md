@@ -590,8 +590,13 @@ write (`mobile_send`, `mobile_prompt_answer`, `mobile_ask_answered`, …) with l
 
 On the Mac (Settings ▸ 모바일): 「끊기」 per device, or 「모든 기기 끊기」. The device is removed from
 `~/.config/floaterm/mobile-devices.json` (mode 600), its sessions are dropped and any open connection
-(including the WebSocket) is closed at once. The phone sees `401 unknown_device` and returns to the
-pairing screen.
+(including the WebSocket) is closed at once. The phone sees `401 unknown_device` (or `410 device_expired`)
+and shows 「다시 연결 필요」. That answer is plain JSON and unauthenticated, so the phone deletes its keys
+and pairing only when the user confirms, never on its own.
+
+On the phone, a 2xx answer to a signed request is accepted only sealed (`application/octet-stream`,
+`X-FT-Seq` equal to the request's, opens with km2c); a plain 2xx is treated as a different Mac. Responses
+with a `Content-Length` that is not plain digits or is over 256 KiB (the largest message, §7) are refused.
 
 ## 13. Test vectors
 

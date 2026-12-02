@@ -24,6 +24,7 @@ struct SettingsTab: View {
                     Text("맥에서 받은 설정이 없어").foregroundStyle(.secondary)
                 }
             }
+            .tabBarClearance()
             .navigationTitle("설정")
             .sheet(isPresented: $pairing) { PairingView() }
             .confirmationDialog("이 폰의 키와 연결 정보를 지울까? 맥 쪽 기기 목록은 맥 설정에서 지워.", isPresented: $confirmForget,

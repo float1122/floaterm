@@ -9,6 +9,11 @@ struct RemoteHTTPResponse: Equatable {
 
     func header(_ name: String) -> String? { headers[name.lowercased()] }
 
+    /// Largest response body: the protocol's maximum message size (§7, §9).
+    static let maxBody = 256 * 1024
+    /// Largest header block (§9).
+    static let maxHead = 8 * 1024
+
     /// Parses a complete response (the Mac closes the connection after it). Nil while incomplete or malformed.
     static func parse(_ data: Data) -> RemoteHTTPResponse? {
         guard let end = data.range(of: Data("\r\n\r\n".utf8)),
@@ -22,7 +27,16 @@ struct RemoteHTTPResponse: Equatable {
             headers[line[..<colon].lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
         let body = data[end.upperBound...]
-        let length = headers["content-length"].flatMap(Int.init) ?? body.count
+        let length: Int
+        if let declared = headers["content-length"] {
+            // Digits only (no sign, no spaces), and never more than the protocol's largest message.
+            guard !declared.isEmpty, declared.count <= 7, declared.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = Int(declared), value <= maxBody else { return nil }
+            length = value
+        } else {
+            guard body.count <= maxBody else { return nil }
+            length = body.count
+        }
         guard body.count >= length else { return nil }
         return RemoteHTTPResponse(status: status, headers: headers, body: Data(body.prefix(length)))
     }
@@ -48,7 +62,7 @@ enum RemoteTransportError: Error, Equatable {
 /// Raw TCP (Network.framework), so the request line and headers are exactly what was signed.
 enum RemoteHTTP {
     static let timeout: TimeInterval = 15
-    static let maxResponse = 1 << 20
+    static let maxResponse = RemoteHTTPResponse.maxHead + RemoteHTTPResponse.maxBody
 
     static func send(host: String, port: UInt16, request: Data) async throws -> RemoteHTTPResponse {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { throw RemoteTransportError.unreachable }

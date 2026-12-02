@@ -190,6 +190,9 @@ final class RemoteClient {
         return try Self.openResponse(response, session: built.session, seq: built.seq)
     }
 
+    /// §6: an answer to a signed request is sealed with km2c under the request's seq. A 2xx is accepted only
+    /// sealed (`application/octet-stream`, matching `X-FT-Seq`, opens); plain JSON is read only as an error body
+    /// (errors before the Mac authenticated the request are plain), and anything else is `wrongMac`.
     static func openResponse(_ response: RemoteHTTPResponse, session: Session, seq: UInt64) throws -> [String: Any] {
         let object: [String: Any]
         if response.header("content-type") == "application/octet-stream" {
@@ -198,6 +201,7 @@ final class RemoteClient {
                   let opened = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any] else { throw RemoteClientError.wrongMac }
             object = opened
         } else {
+            guard !(200..<300).contains(response.status) else { throw RemoteClientError.wrongMac }
             object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] ?? [:]
         }
         guard (200..<300).contains(response.status) else {

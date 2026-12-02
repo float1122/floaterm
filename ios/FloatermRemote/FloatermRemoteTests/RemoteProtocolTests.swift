@@ -142,3 +142,110 @@ final class RemoteProtocolTests: XCTestCase {
         XCTAssertFalse(text.contains("Content-Type"))
     }
 }
+
+/// Answers to signed requests (§6) and the HTTP framing limits.
+final class RemoteResponseTests: XCTestCase {
+    let session = RemoteClient.Session(id: "00112233445566778899aabbccddeeff",
+                                       keys: RemoteProtocol.SessionKeys(c2m: SymmetricKey(size: .bits256), m2c: SymmetricKey(size: .bits256),
+                                                                        confirm: Data()))
+
+    func sealedResponse(status: Int = 200, seq: UInt64, headerSeq: String? = nil, json: String = #"{"ok":true}"#) -> RemoteHTTPResponse {
+        let sealed = RemoteProtocol.seal(Data(json.utf8), key: session.keys.m2c, direction: .m2c, channel: .http, session: session.id, seq: seq)!
+        return RemoteHTTPResponse(status: status, headers: ["content-type": "application/octet-stream", "x-ft-seq": headerSeq ?? String(seq)],
+                                  body: sealed)
+    }
+
+    func testSealedAnswerOpens() throws {
+        let object = try RemoteClient.openResponse(sealedResponse(seq: 5), session: session, seq: 5)
+        XCTAssertEqual(object["ok"] as? Bool, true)
+    }
+
+    func testPlainSuccessIsRejected() {
+        for type in ["application/json", "text/plain", ""] {
+            let response = RemoteHTTPResponse(status: 200, headers: ["content-type": type, "x-ft-seq": "5"], body: Data(#"{"panes":[]}"#.utf8))
+            XCTAssertThrowsError(try RemoteClient.openResponse(response, session: session, seq: 5)) {
+                XCTAssertEqual($0 as? RemoteClientError, .wrongMac)
+            }
+        }
+    }
+
+    func testWrongSeqIsRejected() {
+        // Header says another seq.
+        XCTAssertThrowsError(try RemoteClient.openResponse(sealedResponse(seq: 5, headerSeq: "6"), session: session, seq: 5)) {
+            XCTAssertEqual($0 as? RemoteClientError, .wrongMac)
+        }
+        // Sealed under another seq (replayed answer) with a matching header.
+        XCTAssertThrowsError(try RemoteClient.openResponse(sealedResponse(seq: 4, headerSeq: "5"), session: session, seq: 5)) {
+            XCTAssertEqual($0 as? RemoteClientError, .wrongMac)
+        }
+        // Sealed with some other key.
+        let other = RemoteProtocol.seal(Data("{}".utf8), key: SymmetricKey(size: .bits256), direction: .m2c, channel: .http, session: session.id, seq: 5)!
+        let forged = RemoteHTTPResponse(status: 200, headers: ["content-type": "application/octet-stream", "x-ft-seq": "5"], body: other)
+        XCTAssertThrowsError(try RemoteClient.openResponse(forged, session: session, seq: 5))
+    }
+
+    func testPlainErrorIsReadAsAnError() {
+        let response = RemoteHTTPResponse(status: 401, headers: ["content-type": "application/json"],
+                                          body: Data(#"{"error":{"code":"session_expired"}}"#.utf8))
+        XCTAssertThrowsError(try RemoteClient.openResponse(response, session: session, seq: 5)) {
+            XCTAssertEqual($0 as? RemoteClientError, .server(status: 401, code: "session_expired"))
+        }
+        // A sealed error opens and reports its code.
+        XCTAssertThrowsError(try RemoteClient.openResponse(sealedResponse(status: 404, seq: 5, json: #"{"error":{"code":"not_found"}}"#),
+                                                           session: session, seq: 5)) {
+            XCTAssertEqual($0 as? RemoteClientError, .server(status: 404, code: "not_found"))
+        }
+    }
+
+    func testBadContentLengthIsRejected() {
+        func response(_ length: String, body: String = "{}") -> Data {
+            Data("HTTP/1.1 200 OK\r\nContent-Length: \(length)\r\n\r\n\(body)".utf8)
+        }
+        XCTAssertNotNil(RemoteHTTPResponse.parse(response("2")))
+        for bad in ["-1", "-0", "abc", "2x", "+2", " ", "0x2", "99999999999999999999", String(RemoteHTTPResponse.maxBody + 1)] {
+            XCTAssertNil(RemoteHTTPResponse.parse(response(bad)), bad)
+        }
+        // No Content-Length and a body over the limit.
+        let big = Data("HTTP/1.1 200 OK\r\n\r\n".utf8) + Data(repeating: 0x61, count: RemoteHTTPResponse.maxBody + 1)
+        XCTAssertNil(RemoteHTTPResponse.parse(big))
+    }
+}
+
+/// An unauthenticated "unknown device" answer must not delete the pairing.
+@MainActor
+final class AppModelRepairTests: XCTestCase {
+    func model() -> (AppModel, () -> Int) {
+        let defaults = UserDefaults(suiteName: "repair-tests-\(UUID().uuidString)")!
+        let model = AppModel(arguments: defaults)
+        var forgotten = 0
+        model.forgetStored = { forgotten += 1 }
+        model.mac = PairedMac(host: "mac.example-tailnet.ts.net", port: 47822, name: "Work Mac", device: "0123456789abcdef", macKx: "",
+                              expiresAt: "2027-03-01T00:00:00Z")
+        return (model, { forgotten })
+    }
+
+    func testDeviceErrorsKeepTheKeysUntilTheUserConfirms() {
+        for (status, code) in [(401, "unknown_device"), (410, "device_expired")] {
+            let (model, forgotten) = model()
+            model.connectFailed(RemoteClientError.server(status: status, code: code))
+            XCTAssertEqual(forgotten(), 0, code)
+            XCTAssertNotNil(model.mac, code)
+            XCTAssertTrue(model.isNeedsRepair, code)
+            // Going to the background does not hide the repair state either.
+            model.disconnect()
+            XCTAssertTrue(model.isNeedsRepair, code)
+            // Only the user's confirmation deletes.
+            model.forgetMac()
+            XCTAssertEqual(forgotten(), 1, code)
+            XCTAssertNil(model.mac, code)
+            XCTAssertEqual(model.link, .unpaired)
+        }
+    }
+
+    func testOtherErrorsAreJustUnreachable() {
+        let (model, forgotten) = model()
+        model.connectFailed(RemoteTransportError.unreachable)
+        XCTAssertEqual(forgotten(), 0)
+        XCTAssertEqual(model.link, .unreachable(AppModel.describe(RemoteTransportError.unreachable)))
+    }
+}
