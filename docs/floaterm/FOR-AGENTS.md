@@ -99,6 +99,7 @@ If the human has the controller change Floaterm's code, the controller commits i
 | Browser | `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_click_at`, `browser_type`, `browser_select`, `browser_scroll`, `browser_drag`, `browser_wait`, `browser_inspect`, `browser_dialog`, `browser_screenshot`, `browser_state`, `browser_back`, `browser_forward`, `browser_reload`, `browser_upload_file`, `browser_downloads`, `browser_open_external`, `browser_eval`, `browser_hide`, `browser_close`, `browser_fill_secret` |
 | Human | `browser_ask_owner`, `browser_owner_reply`, `assistant_confirm`, `pane_prompt_ask_owner`* |
 | Schedules | `schedule_add`, `schedule_list`, `schedule_cancel` |
+| Auto lists | `lists_all`, `list_get`, `list_refresh`, `list_define`, `list_approve`* |
 | Panes | `panes_list`*, `events_since`*, `pane_send_text`*, `pane_answer_prompt`*, `pane_resume`*, `pane_open`*, `pane_close`*, `pane_set_role`*, `sessions_restore_all`*, `app_apply_update`* |
 | Remote hosts | `hosts_list`*, `remote_send`*, `remote_replies`*, `remote_cdp`* |
 | Presets | `preset_save_session`, `presets_list`*, `preset_launch`*, `preset_create`*, `presets_reload`* |
