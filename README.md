@@ -65,7 +65,7 @@ float/build.sh --install   # /Applications/FloatTerm.app 로 복사
 
 ## 첫 설정
 
-처음 열면 뜨는 시작 안내 창의 **「Claude Code 연결」** 한 번이면 아래 1·3·4번(태그 모델 빼고)과 기본 프리셋 `control-room`(presets.json이 없을 때만)이 끝나요. 이 맥의 Claude 로그인을 그대로 쓰고, 토큰·키체인·권한 창은 건드리지 않아요. 다시 눌러도 바뀌는 건 없고, 되돌리려면 설정 ▸ Claude 사용량 ▸ **「연결 해제」**(프리셋·폴더·기억 DB는 남겨요). 자세한 건 [SETUP-FOR-AI.md](docs/floaterm/SETUP-FOR-AI.md) 4절. 손으로 하려면:
+처음 열면 뜨는 시작 안내 창의 **「Claude Code 연결」** 한 번이면 아래 1·3·4번(태그 모델 빼고)과 기본 프리셋 `control-room`(presets.json이 없을 때만)이 끝나요. 이 맥의 Claude 로그인을 그대로 쓰고, 토큰은 안 쓰고 권한 창도 안 띄워요. 로그인 확인은 키체인 항목 데이터는 안 읽고 항목이 있는지만 봐요. 다시 눌러도 바뀌는 건 없고, 되돌리려면 설정 ▸ Claude 사용량 ▸ **「연결 해제」**(프리셋·폴더·기억 DB는 남겨요). 자세한 건 [SETUP-FOR-AI.md](docs/floaterm/SETUP-FOR-AI.md) 4절. 손으로 하려면:
 
 1. 설정 ▸ 사용량 탭에서 **「Claude Code 연동」 켜기**: `~/.claude/settings.json`에 상태줄과 훅을 넣고(기존 훅은 그대로, 내용은 [examples/claude-settings.hooks.json](examples/claude-settings.hooks.json)), 로그인마다 `claude mcp add --scope user floatterm-browser …`로 MCP 서버를 붙여요.
 2. 설정 ▸ 계정 탭에서 프로필(로그인)을 추가하고 각각 로그인. 패널마다 어떤 프로필을 쓸지는 프리셋의 `profileID`나 패널 ⋯ 메뉴에서 직접 골라요.

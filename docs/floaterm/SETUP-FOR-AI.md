@@ -90,27 +90,31 @@ The app shows as **Floaterm**; the bundle and internal id are still `FloatTerm` 
 
 The human opens `/Applications/FloatTerm.app`. On the first launch a **welcome window** ("Floaterm: Float AGI Project 시작 안내") appears with one button, **「Claude Code 연결」**; it can be reopened from **Help ▸ Floaterm 시작 안내…**. This guide's prompt is still there under 「다른 방법: AI에게 설치 안내 주기」. macOS may ask for permissions as features are used; the human answers them.
 
-The button reuses the Claude Code login already on the Mac (no token, no Keychain read, no permission dialog) and runs, in order, what the separate settings would do:
+The button reuses the Claude Code login already on the Mac and runs, in order, what the separate settings would do. It uses no token and raises no permission dialog; for the login check it only asks the Keychain whether a Claude Code item exists and never reads the item's data, so no Keychain dialog appears.
 
-1. Claude Code bridge in `~/.claude/settings.json` (status line + hooks, step 5; the first original is kept once as `settings.json.floatterm.bak`, existing hooks stay)
-2. `claude mcp add --scope user floatterm-browser …` per login (step 5)
-3. Shared memory hooks (step 11), **without** the tag model: memory starts untagged and Settings ▸ 기억 can download the model later
-4. A default preset `control-room` (command `claude`, folder `~/control-room`, created 0700), **only when `presets.json` does not exist yet**
-5. Opens that preset in a window and makes it the controller (step 8), only when no controller is designated
-6. One example to-do 「첫 할 일: 패널 하나 더 열어 보기」
+1. Claude Code bridge and shared memory hooks (step 5, step 11) in `~/.claude/settings.json`, in one write: the file is either fully updated or left as it was. The first original is kept once as `settings.json.floatterm.bak`, existing hooks stay, and a new settings.json is created 0600. Memory starts **without** the tag model; Settings ▸ 기억 can download it later.
+2. A default preset `control-room` (command `claude`, folder `~/control-room`, created 0700), **only when `presets.json` does not exist yet**
+3. `claude mcp add --scope user floatterm-browser …` per login (step 5). A login that already has the same entry is skipped (read from its `.claude.json`); a different entry is replaced, and if adding the new one fails the old one is put back.
+4. After the MCP step: opens the `control-room` preset made in step 2 in a window and makes it the controller (step 8), so its first session already has the browser tools. An existing setup's presets are never launched, and a controller whose pane is still open is kept.
+5. One example to-do 「첫 할 일: 패널 하나 더 열어 보기」
 
-Pressing it again changes nothing (each step reports 「이미 됨」; hooks are found by their script name, an existing presets.json is never touched). **Settings ▸ Claude 사용량 ▸ 「연결 해제」** removes the bridge hooks, the memory hooks and the MCP entry; presets, `~/control-room` and the memory database are kept and only listed on screen.
+Pressing it again changes nothing (each step reports 「이미 됨」; hooks are found by the full path of Floaterm's own scripts, so a user script with the same file name is left alone; an existing presets.json is never touched). **Settings ▸ Claude 사용량 ▸ 「연결 해제」** removes the bridge and memory hooks in one write, then turns memory off and removes the MCP entry; presets, `~/control-room` and the memory database are kept and only listed on screen.
 
-When something is missing the window shows one line and one action:
+`claude` is looked up where the MCP step runs it: the usual folders, then the login shell (npm global, nvm, volta, bun installs); while it is missing the window asks the login shell again every few re-checks.
+
+When something is missing or a step fails, the window shows one line and one action:
 
 | Situation | Line | Action |
 |---|---|---|
-| no `claude` in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` | Claude Code가 안 보여. 먼저 설치해야 해 | 설치 명령 복사 (`curl -fsSL https://claude.ai/install.sh \| bash`); the window re-checks by itself |
+| no `claude` found | Claude Code가 안 보여. 먼저 설치해야 해 | 설치 명령 복사 (`curl -fsSL https://claude.ai/install.sh \| bash`); the window re-checks by itself |
 | not logged in | Claude 로그인이 아직이야 | 패널에서 로그인 (opens a `claude` pane; the human logs in) |
+| login check did not answer within 2 s (never treated as logged in) | 로그인 확인이 늦어지고 있어. 확인되면 버튼이 켜져 | 다시 확인 |
 | `settings.json` unreadable | 설정 파일을 못 읽었어. 건드리지 않았어 | 설정 파일 열기 (file and backup path shown) |
-| a Keychain dialog (only when a stored token is used, never during connect) | 키체인 창이 뜨면 '허용'을 눌러 | 알겠어, 계속 |
-| Accessibility / Screen Recording | 이 기능은 권한이 필요해. 지금 안 줘도 나머지는 다 돼 | 시스템 설정 열기 |
+| writing `settings.json` failed | 설정 파일에 못 썼어. 설정은 그대로야 | 설정 파일 열기 |
+| MCP, preset, controller pane or to-do step failed | 몇 단계가 안 끝났어. 다시 해도 된 건 그대로야 | 다시 시도 (the failed and finished steps are listed) |
 | ad-hoc signed source build | 이 빌드는 서명이 없어서 권한을 다시 물어 | 서명 안내 보기 (step 3) |
+
+Keychain and privacy (Accessibility, Screen Recording) dialogs are not in this table because connect never raises them: a Keychain dialog belongs to the stored-token login (Settings ▸ Accounts), and each privacy permission is asked by the feature that needs it, the first time it is used (Settings ▸ 권한 lists them).
 
 Defaults after connecting: on: Claude Code bridge, shared memory (secrets masked), to-dos, controller pane, status lights and done alerts, session restore. Off until asked: related-memory auto injection, tag model download, owner bot / Telegram, peers, remote hosts, free pipeline, assistant pane, extra work-roots, Accessibility / Screen Recording requests (each permission is asked only when its feature is first used). One login (`default` = `~/.claude`) to start; more logins are added in Settings ▸ Accounts.
 
