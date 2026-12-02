@@ -22,18 +22,23 @@ struct FloatermRemoteApp: App {
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
+    /// `-Screen profile` opens on 설정 for screenshots.
+    @State private var tab = UserDefaults.standard.string(forKey: "Screen") == "profile" ? 2 : 0
 
     var body: some View {
         if model.locked {
             LockView()
         } else {
-            TabView {
+            TabView(selection: $tab) {
                 ChatTab()
                     .tabItem { Label("대화", systemImage: "bubble.left.and.bubble.right") }
+                    .tag(0)
                 DashboardTab()
                     .tabItem { Label("대시보드", systemImage: "chart.bar") }
+                    .tag(1)
                 SettingsTab()
                     .tabItem { Label("설정", systemImage: "gearshape") }
+                    .tag(2)
             }
         }
     }

@@ -26,6 +26,16 @@ final class AppModel: ObservableObject {
     @Published var openPane: String?
     @Published var openText: RemotePaneText?
     @Published var locked = false
+    // Stage 3: chat, cards, avatar.
+    @Published var messages: [RemoteChatMessage] = []
+    @Published var asks: [RemoteAsk] = []
+    @Published var decisions: [RemoteDecision] = []
+    @Published var avatar: RemoteAvatar?
+    @Published var avatars: [RemoteAvatar] = []
+    @Published var queue = ChatQueue.load()
+    @Published var chatProblem: String?
+    var chatCursor = ""
+    var sending = false
 
     private(set) var client: RemoteClient?
     /// Removes the stored pairing and keys; replaced in tests.
@@ -45,6 +55,12 @@ final class AppModel: ObservableObject {
             mac = FakeData.mac
             panes = FakeData.panes
             link = .connected
+            messages = FakeData.messages
+            asks = arguments.string(forKey: "Screen") == "request" ? FakeData.asks : []
+            decisions = arguments.string(forKey: "Screen") == "chat" ? FakeData.decisions : []
+            avatars = FakeData.avatars
+            avatar = FakeData.avatars.first
+            queue = ChatQueue()
             if let pane = arguments.string(forKey: "OpenPane") {
                 openPane = pane
                 openText = FakeData.text(for: pane)
@@ -104,6 +120,7 @@ final class AppModel: ObservableObject {
                     })
                     self.link = .connected
                     self.subscribe()
+                    await self.loadChat()
                 } catch {
                     self.connectFailed(error)
                 }
@@ -162,6 +179,7 @@ final class AppModel: ObservableObject {
 
     private func subscribe() {
         client?.wsSend(["t": "sub", "topic": "panes", "tail": Self.cardLines])
+        client?.wsSend(["t": "sub", "topic": "asks"])
         if let openPane { client?.wsSend(["t": "sub", "topic": "pane", "pane": openPane, "scope": "visible"]) }
     }
 
@@ -185,6 +203,13 @@ final class AppModel: ObservableObject {
             panes = (message["panes"] as? [[String: Any]] ?? []).compactMap(RemotePane.init)
         case "pane":
             if let text = RemotePaneText(message), text.pane == openPane { openText = text }
+        case "chat":
+            if let object = message["message"] as? [String: Any], let item = RemoteChatMessage(object) {
+                received(item, cursor: message["cursor"] as? String)
+            }
+        case "asks":
+            asks = (message["asks"] as? [[String: Any]] ?? []).compactMap(RemoteAsk.init)
+            decisions = (message["decisions"] as? [[String: Any]] ?? []).compactMap(RemoteDecision.init)
         default:
             break
         }

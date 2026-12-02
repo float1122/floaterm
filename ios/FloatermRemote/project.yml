@@ -12,7 +12,10 @@ targets:
   FloatermRemote:
     type: application
     platform: iOS
-    sources: [FloatermRemote]
+    sources:
+      - FloatermRemote
+      - path: ../../macos/Sources/Features/Float/FloatAvatarShape.swift
+        group: Shared
     info:
       path: FloatermRemote/Info.plist
       properties:
@@ -21,6 +24,8 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSCameraUsageDescription: 맥의 연결 QR 코드를 읽으려고 카메라를 써.
         NSFaceIDUsageDescription: 앱을 열 때와 맥에 명령을 보낼 때 본인인지 확인해.
+        NSMicrophoneUsageDescription: 말로 메시지를 쓰려고 마이크를 써. 녹음은 남기지 않아.
+        NSSpeechRecognitionUsageDescription: 말한 내용을 글자로 바꿔 입력칸에 넣으려고 음성 인식을 써.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.floatermremote

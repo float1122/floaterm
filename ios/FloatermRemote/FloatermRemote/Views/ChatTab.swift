@@ -63,11 +63,255 @@ private extension View {
     }
 }
 
-/// 대화하기: chat with the controller. The chat API comes in a later stage; until then this is an empty log.
+/// 대화하기: chat with the controller — request and decision cards on top, messages with the controller's
+/// avatar, a composer with dictation, search, and the offline queue.
 struct ConversationView: View {
+    @EnvironmentObject private var model: AppModel
+    @StateObject private var dictation = Dictation()
+    @State private var draft = ""
+    @State private var query = ""
+    @State private var results: [RemoteChatMessage] = []
+    @State private var replyTo: RemoteChatMessage?
+
     var body: some View {
-        ContentUnavailableView("대화 기록이 없어", systemImage: "bubble.left",
-                               description: Text("컨트롤러와 주고받은 말이 여기에 쌓여."))
-            .tabBarClearance()
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                List {
+                    if !query.isEmpty {
+                        Section("검색 결과") {
+                            if results.isEmpty { Text("없어").foregroundStyle(.secondary) }
+                            ForEach(results) { MessageRow(message: $0, avatar: model.avatar) }
+                        }
+                    } else {
+                        ForEach(model.asks) { AskCard(ask: $0).listRowSeparator(.hidden) }
+                        ForEach(model.decisions) { DecisionCard(decision: $0).listRowSeparator(.hidden) }
+                        if model.messages.isEmpty && model.queue.items.isEmpty && model.asks.isEmpty && model.decisions.isEmpty {
+                            ContentUnavailableView("대화 기록이 없어", systemImage: "bubble.left",
+                                                   description: Text("컨트롤러와 주고받은 말이 여기에 쌓여."))
+                                .listRowSeparator(.hidden)
+                        }
+                        ForEach(model.messages) { message in
+                            MessageRow(message: message, avatar: model.avatar)
+                                .id(message.id)
+                                .listRowSeparator(.hidden)
+                                .swipeActions(edge: .leading) {
+                                    Button("답장") { replyTo = message }.tint(.blue)
+                                }
+                        }
+                        ForEach(model.queue.due(now: Date())) { item in
+                            QueuedRow(text: item.text, note: "보내는 중").listRowSeparator(.hidden)
+                        }
+                        ForEach(model.queue.stale(now: Date())) { item in
+                            QueuedRow(text: item.text, note: "하루 넘게 못 보냈어").listRowSeparator(.hidden)
+                                .swipeActions {
+                                    Button("다시 보내기") { model.resend(item.clientID) }.tint(.blue)
+                                    Button("버리기", role: .destructive) { model.drop(item.clientID) }
+                                }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .tabBarClearance()
+                .onAppear {
+                    if let last = model.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+                .onChange(of: model.messages.count) { _, _ in
+                    if let last = model.messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                }
+            }
+            .searchable(text: $query, prompt: "대화 검색")
+            .task(id: query) {
+                try? await Task.sleep(for: .milliseconds(300))
+                results = await model.search(query)
+            }
+            Composer(draft: $draft, replyTo: $replyTo, dictation: dictation) {
+                model.send(draft, replyTo: replyTo?.id)
+                draft = ""
+                replyTo = nil
+            }
+        }
+        .onChange(of: dictation.text) { _, text in if !text.isEmpty { draft = text } }
+    }
+}
+
+/// One bubble. Controller messages carry the avatar on the left.
+struct MessageRow: View {
+    let message: RemoteChatMessage
+    let avatar: RemoteAvatar?
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if message.isController {
+                AvatarBadge(avatar: avatar).frame(width: 32, height: 32)
+            } else {
+                Spacer(minLength: 48)
+            }
+            VStack(alignment: message.isController ? .leading : .trailing, spacing: 2) {
+                Text(message.text)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(message.isController ? Color(.secondarySystemBackground) : Color.accentColor.opacity(0.85),
+                                in: RoundedRectangle(cornerRadius: 16))
+                    .foregroundStyle(message.isController ? Color.primary : Color.white)
+                    .textSelection(.enabled)
+                if !message.isController {
+                    Text(message.state == "read" ? "읽음" : "전달됨").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            if message.isController { Spacer(minLength: 48) }
+        }
+    }
+}
+
+struct QueuedRow: View {
+    let text: String
+    let note: String
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 48)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(text).padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.35), in: RoundedRectangle(cornerRadius: 16))
+                Label(note, systemImage: "clock").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// The controller's current avatar, or a plain circle when it has not drawn one.
+struct AvatarBadge: View {
+    let avatar: RemoteAvatar?
+
+    var body: some View {
+        if let drawing = avatar?.drawing {
+            FloatAvatarView(drawing: drawing).clipShape(Circle())
+        } else {
+            Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// A request that needs the owner's hand: a code, a CAPTCHA reading, an approval, a confirmation.
+struct AskCard: View {
+    @EnvironmentObject private var model: AppModel
+    let ask: RemoteAsk
+    @State private var code = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(ask.title, systemImage: icon).font(.headline)
+            if !ask.sessionName.isEmpty { Text(ask.sessionName).font(.caption).foregroundStyle(.secondary) }
+            if !ask.detail.isEmpty { Text(ask.detail).font(.subheadline) }
+            if let image = ask.image.flatMap(UIImage.init(data:)) {
+                Image(uiImage: image).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            if ask.takesCode {
+                HStack {
+                    TextField(ask.kind == "code" ? "인증 코드" : "답", text: $code)
+                        .textContentType(ask.kind == "code" ? .oneTimeCode : nil)
+                        .keyboardType(ask.kind == "code" ? .numberPad : .default)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                    Button("보내기") {
+                        model.answer(ask, code: code)
+                        code = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            HStack {
+                ForEach(Array(ask.choices.enumerated()), id: \.offset) { index, choice in
+                    Button(choice) { model.answer(ask, choice: index) }
+                        .buttonStyle(.bordered)
+                }
+                Spacer()
+                Button("취소", role: .cancel) { model.answer(ask, cancel: true) }.font(.footnote)
+            }
+        }
+        .padding()
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
+        .onDisappear { code = "" }
+    }
+
+    private var icon: String {
+        switch ask.kind {
+        case "code": "key.fill"
+        case "captcha": "eye"
+        case "approve": "checkmark.shield"
+        default: "hand.raised"
+        }
+    }
+}
+
+/// A decision with option buttons; the recommended one is marked.
+struct DecisionCard: View {
+    @EnvironmentObject private var model: AppModel
+    let decision: RemoteDecision
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("결정해 줘", systemImage: "arrow.triangle.branch").font(.caption.bold()).foregroundStyle(.secondary)
+            Text(decision.title).font(.headline)
+            if !decision.from.isEmpty { Text(decision.from).font(.caption).foregroundStyle(.secondary) }
+            ForEach(decision.options) { option in
+                Button {
+                    model.answer(decision, option: option.id)
+                } label: {
+                    HStack {
+                        Text("\(option.id). \(option.label)")
+                        Spacer()
+                        if option.id == decision.recommend { Text("추천").font(.caption.bold()) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .tint(option.id == decision.recommend ? .accentColor : .indigo)
+            }
+        }
+        .padding()
+        .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+/// Text field, mic (dictation) and send. The keyboard's own mic works too.
+struct Composer: View {
+    @Binding var draft: String
+    @Binding var replyTo: RemoteChatMessage?
+    @ObservedObject var dictation: Dictation
+    let send: () -> Void
+
+    var body: some View {
+        VStack(spacing: 4) {
+            if let replyTo {
+                HStack {
+                    Text("답장: " + replyTo.text).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button { self.replyTo = nil } label: { Image(systemName: "xmark.circle.fill") }
+                }
+            }
+            if let problem = dictation.problem { Text(problem).font(.caption).foregroundStyle(.orange) }
+            HStack(alignment: .bottom, spacing: 8) {
+                Button { dictation.toggle() } label: {
+                    Image(systemName: dictation.listening ? "stop.circle.fill" : "mic.fill").font(.title3)
+                }
+                .accessibilityLabel(dictation.listening ? "받아쓰기 멈춤" : "받아쓰기")
+                TextField("컨트롤러에게", text: $draft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    dictation.stop()
+                    send()
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("보내기")
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .background(.bar)
     }
 }

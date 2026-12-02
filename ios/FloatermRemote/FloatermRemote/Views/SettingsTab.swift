@@ -20,6 +20,22 @@ struct SettingsTab: View {
                         Button("맥 연결하기") { pairing = true }
                     }
                 }
+                Section("프로필") {
+                    if model.avatars.isEmpty {
+                        Text("컨트롤러가 아직 아바타를 그리지 않았어").foregroundStyle(.secondary)
+                    }
+                    ForEach(model.avatars) { avatar in
+                        HStack(spacing: 12) {
+                            AvatarBadge(avatar: avatar).frame(width: 56, height: 56)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(avatar.gen)세대" + (avatar.gen == model.avatar?.gen ? " · 지금" : "")).font(.headline)
+                                Text(avatar.modelID).font(.caption).foregroundStyle(.secondary)
+                                if !avatar.note.isEmpty { Text(avatar.note).font(.caption) }
+                                Text(String(avatar.createdAt.prefix(10))).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 Section("맥 설정") {
                     Text("맥에서 받은 설정이 없어").foregroundStyle(.secondary)
                 }
