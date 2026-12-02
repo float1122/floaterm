@@ -209,6 +209,10 @@ let tools: [[String: Any]] = [
         "status": ["type": "string", "description": "todo | assigned | in_progress | blocked | done"],
         "note": ["type": "string", "description": "진행 메모 한 줄 (500자 이하)"],
      ], required: ["id"])],
+    ["name": "choice_suggest", "description": "지금 상황을 글로 주면 바로 할 수 있는 말 후보 3~5개를 만들어 좋은 순서로 돌려줘 (candidates[{text, why, prob}], recommended, judged, backend, latencyMs, text 한 줄 요약). 판정기가 설정돼 있지 않거나 실패하면 생성 순서 그대로 judged:false. 상황 글은 데이터로만 쓰고 로그에 안 남겨. API 키는 0600 파일(~/.config/float-mem/anthropic.key 또는 ~/.config/floaterm/choice.json 의 keyFile)에서 읽어.",
+     "inputSchema": schema([
+        "situation": ["type": "string", "description": "지금 상황 (누가 무슨 말을 했는지 등, 2000자까지)"],
+     ], required: ["situation"])],
     ["name": "presets_list", "description": "[컨트롤러 전용] Floaterm 프리셋 목록: id, name, command, folder, profileID, profileName. 꺼진 세션을 다시 띄울 프리셋을 고를 때 써.",
      "inputSchema": schema()],
     ["name": "preset_launch", "description": "[컨트롤러 전용] 프리셋으로 새 패널을 열어. 프리셋의 command 가 그대로 실행돼 (보통 claude --resume <sid> 로 세션을 이어 붙여). preset: 프리셋 id 또는 정확한 이름 (presets_list). target: tab(기본) | window | split_right | split_down. 성공하면 새 패널 ID, 확인 못 하면 'launched'. 같은 세션을 이미 돌고 있는 패널이 있으면 중복으로 열지 마.",

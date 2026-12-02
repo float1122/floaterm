@@ -54,6 +54,9 @@ enum FloatBrowserControl {
         if FloatTodoMineTools.handles(tool) {
             return FloatTodoMineTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
+        if FloatChoiceTools.handles(tool) {
+            return FloatChoiceTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
+        }
         if FloatAssistantTools.handles(tool) {
             return FloatAssistantTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
