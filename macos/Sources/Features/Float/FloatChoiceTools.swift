@@ -662,8 +662,9 @@ enum FloatChoiceCLI {
             readDone.signal()
         }
 
+        // Own thread, not the shared GCD pool: a busy pool must not hold the prompt back until the deadline.
         let writer = stdin.fileHandleForWriting
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             try? writer.write(contentsOf: Data(input.utf8))
             try? writer.close()
         }
