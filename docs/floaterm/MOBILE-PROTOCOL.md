@@ -9,8 +9,8 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
   the internet or the LAN.
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
-Status column used below: **S1** = implemented in stage 1 (this change). **Later** = shape fixed
-here, implemented in a later stage (the server answers `501 not_implemented` until then).
+Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2. **Later** =
+shape fixed here, implemented in a later stage (the server answers `501 not_implemented` until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
 
@@ -251,7 +251,7 @@ Responses to a request that passed check 3 are sealed with km2c (§5.3, m2c HTTP
 `Content-Type: application/octet-stream` and `X-FT-Seq: <seq>`. The plaintext is JSON.
 Errors before that point (and all pairing/session errors) are plain `application/json`.
 
-## 7. WebSocket — S1 (hello and ping only)
+## 7. WebSocket — S1 (hello, ping), S2 (events, pane, panes)
 
 Open: `GET /v1/ws` with the §6 headers (empty body) and the usual RFC 6455 upgrade headers
 (`Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version: 13`).
@@ -273,14 +273,31 @@ Plaintext messages (JSON, field `t` = type):
 |---|---|---|
 | `{"t":"hello"}` | `{"t":"hello","v":1,"device":"<hex16>","server":"floaterm"}` | S1 |
 | `{"t":"ping","id":1}` | `{"t":"pong","id":1}` | S1 |
-| `{"t":"sub","topic":"events","cursor":"…"}` | `{"t":"event","cursor":"…","event":{…}}` (same shape as `GET /v1/events` items) | Later |
-| `{"t":"sub","topic":"pane","pane":"<paneID>","scope":"visible"}` | `{"t":"pane","pane":"…","hash":"…","text":"…"}` sent only when the text hash changes, at most once a second | Later |
-| `{"t":"sub","topic":"panes"}` | `{"t":"panes","panes":[…]}` every 5 s while subscribed | Later |
+| `{"t":"sub","topic":"events","cursor":"…"}` | `{"t":"event","cursor":"…","event":{…}}` (same shape as `GET /v1/events` items) | S2 |
+| `{"t":"sub","topic":"pane","pane":"<paneID>","scope":"visible\|tail","lines":N}` | `{"t":"pane","pane":"…","hash":"…","text":"…","redacted":0,"truncated":false}` at once, then only when the text hash changes, at most once a second | S2 |
+| `{"t":"sub","topic":"panes","tail":N}` | `{"t":"panes","panes":[…]}` at once, then every 5 s while subscribed | S2 |
 | `{"t":"sub","topic":"chat","cursor":"…"}` | `{"t":"chat","message":{…}}` | Later |
 | `{"t":"sub","topic":"asks"}` | `{"t":"ask","ask":{…}}` / `{"t":"ask_closed","id":"…"}` | Later |
-| `{"t":"unsub","topic":"…"}` | — | Later |
+| `{"t":"unsub","topic":"events\|pane\|panes"}` | — | S2 |
 | — | `{"t":"settings_changed","revision":12}` | Later |
 | — | `{"t":"error","code":"…","message":"…"}` | S1 |
+
+Subscription rules (S2):
+
+- **events**: without `cursor` the feed starts at its current end; with one it replays from there. The Mac
+  checks the feed once a second and sends at most 100 events per check; each message's `cursor` points just
+  after that event, so a phone that reconnects resubscribes with the last cursor it handled.
+- **pane**: one pane at a time; a new `pane` subscription replaces the old one. `scope` defaults to
+  `visible`; `lines` (1–2000, default 200) only matters for `tail`. The first message comes at once; after
+  that the Mac reads the pane once a second and sends only when `hash` changed. An unknown pane id answers
+  `{"t":"error","code":"not_found"}`; a pane that closes while subscribed sends that error once and ends the
+  subscription. A malformed one answers `bad_request`.
+- **panes**: rows are the `GET /v1/panes` rows. With `tail` (0–20, default 0) each row also carries
+  `"tail"` (the last `tail` lines of that pane's screen, masked as in §10.2, at most 4 KiB) and
+  `"tailRedacted"` (the count of masks), or `"tail": null` when the screen could not be read. This is what the
+  card grid of 「화면으로 보기」 shows.
+- `chat` and `asks` answer `{"t":"error","code":"not_implemented"}` until their stage.
+- A message that would not fit 256 KiB is replaced by `{"t":"error","code":"too_large"}`.
 
 ## 8. Errors
 
@@ -340,8 +357,8 @@ All bodies and responses below are the plaintext JSON inside the sealed envelope
 | `POST /v1/session` | handshake | S1 |
 | `GET /v1/ws` | read | S1 (hello, ping) |
 | `GET /v1/panes` | read | S1 |
-| `GET /v1/panes/{id}/text` | read | Later (stage 2) |
-| `GET /v1/events` | read | Later (stage 2) |
+| `GET /v1/panes/{id}/text` | read | S2 |
+| `GET /v1/events` | read | S2 |
 | `POST /v1/panes/{id}/send` | write | Later (stage 4) |
 | `POST /v1/panes/{id}/prompt-answer` | write | Later (stage 4) |
 | `POST /v1/panes/{id}/resume` | write | Later (stage 4) |
@@ -372,24 +389,41 @@ All bodies and responses below are the plaintext JSON inside the sealed envelope
 `state` is one of the Mac's pane phases (`idle`, `working`, `done`, `permission`, `crashed`, `unknown`, …);
 treat unknown values as `unknown`.
 
-### 10.2 `GET /v1/panes/{id}/text?scope=visible|tail&lines=N` — Later
+### 10.2 `GET /v1/panes/{id}/text?scope=visible|tail&lines=N` — S2
 
-`lines`: 1–2000, only with `tail` (default 200).
-
-```json
-{"pane":"6F1C…","scope":"visible","hash":"<hex 16>","text":"…","redacted":2}
-```
-
-Plain text without colors. Secrets are masked as `‹가림›` before leaving the Mac; `redacted` counts them.
-The phone does not store terminal text.
-
-### 10.3 `GET /v1/events?cursor=<c>&limit=N` — Later
+`scope` defaults to `visible` (the screen as shown). `tail` is the screen with its scrollback, cut to the
+last `lines` lines (1–2000, default 200). `lines` with `visible`, any other `scope`, a `lines` outside the
+range or a pane id that is not 1–64 letters, digits and `-` answer `400 bad_request`; an unknown pane
+`404 not_found`.
 
 ```json
-{"cursor":"<next>","events":[{"ts":"…","type":"permission_prompt","paneID":"…","fields":{…}}]}
+{"pane":"6F1C…","scope":"visible","hash":"<hex 16>","text":"…","redacted":2,"truncated":false}
 ```
 
-Same records as the Mac's `events_since` tool. `limit` 1–500 (default 100).
+- Plain text without colors: control characters other than newline and tab are dropped, trailing spaces and
+  trailing blank lines too.
+- Before leaving the Mac the text goes through the secret registry scrub (values filled into pane browsers)
+  and then `FloatRedact` (token shapes, `KEY=value` secrets in any letter case, card numbers, long opaque
+  runs). Every mask shows as `‹가림›`; `redacted` counts them.
+- At most 96 KiB of UTF-8 text: a longer text keeps its **end**, starting at a whole line, and `truncated`
+  is `true`.
+- `hash` = `hex(SHA256(text as sent))[0:16]`, so it never reflects a masked secret.
+- The phone does not store terminal text.
+
+### 10.3 `GET /v1/events?cursor=<c>&limit=N` — S2
+
+```json
+{"cursor":"<next>","rotated":false,"events":[{"ts":"…","type":"permission_prompt","paneID":"…","sessionName":"build","fields":{…}}]}
+```
+
+Same records as the Mac's `events_since` tool. `cursor` is a decimal byte offset (default `0`), `limit`
+1–500 (default 100); anything else answers `400 bad_request`. `rotated` is `true` when the cursor was past
+the end of the feed (it was rotated) and reading restarted at its start.
+
+Each record keeps `ts`, `type`, `paneID` and `sessionName`; its other keys go into `fields`, except the
+account e-mail, working folders and Claude session ids (`email`, `cwd`, `sessionID`, `session_id`,
+`folder`, `path`, also inside nested objects), which are never sent. Every string is masked like pane text
+(§10.2). A record larger than 16 KiB arrives with `"fields":{"truncated":true}`.
 
 ### 10.4 `POST /v1/panes/{id}/send` — Later
 
@@ -612,3 +646,8 @@ b
 ```
 
 The Mac's unit tests check every value above.
+
+The same vectors, plus one fixed request signature, are in
+`macos/Tests/Features/Float/Fixtures/mobile-vectors.json`. The Mac tests and the phone app's tests
+(`ios/FloatermRemote`) both check that file, so the two sides cannot drift apart. Its P-256 private key is
+a test key made for that file only.

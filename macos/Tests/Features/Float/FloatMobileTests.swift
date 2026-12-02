@@ -18,6 +18,15 @@ final class MobileEvents {
     func all() -> [(String, [String: Any])] { lock.lock(); defer { lock.unlock() }; return items }
 }
 
+/// Fake pane screens, by pane id (raw text, before masking).
+final class MobileScreens {
+    private let lock = NSLock()
+    private var texts: [String: String] = ["P1": "$ make\nok\n"]
+    private(set) var reads = 0
+    func set(_ id: String, _ text: String?) { lock.lock(); texts[id] = text; lock.unlock() }
+    func text(_ id: String) -> String? { lock.lock(); defer { lock.unlock() }; reads += 1; return texts[id] }
+}
+
 final class MobileWhois {
     var table: [String: String] = ["100.64.0.20": "nodekey:phone", "100.64.0.21": "nodekey:other", "100.64.0.22": "nodekey:third"]
 }
@@ -29,6 +38,9 @@ struct MobileHarness {
     let dir: URL
     let macKey: Curve25519.KeyAgreement.PrivateKey
     let whois: MobileWhois
+    let screens: MobileScreens
+    let registry: FloatSecretRegistry
+    let eventLog: FloatEventLog
 
     static func make(code: String = "K7P2QX9M") -> MobileHarness {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-mobile-\(UUID().uuidString)", isDirectory: true)
@@ -36,6 +48,9 @@ struct MobileHarness {
         let events = MobileEvents()
         let macKey = Curve25519.KeyAgreement.PrivateKey()
         let whois = MobileWhois()
+        let screens = MobileScreens()
+        let registry = FloatSecretRegistry()
+        let eventLog = FloatEventLog(file: dir.appendingPathComponent("events.jsonl"))
         var env = FloatMobileEnvironment(
             devicesFile: dir.appendingPathComponent("mobile-devices.json"),
             macKey: { macKey },
@@ -54,8 +69,16 @@ struct MobileHarness {
             })
         env.makeCode = { code }
         env.listens = false
+        env.paneText = { id, _ in screens.text(id) }
+        env.scrub = { registry.scrub($0) }
+        env.events = { eventLog.read(since: $0, limit: $1) }
+        env.eventsEnd = {
+            eventLog.flush()
+            let attributes = try? FileManager.default.attributesOfItem(atPath: eventLog.file.path)
+            return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        }
         return MobileHarness(server: FloatMobileServer(environment: env), clock: clock, events: events, dir: dir,
-                             macKey: macKey, whois: whois)
+                             macKey: macKey, whois: whois, screens: screens, registry: registry, eventLog: eventLog)
     }
 
     var devicesFile: URL { dir.appendingPathComponent("mobile-devices.json") }

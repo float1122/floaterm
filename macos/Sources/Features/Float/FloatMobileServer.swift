@@ -83,6 +83,14 @@ struct FloatMobileEnvironment {
     var macName: () -> String
     /// `panes_list` rows. Called from a connection thread; the live one hops to the main thread.
     var panes: () -> [[String: Any]]
+    /// Raw text of a pane (`visible` = the screen, `tail` = screen with scrollback), nil for an unknown pane.
+    /// Called from a connection thread; the live one hops to the main thread.
+    var paneText: (_ paneID: String, _ scope: FloatMobileText.Scope) -> String? = { _, _ in nil }
+    /// The secret registry scrub (values filled into browsers). FloatRedact runs after it.
+    var scrub: (String) -> String = { $0 }
+    /// A page of the event feed from a byte cursor, and the feed's current end.
+    var events: (_ cursor: UInt64, _ limit: Int) -> FloatEventLog.Page = { cursor, _ in .init(lines: [], next: cursor, rotated: false) }
+    var eventsEnd: () -> UInt64 = { 0 }
     var makeCode: () -> String = { FloatPeerPairing.makeCode() }
     var makeEphemeral: () -> Curve25519.KeyAgreement.PrivateKey = { Curve25519.KeyAgreement.PrivateKey() }
     var random: (Int) -> Data = { FloatMobileProtocol.random($0) }
@@ -90,7 +98,7 @@ struct FloatMobileEnvironment {
     var listens = true
 
     static var live: FloatMobileEnvironment {
-        FloatMobileEnvironment(
+        var env = FloatMobileEnvironment(
             devicesFile: FloatMobilePaths.devicesFile,
             macKey: { FloatMobileMacKey.loadOrCreate() },
             whois: { FloatPeerTailnet.whois($0) },
@@ -103,6 +111,22 @@ struct FloatMobileEnvironment {
                 if Thread.isMainThread { return FloatControllerTools.panesList() }
                 return DispatchQueue.main.sync { FloatControllerTools.panesList() }
             })
+        env.paneText = { paneID, scope in
+            let read = { () -> String? in
+                guard let surface = FloatControllerTools.surface(paneID) else { return nil }
+                return scope == .visible ? surface.cachedVisibleContents.get() : surface.cachedScreenContents.get()
+            }
+            return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+        }
+        env.scrub = { text in
+            Thread.isMainThread ? FloatSecretRegistry.shared.scrub(text) : DispatchQueue.main.sync { FloatSecretRegistry.shared.scrub(text) }
+        }
+        env.events = { FloatEventLog.shared.read(since: $0, limit: $1) }
+        env.eventsEnd = {
+            let attributes = try? FileManager.default.attributesOfItem(atPath: FloatEventLog.shared.file.path)
+            return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        }
+        return env
     }
 }
 
@@ -164,6 +188,7 @@ final class FloatMobileSession {
     var highSeq: UInt64 = 0
     var usedSeqs: Set<UInt64> = []
     var wsSeq: UInt64 = 0
+    var subscriptions = FloatMobileSubscriptions()
     weak var socket: FloatMobileConnection?
 
     init(id: String, device: String, keys: FloatMobileProtocol.SessionKeys, now: Date) {
@@ -784,10 +809,10 @@ final class FloatMobileServer {
         switch (method, rest.count, rest.first ?? "") {
         case ("GET", 1, "ws"): return ("ws", .read, true)
         case ("GET", 1, "panes"): return ("panes", .read, true)
-        case ("GET", 3, "panes") where rest[2] == "text": return ("pane_text", .read, false)
+        case ("GET", 3, "panes") where rest[2] == "text": return ("pane_text", .read, true)
         case ("POST", 3, "panes") where ["send", "prompt-answer", "resume", "switch-account"].contains(rest[2]):
             return ("pane_" + rest[2], .write, false)
-        case ("GET", 1, "events"): return ("events", .read, false)
+        case ("GET", 1, "events"): return ("events", .read, true)
         case ("GET", 1, "todos"): return ("todos", .read, false)
         case ("POST", 1, "todos"): return ("todo_add", .write, false)
         case ("GET", 1, "chat"): return ("chat", .read, false)
@@ -878,7 +903,7 @@ final class FloatMobileServer {
             }
             payload = object
         }
-        _ = payload
+        _ = payload  // No stage 2 endpoint takes a body.
         guard route.implemented else { return sealed(501, FloatMobileError.notImplemented.body) }
         switch route.name {
         case "ws":
@@ -897,9 +922,65 @@ final class FloatMobileServer {
             return .upgrade(FloatMobileWebSocket.upgradeResponse(key: wsKey), session)
         case "panes":
             return sealed(200, ["panes": env.panes().map(Self.mobilePane)])
+        case "pane_text":
+            let answer = paneTextAnswer(paneID: request.path.split(separator: "/")[2].description, query: request.query)
+            return sealed(answer.status, answer.body)
+        case "events":
+            let answer = eventsAnswer(query: request.query)
+            return sealed(answer.status, answer.body)
         default:
             return sealed(501, FloatMobileError.notImplemented.body)
         }
+    }
+
+    private static func decimal(_ text: String?, maxDigits: Int) -> UInt64?? {
+        guard let text else { return .some(nil) }
+        guard !text.isEmpty, text.count <= maxDigits, text.allSatisfy({ ("0"..."9").contains($0) }), let value = UInt64(text) else { return nil }
+        return .some(value)
+    }
+
+    /// GET /v1/panes/{id}/text?scope=visible|tail&lines=N (§10.2).
+    func paneTextAnswer(paneID: String, query: [String: String]) -> (status: Int, body: [String: Any]) {
+        let bad = (400, FloatMobileError.badRequest.body)
+        guard FloatMobileText.isValidPaneID(paneID), let scope = FloatMobileText.Scope(rawValue: query["scope"] ?? "visible"),
+              let linesValue = Self.decimal(query["lines"], maxDigits: 4) else { return bad }
+        if scope == .visible, linesValue != nil { return bad }
+        let lines = linesValue.map { Int($0) } ?? FloatMobileText.defaultTailLines
+        guard (1...FloatMobileText.maxTailLines).contains(lines) else { return bad }
+        guard let raw = env.paneText(paneID, scope) else { return (404, FloatMobileError.notFound.body) }
+        let shown = FloatMobileText.shown(raw, scope: scope, lines: lines, scrub: env.scrub)
+        return (200, ["pane": paneID, "scope": scope.rawValue, "hash": shown.hash, "text": shown.text,
+                      "redacted": shown.redacted, "truncated": shown.truncated])
+    }
+
+    /// GET /v1/events?cursor=<c>&limit=N (§10.3).
+    func eventsAnswer(query: [String: String]) -> (status: Int, body: [String: Any]) {
+        guard let cursorValue = Self.decimal(query["cursor"], maxDigits: 19), let limitValue = Self.decimal(query["limit"], maxDigits: 3)
+        else { return (400, FloatMobileError.badRequest.body) }
+        let limit = limitValue.map { Int($0) } ?? 100
+        guard (1...500).contains(limit) else { return (400, FloatMobileError.badRequest.body) }
+        let page = env.events(cursorValue ?? 0, limit)
+        return (200, ["cursor": String(page.next), "rotated": page.rotated,
+                      "events": page.lines.compactMap { FloatMobileText.event(line: $0, scrub: env.scrub) }])
+    }
+
+    /// The `panes` topic rows: the GET /v1/panes fields plus, when asked, each card's last lines.
+    func panesMessage(tail: Int) -> [String: Any] {
+        var rows = env.panes().map(Self.mobilePane)
+        if tail > 0 {
+            rows = rows.map { row in
+                var row = row
+                if let id = row["paneID"] as? String, FloatMobileText.isValidPaneID(id), let raw = env.paneText(id, .visible) {
+                    let shown = FloatMobileText.shown(raw, scope: .tail, lines: tail, maxBytes: FloatMobileText.maxCardBytes, scrub: env.scrub)
+                    row["tail"] = shown.text
+                    row["tailRedacted"] = shown.redacted
+                } else {
+                    row["tail"] = NSNull()
+                }
+                return row
+            }
+        }
+        return ["t": "panes", "panes": rows]
     }
 
     /// The pane fields a phone gets: no e-mail, working folder or Claude session id.
@@ -952,10 +1033,128 @@ final class FloatMobileServer {
             var answer: [String: Any] = ["t": "pong"]
             if let id = object["id"] as? NSNumber { answer["id"] = id }
             return wsSend(answer, session: session)
+        case "sub":
+            return subscribe(object, session: session)
+        case "unsub":
+            let topic = object["topic"] as? String
+            locked {
+                switch topic {
+                case "events": session.subscriptions.events = nil
+                case "panes": session.subscriptions.panes = nil
+                case "pane": session.subscriptions.pane = nil
+                default: break
+                }
+            }
+            return .none
         default:
             return wsSend(["t": "error", "code": FloatMobileError.notImplemented.rawValue, "message": FloatMobileError.notImplemented.message],
                           session: session)
         }
+    }
+
+    private func wsError(_ error: FloatMobileError, session: FloatMobileSession) -> WSResult {
+        wsSend(["t": "error", "code": error.rawValue, "message": error.message], session: session)
+    }
+
+    /// `{"t":"sub", ...}`: `pane` and `panes` answer at once with their first message; `events` starts
+    /// at the given cursor (or the feed's end) and is delivered by `wsTick`.
+    private func subscribe(_ object: [String: Any], session: FloatMobileSession) -> WSResult {
+        let now = env.now()
+        switch object["topic"] as? String {
+        case "events":
+            var cursor = env.eventsEnd()
+            if let text = object["cursor"] as? String {
+                guard let value = Self.decimal(text, maxDigits: 19), let value else { return wsError(.badRequest, session: session) }
+                cursor = value
+            }
+            locked {
+                session.subscriptions.events = cursor
+                session.subscriptions.eventsCheckedAt = nil
+            }
+            return .none
+        case "panes":
+            let tail = (object["tail"] as? NSNumber)?.intValue ?? 0
+            guard (0...FloatMobileText.maxCardLines).contains(tail) else { return wsError(.badRequest, session: session) }
+            locked { session.subscriptions.panes = (tail, now) }
+            return wsFrame(panesMessage(tail: tail), session: session)
+        case "pane":
+            guard let paneID = object["pane"] as? String, FloatMobileText.isValidPaneID(paneID),
+                  let scope = FloatMobileText.Scope(rawValue: object["scope"] as? String ?? "visible") else {
+                return wsError(.badRequest, session: session)
+            }
+            let lines = (object["lines"] as? NSNumber)?.intValue ?? FloatMobileText.defaultTailLines
+            guard (1...FloatMobileText.maxTailLines).contains(lines) else { return wsError(.badRequest, session: session) }
+            guard let raw = env.paneText(paneID, scope) else {
+                locked { session.subscriptions.pane = nil }
+                return wsError(.notFound, session: session)
+            }
+            let shown = FloatMobileText.shown(raw, scope: scope, lines: lines, scrub: env.scrub)
+            locked {
+                session.subscriptions.pane = .init(id: paneID, scope: scope, lines: lines, hash: shown.hash, sentAt: now, checkedAt: now)
+            }
+            return wsFrame(Self.paneMessage(paneID, shown), session: session)
+        default:
+            return wsError(.notImplemented, session: session)
+        }
+    }
+
+    static func paneMessage(_ paneID: String, _ shown: FloatMobileText.Shown) -> [String: Any] {
+        ["t": "pane", "pane": paneID, "hash": shown.hash, "text": shown.text, "redacted": shown.redacted, "truncated": shown.truncated]
+    }
+
+    /// Seals `object`, or answers `too_large` when it would not fit one WebSocket message.
+    private func wsFrame(_ object: [String: Any], session: FloatMobileSession) -> WSResult {
+        let size = (try? JSONSerialization.data(withJSONObject: object))?.count ?? Int.max
+        guard size <= FloatMobileProtocol.maxWSMessage - 64 else { return wsError(.tooLarge, session: session) }
+        return wsSend(object, session: session)
+    }
+
+    /// Called by the WebSocket loop about every quarter second: what the subscriptions owe the phone now.
+    /// Throttled per topic (FloatMobileSubscriptions), so calling it more often sends nothing extra.
+    func wsTick(_ session: FloatMobileSession) -> [Data] {
+        let now = env.now()
+        let subs = locked { session.subscriptions }
+        guard !subs.isEmpty else { return [] }
+        var out: [Data] = []
+        func push(_ result: WSResult) { if case .reply(let data) = result { out.append(data) } }
+
+        if let pane = subs.pane, now.timeIntervalSince(pane.checkedAt ?? .distantPast) >= FloatMobileSubscriptions.paneEvery {
+            locked { session.subscriptions.pane?.checkedAt = now }
+            if let raw = env.paneText(pane.id, pane.scope) {
+                let shown = FloatMobileText.shown(raw, scope: pane.scope, lines: pane.lines, scrub: env.scrub)
+                if shown.hash != pane.hash {
+                    let current = locked { () -> Bool in
+                        guard session.subscriptions.pane?.id == pane.id else { return false }
+                        session.subscriptions.pane?.hash = shown.hash
+                        session.subscriptions.pane?.sentAt = now
+                        return true
+                    }
+                    if current { push(wsFrame(Self.paneMessage(pane.id, shown), session: session)) }
+                }
+            } else {
+                // The pane closed: say so once and drop the subscription.
+                locked { session.subscriptions.pane = nil }
+                push(wsError(.notFound, session: session))
+            }
+        }
+        if let panes = subs.panes, now.timeIntervalSince(panes.sentAt ?? .distantPast) >= FloatMobileSubscriptions.panesEvery {
+            locked { if session.subscriptions.panes != nil { session.subscriptions.panes?.sentAt = now } }
+            push(wsFrame(panesMessage(tail: panes.tail), session: session))
+        }
+        if let cursor = subs.events, now.timeIntervalSince(subs.eventsCheckedAt ?? .distantPast) >= FloatMobileSubscriptions.eventsEvery {
+            let page = env.events(cursor, FloatMobileSubscriptions.eventsPerTick)
+            let start = page.rotated ? 0 : cursor
+            let cursors = FloatMobileText.cursors(lines: page.lines, start: start, next: page.next)
+            locked {
+                session.subscriptions.eventsCheckedAt = now
+                if session.subscriptions.events == cursor { session.subscriptions.events = page.next }
+            }
+            for (line, next) in zip(page.lines, cursors) {
+                guard let event = FloatMobileText.event(line: line, scrub: env.scrub) else { continue }
+                push(wsFrame(["t": "event", "cursor": String(next), "event": event], session: session))
+            }
+        }
+        return out
     }
 
     /// Seals one Mac → phone message with the session's own WebSocket counter.
@@ -1158,6 +1357,9 @@ final class FloatMobileListener {
                 }
                 break
             }
+            for payload in server.wsTick(session) {
+                guard connection.write(FloatMobileWebSocket.encode(.binary, payload)) else { return }
+            }
             let now = Date()
             if now.timeIntervalSince(lastFrame) >= idleLimit { return close(1001) }
             if now.timeIntervalSince(lastPing) >= pingEvery {
@@ -1165,7 +1367,8 @@ final class FloatMobileListener {
                 lastPing = now
             }
             var poller = pollfd(fd: connection.fd, events: Int16(POLLIN), revents: 0)
-            let wait = Int32(min(pingEvery, 1) * 1000)
+            // A quarter second, so subscriptions (throttled in wsTick) go out on time.
+            let wait = Int32(min(pingEvery, 0.25) * 1000)
             let ready = poll(&poller, 1, wait)
             if ready < 0, errno == EINTR { continue }
             if ready == 0 { continue }

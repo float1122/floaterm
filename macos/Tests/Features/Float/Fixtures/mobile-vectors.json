@@ -1,0 +1,72 @@
+{
+  "comment" : "Fake test-only values. MOBILE-PROTOCOL.md section 13. Never use these keys anywhere else.",
+  "inputs" : {
+    "bio" : "BNaDrThfxSJwICArnGn2O4C+E1oA7rMgWg5BCsjligQj/UPzmk8P+9YHnzmY/NbpTKFLs/JZzWC3uKoYx7CN3rI=",
+    "code" : "K7P2-QX9M",
+    "codeNormalized" : "K7P2QX9M",
+    "macEphPriv" : "c53cdbc5f542450becc88854fed63ed3efe6163f4a8286ef3f424267f99f3d40",
+    "macKxPriv" : "9383e3d35c702672d39a4e01729de705500d189136be28636e05ab18e7025176",
+    "macNonce" : "EBESExQVFhcYGRobHB0eHw==",
+    "nonce" : "0f0e0d0c0b0a09080706050403020100",
+    "phoneEphPriv" : "31d80fff422ef672a1bdb91634d5b8dfa240ff32b8f4234ae09659582e94ad91",
+    "phoneKxPriv" : "e9e5d06fdf4d85ff981fd3a7d4012abfda9ac8e139a39aff0430b3437d834889",
+    "phoneNonce" : "AAECAwQFBgcICQoLDA0ODw==",
+    "session" : "00112233445566778899aabbccddeeff",
+    "sign" : "BDI1LzpbJ91HNnnpCnuA5SlqfmXxcmR3seV2HDykp19Ulp04QgiMqDta0JWfjrIBSXWYanxW0NOcfVCnsxaWG40=",
+    "ts" : "1800000000"
+  },
+  "outputs" : {
+    "confirm" : "eWB764N61jTsx26P4rbqyAinecskxU9uYDgaKrdxFWg=",
+    "device" : "eafb0d50567f9a04",
+    "fp" : "a37f3eddbacb38f4",
+    "K" : "481288ba911b908a519ba4a8182a9302b06f5b7467cf02f8681878d2d764abb0",
+    "kc2m" : "3d39e3c2ad7714da0834c488856164a1187c842f1fffc46bc1d59601be896382",
+    "km2c" : "741d0c65ed08cb66fa82dbd8d4fbc821981d472d8c91d981f107706e091672ce",
+    "kx" : "SeBn01H4A5ctxo6xjP1J7wA96wb5q6G3yr+Cx0drxzA=",
+    "macEph" : "9FOIUsFOjxg3CUza/cC91sUsprJyPzEVIAry/1UOeCk=",
+    "macKx" : "TSy2qWCF6HRVOSIvAY+pcpNeZxSqR2KEf0y9Omqlmh8=",
+    "macMAC" : "8X0vh4yKivpsmLtS749VQiJsCf/Wwq7mkkdpwBCdsLs=",
+    "phoneEph" : "gekboFGr6b8kOouQypLAjGe2rpofw+lYlpxhv4/nGRc=",
+    "phoneMAC" : "tc2K7aQyxz2IETtT1B1KEYyj6lGq1ENGRQUB4rIA+P4=",
+    "SAS" : "724546",
+    "transcript" : "6a802fa1949d19ba15de3c14c88e47ccc37ae98b08599414b65f5b0473abe9a3"
+  },
+  "request" : {
+    "body" : "mV8D+vfGhuoc4D36RfYk5Qf/L71U8jQtq6gCz34=",
+    "bodySHA256" : "8a1fbe93f3e37b7562b33ce02bc58ca3c76edf6e7b77c9e86a6eb9acafd4ad9f",
+    "key" : "b",
+    "method" : "POST",
+    "seq" : "7",
+    "signature" : "MEYCIQDcRCh200NNfkUJEjmuVuXZHEU6V1uB4B7WiBzYqKhxXgIhAP0c7HMGRfCdXfaf3yDma5fw80AXRMGgnHi+6aAwizRX",
+    "signingString" : "floaterm-mobile-req|v1\neafb0d50567f9a04\n00112233445566778899aabbccddeeff\nPOST\n/v1/panes/X/send\n8a1fbe93f3e37b7562b33ce02bc58ca3c76edf6e7b77c9e86a6eb9acafd4ad9f\n1800000000\n0f0e0d0c0b0a09080706050403020100\n7\nb\n",
+    "target" : "/v1/panes/X/send",
+    "testSigningKeyPriv" : "b15c5db102fbcf1a90ceab78aa33b544d91863df94e782494d15747de8484ce5",
+    "testSigningKeyPub" : "BAwK27InN/BbSprVroQrnP2LEvfIYav+nUQlGyfDvsEcO5Yy2kFfuKLLsNRH8eVQhxSevck1y7qhNxe3hRfJyeA="
+  },
+  "seals" : [
+    {
+      "chan" : "http",
+      "dir" : "c2m",
+      "key" : "kc2m",
+      "plain" : "{\"text\":\"hi\"}",
+      "sealed" : "mV8D+vfGhuoc4D36RfYk5Qf/L71U8jQtq6gCz34=",
+      "seq" : 7
+    },
+    {
+      "chan" : "http",
+      "dir" : "m2c",
+      "key" : "km2c",
+      "plain" : "{\"ok\":true}",
+      "sealed" : "jGyru5eLIdLvL2bqb8aTRFEo6JeShtnkTu4U",
+      "seq" : 7
+    },
+    {
+      "chan" : "ws",
+      "dir" : "m2c",
+      "key" : "km2c",
+      "plain" : "{\"t\":\"hello\"}",
+      "sealed" : "RKUf8fvRTslZSF37ccbtlnIiSqbURrk5kFEWXw0=",
+      "seq" : 1
+    }
+  ]
+}
