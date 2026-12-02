@@ -798,6 +798,7 @@ enum FloatTerm {
         FloatPaneRoleRenamer.shared.start()
         FloatScheduleDelivery.shared.start()
         FloatPeerService.shared.start()  // listens on the tailnet address only while a peer is paired
+        FloatMobileServer.shared.start()  // same rule: tailnet address only, while a phone is paired or invited
         FloatMemoryBridge.upgradeIfInstalled()
         MainActor.assumeIsolated { FloatMemory.shared.startIfEnabled() }
 #if DEBUG

@@ -307,7 +307,7 @@ final class FloatPeerListener {
     }
 
     /// Milliseconds left before `deadline` (0 when it has passed).
-    private static func remaining(_ deadline: Date) -> Int32 {
+    static func remaining(_ deadline: Date) -> Int32 {
         Int32(max(0, min(Double(Int32.max), deadline.timeIntervalSinceNow * 1000)).rounded(.up))
     }
 
@@ -332,7 +332,7 @@ final class FloatPeerListener {
         return nil
     }
 
-    private static func write(all data: Data, to fd: Int32, deadline: Date) {
+    static func write(all data: Data, to fd: Int32, deadline: Date) {
         data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {

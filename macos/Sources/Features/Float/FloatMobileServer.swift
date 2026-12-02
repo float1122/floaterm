@@ -1,0 +1,1180 @@
+import CryptoKit
+import Foundation
+import OSLog
+
+// MARK: Devices file (~/.config/floaterm/mobile-devices.json, mode 600)
+
+/// One paired phone. Its three public keys and its Tailscale node key are pinned at pairing.
+struct FloatMobileDevice: Codable, Equatable {
+    var id: String
+    var name: String
+    /// P-256 X9.63, base64: the everyday signing key and the Face ID-bound one.
+    var sign: String
+    var bio: String
+    /// X25519 raw, base64.
+    var kx: String
+    var nodeKey: String
+    var pairedAt: Date
+    var expiresAt: Date
+
+    var id8: String { String(id.prefix(8)) }
+    var signKey: P256.Signing.PublicKey? { Data(base64Encoded: sign).flatMap(FloatMobileProtocol.p256Key) }
+    var bioKey: P256.Signing.PublicKey? { Data(base64Encoded: bio).flatMap(FloatMobileProtocol.p256Key) }
+    var kxKey: Curve25519.KeyAgreement.PublicKey? { Data(base64Encoded: kx).flatMap(FloatMobileProtocol.x25519Key) }
+    func isExpired(now: Date) -> Bool { now >= expiresAt }
+}
+
+struct FloatMobileDeviceFile: Codable, Equatable {
+    var port: UInt16 = FloatMobileProtocol.defaultPort
+    var devices: [FloatMobileDevice] = []
+
+    static func load(_ url: URL) -> FloatMobileDeviceFile {
+        guard let data = try? Data(contentsOf: url) else { return .init() }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode(FloatMobileDeviceFile.self, from: data)) ?? .init()
+    }
+
+    func save(_ url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try FloatPeerFiles.writePrivate(try encoder.encode(self), to: url)
+    }
+}
+
+enum FloatMobilePaths {
+    static var devicesFile: URL { FloatPeerPaths.configDirectory.appendingPathComponent("mobile-devices.json") }
+}
+
+/// The Mac's static X25519 key for the session handshake, in a self-only login Keychain item.
+enum FloatMobileMacKey {
+    static var keychainService: String { (Bundle.main.bundleIdentifier ?? "do.float.term") + ".mobile-kx" }
+
+    static func store() -> FloatSecretStore {
+        FloatKeychainSecretStore(service: keychainService, account: "x25519", label: "Floaterm mobile key")
+    }
+
+    static func loadOrCreate(store: FloatSecretStore = store()) -> Curve25519.KeyAgreement.PrivateKey? {
+        switch store.trustedRead() {
+        case .found(let data):
+            return try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: data)
+        case .missing:
+            let key = Curve25519.KeyAgreement.PrivateKey()
+            guard store.replace(with: key.rawRepresentation) == .added else { return nil }
+            return key
+        case .failed:
+            return nil
+        }
+    }
+}
+
+// MARK: Environment
+
+struct FloatMobileEnvironment {
+    var devicesFile: URL
+    var macKey: () -> Curve25519.KeyAgreement.PrivateKey?
+    /// Tailscale node key behind a tailnet address. Blocks.
+    var whois: (String) -> String?
+    var now: () -> Date
+    var record: (_ type: String, _ fields: [String: Any]) -> Void
+    var localAddress: () -> String?
+    var selfName: () -> String?
+    var macName: () -> String
+    /// `panes_list` rows. Called from a connection thread; the live one hops to the main thread.
+    var panes: () -> [[String: Any]]
+    var makeCode: () -> String = { FloatPeerPairing.makeCode() }
+    var makeEphemeral: () -> Curve25519.KeyAgreement.PrivateKey = { Curve25519.KeyAgreement.PrivateKey() }
+    var random: (Int) -> Data = { FloatMobileProtocol.random($0) }
+    /// False in unit tests: no socket is opened.
+    var listens = true
+
+    static var live: FloatMobileEnvironment {
+        FloatMobileEnvironment(
+            devicesFile: FloatMobilePaths.devicesFile,
+            macKey: { FloatMobileMacKey.loadOrCreate() },
+            whois: { FloatPeerTailnet.whois($0) },
+            now: { Date() },
+            record: { type, fields in DispatchQueue.main.async { FloatEvents.record(type, paneID: "", fields: fields) } },
+            localAddress: { FloatPeerTailnet.localAddress() },
+            selfName: { FloatPeerTailnet.selfDNSName() },
+            macName: { Host.current().localizedName ?? "Mac" },
+            panes: {
+                if Thread.isMainThread { return FloatControllerTools.panesList() }
+                return DispatchQueue.main.sync { FloatControllerTools.panesList() }
+            })
+    }
+}
+
+// MARK: Server state
+
+/// One live connection the server may need to cut (revoke, expiry, shutdown).
+final class FloatMobileConnection {
+    let fd: Int32
+    let address: String
+    private let lock = NSLock()
+    private var closed = false
+    private(set) var device: String?
+
+    init(fd: Int32, address: String) {
+        self.fd = fd
+        self.address = address
+    }
+
+    func attach(device: String) {
+        lock.lock()
+        self.device = device
+        lock.unlock()
+    }
+
+    /// Writes all bytes (serialized with other writers), or false when closed.
+    @discardableResult
+    func write(_ data: Data, timeout: TimeInterval = 10) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return false }
+        FloatPeerListener.write(all: data, to: fd, deadline: Date().addingTimeInterval(timeout))
+        return true
+    }
+
+    /// Wakes any reader and stops further writes. The serving thread closes the descriptor.
+    func cut() {
+        lock.lock()
+        closed = true
+        lock.unlock()
+        shutdown(fd, SHUT_RDWR)
+    }
+
+    var isCut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+}
+
+/// An end-to-end session (MOBILE-PROTOCOL.md §5).
+final class FloatMobileSession {
+    let id: String
+    let device: String
+    let keys: FloatMobileProtocol.SessionKeys
+    let createdAt: Date
+    /// Creation order; ties on `createdAt` (same clock tick) still evict the oldest first.
+    var order: UInt64 = 0
+    var lastUsed: Date
+    var highSeq: UInt64 = 0
+    var usedSeqs: Set<UInt64> = []
+    var wsSeq: UInt64 = 0
+    weak var socket: FloatMobileConnection?
+
+    init(id: String, device: String, keys: FloatMobileProtocol.SessionKeys, now: Date) {
+        self.id = id
+        self.device = device
+        self.keys = keys
+        createdAt = now
+        lastUsed = now
+    }
+
+    func isAlive(now: Date) -> Bool {
+        now.timeIntervalSince(createdAt) < FloatMobileProtocol.sessionLifetime
+            && now.timeIntervalSince(lastUsed) < FloatMobileProtocol.sessionIdle
+    }
+
+    /// Sliding window: above high-64 and never used. Records the seq when accepted.
+    func accept(seq: UInt64) -> Bool {
+        guard seq >= 1, seq + FloatMobileProtocol.seqWindow > highSeq, !usedSeqs.contains(seq) else { return false }
+        usedSeqs.insert(seq)
+        if seq > highSeq {
+            highSeq = seq
+            usedSeqs = usedSeqs.filter { $0 + FloatMobileProtocol.seqWindow > highSeq }
+        }
+        return true
+    }
+}
+
+/// Per-device replay and rate books.
+struct FloatMobileDeviceBook {
+    var nonces: [String: Date] = [:]
+    var requests: [Date] = []
+    var sessionsMade: [Date] = []
+
+    /// False when the nonce was seen in the last 120 s, or the book is full.
+    mutating func useNonce(_ nonce: String, now: Date) -> Bool {
+        nonces = nonces.filter { now.timeIntervalSince($0.value) < FloatMobileProtocol.nonceMemory }
+        guard nonces[nonce] == nil, nonces.count < FloatMobileProtocol.maxNoncesPerDevice else { return false }
+        nonces[nonce] = now
+        return true
+    }
+
+    mutating func allowRequest(now: Date) -> Bool {
+        requests = requests.filter { now.timeIntervalSince($0) < 60 }
+        guard requests.count < FloatMobileProtocol.requestsPerMinute else { return false }
+        requests.append(now)
+        return true
+    }
+
+    mutating func allowSession(now: Date) -> Bool {
+        sessionsMade = sessionsMade.filter { now.timeIntervalSince($0) < 3600 }
+        guard sessionsMade.count < FloatMobileProtocol.sessionsPerHour else { return false }
+        sessionsMade.append(now)
+        return true
+    }
+}
+
+/// A pairing whose code matched, waiting for the owner's 「같아」 and the phone's finish signatures.
+struct FloatMobilePending: Equatable {
+    let pairing: String
+    let name: String
+    let sign: Data
+    let bio: Data
+    let kx: Data
+    let nodeKey: String
+    let address: String
+    let sas: String
+    let expiresAt: Date
+    /// nil until the owner answers on the Mac.
+    var ownerSaysSame: Bool?
+
+    var deviceID: String { FloatMobileProtocol.deviceID(signKey: sign) }
+}
+
+// MARK: Server
+
+/// The mobile remote server (MOBILE-PROTOCOL.md): pairing, sessions, signed and sealed requests, the
+/// tailnet-only listener, revoking. Thread-safe: connection threads call `handle`, the UI calls the rest.
+final class FloatMobileServer {
+    static let shared = FloatMobileServer(environment: .live)
+    static let didChange = Notification.Name("FloatMobileServer.didChange")
+    static let tick: TimeInterval = 30
+    private static let logger = Logger(subsystem: "do.float.term", category: "mobile")
+
+    let env: FloatMobileEnvironment
+    private let lock = NSLock()
+    private(set) var file: FloatMobileDeviceFile
+    private var invite: FloatPeerInvite?
+    private var attempts = FloatPeerAttemptBook()
+    private var pending: FloatMobilePending?
+    private var rejected: [String: Date] = [:]
+    private var sessions: [String: FloatMobileSession] = [:]
+    private var sessionCounter: UInt64 = 0
+    private var books: [String: FloatMobileDeviceBook] = [:]
+    private var lastSeen: [String: Date] = [:]
+    private var connections: [ObjectIdentifier: FloatMobileConnection] = [:]
+    private var macKeyCache: Curve25519.KeyAgreement.PrivateKey?
+    private var listener: FloatMobileListener?
+    private var listenerBinding: (address: String, port: UInt16)?
+    private var timer: Timer?
+
+    init(environment: FloatMobileEnvironment) {
+        env = environment
+        file = FloatMobileDeviceFile.load(environment.devicesFile)
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func changed() {
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.didChange, object: nil) }
+    }
+
+    private var macKey: Curve25519.KeyAgreement.PrivateKey? {
+        if let macKeyCache { return macKeyCache }
+        macKeyCache = env.macKey()
+        return macKeyCache
+    }
+
+    // MARK: Lifecycle (main thread)
+
+    func start() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, timer == nil else { return }
+        tickNow()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] _ in self?.tickNow() }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        let (old, open) = locked { () -> (FloatMobileListener?, [FloatMobileConnection]) in
+            let old = listener
+            listener = nil
+            listenerBinding = nil
+            return (old, Array(connections.values))
+        }
+        old?.stop()
+        open.forEach { $0.cut() }
+    }
+
+    func tickNow() {
+        let now = env.now()
+        let expiredSockets: [FloatMobileConnection] = locked {
+            if let invite, invite.isExpired(now: now) { self.invite = nil }
+            if let pending, now >= pending.expiresAt { self.pending = nil }
+            rejected = rejected.filter { now < $0.value }
+            attempts.prune(now: now)
+            let dead = sessions.values.filter { !$0.isAlive(now: now) || (deviceLocked($0.device)?.isExpired(now: now) ?? true) }
+            for session in dead { sessions[session.id] = nil }
+            let liveDevices = Set(file.devices.filter { !$0.isExpired(now: now) }.map(\.id))
+            return connections.values.filter { $0.device.map { !liveDevices.contains($0) } ?? false }
+        }
+        expiredSockets.forEach { $0.cut() }
+        ensureListener()
+    }
+
+    /// Listens while a device is paired or an invite is open, on the tailnet address only.
+    @discardableResult
+    func ensureListener() -> Bool {
+        let (wanted, port) = locked { (env.listens && (!file.devices.isEmpty || invite != nil), file.port) }
+        guard wanted, let address = env.localAddress() else {
+            let old = locked { () -> FloatMobileListener? in
+                let old = listener
+                listener = nil
+                listenerBinding = nil
+                return old
+            }
+            old?.stop()
+            return false
+        }
+        if let binding = locked({ listenerBinding }), binding.address == address, binding.port == port,
+           locked({ listener?.isRunning == true }) { return true }
+        let old = locked { listener }
+        old?.stop()
+        let next = FloatMobileListener(address: address, port: port, server: self)
+        guard next.start() else {
+            locked {
+                listener = nil
+                listenerBinding = nil
+            }
+            Self.logger.error("mobile listener not started")
+            return false
+        }
+        locked {
+            listener = next
+            listenerBinding = (address, port)
+        }
+        return true
+    }
+
+    var isListening: Bool { locked { listener?.isRunning == true } }
+
+    // MARK: Owner side (settings tab)
+
+    struct InviteInfo: Equatable {
+        let code: String
+        let url: String
+        let host: String
+        let port: UInt16
+        let expiresAt: Date
+    }
+
+    enum Failure: Error, Equatable {
+        case message(String)
+        var text: String { if case .message(let text) = self { return text }; return "" }
+    }
+
+    func makeInvite() -> Result<InviteInfo, Failure> {
+        let now = env.now()
+        let full = locked { file.devices.filter { !$0.isExpired(now: now) }.count >= FloatMobileProtocol.maxDevices }
+        guard !full else { return .failure(.message("기기는 \(FloatMobileProtocol.maxDevices)대까지야. 하나 끊고 다시 해")) }
+        guard let key = macKey else { return .failure(.message("모바일 키를 Keychain 에서 열지 못했어")) }
+        guard let address = env.localAddress() else { return .failure(.message("Tailscale 이 꺼져 있어 (tailnet 주소가 없어)")) }
+        let code = env.makeCode()
+        let port = locked { () -> UInt16 in
+            invite = FloatPeerInvite(code: code, alias: "phone", startedAt: now)
+            pending = nil
+            return file.port
+        }
+        ensureListener()
+        changed()
+        let expires = now.addingTimeInterval(FloatPeerPairing.codeLifetime)
+        env.record("mobile_invite", ["expiresAt": FloatMobileProtocol.timestamp(expires)])
+        let host = env.selfName() ?? address
+        let url = FloatMobileProtocol.qrURL(host: host, port: port, code: code,
+                                            fingerprint: FloatMobileProtocol.fingerprint(macKx: key.publicKey.rawRepresentation),
+                                            name: env.macName())
+        return .success(InviteInfo(code: code, url: url, host: host, port: port, expiresAt: expires))
+    }
+
+    func cancelInvite() {
+        locked {
+            invite = nil
+            pending = nil
+        }
+        ensureListener()
+        changed()
+    }
+
+    /// The owner compared the six digits: same → the phone's next finish saves it; different → thrown away.
+    func ownerAnswer(pairing: String, same: Bool) {
+        let now = env.now()
+        let ok = locked { () -> Bool in
+            guard var current = pending, current.pairing == pairing, now < current.expiresAt else { return false }
+            if same {
+                current.ownerSaysSame = true
+                pending = current
+            } else {
+                pending = nil
+                rejected[pairing] = current.expiresAt
+            }
+            return true
+        }
+        guard ok else { return }
+        if !same { env.record("mobile_pair_failed", ["reason": "sas_mismatch"]) }
+        changed()
+    }
+
+    func setPort(_ port: UInt16) -> Result<Void, Failure> {
+        guard port >= 1024 else { return .failure(.message("포트는 1024~65535 야")) }
+        let result: Result<Void, Failure> = locked {
+            var next = file
+            next.port = port
+            do {
+                try next.save(env.devicesFile)
+                file = next
+                return .success(())
+            } catch {
+                return .failure(.message("설정 파일을 저장하지 못했어"))
+            }
+        }
+        ensureListener()
+        changed()
+        return result
+    }
+
+    /// Removes the device, drops its sessions and cuts its open connections at once.
+    @discardableResult
+    func revoke(_ deviceID: String) -> Bool { revoke(where: { $0.id == deviceID }) > 0 }
+
+    @discardableResult
+    func revokeAll() -> Int { revoke(where: { _ in true }) }
+
+    private func revoke(where match: (FloatMobileDevice) -> Bool) -> Int {
+        let (removed, sockets) = locked { () -> ([FloatMobileDevice], [FloatMobileConnection]) in
+            let removed = file.devices.filter(match)
+            guard !removed.isEmpty else { return ([], []) }
+            let ids = Set(removed.map(\.id))
+            var next = file
+            next.devices.removeAll { ids.contains($0.id) }
+            try? next.save(env.devicesFile)
+            file = next
+            sessions = sessions.filter { !ids.contains($0.value.device) }
+            for id in ids {
+                books[id] = nil
+                lastSeen[id] = nil
+            }
+            return (removed, connections.values.filter { $0.device.map(ids.contains) ?? false })
+        }
+        sockets.forEach { $0.cut() }
+        for device in removed { env.record("mobile_revoked", ["by": "mobile:" + device.id8]) }
+        if !removed.isEmpty {
+            ensureListener()
+            changed()
+        }
+        return removed.count
+    }
+
+    /// What the settings tab shows. Never includes keys; the SAS only while a pairing waits.
+    func snapshot() -> [String: Any] {
+        let now = env.now()
+        return locked {
+            var out: [String: Any] = [
+                "port": Int(file.port),
+                "listening": listener?.isRunning == true,
+                "devices": file.devices.map { device -> [String: Any] in
+                    [
+                        "id": device.id, "id8": device.id8, "name": device.name,
+                        "pairedAt": device.pairedAt, "expiresAt": device.expiresAt,
+                        "expired": device.isExpired(now: now),
+                        "daysLeft": max(0, Int(device.expiresAt.timeIntervalSince(now) / 86_400)),
+                        "lastSeen": lastSeen[device.id].map { $0 as Any } ?? NSNull(),
+                        "connected": connections.values.contains { $0.device == device.id },
+                    ]
+                },
+                "inviteOpen": invite.map { !$0.isExpired(now: now) } ?? false,
+            ]
+            if let pending, now < pending.expiresAt {
+                out["pending"] = ["pairing": pending.pairing, "name": pending.name, "sas": pending.sas,
+                                  "ownerSaysSame": pending.ownerSaysSame.map { $0 as Any } ?? NSNull()]
+            }
+            return out
+        }
+    }
+
+    // MARK: Connections
+
+    func register(_ connection: FloatMobileConnection) {
+        locked { connections[ObjectIdentifier(connection)] = connection }
+    }
+
+    func unregister(_ connection: FloatMobileConnection) {
+        let hadDevice = locked { () -> Bool in
+            connections[ObjectIdentifier(connection)] = nil
+            return connection.device != nil
+        }
+        if hadDevice { changed() }
+    }
+
+    // MARK: Requests
+
+    enum Outcome {
+        case response(FloatMobileResponse)
+        /// 101: the connection becomes this session's WebSocket.
+        case upgrade(FloatMobileResponse, FloatMobileSession)
+    }
+
+    private func deviceLocked(_ id: String) -> FloatMobileDevice? { file.devices.first { $0.id == id } }
+
+    /// One request from `remoteIP` (already checked to be a tailnet address by the listener).
+    func handle(_ request: FloatMobileRequest, remoteIP: String, connection: FloatMobileConnection? = nil) -> Outcome {
+        guard FloatPeerTailnet.isTailnetIPv4(remoteIP) else { return .response(.error(.notTailnet)) }
+        var nodeCache: String??
+        let nodeKey: () -> String? = { [env] in
+            if let cached = nodeCache { return cached }
+            let value = env.whois(remoteIP)
+            nodeCache = .some(value)
+            return value
+        }
+        switch (request.method, request.path) {
+        case ("POST", "/v1/pair/start"):
+            return .response(pairStart(request, remoteIP: remoteIP, nodeKey: nodeKey))
+        case ("POST", "/v1/pair/finish"):
+            return .response(pairFinish(request, nodeKey: nodeKey))
+        case ("POST", "/v1/session"):
+            return .response(openSession(request, nodeKey: nodeKey))
+        default:
+            return signed(request, nodeKey: nodeKey, connection: connection)
+        }
+    }
+
+    private func object(_ body: Data) -> [String: Any]? {
+        guard !body.isEmpty else { return nil }
+        return (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+    }
+
+    private func denied(_ error: FloatMobileError, route: String, device: String? = nil) -> FloatMobileResponse {
+        var fields: [String: Any] = ["code": error.rawValue, "route": route]
+        if let device { fields["by"] = "mobile:" + device.prefix(8) }
+        env.record("mobile_denied", fields)
+        return .error(error)
+    }
+
+    // MARK: Pairing
+
+    private func pairStart(_ request: FloatMobileRequest, remoteIP: String, nodeKey: () -> String?) -> FloatMobileResponse {
+        let now = env.now()
+        let source = FloatPeerAttemptBook.remote(remoteIP)
+        let object = object(request.body)
+        if let object, let v = (object["v"] as? NSNumber)?.intValue, v != FloatMobileProtocol.version {
+            return .error(.version)
+        }
+        // Gate first (no whois for anyone while no invite is open).
+        let gate: FloatMobileError? = locked {
+            guard let current = invite, !current.isExpired(now: now) else {
+                invite = nil
+                return .noInvite
+            }
+            guard !attempts.isLocked(source, now: now) else { return .locked }
+            attempts.record(source, now: now)
+            return attempts.isLocked(source, now: now) ? .locked : nil
+        }
+        if let gate { return denied(gate, route: "pair/start") }
+        guard let object, (object["v"] as? NSNumber)?.intValue == FloatMobileProtocol.version,
+              let name = object["name"] as? String, FloatMobileProtocol.isValidDeviceName(name),
+              let sign = (object["sign"] as? String).flatMap({ Data(base64Encoded: $0) }), FloatMobileProtocol.p256Key(sign) != nil,
+              let bio = (object["bio"] as? String).flatMap({ Data(base64Encoded: $0) }), FloatMobileProtocol.p256Key(bio) != nil,
+              sign != bio,
+              let kx = (object["kx"] as? String).flatMap({ Data(base64Encoded: $0) }), FloatMobileProtocol.x25519Key(kx) != nil,
+              let nonce = (object["nonce"] as? String).flatMap({ Data(base64Encoded: $0) }), nonce.count == 16,
+              let mac = (object["mac"] as? String).flatMap({ Data(base64Encoded: $0) }), mac.count == 32 else {
+            return wrongCode(source: source, now: now)
+        }
+        let code = locked { invite?.code }
+        guard let code else { return .error(.noInvite) }
+        let key = FloatMobileProtocol.pairKey(code: code)
+        guard FloatMobileProtocol.validHMAC(mac, for: FloatMobileProtocol.phoneMACMessage(sign: sign, bio: bio, kx: kx, nonce: nonce), key: key) else {
+            return wrongCode(source: source, now: now)
+        }
+        guard let node = nodeKey() else { return denied(.nodeMismatch, route: "pair/start") }
+        guard let macKey else { return .error(.internalError) }
+        let deviceID = FloatMobileProtocol.deviceID(signKey: sign)
+        let full = locked {
+            file.devices.filter { !$0.isExpired(now: now) && $0.id != deviceID }.count >= FloatMobileProtocol.maxDevices
+        }
+        if full { return denied(.deviceLimit, route: "pair/start") }
+        let macKx = macKey.publicKey.rawRepresentation
+        let macNonce = env.random(16)
+        let sas = FloatMobileProtocol.sas(macKx: macKx, sign: sign, bio: bio, kx: kx, macNonce: macNonce, phoneNonce: nonce)
+        let pairing = FloatMobileProtocol.hex(env.random(8))
+        let expires = locked { () -> Date? in
+            // The invite is single-use: the first correct code takes it.
+            guard let current = invite, current.code == code else { return nil }
+            invite = nil
+            let expires = current.expiresAt
+            pending = FloatMobilePending(pairing: pairing, name: name, sign: sign, bio: bio, kx: kx, nodeKey: node,
+                                         address: remoteIP, sas: sas, expiresAt: expires, ownerSaysSame: nil)
+            return expires
+        }
+        guard let expires else { return .error(.noInvite) }
+        changed()
+        // The six digits are never in the event feed.
+        env.record("mobile_pair_pending", ["nameLength": name.count])
+        let macMAC = FloatMobileProtocol.hmac(
+            FloatMobileProtocol.macMACMessage(macKx: macKx, macNonce: macNonce, sign: sign, bio: bio, kx: kx, phoneNonce: nonce), key: key)
+        return .json(200, ["v": FloatMobileProtocol.version, "pairing": pairing, "kx": macKx.base64EncodedString(),
+                           "nonce": macNonce.base64EncodedString(), "mac": macMAC.base64EncodedString(),
+                           "expiresAt": FloatMobileProtocol.timestamp(expires)])
+    }
+
+    private func wrongCode(source: String, now: Date) -> FloatMobileResponse {
+        let (lockedOut, discarded) = locked { () -> (Bool, Bool) in
+            guard var current = invite else { return (false, false) }
+            current.wrong += 1
+            current.wrongBy[source, default: 0] += 1
+            var lockedOut = false
+            if current.wrongBy[source, default: 0] >= FloatPeerPairing.maxWrongCodes {
+                attempts.lock(source, now: now)
+                lockedOut = true
+            }
+            if current.wrong >= FloatPeerPairing.maxWrongTotal {
+                invite = nil
+                return (lockedOut, true)
+            }
+            invite = current
+            return (lockedOut, false)
+        }
+        if lockedOut { env.record("mobile_pair_locked", ["reason": "wrong_codes"]) }
+        if discarded {
+            env.record("mobile_invite_discarded", ["reason": "wrong_codes"])
+            ensureListener()
+        }
+        changed()
+        return denied(.badCode, route: "pair/start")
+    }
+
+    private func pairFinish(_ request: FloatMobileRequest, nodeKey: () -> String?) -> FloatMobileResponse {
+        let now = env.now()
+        guard let object = object(request.body), (object["v"] as? NSNumber)?.intValue == FloatMobileProtocol.version,
+              let pairing = object["pairing"] as? String, FloatMobileProtocol.isLowerHex(pairing, count: 16),
+              let sig = (object["sig"] as? String).flatMap({ Data(base64Encoded: $0) }),
+              let bioSig = (object["bioSig"] as? String).flatMap({ Data(base64Encoded: $0) }) else {
+            return .error(.badRequest)
+        }
+        if locked({ rejected[pairing] != nil }) { return .error(.pairRejected) }
+        guard let current = locked({ pending }), current.pairing == pairing else { return .error(.pairExpired) }
+        guard now < current.expiresAt else {
+            locked { pending = nil }
+            changed()
+            return .error(.pairExpired)
+        }
+        guard nodeKey() == current.nodeKey else { return denied(.nodeMismatch, route: "pair/finish") }
+        let message = FloatMobileProtocol.finishBytes(pairing: pairing, sas: current.sas)
+        guard let signKey = FloatMobileProtocol.p256Key(current.sign), let bioKey = FloatMobileProtocol.p256Key(current.bio),
+              FloatMobileProtocol.verify(signature: sig, of: message, key: signKey),
+              FloatMobileProtocol.verify(signature: bioSig, of: message, key: bioKey) else {
+            locked { if pending?.pairing == pairing { pending = nil } }
+            env.record("mobile_pair_failed", ["reason": "finish_signature"])
+            changed()
+            return .error(.badSignature)
+        }
+        guard current.ownerSaysSame == true else {
+            return .json(202, ["state": "waiting", "expiresAt": FloatMobileProtocol.timestamp(current.expiresAt)])
+        }
+        let device = FloatMobileDevice(id: current.deviceID, name: current.name, sign: current.sign.base64EncodedString(),
+                                       bio: current.bio.base64EncodedString(), kx: current.kx.base64EncodedString(),
+                                       nodeKey: current.nodeKey, pairedAt: now,
+                                       expiresAt: now.addingTimeInterval(FloatMobileProtocol.deviceLifetime))
+        let saved: FloatMobileError? = locked {
+            guard pending?.pairing == pairing else { return .pairExpired }
+            guard file.devices.filter({ !$0.isExpired(now: now) && $0.id != device.id }).count < FloatMobileProtocol.maxDevices else {
+                return .deviceLimit
+            }
+            var next = file
+            next.devices.removeAll { $0.id == device.id }
+            next.devices.append(device)
+            do { try next.save(env.devicesFile) } catch { return .internalError }
+            file = next
+            pending = nil
+            // A re-paired device starts with no sessions.
+            sessions = sessions.filter { $0.value.device != device.id }
+            return nil
+        }
+        if let saved { return .error(saved) }
+        ensureListener()
+        changed()
+        env.record("mobile_paired", ["by": "mobile:" + device.id8, "expiresAt": FloatMobileProtocol.timestamp(device.expiresAt)])
+        return .json(200, ["state": "paired", "device": device.id, "expiresAt": FloatMobileProtocol.timestamp(device.expiresAt)])
+    }
+
+    // MARK: Sessions
+
+    private func validTS(_ ts: String, now: Date) -> Bool {
+        guard !ts.isEmpty, ts.count <= 12, ts.allSatisfy({ ("0"..."9").contains($0) }), !(ts.count > 1 && ts.hasPrefix("0")),
+              let value = Double(ts) else { return false }
+        return abs(value - now.timeIntervalSince1970) <= FloatMobileProtocol.clockSkew
+    }
+
+    private func openSession(_ request: FloatMobileRequest, nodeKey: () -> String?) -> FloatMobileResponse {
+        let now = env.now()
+        guard let object = object(request.body), (object["v"] as? NSNumber)?.intValue == FloatMobileProtocol.version,
+              let deviceID = object["device"] as? String, FloatMobileProtocol.isLowerHex(deviceID, count: 16),
+              let ephText = object["eph"] as? String, let ephData = Data(base64Encoded: ephText),
+              let phoneEph = FloatMobileProtocol.x25519Key(ephData),
+              let ts = object["ts"] as? String,
+              let nonce = object["nonce"] as? String, FloatMobileProtocol.isLowerHex(nonce, count: 32),
+              let nonceData = FloatMobileProtocol.hexData(nonce),
+              let sig = (object["sig"] as? String).flatMap({ Data(base64Encoded: $0) }) else {
+            return .error(.badRequest)
+        }
+        guard let device = locked({ deviceLocked(deviceID) }) else { return denied(.unknownDevice, route: "session") }
+        guard !device.isExpired(now: now) else { return denied(.deviceExpired, route: "session", device: deviceID) }
+        guard nodeKey() == device.nodeKey else { return denied(.nodeMismatch, route: "session", device: deviceID) }
+        guard validTS(ts, now: now) else { return denied(.staleTS, route: "session", device: deviceID) }
+        guard let signKey = device.signKey, let phoneKx = device.kxKey,
+              FloatMobileProtocol.verify(signature: sig, of: FloatMobileProtocol.sessionBytes(device: deviceID, eph: ephText, ts: ts, nonce: nonce),
+                                         key: signKey) else {
+            return denied(.badSignature, route: "session", device: deviceID)
+        }
+        let gate: FloatMobileError? = locked {
+            guard books[deviceID, default: .init()].useNonce(nonce, now: now) else { return .replay }
+            guard books[deviceID, default: .init()].allowSession(now: now) else { return .rateLimited }
+            return nil
+        }
+        if let gate { return denied(gate, route: "session", device: deviceID) }
+        guard let macKey else { return .error(.internalError) }
+        let macEph = env.makeEphemeral()
+        let sessionID = FloatMobileProtocol.hex(env.random(16))
+        let transcript = FloatMobileProtocol.transcript(device: deviceID, session: sessionID, ts: ts, nonce: nonceData,
+                                                        phoneEph: ephData, macEph: macEph.publicKey.rawRepresentation,
+                                                        phoneKx: phoneKx.rawRepresentation, macKx: macKey.publicKey.rawRepresentation)
+        guard let keys = try? FloatMobileProtocol.macSessionKeys(macStatic: macKey, macEph: macEph, phoneKx: phoneKx,
+                                                                 phoneEph: phoneEph, transcript: transcript) else {
+            return .error(.badRequest)
+        }
+        let session = FloatMobileSession(id: sessionID, device: deviceID, keys: keys, now: now)
+        let evicted: [FloatMobileConnection] = locked {
+            sessionCounter &+= 1
+            session.order = sessionCounter
+            sessions[sessionID] = session
+            lastSeen[deviceID] = now
+            let mine = sessions.values.filter { $0.device == deviceID }.sorted { $0.order < $1.order }
+            guard mine.count > FloatMobileProtocol.maxSessionsPerDevice else { return [] }
+            let drop = mine.prefix(mine.count - FloatMobileProtocol.maxSessionsPerDevice)
+            for old in drop { sessions[old.id] = nil }
+            return drop.compactMap(\.socket)
+        }
+        evicted.forEach { $0.cut() }
+        env.record("mobile_session", ["by": "mobile:" + device.id8])
+        let expires = now.addingTimeInterval(FloatMobileProtocol.sessionLifetime)
+        return .json(200, ["v": FloatMobileProtocol.version, "session": sessionID,
+                           "eph": macEph.publicKey.rawRepresentation.base64EncodedString(),
+                           "expiresAt": FloatMobileProtocol.timestamp(expires), "idle": Int(FloatMobileProtocol.sessionIdle),
+                           "confirm": keys.confirm.base64EncodedString()])
+    }
+
+    // MARK: Signed requests
+
+    enum Grade { case read, chat, write }
+
+    /// Every /v1 route of MOBILE-PROTOCOL.md §10 with its grade; `implemented` false answers 501.
+    static func route(method: String, path: String) -> (name: String, grade: Grade, implemented: Bool)? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, parts[0].isEmpty, parts[1] == "v1" else { return nil }
+        let rest = Array(parts.dropFirst(2))
+        switch (method, rest.count, rest.first ?? "") {
+        case ("GET", 1, "ws"): return ("ws", .read, true)
+        case ("GET", 1, "panes"): return ("panes", .read, true)
+        case ("GET", 3, "panes") where rest[2] == "text": return ("pane_text", .read, false)
+        case ("POST", 3, "panes") where ["send", "prompt-answer", "resume", "switch-account"].contains(rest[2]):
+            return ("pane_" + rest[2], .write, false)
+        case ("GET", 1, "events"): return ("events", .read, false)
+        case ("GET", 1, "todos"): return ("todos", .read, false)
+        case ("POST", 1, "todos"): return ("todo_add", .write, false)
+        case ("GET", 1, "chat"): return ("chat", .read, false)
+        case ("GET", 2, "chat") where rest[1] == "search": return ("chat_search", .read, false)
+        case ("POST", 2, "chat") where ["messages", "files", "ack"].contains(rest[1]): return ("chat_" + rest[1], .chat, false)
+        case ("GET", 1, "asks"), ("GET", 1, "decisions"): return (rest[0], .read, false)
+        case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
+            return (rest[0] + "_answer", .write, false)
+        case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, false)
+        case ("GET", 1, "settings"): return ("settings", .read, false)
+        case ("PATCH", 1, "settings"): return ("settings_patch", .write, false)
+        case ("GET", 1, "devices"): return ("devices", .read, false)
+        case ("DELETE", 2, "devices"): return ("device_delete", .write, false)
+        case ("POST", 2, "push") where rest[1] == "register": return ("push_register", .write, false)
+        default: return nil
+        }
+    }
+
+    private func signed(_ request: FloatMobileRequest, nodeKey: () -> String?, connection: FloatMobileConnection?) -> Outcome {
+        let now = env.now()
+        let route = Self.route(method: request.method, path: request.path)
+        let routeName = route?.name ?? "unknown"
+        guard let deviceID = request.header("x-ft-device"), FloatMobileProtocol.isLowerHex(deviceID, count: 16),
+              let sessionID = request.header("x-ft-session"), FloatMobileProtocol.isLowerHex(sessionID, count: 32),
+              let ts = request.header("x-ft-ts"),
+              let nonce = request.header("x-ft-nonce"), FloatMobileProtocol.isLowerHex(nonce, count: 32),
+              let seqText = request.header("x-ft-seq"), seqText.count <= 19, seqText.allSatisfy({ ("0"..."9").contains($0) }),
+              let seq = UInt64(seqText), seq >= 1,
+              let keyClass = request.header("x-ft-key"), keyClass == "n" || keyClass == "b",
+              let sig = request.header("x-ft-sig").flatMap({ Data(base64Encoded: $0) }) else {
+            return .response(denied(.unknownDevice, route: routeName))
+        }
+        // 1-2: device and its node.
+        guard let device = locked({ deviceLocked(deviceID) }) else { return .response(denied(.unknownDevice, route: routeName)) }
+        guard nodeKey() == device.nodeKey else { return .response(denied(.nodeMismatch, route: routeName, device: deviceID)) }
+        guard !device.isExpired(now: now) else { return .response(denied(.deviceExpired, route: routeName, device: deviceID)) }
+        // 3: session.
+        let found = locked { () -> (FloatMobileSession?, Bool) in
+            guard let session = sessions[sessionID], session.device == deviceID else { return (nil, false) }
+            guard session.isAlive(now: now) else {
+                sessions[sessionID] = nil
+                return (nil, true)
+            }
+            return (session, false)
+        }
+        guard let session = found.0 else {
+            return .response(denied(found.1 ? .sessionExpired : .sessionUnknown, route: routeName, device: deviceID))
+        }
+        // 4-5: time and signature.
+        guard validTS(ts, now: now) else { return .response(denied(.staleTS, route: routeName, device: deviceID)) }
+        let signing = FloatMobileProtocol.requestSigningBytes(device: deviceID, session: sessionID, method: request.method,
+                                                              target: request.target, body: request.body, ts: ts, nonce: nonce,
+                                                              seq: seqText, key: keyClass)
+        guard let key = keyClass == "b" ? device.bioKey : device.signKey,
+              FloatMobileProtocol.verify(signature: sig, of: signing, key: key) else {
+            return .response(denied(.badSignature, route: routeName, device: deviceID))
+        }
+        // 6-7, 10: nonce, seq window, rate.
+        let gate: FloatMobileError? = locked {
+            guard books[deviceID, default: .init()].useNonce(nonce, now: now) else { return .replay }
+            guard session.accept(seq: seq) else { return .badSeq }
+            guard books[deviceID, default: .init()].allowRequest(now: now) else { return .rateLimited }
+            session.lastUsed = now
+            lastSeen[deviceID] = now
+            return nil
+        }
+        if let gate {
+            if gate == .rateLimited { return .response(.error(.rateLimited, extra: ["retryAfter": 60])) }
+            return .response(denied(gate, route: routeName, device: deviceID))
+        }
+        // From here on, answers are sealed for this session.
+        func sealed(_ status: Int, _ object: [String: Any]) -> Outcome {
+            .response(seal(status, object, session: session, seq: seq))
+        }
+        guard let route else { return sealed(404, FloatMobileError.notFound.body) }
+        // 8: grade.
+        if route.grade == .write, keyClass != "b" {
+            env.record("mobile_denied", ["code": FloatMobileError.biometricRequired.rawValue, "route": route.name, "by": "mobile:" + device.id8])
+            return sealed(403, FloatMobileError.biometricRequired.body)
+        }
+        // 9: body.
+        var payload: [String: Any] = [:]
+        if !request.body.isEmpty {
+            guard let opened = FloatMobileProtocol.open(request.body, key: session.keys.c2m, direction: .c2m, channel: .http,
+                                                        session: sessionID, seq: seq),
+                  let object = (try? JSONSerialization.jsonObject(with: opened)) as? [String: Any] else {
+                return sealed(400, FloatMobileError.badSeal.body)
+            }
+            payload = object
+        }
+        _ = payload
+        guard route.implemented else { return sealed(501, FloatMobileError.notImplemented.body) }
+        switch route.name {
+        case "ws":
+            guard FloatMobileWebSocket.isUpgrade(request), let wsKey = request.header("sec-websocket-key") else {
+                return sealed(400, FloatMobileError.badRequest.body)
+            }
+            let previous = locked { () -> FloatMobileConnection? in
+                let previous = session.socket
+                session.socket = connection
+                return previous
+            }
+            previous?.cut()
+            connection?.attach(device: deviceID)
+            env.record("mobile_ws_open", ["by": "mobile:" + device.id8])
+            changed()
+            return .upgrade(FloatMobileWebSocket.upgradeResponse(key: wsKey), session)
+        case "panes":
+            return sealed(200, ["panes": env.panes().map(Self.mobilePane)])
+        default:
+            return sealed(501, FloatMobileError.notImplemented.body)
+        }
+    }
+
+    /// The pane fields a phone gets: no e-mail, working folder or Claude session id.
+    static func mobilePane(_ row: [String: Any]) -> [String: Any] {
+        let keep = ["paneID", "title", "windowTitle", "isController", "role", "sessionName", "state", "crashed", "busy",
+                    "subagents", "profileID", "profileName", "authFailing", "tokens1h", "quota"]
+        var out: [String: Any] = [:]
+        for key in keep { out[key] = row[key] ?? NSNull() }
+        out["claudeRunning"] = row["claude_running"] ?? false
+        return out
+    }
+
+    private func seal(_ status: Int, _ object: [String: Any], session: FloatMobileSession, seq: UInt64) -> FloatMobileResponse {
+        let plain = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+        guard let body = FloatMobileProtocol.seal(plain, key: session.keys.m2c, direction: .m2c, channel: .http,
+                                                  session: session.id, seq: seq) else { return .error(.internalError) }
+        return FloatMobileResponse(status: status, headers: [("Content-Type", "application/octet-stream"), ("X-FT-Seq", String(seq))],
+                                   body: body)
+    }
+
+    // MARK: WebSocket messages
+
+    enum WSResult: Equatable {
+        case reply(Data)
+        case none
+        case close(UInt16)
+    }
+
+    /// One binary message from the phone: uint64 seq ‖ sealed JSON. Returns the sealed answer frame payload.
+    func wsMessage(_ message: Data, session: FloatMobileSession) -> WSResult {
+        let now = env.now()
+        guard message.count >= 8 + 16 else { return .close(1008) }
+        let seq = message.prefix(8).reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        let alive = locked { () -> Bool in
+            guard sessions[session.id] === session, session.isAlive(now: now), session.accept(seq: seq) else { return false }
+            guard books[session.device, default: .init()].allowRequest(now: now) else { return false }
+            session.lastUsed = now
+            lastSeen[session.device] = now
+            return true
+        }
+        guard alive,
+              let opened = FloatMobileProtocol.open(Data(message.dropFirst(8)), key: session.keys.c2m, direction: .c2m, channel: .ws,
+                                                    session: session.id, seq: seq),
+              let object = (try? JSONSerialization.jsonObject(with: opened)) as? [String: Any],
+              let type = object["t"] as? String else { return .close(1008) }
+        switch type {
+        case "hello":
+            return wsSend(["t": "hello", "v": FloatMobileProtocol.version, "device": session.device, "server": "floaterm"], session: session)
+        case "ping":
+            var answer: [String: Any] = ["t": "pong"]
+            if let id = object["id"] as? NSNumber { answer["id"] = id }
+            return wsSend(answer, session: session)
+        default:
+            return wsSend(["t": "error", "code": FloatMobileError.notImplemented.rawValue, "message": FloatMobileError.notImplemented.message],
+                          session: session)
+        }
+    }
+
+    /// Seals one Mac → phone message with the session's own WebSocket counter.
+    func wsSend(_ object: [String: Any], session: FloatMobileSession) -> WSResult {
+        let seq = locked { () -> UInt64 in
+            session.wsSeq += 1
+            return session.wsSeq
+        }
+        guard let plain = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let sealed = FloatMobileProtocol.seal(plain, key: session.keys.m2c, direction: .m2c, channel: .ws, session: session.id, seq: seq)
+        else { return .close(1011) }
+        var prefix = seq.bigEndian
+        return .reply(Data(bytes: &prefix, count: 8) + sealed)
+    }
+
+    /// True while the session (and its device) may keep its WebSocket.
+    func sessionIsLive(_ session: FloatMobileSession) -> Bool {
+        let now = env.now()
+        return locked {
+            sessions[session.id] === session && (deviceLocked(session.device).map { !$0.isExpired(now: now) } ?? false)
+        }
+    }
+
+    func wsClosed(_ session: FloatMobileSession, connection: FloatMobileConnection) {
+        locked { if session.socket === connection { session.socket = nil } }
+        env.record("mobile_ws_close", ["by": "mobile:" + session.device.prefix(8)])
+    }
+}
+
+// MARK: Listener
+
+/// Tailnet-only TCP listener (plain BSD socket bound to the one tailnet address, like the peer messenger's):
+/// at most 8 connections, 2 per address; one HTTP request per connection, or one WebSocket.
+final class FloatMobileListener {
+    static let readDeadline: TimeInterval = 10
+    static let pingEvery: TimeInterval = 30
+    static let idleLimit: TimeInterval = 90
+
+    let address: String
+    let port: UInt16
+    let gate = FloatPeerConnectionGate()
+    private weak var server: FloatMobileServer?
+    private let queue = DispatchQueue(label: "do.float.term.mobile.listener")
+    private let workers = DispatchQueue(label: "do.float.term.mobile.connections", attributes: .concurrent)
+    private var source: DispatchSourceRead?
+
+    init(address: String, port: UInt16, server: FloatMobileServer) {
+        self.address = address
+        self.port = port
+        self.server = server
+    }
+
+    var isRunning: Bool { source != nil }
+
+    /// Refuses anything but a tailnet IPv4 address (never 0.0.0.0, loopback or LAN).
+    func start() -> Bool {
+        guard source == nil, FloatPeerTailnet.isTailnetIPv4(address), port > 0 else { return false }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, address, &addr.sin_addr) == 1 else { close(fd); return false }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0, listen(fd, 16) == 0 else {
+            close(fd)
+            return false
+        }
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in self?.acceptAll(fd) }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        self.source = source
+        return true
+    }
+
+    func stop() {
+        source?.cancel()
+        source = nil
+    }
+
+    private func acceptAll(_ fd: Int32) {
+        while true {
+            var peer = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let client = withUnsafeMutablePointer(to: &peer) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { accept(fd, $0, &length) }
+            }
+            guard client >= 0 else { return }
+            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let ip = inet_ntop(AF_INET, &peer.sin_addr, &text, socklen_t(INET_ADDRSTRLEN)).map { _ in String(cString: text) } ?? ""
+            guard FloatPeerTailnet.isTailnetIPv4(ip), gate.enter(ip), let server else {
+                close(client)
+                continue
+            }
+            let gate = self.gate
+            workers.async {
+                Self.serve(client, ip: ip, server: server)
+                gate.leave(ip)
+            }
+        }
+    }
+
+    /// Serves one accepted socket to the end and closes it. Public to tests (they hand in one end of a socketpair).
+    static func serve(_ client: Int32, ip: String, server: FloatMobileServer) {
+        var on: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK)
+        let connection = FloatMobileConnection(fd: client, address: ip)
+        server.register(connection)
+        defer {
+            server.unregister(connection)
+            close(client)
+        }
+        let request: FloatMobileRequest
+        switch readRequest(client, deadline: Date().addingTimeInterval(readDeadline)) {
+        case .success(let parsed): request = parsed
+        case .failure(let error):
+            if error != .unavailable { connection.write(FloatMobileResponse.error(error).serialized()) }
+            return
+        }
+        switch server.handle(request, remoteIP: ip, connection: connection) {
+        case .response(let response):
+            connection.write(response.serialized())
+        case .upgrade(let response, let session):
+            guard connection.write(response.serialized()) else { return }
+            webSocketLoop(connection, session: session, server: server)
+            server.wsClosed(session, connection: connection)
+        }
+    }
+
+    /// Reads one request within the deadline; `.unavailable` means the peer went away (nothing to answer).
+    static func readRequest(_ fd: Int32, deadline: Date) -> Result<FloatMobileRequest, FloatMobileError> {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var limit = FloatMobileProtocol.maxHeaderBytes + 1
+        while true {
+            if let parsed = FloatMobileRequest.parse(data) { return parsed }
+            if case .done(_, let headerLength, let contentLength) = FloatMobileRequest.parseHead(data) {
+                limit = headerLength + contentLength
+            }
+            guard data.count < limit else { return .failure(.tooLarge) }
+            let wait = FloatPeerListener.remaining(deadline)
+            guard wait > 0 else { return .failure(data.isEmpty ? .unavailable : .badRequest) }
+            var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&poller, 1, wait)
+            if ready < 0, errno == EINTR { continue }
+            guard ready > 0 else { return .failure(data.isEmpty ? .unavailable : .badRequest) }
+            let count = read(fd, &buffer, min(buffer.count, limit - data.count))
+            if count < 0, errno == EAGAIN || errno == EINTR { continue }
+            guard count > 0 else { return .failure(.unavailable) }
+            data.append(contentsOf: buffer[0..<count])
+        }
+    }
+
+    /// Reads client frames until close, revoke, idle timeout or a protocol error; pings every 30 s.
+    static func webSocketLoop(_ connection: FloatMobileConnection, session: FloatMobileSession, server: FloatMobileServer,
+                              pingEvery: TimeInterval = pingEvery, idleLimit: TimeInterval = idleLimit) {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var lastFrame = Date()
+        var lastPing = Date()
+        func close(_ code: UInt16) { connection.write(FloatMobileWebSocket.closeFrame(code), timeout: 2) }
+        while true {
+            guard server.sessionIsLive(session), !connection.isCut else { return close(1008) }
+            while true {
+                switch FloatMobileWebSocket.decode(data) {
+                case .needMore:
+                    break
+                case .fail(let code):
+                    return close(code)
+                case .frame(let frame, let consumed):
+                    data.removeFirst(consumed)
+                    lastFrame = Date()
+                    switch frame.opcode {
+                    case .binary where frame.fin:
+                        switch server.wsMessage(frame.payload, session: session) {
+                        case .reply(let payload): connection.write(FloatMobileWebSocket.encode(.binary, payload))
+                        case .none: break
+                        case .close(let code): return close(code)
+                        }
+                    case .ping:
+                        connection.write(FloatMobileWebSocket.encode(.pong, frame.payload))
+                    case .pong:
+                        break
+                    case .close:
+                        return close(1000)
+                    default:
+                        // Text frames and fragments are not part of the protocol.
+                        return close(1003)
+                    }
+                    continue
+                }
+                break
+            }
+            let now = Date()
+            if now.timeIntervalSince(lastFrame) >= idleLimit { return close(1001) }
+            if now.timeIntervalSince(lastPing) >= pingEvery {
+                connection.write(FloatMobileWebSocket.encode(.ping, Data()))
+                lastPing = now
+            }
+            var poller = pollfd(fd: connection.fd, events: Int16(POLLIN), revents: 0)
+            let wait = Int32(min(pingEvery, 1) * 1000)
+            let ready = poll(&poller, 1, wait)
+            if ready < 0, errno == EINTR { continue }
+            if ready == 0 { continue }
+            guard ready > 0 else { return }
+            let count = read(connection.fd, &buffer, buffer.count)
+            if count < 0, errno == EAGAIN || errno == EINTR { continue }
+            guard count > 0 else { return }
+            data.append(contentsOf: buffer[0..<count])
+            guard data.count <= FloatMobileProtocol.maxWSMessage + 14 else { return close(1009) }
+        }
+    }
+}

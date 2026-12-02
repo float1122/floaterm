@@ -4,7 +4,7 @@ import SwiftUI
 /// One window for everything FloatTerm adds on top of Ghostty.
 final class FloatSettingsWindowController: NSWindowController, NSWindowDelegate {
     enum Tab: String, CaseIterable, Identifiable {
-        case presets, accounts, cloud, terminal, permissions, ownerBot, usage, memory, peers
+        case presets, accounts, cloud, terminal, permissions, ownerBot, usage, memory, peers, mobile
         var id: String { rawValue }
 
         var title: String {
@@ -18,6 +18,7 @@ final class FloatSettingsWindowController: NSWindowController, NSWindowDelegate 
             case .usage: "Claude 사용량"
             case .memory: "기억"
             case .peers: "다른 플로텀"
+            case .mobile: "모바일"
             }
         }
 
@@ -32,6 +33,7 @@ final class FloatSettingsWindowController: NSWindowController, NSWindowDelegate 
             case .usage: "gauge.with.dots.needle.33percent"
             case .memory: "brain"
             case .peers: "point.3.connected.trianglepath.dotted"
+            case .mobile: "iphone"
             }
         }
     }
@@ -108,6 +110,7 @@ private struct FloatSettingsRoot: View {
         case .usage: FloatUsageSettingsView()
         case .memory: FloatMemorySettingsView()
         case .peers: FloatPeerSettingsView()
+        case .mobile: FloatMobileSettingsView()
         }
     }
 }
