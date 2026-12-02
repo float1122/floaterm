@@ -7,7 +7,7 @@ import re
 import sys
 from typing import List, Optional
 
-from . import config, ingest, live, notes as notes_mod, roles as roles_mod, store, tier
+from . import budget as context_budget, config, ingest, live, notes as notes_mod, roles as roles_mod, store, tier
 from .bundle import bundle_all
 from .clean import parse_screen, transcript_events
 from .tagger import RemoteTagger, TaggerUnavailable, parse_output
@@ -221,9 +221,25 @@ def cmd_recall(args, conn, roles):
     cfg = config.load()
     k = args.k or cfg["recall_k"]
     query = args.query or ""
-    _out(store.recall(conn, scope, query, k=k, label=roles.label, budget=args.budget,
+    budget = args.budget
+    if budget is None:
+        hook = _hook_input(sys.stdin.read()) if args.usage and not sys.stdin.isatty() else {}
+        left = context_budget.remaining_tokens(cfg["context_total_pct"], args.usage, hook)
+        budget = store.RECALL_TOKEN_BUDGET if left is None else left
+    if budget <= 0:
+        return  # the session's context total is reached: no recall block at all
+    _out(store.recall(conn, scope, query, k=k, label=roles.label, budget=budget,
                       query_tags=_query_tags(args, query), order=args.order,
                       tree_max=cfg["tree_max_entries"], max_age_days=args.max_age or cfg["recall_max_age_days"]))
+
+
+def _hook_input(raw: str) -> dict:
+    """The Claude Code hook JSON (session_id, source, prompt); {} when it is not one."""
+    try:
+        data = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _topic_scopes(scope: str) -> Optional[List[str]]:
@@ -245,7 +261,12 @@ def cmd_topic(args, conn, roles):
             prompt = json.loads(raw or "{}").get("prompt", "")
         except (json.JSONDecodeError, AttributeError):
             return
-    text = store.topic(conn, prompt, scopes=_topic_scopes(scope), max_chars=args.max_chars)
+    max_chars = args.max_chars
+    if max_chars is None:
+        hook = _hook_input(raw) if args.hook_json else {}
+        left = context_budget.remaining_tokens(config.load()["context_total_pct"], args.usage, hook)
+        max_chars = store.TOPIC_MAX_CHARS if left is None else context_budget.topic_chars(left, store.TOPIC_MAX_CHARS)
+    text = store.topic(conn, prompt, scopes=_topic_scopes(scope), max_chars=max_chars)
     if text:
         _out(text)
 
@@ -645,7 +666,8 @@ def build_parser() -> argparse.ArgumentParser:
     tp = sub.add_parser("topic", help="UserPromptSubmit: newest memories on the prompt's rare words")
     tp.add_argument("--scope")
     tp.add_argument("--hook-json", action="store_true", help="stdin is the hook JSON ({prompt})")
-    tp.add_argument("--max-chars", type=int, default=store.TOPIC_MAX_CHARS)
+    tp.add_argument("--max-chars", type=int, help="default: %d, or less by --usage" % store.TOPIC_MAX_CHARS)
+    tp.add_argument("--usage", help="the pane's status line JSON: caps topic memory by config context_total_pct")
 
     ln = sub.add_parser("link", help="connect two memories: 이어짐(follows) | 대체함(replaces: src is newer)")
     ln.add_argument("src", type=int)
@@ -678,7 +700,9 @@ def build_parser() -> argparse.ArgumentParser:
     ti.add_argument("--days", type=int, help="default: config hot_days")
     ti.add_argument("--out", help="export file (default: scratch next to the db)")
     ti.add_argument("--yes", action="store_true")
-    r.add_argument("--budget", type=int, default=store.RECALL_TOKEN_BUDGET)
+    r.add_argument("--budget", type=int, help="tokens (default: %d, or the room --usage leaves)" % store.RECALL_TOKEN_BUDGET)
+    r.add_argument("--usage", help="the pane's status line JSON: recall fills only up to config context_total_pct "
+                                   "of the context window (hook JSON on stdin: session_id, source)")
 
     su = sub.add_parser("supersede")
     su.add_argument("old", type=int)

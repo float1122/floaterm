@@ -98,3 +98,106 @@ def test_topic_with_dream_lines_stays_inside_max_chars():
         assert len(out) <= limit, (limit, len(out))
     assert "[주제: " in store.topic(c, "별빛 달빛 햇빛 어떻게 됐어?", scopes=["appa"], max_chars=1200)
     assert store.topic(c, "별빛 달빛 햇빛 어떻게 됐어?", scopes=["appa"], max_chars=0) == ""
+
+
+# ---- CLI: --usage turns the pane's status line into the remaining room ------------------
+
+PROMPT = "노을빛 배포 어떻게 됐어?"
+
+
+def _cli_env(tmp_path, monkeypatch, pct, rows=30):
+    """A db with many long rows on one rare word, a config with context_total_pct, a usage file path."""
+    cfg = tmp_path / "c.json"
+    cfg.write_text(json.dumps({"context_total_pct": pct}), encoding="utf-8")
+    monkeypatch.setenv("MEM_CONFIG", str(cfg))
+    db = str(tmp_path / "m.db")
+    c = store.connect(db)
+    now = store._now_iso()
+    for i in range(rows):
+        store.add(c, scope="appa", source="t%d" % i, text="노을빛 배포 기록 %d. " % i + "가" * 400 + ".", ts=now)
+    c.close()
+    return db, tmp_path / "usage.json"
+
+
+def _usage(path, used_pct, size=1000000, session="S1"):
+    path.write_text(json.dumps({"session_id": session, "context_window": {
+        "context_window_size": size, "used_percentage": used_pct,
+        "current_usage": {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                          "output_tokens": 0}}}), encoding="utf-8")
+
+
+def _recall(capsys, monkeypatch, db, *extra, hook=None):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(hook or {})))
+    return run(capsys, "--db", db, "recall", "--scope", "appa", *extra)
+
+
+def _topic(capsys, monkeypatch, db, *extra, session="S1"):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": session, "prompt": PROMPT})))
+    return run(capsys, "--db", db, "topic", "--hook-json", "--scope", "appa", *extra)
+
+
+def test_off_or_no_usage_file_keeps_the_fixed_limits(tmp_path, capsys, monkeypatch):
+    db, usage = _cli_env(tmp_path, monkeypatch, pct=0)
+    base_r = _recall(capsys, monkeypatch, db)
+    base_t = _topic(capsys, monkeypatch, db)
+    assert 2500 < store.est_tokens(base_r) <= 3000 and 1000 < len(base_t) <= 1200
+    _usage(usage, 49.9)
+    hook = {"session_id": "S1", "source": "resume"}
+    assert _recall(capsys, monkeypatch, db, "--usage", str(usage), hook=hook) == base_r      # pct 0: off
+    assert _topic(capsys, monkeypatch, db, "--usage", str(usage)) == base_t
+    (tmp_path / "on").mkdir()
+    db2, usage2 = _cli_env(tmp_path / "on", monkeypatch, pct=50)
+    missing = str(usage2)  # never written
+    assert _recall(capsys, monkeypatch, db2, "--usage", missing, hook=hook) == base_r
+    assert _topic(capsys, monkeypatch, db2, "--usage", missing) == base_t
+    usage2.write_text("{not json", encoding="utf-8")
+    assert _recall(capsys, monkeypatch, db2, "--usage", str(usage2), hook=hook) == base_r
+    usage2.write_text(json.dumps({"session_id": "S1"}), encoding="utf-8")   # no context_window
+    assert _topic(capsys, monkeypatch, db2, "--usage", str(usage2)) == base_t
+
+
+def test_half_of_the_window_caps_recall_and_topic(tmp_path, capsys, monkeypatch):
+    db, usage = _cli_env(tmp_path, monkeypatch, pct=50)
+    hook = {"session_id": "S1", "source": "resume"}
+    _usage(usage, 49.9)                       # 1,000,000 x (50% - 49.9%) = 1,000 tokens left
+    out = _recall(capsys, monkeypatch, db, "--usage", str(usage), hook=hook)
+    assert out and store.est_tokens(out) <= 1000
+    top = _topic(capsys, monkeypatch, db, "--usage", str(usage))
+    assert top and len(top) <= 1000
+    _usage(usage, 49.95)                      # 500 tokens left: topic shrinks under its 1,200-char cap
+    assert 0 < len(_topic(capsys, monkeypatch, db, "--usage", str(usage))) <= 500
+    _usage(usage, 50.0)                       # full: nothing for recall or topic
+    assert _recall(capsys, monkeypatch, db, "--usage", str(usage), hook=hook) == ""
+    assert _topic(capsys, monkeypatch, db, "--usage", str(usage)) == ""
+    _usage(usage, 80.0)
+    assert _recall(capsys, monkeypatch, db, "--usage", str(usage), hook=hook) == ""
+    # explicit limits still win (manual runs, tests)
+    assert _recall(capsys, monkeypatch, db, "--usage", str(usage), "--budget", "3000", hook=hook)
+    assert _topic(capsys, monkeypatch, db, "--usage", str(usage), "--max-chars", "1200")
+
+
+def test_memo_slots_are_outside_the_budget(tmp_path, capsys, monkeypatch):
+    db, usage = _cli_env(tmp_path, monkeypatch, pct=50)
+    _usage(usage, 90.0)
+    owner_token(tmp_path, monkeypatch)
+    pane = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"slot": "task", "key": "약속", "value": "배포 뒤 확인"})))
+    run(capsys, "--db", db, "note", "set", "--pane", pane, "--scope", "appa")
+    assert _recall(capsys, monkeypatch, db, "--usage", str(usage), hook={"session_id": "S1", "source": "resume"}) == ""
+    assert "- 약속: 배포 뒤 확인" in run(capsys, "--db", db, "note", "render", "--pane", pane, "--scope", "appa")
+
+
+def test_stale_usage_counts_as_empty(tmp_path, capsys, monkeypatch):
+    db, usage = _cli_env(tmp_path, monkeypatch, pct=50)
+    _usage(usage, 60.0)                       # over the line, but from before this session started
+    base = _recall(capsys, monkeypatch, db, "--budget", "500000")  # 50% of 1,000,000, nothing used
+    for hook in ({"session_id": "S2", "source": "resume"},      # another session's status line
+                 {"session_id": "S1", "source": "compact"},     # context was just compacted
+                 {"session_id": "S1", "source": "startup"},
+                 {"session_id": "S1", "source": "clear"}):
+        assert _recall(capsys, monkeypatch, db, "--usage", str(usage), hook=hook) == base, hook
+    assert _topic(capsys, monkeypatch, db, "--usage", str(usage), session="S2") != ""
+    assert _topic(capsys, monkeypatch, db, "--usage", str(usage), session="S1") == ""
+    _usage(usage, 0.0, size=4000)             # the file's window size still applies: 50% of 4,000 = 2,000
+    out = _recall(capsys, monkeypatch, db, "--usage", str(usage), hook={"session_id": "S2", "source": "startup"})
+    assert out and store.est_tokens(out) <= 2000
