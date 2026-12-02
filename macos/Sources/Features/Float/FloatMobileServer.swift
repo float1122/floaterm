@@ -921,7 +921,7 @@ final class FloatMobileServer {
             changed()
             return .upgrade(FloatMobileWebSocket.upgradeResponse(key: wsKey), session)
         case "panes":
-            return sealed(200, ["panes": env.panes().map(Self.mobilePane)])
+            return sealed(200, ["panes": env.panes().map { Self.mobilePane($0, scrub: env.scrub) }])
         case "pane_text":
             let answer = paneTextAnswer(paneID: request.path.split(separator: "/")[2].description, query: request.query)
             return sealed(answer.status, answer.body)
@@ -966,7 +966,7 @@ final class FloatMobileServer {
 
     /// The `panes` topic rows: the GET /v1/panes fields plus, when asked, each card's last lines.
     func panesMessage(tail: Int) -> [String: Any] {
-        var rows = env.panes().map(Self.mobilePane)
+        var rows = env.panes().map { Self.mobilePane($0, scrub: env.scrub) }
         if tail > 0 {
             rows = rows.map { row in
                 var row = row
@@ -983,12 +983,19 @@ final class FloatMobileServer {
         return ["t": "panes", "panes": rows]
     }
 
-    /// The pane fields a phone gets: no e-mail, working folder or Claude session id.
-    static func mobilePane(_ row: [String: Any]) -> [String: Any] {
+    /// The pane fields a phone gets: no e-mail, working folder or Claude session id. Every text field is
+    /// masked like pane text (a shell can put a whole command line, token and all, in a window title).
+    static func mobilePane(_ row: [String: Any], scrub: (String) -> String) -> [String: Any] {
         let keep = ["paneID", "title", "windowTitle", "isController", "role", "sessionName", "state", "crashed", "busy",
                     "subagents", "profileID", "profileName", "authFailing", "tokens1h", "quota"]
         var out: [String: Any] = [:]
-        for key in keep { out[key] = row[key] ?? NSNull() }
+        for key in keep {
+            if let text = row[key] as? String, key != "paneID" {
+                out[key] = FloatMobileText.redact(text, scrub: scrub).text
+            } else {
+                out[key] = row[key] ?? NSNull()
+            }
+        }
         out["claudeRunning"] = row["claude_running"] ?? false
         return out
     }

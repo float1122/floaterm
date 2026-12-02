@@ -42,7 +42,7 @@ struct MobileHarness {
     let registry: FloatSecretRegistry
     let eventLog: FloatEventLog
 
-    static func make(code: String = "K7P2QX9M") -> MobileHarness {
+    static func make(code: String = "K7P2QX9M", panes: [[String: Any]]? = nil) -> MobileHarness {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-mobile-\(UUID().uuidString)", isDirectory: true)
         let clock = MobileClock()
         let events = MobileEvents()
@@ -61,7 +61,7 @@ struct MobileHarness {
             selfName: { "mac.example-tailnet.ts.net" },
             macName: { "Test Mac" },
             panes: {
-                [["paneID": "P1", "title": "build", "windowTitle": "W", "isController": true, "role": NSNull(),
+                panes ?? [["paneID": "P1", "title": "build", "windowTitle": "W", "isController": true, "role": NSNull(),
                   "sessionName": "build", "state": "idle", "crashed": false, "busy": false, "subagents": 0,
                   "profileID": "p1", "profileName": "Account 1", "authFailing": false, "tokens1h": NSNull(),
                   "quota": NSNull(), "claude_running": true,

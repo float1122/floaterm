@@ -523,3 +523,44 @@ struct FloatMobileFixtureTests {
         #expect(priv.publicKey.x963Representation == pub.x963Representation)
     }
 }
+
+/// Pane titles can carry a whole command line (a shell sets the window title): they are masked too.
+struct FloatMobilePaneTitleTests {
+    static func panes() -> [[String: Any]] {
+        [["paneID": "P1", "title": "curl -H 'Authorization: token \(MobileFakeSecrets.token)' api",
+          "windowTitle": "psql \(MobileFakeSecrets.dbPassword)", "isController": false, "role": "worker",
+          "sessionName": "build \(MobileFakeSecrets.token)", "state": "idle", "crashed": false, "busy": false, "subagents": 0,
+          "profileID": "p1", "profileName": "Account 1", "authFailing": false, "tokens1h": NSNull(), "quota": NSNull(),
+          "claude_running": true]]
+    }
+
+    static func assertMasked(_ row: [String: Any]) throws {
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: row), as: UTF8.self)
+        #expect(!text.contains(MobileFakeSecrets.token))
+        #expect(!text.contains("fake-pass-1234"))
+        #expect((row["title"] as? String)?.contains(FloatMobileText.mask) == true)
+        #expect((row["windowTitle"] as? String)?.contains(FloatMobileText.mask) == true)
+        #expect(row["paneID"] as? String == "P1")
+        #expect(row["profileName"] as? String == "Account 1")
+    }
+
+    @Test func panesEndpointMasksTitles() throws {
+        let h = MobileHarness.make(panes: Self.panes())
+        let phone = FakePhone()
+        #expect(mobilePair(h, phone))
+        #expect(mobileOpenSession(h, phone))
+        let response = h.server.handle(phone.request("GET", "/v1/panes", now: h.clock.now), remoteIP: phone.ip).response
+        let object = try #require(phone.open(response, seq: phone.seq))
+        try Self.assertMasked(try #require((object["panes"] as? [[String: Any]])?.first))
+    }
+
+    @Test func panesSubscriptionMasksTitles() throws {
+        let h = MobileHarness.make(panes: Self.panes())
+        let phone = FakePhone()
+        #expect(mobilePair(h, phone))
+        #expect(mobileOpenSession(h, phone))
+        let session = try #require(mobileWSSession(h, phone))
+        let first = try #require(phone.openWS(h.server.wsMessage(phone.wsPayload(["t": "sub", "topic": "panes", "tail": 0]), session: session)))
+        try Self.assertMasked(try #require((first["panes"] as? [[String: Any]])?.first))
+    }
+}
