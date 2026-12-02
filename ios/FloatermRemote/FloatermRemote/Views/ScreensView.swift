@@ -1,0 +1,143 @@
+import SwiftUI
+
+/// 화면으로 보기: every pane's terminal text, the controller included. Read-only.
+struct ScreensView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        Group {
+            if model.panes.isEmpty {
+                ContentUnavailableView("보이는 패널이 없어", systemImage: "rectangle.on.rectangle",
+                                       description: Text("맥에 연결되면 모든 세션의 화면이 여기에 나와."))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(sortedPanes) { pane in
+                            NavigationLink(value: pane.id) { PaneCard(pane: pane) }
+                                .buttonStyle(.plain)
+                        }
+                    }
+                    .padding()
+                }
+            }
+        }
+        .navigationDestination(for: String.self) { id in PaneDetailView(paneID: id) }
+    }
+
+    /// The controller first, then by name.
+    private var sortedPanes: [RemotePane] {
+        model.panes.sorted { ($0.isController ? 0 : 1, $0.displayName) < ($1.isController ? 0 : 1, $1.displayName) }
+    }
+}
+
+struct PaneCard: View {
+    let pane: RemotePane
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(pane.displayName).font(.headline)
+                if pane.isController {
+                    Text("컨트롤러").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.tint.opacity(0.15), in: Capsule())
+                }
+                Spacer()
+                StateBadge(state: pane.state)
+            }
+            HStack(spacing: 10) {
+                if let profile = pane.profileName { Text(profile) }
+                if let left = pane.remaining5h { Text("5시간 남은 \(left)%") }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            TerminalText(text: pane.tail ?? "", lineLimit: AppModel.cardLines)
+        }
+        .padding(12)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+struct StateBadge: View {
+    let state: String
+
+    var body: some View {
+        Text(label)
+            .font(.caption.bold())
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .foregroundStyle(color)
+            .background(color.opacity(0.15), in: Capsule())
+    }
+
+    private var label: String {
+        switch state {
+        case "working": "작업 중"
+        case "idle": "대기"
+        case "done": "끝남"
+        case "permission": "권한 질문"
+        case "crashed": "멈춤"
+        default: "알 수 없음"
+        }
+    }
+
+    private var color: Color {
+        switch state {
+        case "working": .blue
+        case "permission", "crashed": .red
+        case "done": .green
+        default: .secondary
+        }
+    }
+}
+
+/// Monospaced, read-only, selectable terminal text.
+struct TerminalText: View {
+    let text: String
+    var lineLimit: Int?
+
+    var body: some View {
+        Text(text.isEmpty ? " " : Self.displayable(text))
+            .font(.system(.caption, design: .monospaced))
+            .lineLimit(lineLimit)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// Glyphs Claude Code draws that the iOS monospaced font lacks, swapped for close ones it has.
+    static func displayable(_ text: String) -> String {
+        text.replacingOccurrences(of: "⏺", with: "●")
+    }
+}
+
+/// One pane's whole screen, updated live (§7 `pane` topic). Sending commands comes in a later stage.
+struct PaneDetailView: View {
+    @EnvironmentObject private var model: AppModel
+    let paneID: String
+    @State private var wrap = true
+
+    var body: some View {
+        ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
+            if let text = model.openText, text.pane == paneID {
+                VStack(alignment: .leading, spacing: 6) {
+                    if text.truncated { Text("앞부분은 잘렸어").font(.caption).foregroundStyle(.secondary) }
+                    Text(TerminalText.displayable(text.text))
+                        .font(.system(.footnote, design: .monospaced))
+                        .fixedSize(horizontal: !wrap, vertical: false)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
+                }
+                .padding()
+            } else {
+                ProgressView().padding(.top, 40)
+            }
+        }
+        .navigationTitle(model.panes.first { $0.id == paneID }?.displayName ?? "화면")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Button(wrap ? "줄바꿈 끄기" : "줄바꿈 켜기") { wrap.toggle() }
+        }
+        .onAppear { model.open(pane: paneID) }
+        .onDisappear { if model.openPane == paneID { model.open(pane: nil) } }
+    }
+}

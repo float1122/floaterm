@@ -1,0 +1,49 @@
+name: FloatermRemote
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  FloatermRemote:
+    type: application
+    platform: iOS
+    sources: [FloatermRemote]
+    info:
+      path: FloatermRemote/Info.plist
+      properties:
+        CFBundleDisplayName: Floaterm
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: 맥의 연결 QR 코드를 읽으려고 카메라를 써.
+        NSFaceIDUsageDescription: 앱을 열 때와 맥에 명령을 보낼 때 본인인지 확인해.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.floatermremote
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: NO
+  FloatermRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - FloatermRemoteTests
+      - path: ../../macos/Tests/Features/Float/Fixtures/mobile-vectors.json
+        buildPhase: resources
+    dependencies:
+      - target: FloatermRemote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.floatermremote.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  FloatermRemote:
+    build:
+      targets:
+        FloatermRemote: all
+        FloatermRemoteTests: [test]
+    test:
+      targets: [FloatermRemoteTests]
