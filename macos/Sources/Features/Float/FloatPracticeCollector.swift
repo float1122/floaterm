@@ -5,10 +5,9 @@ import OSLog
 /// (`{"kind","title","evidence":[{"type","ref"}],"session","ts"?}`), plus the built-in source that turns finished
 /// to-dos whose note names a commit into `done` records. The Mac runs them every few minutes.
 ///
-/// A file runs only when it is the user's own, has no group/other write bit, is executable by the user, and
-/// its folder is the user's own at mode 700. A symlink is followed only when its target passes the same checks
-/// (target file and the target's folder). Each run has a timeout and an output cap; a run that fails, times
-/// out or prints too much gives nothing. Lines that fail the schema are dropped.
+/// Files run under FloatCollectorRunner's rules (the user's own, no group/other write bit, folder 700, safe
+/// symlink targets only, timeout and output cap, whole process group killed on timeout); a run that fails,
+/// times out or prints too much gives nothing. Lines that fail the schema are dropped.
 enum FloatPracticeCollector {
     struct Limits: Equatable {
         var timeout: TimeInterval = 10
@@ -29,87 +28,27 @@ enum FloatPracticeCollector {
     static var defaultFolder: URL { FloatPeerPaths.configDirectory.appendingPathComponent("practice.d", isDirectory: true) }
     private static let logger = Logger(subsystem: "do.float.term", category: "practice")
 
-    // MARK: File checks
+    // MARK: File checks (shared with lists.d: FloatCollectorRunner)
 
-    /// The folder exists, is not a symlink, is owned by `uid` and has mode exactly 700.
     static func folderIsPrivate(_ url: URL, uid: uid_t = getuid()) -> Bool {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == uid else { return false }
-        return (info.st_mode & 0o777) == 0o700
+        FloatCollectorRunner.folderIsPrivate(url, uid: uid)
     }
 
-    /// A regular file owned by `uid`, user-executable, with no group/other write bit.
     static func fileIsSafe(_ path: String, uid: uid_t) -> Bool {
-        var info = stat()
-        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == uid else { return false }
-        return (info.st_mode & 0o022) == 0 && (info.st_mode & 0o100) != 0
+        FloatCollectorRunner.fileIsSafe(path, uid: uid)
     }
 
     /// The path to run for one entry of a private folder, or why it is refused.
     static func runnable(_ entry: URL, uid: uid_t = getuid()) -> Result<URL, FloatPracticeProblem> {
-        var info = stat()
-        guard lstat(entry.path, &info) == 0 else { return .failure(.init("missing")) }
-        if (info.st_mode & S_IFMT) == S_IFLNK {
-            guard let resolved = realpath(entry.path, nil) else { return .failure(.init("dangling symlink")) }
-            let target = String(cString: resolved)
-            free(resolved)
-            let targetURL = URL(fileURLWithPath: target)
-            guard fileIsSafe(target, uid: uid) else { return .failure(.init("symlink target is not safe")) }
-            guard folderIsPrivate(targetURL.deletingLastPathComponent(), uid: uid) else {
-                return .failure(.init("symlink target folder is not private"))
-            }
-            return .success(targetURL)
-        }
-        guard fileIsSafe(entry.path, uid: uid) else { return .failure(.init("file is not safe")) }
-        return .success(entry)
+        FloatCollectorRunner.runnable(entry, uid: uid).mapError { FloatPracticeProblem($0.code) }
     }
 
     // MARK: Running
 
     /// Output of one run, nil when it did not start, exited non-zero, timed out or printed more than the cap.
+    /// On timeout the collector's whole process group is killed.
     static func run(_ executable: URL, in folder: URL, limits: Limits) -> Data? {
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = []
-        process.currentDirectoryURL = folder
-        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory(), "LANG": "en_US.UTF-8"]
-        let output = Pipe()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let pid = process.processIdentifier
-        let lock = NSLock()
-        var data = Data()
-        var over = false
-        let reading = DispatchGroup()
-        reading.enter()
-        DispatchQueue.global(qos: .utility).async {
-            let handle = output.fileHandleForReading
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                lock.lock()
-                data.append(chunk)
-                let tooBig = data.count > limits.maxOutput
-                if tooBig { over = true }
-                lock.unlock()
-                if tooBig {
-                    kill(pid, SIGKILL)
-                    break
-                }
-            }
-            reading.leave()
-        }
-        let finished = reading.wait(timeout: .now() + limits.timeout) == .success
-        if !finished {
-            kill(pid, SIGKILL)
-            _ = reading.wait(timeout: .now() + 2)
-        }
-        process.waitUntilExit()
-        lock.lock(); defer { lock.unlock() }
-        guard finished, !over, process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
-        return data
+        FloatCollectorRunner.run(executable, in: folder, timeout: limits.timeout, maxOutput: limits.maxOutput)
     }
 
     /// Schema-checked drafts from one run's output; `dropped` counts the bad lines.
