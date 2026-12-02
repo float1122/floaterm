@@ -225,13 +225,215 @@ import Testing
 
     @Test func claudeLaunchPassesNoSituationInArgvAndNoInheritedKey() {
         let args = FloatChoiceCLI.arguments
-        #expect(args == ["-p", "--model", "haiku", "--tools", "", "--output-format", "text"])
-        let env = FloatChoiceCLI.environment(["PATH": "/usr/bin", "ANTHROPIC_API_KEY": "inherited", "HOME": "/h"], directory: "/opt/c")
+        // Fixed arguments: the situation only ever goes in on stdin.
+        #expect(args.first == "-p")
+        #expect(args.contains("haiku"))
+        #expect(!args.contains { $0.contains("포커") })
+        let env = FloatChoiceCLI.environment(["PATH": "/usr/bin", "ANTHROPIC_API_KEY": "inherited", "HOME": "/h"], directory: "/opt/c",
+                                             login: FloatChoiceCLI.Login(configDirectory: nil, token: nil))
         #expect(env["ANTHROPIC_API_KEY"] == nil)
         #expect(env["PATH"] == "/opt/c:/usr/bin")
         #expect(env["HOME"] == "/h")
         #expect(FloatChoiceCLI.executable(directory: nil) == nil)
         #expect(FloatChoiceCLI.executable(directory: "/nonexistent-dir-\(UUID().uuidString)") == nil)
+    }
+
+    // MARK: Pane login for claude -p
+
+    private static let fakeLoginToken = "sk-ant-oat01-FAKEtokenFAKEtokenFAKEtokenFAKE0123456789"
+
+    @Test func paneLoginTokenGoesOnlyIntoTheChildEnvironment() {
+        let login = FloatChoiceCLI.Login(configDirectory: URL(fileURLWithPath: "/p/cfg"), token: Self.fakeLoginToken)
+        let env = FloatChoiceCLI.environment(["PATH": "/usr/bin", "CLAUDE_CONFIG_DIR": "/other", "ANTHROPIC_API_KEY": "x"],
+                                             directory: "/opt/c", login: login)
+        #expect(env["CLAUDE_CODE_OAUTH_TOKEN"] == Self.fakeLoginToken)
+        #expect(env["CLAUDE_CONFIG_DIR"] == "/p/cfg")
+        #expect(env["ANTHROPIC_API_KEY"] == nil)
+        #expect(!FloatChoiceCLI.arguments.contains { $0.contains(Self.fakeLoginToken) })
+
+        // Default profile without a token: no token variable, no inherited config dir (like `env -u CLAUDE_CONFIG_DIR`).
+        let plain = FloatChoiceCLI.environment(["PATH": "/usr/bin", "CLAUDE_CONFIG_DIR": "/other", "CLAUDE_CODE_OAUTH_TOKEN": "inherited"],
+                                               directory: nil, login: FloatChoiceCLI.Login(configDirectory: nil, token: nil))
+        #expect(plain["CLAUDE_CODE_OAUTH_TOKEN"] == nil)
+        #expect(plain["CLAUDE_CONFIG_DIR"] == nil)
+    }
+
+    @Test func paneLoginTokenIsReadFromAPrivateMirrorFileOnly() throws {
+        let dir = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("p.token")
+        write(Self.fakeLoginToken, to: file)
+        #expect(FloatChoiceCLI.Login.token(fromFile: file) == Self.fakeLoginToken)
+        #expect(FloatChoiceCLI.Login.token(fromFile: nil) == nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        #expect(FloatChoiceCLI.Login.token(fromFile: file) == nil)
+        let bad = dir.appendingPathComponent("bad.token")
+        write("not-a-token", to: bad)
+        #expect(FloatChoiceCLI.Login.token(fromFile: bad) == nil)
+    }
+
+    @Test func paneLoginTokenReachesTheChildThroughEnvOnly() throws {
+        let dir = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let login = FloatChoiceCLI.Login(configDirectory: nil, token: Self.fakeLoginToken)
+        let env = FloatChoiceCLI.environment([:], directory: nil, login: login)
+        guard case .success(let seen) = FloatChoiceCLI.runProcess(executable: "/usr/bin/printenv", arguments: ["CLAUDE_CODE_OAUTH_TOKEN"],
+                                                                  environment: env, directory: dir, input: "", timeout: 10, maxOutput: 1024) else {
+            Issue.record("expected printenv output")
+            return
+        }
+        #expect(seen.trimmingCharacters(in: .whitespacesAndNewlines) == Self.fakeLoginToken)
+    }
+
+    @Test func paneLoginTokenNeverShowsUpInResultsOrErrors() throws {
+        let dir = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let login = FloatChoiceCLI.Login(configDirectory: nil, token: Self.fakeLoginToken)
+        // A child that echoes its token back into the candidates.
+        let echo = #"printf '{"options":[{"say":"%s"},{"say":"b"}]}' "$CLAUDE_CODE_OAUTH_TOKEN""#
+        var d = deps(FakeHTTP([]), key: .missing, judge: false)
+        d.runClaude = { prompt, timeout in
+            FloatChoiceCLI.run(prompt: prompt, timeout: timeout, login: login, executable: "/bin/sh", arguments: ["-c", echo], workDirectory: dir)
+        }
+        guard case .success(let text) = run(["situation": "포커"], d) else {
+            Issue.record("expected success")
+            return
+        }
+        #expect(!text.contains(Self.fakeLoginToken))
+        #expect(text.contains("[secret]"))
+
+        // A child that fails after printing its token: the error carries the exit status only.
+        let fail = #"echo "$CLAUDE_CODE_OAUTH_TOKEN"; echo "$CLAUDE_CODE_OAUTH_TOKEN" >&2; exit 3"#
+        d.runClaude = { prompt, timeout in
+            FloatChoiceCLI.run(prompt: prompt, timeout: timeout, login: login, executable: "/bin/sh", arguments: ["-c", fail], workDirectory: dir)
+        }
+        guard case .failure(let error) = run(["situation": "포커"], d) else {
+            Issue.record("expected failure")
+            return
+        }
+        #expect(!error.message.contains(Self.fakeLoginToken))
+        #expect(error.message.contains("3"))
+    }
+
+    @Test(.needsSourceTree) func paneLoginReusesTheLaunchTokenPolicyAndNeverLogsTheToken() throws {
+        let source = try String(contentsOf: try FloatTestSource.url("macos/Sources/Features/Float/FloatChoiceTools.swift"), encoding: .utf8)
+        #expect(source.contains("FloatClaudeLoginPolicy.launchTokenFile(for:"))
+        let logLines = source.split(separator: "\n").filter { $0.contains("logger.") }
+        #expect(!logLines.isEmpty)
+        #expect(logLines.allSatisfy { !$0.contains("token") && !$0.contains("login") })
+    }
+
+    // MARK: claude -p isolation
+
+    @Test func claudeRunsWithoutUserMCPSettingsHooksOrSessionFiles() {
+        let args = FloatChoiceCLI.arguments
+        func value(after flag: String) -> String? {
+            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        #expect(args.contains("-p"))
+        #expect(value(after: "--tools") == "")
+        #expect(args.contains("--strict-mcp-config"))
+        #expect(value(after: "--mcp-config") == #"{"mcpServers":{}}"#)
+        #expect(value(after: "--setting-sources") == "")
+        #expect(value(after: "--disallowedTools") == "mcp__*")
+        #expect(args.contains("--no-session-persistence"))
+        // --bare would refuse the OAuth login the fallback exists for.
+        #expect(!args.contains("--bare"))
+    }
+
+    @Test func eachClaudeRunGetsAFreshPrivateFolderThatIsRemovedAfterwards() throws {
+        let login = FloatChoiceCLI.Login(configDirectory: nil, token: nil)
+        var seen: [String] = []
+        for _ in 0..<2 {
+            guard case .success(let out) = FloatChoiceCLI.run(prompt: "", timeout: 10, login: login, executable: "/bin/sh",
+                                                              arguments: ["-c", #"pwd; stat -f %Lp ."#]) else {
+                Issue.record("expected output")
+                return
+            }
+            let lines = out.split(separator: "\n").map(String.init)
+            #expect(lines.count == 2)
+            #expect(lines.last == "700")
+            if let folder = lines.first {
+                seen.append(folder)
+                #expect(!FileManager.default.fileExists(atPath: folder))
+            }
+        }
+        #expect(Set(seen).count == 2)
+    }
+
+    @Test func normalAnswerIsNotKilledWhenStdoutClosesBeforeExit() throws {
+        let dir = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = #"echo answer; exec >&-; sleep 0.3; exit 0"#
+        guard case .success(let out) = FloatChoiceCLI.runProcess(executable: "/bin/sh", arguments: ["-c", script], environment: [:],
+                                                                 directory: dir, input: "", timeout: 10, maxOutput: 1024) else {
+            Issue.record("a clean exit after closing stdout must not be terminated")
+            return
+        }
+        #expect(out == "answer\n")
+    }
+
+    @Test func childThatIgnoresStdinDoesNotCrashTheApp() throws {
+        let dir = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let big = String(repeating: "x", count: 4 << 20)
+        let result = FloatChoiceCLI.runProcess(executable: "/usr/bin/true", arguments: [], environment: [:],
+                                               directory: dir, input: big, timeout: 10, maxOutput: 1024)
+        guard case .success = result else {
+            Issue.record("expected a clean finish")
+            return
+        }
+    }
+
+    // MARK: Private file reads
+
+    @Test func privateReadRefusesFifosHardLinksAndLinksWithoutBlocking() throws {
+        let dir = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let good = dir.appendingPathComponent("good")
+        write("value", to: good)
+        #expect(FloatChoiceFiles.readPrivate(good.path) == .success("value"))
+
+        let fifo = dir.appendingPathComponent("fifo")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        let start = Date()
+        #expect(FloatChoiceFiles.readPrivate(fifo.path) == .failure(.notRegular))
+        #expect(Date().timeIntervalSince(start) < 2)
+
+        let original = dir.appendingPathComponent("original")
+        write("value", to: original)
+        let hard = dir.appendingPathComponent("hard")
+        try FileManager.default.linkItem(at: original, to: hard)
+        #expect(FloatChoiceFiles.readPrivate(hard.path) == .failure(.hardLinked))
+
+        let link = dir.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: good)
+        #expect(FloatChoiceFiles.readPrivate(link.path) == .failure(.link))
+
+        let wide = dir.appendingPathComponent("wide")
+        write("value", to: wide, mode: 0o644)
+        #expect(FloatChoiceFiles.readPrivate(wide.path) == .failure(.readable))
+        #expect(FloatChoiceFiles.readPrivate(dir.appendingPathComponent("none").path) == .failure(.missing))
+    }
+
+    @Test func keyAndJudgeTokenRefuseAFifoWithoutHanging() throws {
+        let root = try scratchDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fifo = root.appendingPathComponent("anthropic.key")
+        #expect(mkfifo(fifo.path, 0o600) == 0)
+        let start = Date()
+        guard case .refused = FloatChoiceKey.read(path: fifo.path, home: "/nohome") else {
+            Issue.record("expected refusal of a FIFO key")
+            return
+        }
+        let tokenFifo = root.appendingPathComponent("judge.json")
+        #expect(mkfifo(tokenFifo.path, 0o600) == 0)
+        guard case .failure = FloatChoiceJudgeToken.readFile(tokenFifo.path, allowedDir: root.path, keyPath: "/nonexistent") else {
+            Issue.record("expected refusal of a FIFO token file")
+            return
+        }
+        #expect(Date().timeIntervalSince(start) < 2)
     }
 
     @Test func processRunnerFeedsStdinAndCollectsOutput() throws {

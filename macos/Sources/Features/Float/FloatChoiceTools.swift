@@ -37,7 +37,7 @@ enum FloatChoiceTools {
     /// Runs off the main thread (network or a claude process) and completes on the main thread.
     static func run(tool: String, callerPaneID: String, args: [String: Any],
                     completion: @escaping FloatBrowserControl.Completion) {
-        let deps = FloatChoiceDeps.live()
+        let deps = FloatChoiceDeps.live(callerPaneID: callerPaneID)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = execute(args: args, deps: deps, gate: .shared)
             DispatchQueue.main.async { completion(result.map { FloatBrowserControl.Output(text: $0) }) }
@@ -359,8 +359,10 @@ struct FloatChoiceDeps {
     var runClaude: (String, TimeInterval) -> Result<String, FloatBrowserControl.ControlError>
     var now: () -> Date
 
-    static func live() -> FloatChoiceDeps {
+    /// Main thread (the token store and login policy are main-thread only); the result is used off it.
+    static func live(callerPaneID: String) -> FloatChoiceDeps {
         let config = FloatChoiceConfig.load()
+        let login = FloatChoiceCLI.Login.forPane(callerPaneID)
         let home = NSHomeDirectory()
         let keyPath = FloatChoiceKey.path(config: config, env: ProcessInfo.processInfo.environment, home: home)
         return FloatChoiceDeps(
@@ -368,7 +370,7 @@ struct FloatChoiceDeps {
             loadKey: { FloatChoiceKey.read(path: keyPath, home: home) },
             readToken: { FloatChoiceJudgeToken.readFile($0, allowedDir: FloatChoiceConfig.directory.path, keyPath: keyPath) },
             http: FloatChoiceHTTP.send,
-            runClaude: { FloatChoiceCLI.run(prompt: $0, timeout: $1) },
+            runClaude: { FloatChoiceCLI.run(prompt: $0, timeout: $1, login: login) },
             now: Date.init)
     }
 }
@@ -443,26 +445,27 @@ struct FloatChoiceConfig: Equatable {
 
 /// Private-file checks shared by the key and the judge token.
 enum FloatChoiceFiles {
-    enum Check: Equatable {
-        case ok
+    enum Check: Error, Equatable {
         case missing
         case link
         case notRegular
         case notOwned
         case readable
+        case hardLinked
+        case tooLarge
     }
 
-    /// lstat-based: a symlink is reported as a link, never followed.
-    static func check(_ path: String) -> Check {
-        var info = stat()
-        guard lstat(path, &info) == 0 else { return .missing }
-        switch info.st_mode & S_IFMT {
-        case S_IFLNK: return .link
-        case S_IFREG: break
-        default: return .notRegular
+    /// What to tell the user about a file that was not read. Never the contents.
+    static func message(_ problem: Check, what: String, shown: String) -> String {
+        switch problem {
+        case .missing: return "\(what)이 없어: \(shown)"
+        case .link: return "\(what)이 심볼릭 링크라 안 씀: \(shown) (실제 파일을 그 자리에 둬)"
+        case .notRegular: return "\(what)이 일반 파일이 아니야: \(shown)"
+        case .notOwned: return "\(what) 주인이 이 사용자가 아니라 안 씀: \(shown)"
+        case .readable: return "\(what)을 다른 사용자도 읽을 수 있어서 안 써. chmod 600 \(shown) 해줘"
+        case .hardLinked: return "\(what)에 하드 링크가 걸려 있어서 안 씀: \(shown)"
+        case .tooLarge: return "\(what)을 못 읽었어: \(shown)"
         }
-        guard info.st_uid == getuid() else { return .notOwned }
-        return info.st_mode & 0o077 == 0 ? .ok : .readable
     }
 
     /// The canonical path (symlinks and .. resolved), nil when it does not exist.
@@ -487,11 +490,33 @@ enum FloatChoiceFiles {
 
     static let maxSize = 64 * 1024
 
-    static func readSmall(_ path: String) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: maxSize + 1), data.count <= maxSize else { return nil }
-        return String(data: data, encoding: .utf8)
+    /// Opens without following a link or blocking (a FIFO swapped in cannot hang the call), then checks
+    /// the opened file itself: regular, the user's, 0600-ish, one link, and the same file lstat saw.
+    static func readPrivate(_ path: String) -> Result<String, Check> {
+        var before = stat()
+        guard lstat(path, &before) == 0 else { return .failure(.missing) }
+        if before.st_mode & S_IFMT == S_IFLNK { return .failure(.link) }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return .failure(errno == ELOOP ? .link : .missing) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return .failure(.missing) }
+        guard info.st_mode & S_IFMT == S_IFREG else { return .failure(.notRegular) }
+        guard info.st_dev == before.st_dev, info.st_ino == before.st_ino else { return .failure(.notRegular) }
+        guard info.st_uid == getuid() else { return .failure(.notOwned) }
+        guard info.st_mode & 0o077 == 0 else { return .failure(.readable) }
+        guard info.st_nlink == 1 else { return .failure(.hardLinked) }
+        guard info.st_size <= maxSize else { return .failure(.tooLarge) }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while data.count <= maxSize {
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { break }
+            data.append(contentsOf: buffer[0..<n])
+        }
+        guard data.count <= maxSize, let text = String(data: data, encoding: .utf8) else { return .failure(.tooLarge) }
+        return .success(text)
     }
 }
 
@@ -527,15 +552,12 @@ enum FloatChoiceKey {
     static func read(path: String, home: String) -> FloatChoiceKeyState {
         let shown = FloatChoiceFiles.display(path, home: home)
         guard !path.contains(reservedHint) else { return .refused("이 키 파일은 다른 용도로 묶여 있어서 못 써: \(shown)") }
-        switch FloatChoiceFiles.check(path) {
-        case .missing: return .missing
-        case .link: return .refused("키 파일이 심볼릭 링크라 안 씀: \(shown) (실제 파일을 그 자리에 둬)")
-        case .notRegular: return .refused("키 파일이 일반 파일이 아니야: \(shown)")
-        case .notOwned: return .refused("키 파일 주인이 이 사용자가 아니라 안 씀: \(shown)")
-        case .readable: return .refused("키 파일을 다른 사용자도 읽을 수 있어서 안 써. chmod 600 \(shown) 해줘")
-        case .ok: break
+        let contents: String
+        switch FloatChoiceFiles.readPrivate(path) {
+        case .success(let value): contents = value
+        case .failure(.missing): return .missing
+        case .failure(let problem): return .refused(FloatChoiceFiles.message(problem, what: "키 파일", shown: shown))
         }
-        guard let contents = FloatChoiceFiles.readSmall(path) else { return .refused("키 파일을 못 읽었어: \(shown)") }
         let key = contents.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, key.utf8.count <= 4096,
               key.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value != 0x7f }) else {
@@ -555,13 +577,10 @@ enum FloatChoiceJudgeToken {
         guard let dir = FloatChoiceFiles.realPath(allowedDir) else {
             return refuse("판정 토큰 파일은 ~/.config/floaterm/ 안에 있어야 해 (그 폴더가 없어)")
         }
-        switch FloatChoiceFiles.check(path) {
-        case .missing: return refuse("판정 토큰 파일이 없어: \(shown)")
-        case .link: return refuse("판정 토큰 파일이 심볼릭 링크라 안 씀: \(shown)")
-        case .notRegular: return refuse("판정 토큰 파일이 일반 파일이 아니야: \(shown)")
-        case .notOwned: return refuse("판정 토큰 파일 주인이 이 사용자가 아니라 안 씀: \(shown)")
-        case .readable: return refuse("판정 토큰 파일을 다른 사용자도 읽을 수 있어서 안 써. chmod 600 해줘: \(shown)")
-        case .ok: break
+        let contents: String
+        switch FloatChoiceFiles.readPrivate(path) {
+        case .success(let value): contents = value
+        case .failure(let problem): return refuse(FloatChoiceFiles.message(problem, what: "판정 토큰 파일", shown: shown))
         }
         guard let real = FloatChoiceFiles.realPath(path), real.hasPrefix(dir + "/") else {
             return refuse("판정 토큰 파일은 ~/.config/floaterm/ 안에 있어야 해: \(shown)")
@@ -569,7 +588,6 @@ enum FloatChoiceJudgeToken {
         if let keyReal = FloatChoiceFiles.realPath(keyPath), keyReal == real || FloatChoiceFiles.sameFile(keyReal, real) {
             return refuse("모델 키 파일은 판정 토큰으로 못 써: \(shown)")
         }
-        guard let contents = FloatChoiceFiles.readSmall(real) else { return refuse("판정 토큰 파일을 못 읽었어: \(shown)") }
         return .success(contents)
     }
 
@@ -594,7 +612,13 @@ enum FloatChoiceJudgeToken {
 /// `claude -p` on the user's own Claude Code login: no tools, a fresh empty folder (no project
 /// CLAUDE.md), the prompt on stdin, a deadline and an output cap.
 enum FloatChoiceCLI {
-    static let arguments = ["-p", "--model", "haiku", "--tools", "", "--output-format", "text"]
+    /// No built-in tools, no MCP servers (only an empty --mcp-config), no user/project/local settings
+    /// (so no hooks or permission rules from them), every MCP tool disallowed anyway, and no session
+    /// file (the situation is not kept in the projects folder). Not --bare: it refuses OAuth logins.
+    static let arguments = ["-p", "--model", "haiku", "--tools", "",
+                            "--strict-mcp-config", "--mcp-config", #"{"mcpServers":{}}"#,
+                            "--setting-sources", "", "--disallowedTools", "mcp__*",
+                            "--no-session-persistence", "--output-format", "text"]
     static let maxOutput = 64 * 1024
 
     static func executable(directory: String?) -> String? {
@@ -603,24 +627,66 @@ enum FloatChoiceCLI {
         return FileManager.default.isExecutableFile(atPath: path) ? path : nil
     }
 
-    /// The app's environment with claude's folder first on PATH and no inherited API key, so the
-    /// login is what runs.
-    static func environment(_ base: [String: String], directory: String?) -> [String: String] {
+    /// The login the calling pane's Claude runs on: its profile's config folder and, when the launch
+    /// policy says so, that profile's stored token (the same choice a pane launch line makes).
+    struct Login: Equatable {
+        var configDirectory: URL?
+        /// Goes only into the child's CLAUDE_CODE_OAUTH_TOKEN, never into argv, logs, errors or results.
+        var token: String?
+
+        /// The pane's profile as FloatUsageMonitor sees it (default profile when unknown), and its token
+        /// file after FloatClaudeLoginPolicy. Main thread only.
+        static func forPane(_ paneID: String) -> Login {
+            let configDir = FloatUsageMonitor.shared.byPane[paneID]?.configDirectory
+            let profile = FloatProfileStore.shared.profile(configDirectory: configDir)
+            let file = FloatClaudeLoginPolicy.launchTokenFile(for: profile)
+            return Login(configDirectory: profile.configDirectory, token: token(fromFile: file))
+        }
+
+        /// A well-formed token from a private mirror file; nil otherwise (then the plain login runs).
+        static func token(fromFile file: URL?) -> String? {
+            guard let file, case .success(let contents) = FloatChoiceFiles.readPrivate(file.path) else { return nil }
+            let token = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+            return FloatClaudeToken.isWellFormed(token) ? token : nil
+        }
+    }
+
+    /// The app's environment with claude's folder first on PATH, no inherited API key or token, and
+    /// the pane's login: its config folder (none = the default ~/.claude) and token, if any.
+    static func environment(_ base: [String: String], directory: String?, login: Login) -> [String: String] {
         var env = FloatShell.environment(base, directory: directory)
         env[FloatClaudeToken.apiKeyEnv] = nil
+        env[FloatClaudeToken.envKey] = login.token
+        env["CLAUDE_CONFIG_DIR"] = login.configDirectory?.path
         return env
     }
 
-    static func run(prompt: String, timeout: TimeInterval) -> Result<String, FloatBrowserControl.ControlError> {
+    /// A fresh 0700 folder for one run (mkdtemp), so nothing planted in a known path is picked up.
+    static func makeWorkDirectory() -> URL? {
+        var template = Array(FileManager.default.temporaryDirectory.appendingPathComponent("floaterm-choice.XXXXXXXX").path.utf8CString)
+        guard let made = mkdtemp(&template) else { return nil }
+        return URL(fileURLWithPath: String(cString: made), isDirectory: true)
+    }
+
+    static func run(prompt: String, timeout: TimeInterval, login: Login, executable override: String? = nil,
+                    arguments args: [String] = arguments, workDirectory: URL? = nil) -> Result<String, FloatBrowserControl.ControlError> {
         let directory = FloatShell.claudeDirectory
-        guard let claude = executable(directory: directory) else {
+        guard let claude = override ?? executable(directory: directory) else {
             return .failure(.init(message: "API 키 파일도 없고 claude 도 못 찾았어. Claude Code 를 설치·로그인하거나 키 파일을 둬"))
         }
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("floaterm-choice", isDirectory: true)
-        try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        return runProcess(executable: claude, arguments: arguments,
-                          environment: environment(ProcessInfo.processInfo.environment, directory: directory),
-                          directory: work, input: prompt, timeout: timeout, maxOutput: maxOutput)
+        let ownFolder = workDirectory == nil
+        guard let work = workDirectory ?? makeWorkDirectory() else {
+            return .failure(.init(message: "claude 를 돌릴 임시 폴더를 못 만들었어"))
+        }
+        // Only the folder this call made itself is removed.
+        defer { if ownFolder { try? FileManager.default.removeItem(at: work) } }
+        let result = runProcess(executable: claude, arguments: args,
+                                environment: environment(ProcessInfo.processInfo.environment, directory: directory, login: login),
+                                directory: work, input: prompt, timeout: timeout, maxOutput: maxOutput)
+        let secrets = [login.token].compactMap { $0 }
+        return result
+            .map { FloatChoiceTools.scrub($0, secrets) }
+            .mapError { FloatBrowserControl.ControlError(message: FloatChoiceTools.scrub($0.message, secrets)) }
     }
 
     /// Runs a process, writes `input` to its stdin, collects stdout up to `maxOutput` bytes. Past the
@@ -664,12 +730,19 @@ enum FloatChoiceCLI {
 
         // Own thread, not the shared GCD pool: a busy pool must not hold the prompt back until the deadline.
         let writer = stdin.fileHandleForWriting
+        // A child that exits without reading must not take the app down with SIGPIPE.
+        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
         Thread.detachNewThread {
             try? writer.write(contentsOf: Data(input.utf8))
             try? writer.close()
         }
 
         let finished = readDone.wait(timeout: .now() + timeout) == .success
+        if finished {
+            // stdout closed: give a normal exit a moment before stopping anything.
+            let grace = Date().addingTimeInterval(2)
+            while process.isRunning && Date() < grace { usleep(10_000) }
+        }
         if !finished || process.isRunning {
             stop(process)
         }
