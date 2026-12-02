@@ -13,7 +13,9 @@ struct ChatTab: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
-                .padding(.vertical, 8)
+                .padding(.top, 8)
+                // A fixed gap under the switch, the same for both lists, so a scrolled card never touches it.
+                .padding(.bottom, 12)
 
                 LinkBanner()
 
@@ -72,6 +74,8 @@ struct ConversationView: View {
     @State private var query = ""
     @State private var results: [RemoteChatMessage] = []
     @State private var replyTo: RemoteChatMessage?
+    /// Cards sit close to the top: the switch's 12pt bottom padding is the gap above the first one.
+    static let cardInsets = EdgeInsets(top: 0, leading: 16, bottom: 10, trailing: 16)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -83,8 +87,8 @@ struct ConversationView: View {
                             ForEach(results) { MessageRow(message: $0, avatar: model.avatar) }
                         }
                     } else {
-                        ForEach(model.asks) { AskCard(ask: $0).listRowSeparator(.hidden) }
-                        ForEach(model.decisions) { DecisionCard(decision: $0).listRowSeparator(.hidden) }
+                        ForEach(model.asks) { AskCard(ask: $0).listRowSeparator(.hidden).listRowInsets(Self.cardInsets) }
+                        ForEach(model.decisions) { DecisionCard(decision: $0).listRowSeparator(.hidden).listRowInsets(Self.cardInsets) }
                         if model.messages.isEmpty && model.queue.items.isEmpty && model.asks.isEmpty && model.decisions.isEmpty {
                             ContentUnavailableView("대화 기록이 없어", systemImage: "bubble.left",
                                                    description: Text("컨트롤러와 주고받은 말이 여기에 쌓여."))
@@ -111,8 +115,11 @@ struct ConversationView: View {
                     }
                 }
                 .listStyle(.plain)
+                .listTopGap()
                 .tabBarClearance()
                 .onAppear {
+                    // Screenshots only (`-ScrollToTop YES` with fake data): stay at the top of the list.
+                    if model.fakeData, UserDefaults.standard.bool(forKey: "ScrollToTop") { return }
                     if let last = model.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
                 .onChange(of: model.messages.count) { _, _ in

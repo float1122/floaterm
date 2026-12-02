@@ -19,8 +19,9 @@ struct ScreensView: View {
                                     .id(pane.id)
                             }
                         }
-                        .padding()
+                        .padding([.horizontal, .bottom])
                     }
+                    .listTopGap()
                     .tabBarClearance()
                     .onAppear {
                         // Screenshots only (`-ScrollToBottom YES` with fake data): show the last card.
@@ -104,6 +105,12 @@ extension View {
     /// height comes from the safe area; this margin only adds breathing room on top of it.
     func tabBarClearance() -> some View {
         contentMargins(.bottom, 24, for: .scrollContent)
+    }
+
+    /// The gap under the 「대화하기 | 화면으로 보기」 switch is the switch's own bottom padding (12pt, fixed);
+    /// the lists add no top margin of their own, so both start the same distance below it.
+    func listTopGap() -> some View {
+        contentMargins(.top, 0, for: .scrollContent)
     }
 }
 
