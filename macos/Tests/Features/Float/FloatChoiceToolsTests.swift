@@ -381,6 +381,15 @@ import Testing
         #expect(FloatChoiceJudgeToken.parse(one, body: "fake-a") == "tok-a")
     }
 
+    @Test func namedBodyMatchesTheKeyOrTheEntryNameField() {
+        let keyed = #"{"version":1,"bodies":{"https://a.example.com":{"name":"fake-name","token":"tok-a"},"https://b.example.com":{"name":"other","token":"tok-b"}}}"#
+        #expect(FloatChoiceJudgeToken.parse(keyed, body: "fake-name") == "tok-a")
+        #expect(FloatChoiceJudgeToken.parse(keyed, body: "https://b.example.com") == "tok-b")
+        // Two entries with the same name are ambiguous.
+        let twin = #"{"bodies":{"x":{"name":"same","token":"t1"},"y":{"name":"same","token":"t2"}}}"#
+        #expect(FloatChoiceJudgeToken.parse(twin, body: "same") == nil)
+    }
+
     @Test func tokenFileMustBeJSONWithASingleLineToken() {
         #expect(FloatChoiceJudgeToken.parse("plain-token-line", body: nil) == nil)
         #expect(FloatChoiceJudgeToken.parse(#"{"bodies":{"a":{"token":"x\ny"}}}"#, body: nil) == nil)

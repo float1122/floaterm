@@ -545,7 +545,7 @@ enum FloatChoiceKey {
     }
 }
 
-/// The judge's bearer token: a JSON file `{version, bodies: {<name>: {token}}}` inside
+/// The judge's bearer token: a JSON file `{version, bodies: {<key>: {name?, token}}}` inside
 /// `~/.config/floaterm/`, 0600 and owned by the user, never a link, never the model key file.
 enum FloatChoiceJudgeToken {
     static func readFile(_ path: String, allowedDir: String, keyPath: String,
@@ -573,13 +573,18 @@ enum FloatChoiceJudgeToken {
         return .success(contents)
     }
 
-    /// The token of body `body`, or of the only body when none is named. JSON only; a one-line token
-    /// with no control characters.
+    /// The token of body `body` (its key, or else the one entry whose `name` field is `body`), or of
+    /// the only body when none is named. JSON only; a one-line token with no control characters.
     static func parse(_ contents: String, body: String?) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(contents.utf8)) as? [String: Any],
               let bodies = object["bodies"] as? [String: Any] else { return nil }
         let entry: Any?
-        if let body { entry = bodies[body] } else { entry = bodies.count == 1 ? bodies.values.first : nil }
+        if let body {
+            let named = bodies.values.filter { ($0 as? [String: Any])?["name"] as? String == body }
+            entry = bodies[body] ?? (named.count == 1 ? named.first : nil)
+        } else {
+            entry = bodies.count == 1 ? bodies.values.first : nil
+        }
         guard let token = (entry as? [String: Any])?["token"] as? String, !token.isEmpty, token.utf8.count <= 4096,
               token.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value != 0x7f }) else { return nil }
         return token
