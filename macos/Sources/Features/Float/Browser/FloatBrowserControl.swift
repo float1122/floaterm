@@ -39,6 +39,9 @@ enum FloatBrowserControl {
         if FloatPracticeTools.handles(tool) {
             return FloatPracticeTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
+        if FloatListTools.handles(tool) {
+            return FloatListTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
+        }
         if FloatChatTools.handles(tool) {
             return FloatChatTools.run(callerPaneID: paneID, args: args, completion: rawCompletion)
         }

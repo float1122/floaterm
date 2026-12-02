@@ -1,0 +1,17 @@
+#!/bin/sh
+# Example list collector (fake data). Copy it to ~/.config/floaterm/lists.d/demo-hosts (folder mode 700,
+# file yours, mode 700) and replace the printf with your own source. The file name is the list name
+# ([a-z0-9-], 1-32 characters); sessions read the result with list_get(name: "demo-hosts").
+#
+# Print ONE JSON object on standard output:
+#   rows:   flat objects (string, number or boolean values), at most 500 rows of 2 KiB each
+#   ttlSec: optional refresh interval in seconds (default 300, at least 30); demo-hosts.conf with
+#           "ttlSec=600" next to this file wins over it
+#   name:   optional; when present it must equal the file name
+# Fields named like token/secret/password/key/cookie are dropped and every value is masked before it is
+# stored, but keep secrets out of the output anyway. A run that fails, times out (20 s; the whole process
+# group is killed) or prints something invalid keeps the previous list.
+printf '%s\n' '{"name":"demo-hosts","ttlSec":600,"rows":[
+  {"host":"demo-hosts-1","account":"acct-a","path":"/path/to/x","up":true,"load":0.4},
+  {"host":"demo-hosts-2","account":"acct-a","path":"/path/to/y","up":false,"load":0}
+]}'

@@ -229,7 +229,7 @@ private func table() throws -> FloatMemoryRoleTable {
 
 struct FloatRecallInjectionTests {
     /// Runs the real hook script with a fake home and a fake `mem` that echoes its arguments.
-    private func runHook(recallOn: Bool, avatarHint: String? = nil, input stdin: String = "{}") throws -> String {
+    private func runHook(recallOn: Bool, avatarHint: String? = nil, input stdin: String = "{}", lists: [String] = []) throws -> String {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("recall-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
         let dir = home.appendingPathComponent("Library/Application Support/FloatTerm/mem")
@@ -241,6 +241,11 @@ struct FloatRecallInjectionTests {
         try Data("import sys\nprint('MEM ' + ' '.join(sys.argv[1:3]))\n".utf8).write(to: cli)
         if recallOn { try FloatRecallInjection.set(true, flag: dir.appendingPathComponent("recall-on")) }
         if let avatarHint { try Data(avatarHint.utf8).write(to: dir.deletingLastPathComponent().appendingPathComponent("avatar-hint")) }
+        if !lists.isEmpty {
+            let folder = home.appendingPathComponent(".config/floaterm/lists", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for name in lists { try Data("{}".utf8).write(to: folder.appendingPathComponent(name)) }
+        }
         let script = home.appendingPathComponent("hook.sh")
         try FloatMemoryBridge.hookScript.write(to: script, atomically: true, encoding: .utf8)
 
@@ -264,6 +269,13 @@ struct FloatRecallInjectionTests {
         #expect(out.contains("MEM note render"))
         #expect(out.contains("[기억] 자동 주입은 꺼져 있어"))
         #expect(out.contains("search \"키워드\" --scope appa"))
+    }
+
+    @Test func sessionStartNamesTheAutoListsOnly() throws {
+        #expect(!(try runHook(recallOn: false)).contains("[목록]"))
+        let out = try runHook(recallOn: false, lists: ["accounts.json", "demo-hosts.json", "Bad Name.json", ".tmp.json.x", "notes.txt"])
+        #expect(out.contains("[목록] 쓸 수 있는 목록: accounts, demo-hosts. 직접 조사하기 전에 list_get 먼저"))
+        #expect(!out.contains("Bad Name") && !out.contains("notes"))
     }
 
     @Test func avatarNoticeOnlyForTheControllerWhenItsModelChanged() throws {
