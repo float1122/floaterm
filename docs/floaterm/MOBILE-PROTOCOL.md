@@ -9,8 +9,9 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
   the internet or the LAN.
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
-Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2. **Later** =
-shape fixed here, implemented in a later stage (the server answers `501 not_implemented` until then).
+Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
+in stage 3. **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
+until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
 
@@ -251,7 +252,7 @@ Responses to a request that passed check 3 are sealed with km2c (§5.3, m2c HTTP
 `Content-Type: application/octet-stream` and `X-FT-Seq: <seq>`. The plaintext is JSON.
 Errors before that point (and all pairing/session errors) are plain `application/json`.
 
-## 7. WebSocket — S1 (hello, ping), S2 (events, pane, panes)
+## 7. WebSocket — S1 (hello, ping), S2 (events, pane, panes), S3 (chat, asks)
 
 Open: `GET /v1/ws` with the §6 headers (empty body) and the usual RFC 6455 upgrade headers
 (`Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version: 13`).
@@ -276,27 +277,35 @@ Plaintext messages (JSON, field `t` = type):
 | `{"t":"sub","topic":"events","cursor":"…"}` | `{"t":"event","cursor":"…","event":{…}}` (same shape as `GET /v1/events` items) | S2 |
 | `{"t":"sub","topic":"pane","pane":"<paneID>","scope":"visible\|tail","lines":N}` | `{"t":"pane","pane":"…","hash":"…","text":"…","redacted":0,"truncated":false}` at once, then only when the text hash changes, at most once a second | S2 |
 | `{"t":"sub","topic":"panes","tail":N}` | `{"t":"panes","panes":[…]}` at once, then every 5 s while subscribed | S2 |
-| `{"t":"sub","topic":"chat","cursor":"…"}` | `{"t":"chat","message":{…}}` | Later |
-| `{"t":"sub","topic":"asks"}` | `{"t":"ask","ask":{…}}` / `{"t":"ask_closed","id":"…"}` | Later |
-| `{"t":"unsub","topic":"events\|pane\|panes"}` | — | S2 |
+| `{"t":"sub","topic":"chat","cursor":"…"}` | `{"t":"chat","cursor":"…","message":{…}}` (message object of §10.8) | S3 |
+| `{"t":"sub","topic":"asks"}` | `{"t":"asks","asks":[…],"decisions":[…]}` (the full open lists of §10.9 and §10.10) at once, then again whenever either changes | S3 |
+| `{"t":"unsub","topic":"events\|pane\|panes\|chat\|asks"}` | — | S2 (S3 for chat, asks) |
 | — | `{"t":"settings_changed","revision":12}` | Later |
 | — | `{"t":"error","code":"…","message":"…"}` | S1 |
 
-Subscription rules (S2):
+Subscription rules:
 
-- **events**: without `cursor` the feed starts at its current end; with one it replays from there. The Mac
+- **events** (S2): without `cursor` the feed starts at its current end; with one it replays from there. The Mac
   checks the feed once a second and sends at most 100 events per check; each message's `cursor` points just
   after that event, so a phone that reconnects resubscribes with the last cursor it handled.
-- **pane**: one pane at a time; a new `pane` subscription replaces the old one. `scope` defaults to
+- **pane** (S2): one pane at a time; a new `pane` subscription replaces the old one. `scope` defaults to
   `visible`; `lines` (1–2000, default 200) only matters for `tail`. The first message comes at once; after
   that the Mac reads the pane once a second and sends only when `hash` changed. An unknown pane id answers
   `{"t":"error","code":"not_found"}`; a pane that closes while subscribed sends that error once and ends the
   subscription. A malformed one answers `bad_request`.
-- **panes**: rows are the `GET /v1/panes` rows. With `tail` (0–20, default 0) each row also carries
+- **panes** (S2): rows are the `GET /v1/panes` rows. With `tail` (0–20, default 0) each row also carries
   `"tail"` (the last `tail` lines of that pane's screen, masked as in §10.2, at most 4 KiB) and
   `"tailRedacted"` (the count of masks), or `"tail": null` when the screen could not be read. This is what the
   card grid of 「화면으로 보기」 shows.
-- `chat` and `asks` answer `{"t":"error","code":"not_implemented"}` until their stage.
+- **chat** (S3): `cursor` is the decimal chat cursor from `GET /v1/chat` (or from the last `chat` message
+  handled). Without it the topic starts at the current end of the chat log; a cursor past the end is treated
+  as the end. Nothing is sent at once. The Mac checks the chat log once a second and sends at most 50 messages
+  per check, oldest first; each message's `cursor` points just after that message. Messages the phone itself
+  posted arrive here too (same `id`), so the phone replaces its local copy. A malformed cursor answers
+  `bad_request`; a Mac without a chat configured answers `unavailable`.
+- **asks** (S3): the first `asks` message comes at once. The Mac checks once a second and sends the whole open
+  lists again when a card was added, answered, timed out or a decision card was added or answered. There are no
+  per-card add/close messages: the phone replaces both lists with each message.
 - A message that would not fit 256 KiB is replaced by `{"t":"error","code":"too_large"}`.
 
 ## 8. Errors
@@ -345,11 +354,24 @@ Body: `{"error":{"code":"<code>","message":"<short human text>"}}`. Messages nev
 | Sessions | 4 live per device; 30 new sessions per hour per device |
 | Pairing | 10-minute one-time code; 5 wrong codes per address → 1 h lock; 20 wrong in total → invite discarded; 10 attempts per address per hour |
 | Devices | 2, each valid 90 days (re-pair to renew) |
+| Chat text | 1–4000 characters per message (after control characters other than newline and tab are dropped) |
+| Chat pages | `GET /v1/chat` `limit` 1–200 (default 50); `GET /v1/chat/search` `limit` 1–50 (default 20), `q` 1–100 characters |
+| Chat `clientID` | 8–64 characters `[A-Za-z0-9-]`; remembered 7 days |
+| Ask answers | code 1–200 characters, no control characters; `choice` 0–15 |
+| Ask images | JPEG, at most 120 KiB each; images in one asks list at most 160 KiB in all (the rest come as `"image": null, "imageOmitted": true`) |
+| Decision cards | 1–8 options; at most the newest 50 cards listed; note up to 1000 characters |
+| Avatar | one drawing ≤ 64 KiB of JSON, ≤ 256 elements, ≤ 512 commands per path, ≤ 4096 path commands in all; drawings in one `GET /v1/avatar` list at most 160 KiB in all |
 
 ## 10. Endpoints
 
 Grade: **read** = sign key (`n`) or bio key; **chat** = sign key; **write** = bio key (`b`, Face ID per request).
 All bodies and responses below are the plaintext JSON inside the sealed envelope (§5.3, §6).
+
+**Stage 3 change:** sending a chat message (`POST /v1/chat/messages`) is **write** grade, not chat grade as
+first planned. The text goes straight into the inbox the controller acts on, so it gets the same protection as
+any other write: it must be signed with the bio key (`X-FT-Key: b`, Face ID on each send), and a request signed
+with the sign key is refused at check 8 (`403 biometric_required`) before its body is opened. Only `POST
+/v1/chat/ack` stays chat grade.
 
 | Method and path | Grade | Status |
 |---|---|---|
@@ -364,14 +386,17 @@ All bodies and responses below are the plaintext JSON inside the sealed envelope
 | `POST /v1/panes/{id}/resume` | write | Later (stage 4) |
 | `POST /v1/panes/{id}/switch-account` | write | Later (stage 4) |
 | `GET /v1/todos`, `POST /v1/todos` | read / write | Later (stage 5) |
-| `GET /v1/chat`, `GET /v1/chat/search` | read | Later (stage 3) |
-| `POST /v1/chat/messages`, `POST /v1/chat/files`, `POST /v1/chat/ack` | chat | Later (stage 3) |
-| `GET /v1/asks`, `POST /v1/asks/{id}/answer` | read / write | Later (stage 3) |
-| `GET /v1/decisions`, `POST /v1/decisions/{id}/answer` | read / write | Later (stage 3) |
+| `GET /v1/chat`, `GET /v1/chat/search` | read | S3 |
+| `POST /v1/chat/messages` | write | S3 |
+| `POST /v1/chat/ack` | chat | S3 |
+| `POST /v1/chat/files` | write | Later |
+| `GET /v1/asks`, `POST /v1/asks/{id}/answer` | read / write | S3 |
+| `GET /v1/decisions`, `POST /v1/decisions/{id}/answer` | read / write | S3 |
+| `GET /v1/avatar` | read | S3 |
 | `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | Later (stage 5) |
 | `GET /v1/settings`, `PATCH /v1/settings` | read / write | Later (stage 6) |
 | `GET /v1/devices`, `DELETE /v1/devices/{id}` | read / write | Later |
-| `POST /v1/push/register` | write | Later (stage 3) |
+| `POST /v1/push/register` | write | Later |
 
 ### 10.1 `GET /v1/panes` — S1
 
@@ -469,66 +494,208 @@ There is no mobile bypass of this gate.
 → `201 {"todo":{…}}`. Same title and note limits as the Mac's `todo_add` tool. A repeated `clientID`
 returns the first result instead of a duplicate.
 
-### 10.8 Chat with the controller — Later
+### 10.8 Chat with the controller — S3
 
-The Mac keeps one chat log (JSON lines, mode 600). Owner messages are appended to a configurable inbox
-file the controller reads; the controller answers with the `floaterm chat send` command.
+**Files on the Mac.** `~/.config/floaterm/mobile-chat.json` (optional, all keys optional) names three files;
+a value may start with `~/`, relative paths and `..` are refused and the default is kept:
 
-Message object:
+| Key | Default | What |
+|---|---|---|
+| `inbox` | `~/.config/floaterm/chat-inbox.jsonl` | JSON lines the controller reads. Owner messages from the phone are appended here. |
+| `chat` | `~/Library/Application Support/FloatTerm/chat/chat.jsonl` | The chat log: owner and controller messages, JSON lines. |
+| `decisions` | `~/.config/floaterm/decisions.jsonl` | Decision cards (§10.10). |
+
+The ack file is `chat-ack.json` next to the chat log. All files are mode 600, folders 700. Lines are written
+with one `O_APPEND` write each and synced, so other local programs may append to the same files. The server
+reads the config once, when it starts. If the chat cannot be set up the chat endpoints answer `503 unavailable`.
+
+Inbox line (one per owner message; the controller treats `source: "app"` as a message from the owner's phone):
 
 ```json
-{"id":"a123","from":"owner|controller","ts":"…","text":"…","replyTo":"a120","file":{"name":"…","size":123,"type":"image/jpeg"},
- "state":"sent|delivered|read","clientID":"<uuid, owner messages only>"}
+{"ts":"2027-01-15T09:00:00.123Z","message_id":"a124","source":"app","text":"…","reply_to":"c1736931605000a1b2","reply_text":"<first 300 characters of the quoted message>"}
 ```
 
-- `GET /v1/chat?cursor=<c>&limit=N` → `{"cursor":"…","messages":[…]}` (oldest first after the cursor; `limit` ≤ 200).
-- `GET /v1/chat/search?q=<text>&before=<id>&limit=N` → `{"messages":[…],"more":true}`. Plain substring match,
-  case-insensitive, newest first, `q` 1–100 characters, `limit` ≤ 50.
-- `POST /v1/chat/messages` → `{"text":"…","replyTo":"a120","clientID":"<uuid>"}` → `201 {"message":{…}}`.
-  Text 1–4000 characters.
-- `POST /v1/chat/files` — multipart is not used; the sealed body is
-  `{"name":"photo.jpg","type":"image/jpeg","data":"<b64>","text":"optional caption","clientID":"<uuid>"}`,
+`reply_to` / `reply_text` appear only for a reply. Owner ids are `a<n>`: `n` is one more than the highest
+`a<n>` seen in the chat log **or** the inbox, so they never clash with ids other programs already wrote there.
+
+Chat log lines: `{"id","from":"owner|controller","ts","text","replyTo"?,"clientID"?,"source"?}`. Controller ids
+are `c<unix ms><4 hex>`. A controller reply is added by the controller's `chat_send` tool or by any local
+program that appends the same line shape. Lines that do not parse, or a last line without its newline, are skipped.
+
+Message object (what the phone receives):
+
+```json
+{"id":"a124","from":"owner","ts":"2027-01-15T09:00:00Z","text":"…","replyTo":null,"state":"delivered","clientID":"<owner messages that had one>"}
+```
+
+- `id`: `a` or `c` then 1–40 of `[0-9a-z]`.
+- `replyTo`: a message id or `null`.
+- `state`: controller messages are always `sent`. Owner messages are `read` once any controller message follows
+  them in the log, else `delivered`.
+
+Endpoints:
+
+- `GET /v1/chat?cursor=<c>&limit=N` (read) → `{"cursor":"<c>","messages":[…]}`.
+  Without `cursor`: the last `limit` messages. With `cursor`: messages after it, oldest first, up to `limit`.
+  `cursor` is a decimal byte offset in the chat log (up to 19 digits); the answer's `cursor` points just after
+  the last message returned (or stays put when there is none). `limit` 1–200, default 50.
+- `GET /v1/chat/search?q=<text>&before=<id>&limit=N` (read) → `{"messages":[…],"more":true}`.
+  Case- and diacritic-insensitive substring match, newest first, only messages before `before` when given.
+  `q` 1–100 characters (percent-encoded), `limit` 1–50, default 20. `more` is true when more hits exist.
+- `POST /v1/chat/messages` (**write**, bio key) → `{"text":"…","replyTo":"a120","clientID":"<id>"}`.
+  Only these three keys; `replyTo` and `clientID` optional.
+  - New message → `201 {"message":{…}}` (`state` `delivered`). The inbox line is written first; if that fails
+    nothing goes into the chat log and the answer is `500 internal`.
+  - Same `clientID` as an owner message stored in the last 7 days → `200 {"message":{…stored one…},"duplicate":true}`;
+    nothing is written.
+  - Empty text, text over 4000 characters, a bad `replyTo` or `clientID`, or an unknown key → `400 bad_request`.
+- `POST /v1/chat/ack` (chat grade) → `{"upTo":"c1736931605000a1b2"}` → `200 {}`; an id not in the chat log →
+  `404 not_found`. The ack only moves forward. A local program that also sends the reply on another channel can
+  read the ack file to see whether the phone has shown it.
+- `POST /v1/chat/files` — Later (answers `501 not_implemented`). Planned body:
+  `{"name":"photo.jpg","type":"image/jpeg","data":"<b64>","text":"optional caption","clientID":"<id>"}`,
   file at most 50 MiB, type from an allow-list (images, PDF, plain text). The Mac picks the stored file name.
-- `POST /v1/chat/ack` → `{"upTo":"a130"}` → `200 {}`. The phone acks what it has shown; the Mac uses it to
-  decide whether to fall back to another channel.
 
-**Offline queue (phone side).** When the Mac is unreachable the phone keeps unsent messages (and to-dos)
-in an encrypted local queue and sends them in order when it reconnects. Each item carries a `clientID`
-(UUID made once, when the owner presses send). The Mac remembers `clientID`s for 7 days: a repeated
-`clientID` returns `200` with the message already stored, never a second copy. Queued items older than
-24 hours are shown to the owner to resend or drop, not sent silently.
+**Owner text reaches the inbox only after every §6 check passed with the bio key.** A bad signature, the sign
+key used for this write, a replayed nonce or `seq`, an expired or revoked device all fail before the body is
+opened, and the inbox is not touched.
 
-### 10.9 Owner-action requests ("asks") — Later
+**Offline queue (phone side).** When the Mac is unreachable the phone keeps unsent messages in a local queue
+stored with complete file protection (encrypted while the phone is locked) and sends them in order when it
+reconnects. Each item carries a `clientID` (UUID made once, when the owner presses send). The Mac drops a
+repeated `clientID` (above), so a resend never makes a second copy. Queued items older than 24 hours are not sent
+on their own: the phone shows them for the owner to resend (same `clientID`) or drop.
 
-Some steps need the owner's hand: a sign-in code (2-step verification), a CAPTCHA reading, an approval
-in another app, a confirmation for an assistant action, or a permission prompt the controller handed over.
-They appear as cards in the app.
+### 10.9 Owner-action requests ("asks") — S3
+
+Some steps need the owner's hand: a sign-in code (2-step verification), a CAPTCHA reading, an approval in
+another app, a confirmation for an assistant action, or a permission prompt handed to the owner. Each is the
+same question the Mac shows in its own sheet; it also appears as a card on the paired phone, and **the first
+answer from any channel wins** and closes the others. A card disappears when it is answered (anywhere), when the
+question times out, or when it is cancelled.
 
 ```json
-{"asks":[{"id":"k9","kind":"code|captcha|approve|confirm|prompt","paneID":"…","sessionName":"…",
-          "title":"Sign-in code for example.com","detail":"…","choices":["Approve","Deny"],
-          "image":"<b64 PNG, captcha only>","createdAt":"…","expiresAt":"…"}]}
+{"asks":[{"id":"k9","kind":"code","paneID":"…","sessionName":"…",
+          "title":"…","detail":"…","choices":["…"],"takesCode":true,
+          "image":"<b64 JPEG or null>","imageOmitted":true,
+          "createdAt":"…","expiresAt":"…"}]}
 ```
 
-- `GET /v1/asks` (read) lists open cards; WebSocket topic `asks` pushes new and closed ones.
-- `POST /v1/asks/{id}/answer` (write, Face ID):
-  `{"code":"123456"}` for `code` / `captcha`, `{"choice":0}` for `approve` / `confirm` / `prompt`, or `{"cancel":true}`.
-  → `200 {"delivered":true}`. A code is typed straight into the waiting browser field of that pane.
+- `id`: `k` then digits. `kind`: `code`, `captcha`, `approve`, `confirm` or `prompt`.
+- `choices` are buttons (answer = index). `takesCode` adds a text field (`code` and `captcha`).
+- `image` is a small JPEG of the page (longest side at most 900 px, at most 120 KiB), present only on cards that
+  carry one. Images are included while one list stays under 160 KiB; later ones come as `"image": null` with
+  `"imageOmitted": true` (the phone can fetch the list again after answering earlier cards).
+- Only open, unexpired cards are listed, oldest first.
+
+Endpoints:
+
+- `GET /v1/asks` (read) → the list above. WebSocket topic `asks` (§7) sends it again on every change.
+- `POST /v1/asks/{id}/answer` (write, bio key). The body has exactly one key:
+  `{"code":"123456"}` (1–200 characters after trimming, no control characters; only for cards with `takesCode`),
+  `{"choice":0}` (an integer index into `choices`), or `{"cancel":true}`.
+  → `200 {"delivered":true}`. The answer goes to the waiting question, which continues as if it had been answered
+  on the Mac (a code is handed to the tool that asked, which types it into the page).
+  A card that is already answered, timed out or unknown → `404 not_found`; an answer that does not fit the card
+  (a code for a card without a text field, a `choice` out of range) or a malformed body → `400 bad_request`.
 - **The code value is never written to any log, event, chat log or push.** The Mac records only
-  `mobile_ask_answered` with the kind and the code **length**. The phone does not keep it after sending.
+  `mobile_ask_answered` with the card kind, the answer kind and, for a code, its **length** (§11). The phone does
+  not keep it after sending.
 
-### 10.10 Decision cards — Later
+### 10.10 Decision cards — S3
 
-A session can raise a decision with options; the owner taps one.
+A decision with options; the owner taps one. Cards come from the `decisions` file of §10.8: any local program
+appends one JSON line per card, and answers are appended to the same file.
+
+Card line (written by a local program):
 
 ```json
-{"decisions":[{"id":"d4","title":"…","from":"<session name>","options":[{"id":"a","label":"…"},{"id":"b","label":"…"}],
-               "recommend":"a","createdAt":"…"}]}
+{"id":"d4","title":"…","from":"<who asked>","options":[{"id":"a","label":"…"},{"id":"b","label":"…"}],"recommend":"a","createdAt":"…"}
 ```
 
-- `GET /v1/decisions?status=open` (read).
-- `POST /v1/decisions/{id}/answer` (write): `{"option":"a","note":"optional"}` → `200 {"answered":true}`.
-  The answer goes to the controller like a chat message.
+- `id` and option ids: 1–40 of `[A-Za-z0-9_-]`. 1–8 options. `title` is cut at 500 characters, labels at 200,
+  `from` at 80. A repeated card `id` is ignored. `recommend` is optional.
+
+Answer line (appended by the Mac): `{"answer":"d4","option":"a","note":"…","ts":"…","by":"mobile"}`. The first
+answer line for a card counts.
+
+Card object (what the phone receives): the card line plus `"recommend": null` when absent, and `"answer":"a"`
+when answered (only with `status=all`).
+
+Endpoints:
+
+- `GET /v1/decisions?status=open|all` (read) → `{"decisions":[…]}`. Default `open` (unanswered only). At most the
+  newest 50 cards. WebSocket topic `asks` (§7) carries the open ones too.
+- `POST /v1/decisions/{id}/answer` (write, bio key): `{"option":"a","note":"optional"}` (only these keys; note up
+  to 1000 characters) → `200 {"answered":true}`. The Mac appends the answer line and also posts an owner chat
+  message so the controller sees it like any other message:
+
+  ```
+  [결정 d4] <title>
+  → a. <label>
+  메모: <note>
+  ```
+
+  An unknown or already answered card → `404 not_found`; an unknown option or malformed body → `400 bad_request`.
+
+### 10.10a Controller avatar — S3
+
+The controller can draw itself as a small vector picture. Each new model that runs the controller may add one
+**generation**; older generations stay as they are. The Mac never draws a generation on its own. The phone shows
+the current one next to controller messages and lists all of them under Settings ▸ 프로필.
+
+**Storage on the Mac.** `~/.config/floaterm/avatars/gen-N.json` (folder 700, files 600), one file per generation,
+`N` counting up from 1. A file is created once and never overwritten. The file holds
+`{"gen":N,"modelID":"…","createdAt":"…","note":"…","shape":{…}}`. `modelID` is 1–100 characters of ASCII letters,
+digits and `._:@/[]-`; `note` is up to 500 characters, no control characters other than newline. A generation is
+added only through the controller's `avatar_save` tool (other panes are refused); `avatar_list` and `avatar_get`
+read them.
+
+**Drawing format (`shape`).** JSON, version 1:
+
+```json
+{"v":1,"viewBox":[0,0,64,64],
+ "background":{"linear":{"x1":0,"y1":0,"x2":64,"y2":64,"stops":[{"offset":0,"color":"#203040"},{"offset":1,"color":"#405060"}]}},
+ "elements":[
+   {"type":"circle","cx":32,"cy":32,"r":24,"fill":"#FFCC88","stroke":{"color":"#000000","width":2}},
+   {"type":"ellipse","cx":24,"cy":28,"rx":3,"ry":4,"fill":"#000000"},
+   {"type":"roundrect","x":20,"y":40,"w":24,"h":6,"r":3,"fill":"#AA3344","opacity":0.8},
+   {"type":"path","d":[["M",10,10],["L",20,10],["Q",25,5,30,10],["C",35,15,40,5,45,10],["Z"]],"fill":"#FFFFFF80"}]}
+```
+
+| Part | Rule |
+|---|---|
+| Top level | Keys `v` (must be `1`), `viewBox`, `elements`, optional `background`. Nothing else. |
+| `viewBox` | `[0,0,w,h]`, `w` and `h` in 16–1024. |
+| Elements | At most 256. `type` is one of `circle` (`cx cy r`), `ellipse` (`cx cy rx ry`), `rect` (`x y w h`), `roundrect` (`x y w h r`), `path` (`d`). Each also may have `fill`, `stroke`, `opacity`, and must have a `fill` or a `stroke`. |
+| `path.d` | Non-empty list of commands, at most 512 per path and 4096 in the whole drawing. Commands: `["M",x,y]`, `["L",x,y]`, `["Q",x1,y1,x,y]`, `["C",x1,y1,x2,y2,x,y]`, `["Z"]`. The first must be `M`. No arcs or other letters. |
+| Paint (`fill`, `background`) | A color `#RRGGBB` or `#RRGGBBAA`, or `{"linear":{"x1","y1","x2","y2","stops":[{"offset","color"}]}}` with 2–8 stops. |
+| `stroke` | `{"color":"#…","width":N}`, width clamped to 0–64. |
+| `opacity` | Clamped to 0–1. |
+| Numbers | Finite JSON numbers only (booleans and strings are refused). Coordinates are clamped to the view box, sizes to its larger side, a rounded corner to half the smaller side. |
+| Size | The encoded drawing is at most 64 KiB. |
+| Forbidden | Unknown keys anywhere, text, images, links, scripts, filters. |
+
+**Validation.** The same strict check runs on save (`avatar_save` refuses the drawing and says why), on every
+load from disk on the Mac (a file that fails is skipped and never drawn), and on the phone for every drawing it
+receives (a drawing that fails is shown as a plain placeholder). After the check a drawing is stored in its
+canonical form (clamped numbers, upper-case colors). Both apps draw it the same way (SwiftUI `Canvas`, scaled to
+fit and centered).
+
+**Endpoint.**
+
+- `GET /v1/avatar` (read) →
+
+  ```json
+  {"current":{"gen":2,"modelID":"…","createdAt":"…","note":"…","summary":{"elements":6,"pathCommands":2,"bytes":812,"viewBox":[0,0,64,64]},"shape":{…}},
+   "generations":[{"gen":2,…,"shape":{…}},{"gen":1,…,"shape":null}]}
+  ```
+
+  `current` is the newest generation with its drawing, or `null` when there is none. `generations` lists all of
+  them, newest first; drawings are included while their total stays under 160 KiB, older ones come with
+  `"shape": null` (fetch them one by one).
+- `GET /v1/avatar?gen=N` (read) → `{"generation":{…with shape…}}`, or `404 not_found`. A malformed `gen` →
+  `400 bad_request`.
 
 ### 10.11 Dashboard — Later
 
@@ -583,8 +750,18 @@ what happens next is local configuration on the Mac, not part of this protocol.
 All as `mobile_*` in the Mac's event feed, by `mobile:<id8>`, with sizes only (never bodies, codes,
 keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_locked`,
 `mobile_invite_discarded`, `mobile_pair_failed`, `mobile_paired`, `mobile_revoked`, `mobile_session`,
-`mobile_denied` (code, route), `mobile_ws_open`, `mobile_ws_close`, and for later stages one event per
-write (`mobile_send`, `mobile_prompt_answer`, `mobile_ask_answered`, …) with lengths.
+`mobile_denied` (code, route), `mobile_ws_open`, `mobile_ws_close`, and one event per write:
+
+| Event | Fields | Status |
+|---|---|---|
+| `mobile_chat_message` | `by`, `length` (characters of the text). Only for a new message, not for a repeated `clientID`. | S3 |
+| `mobile_ask_answered` | `by`, `kind` (card kind), `answer` (`code`, `choice` or `cancel`), and `codeLength` for a code or `choice` for a button. **Never the code itself.** | S3 |
+| `mobile_decision_answered` | `by`, `noteLength`. | S3 |
+| `mobile_send`, `mobile_prompt_answer`, … | lengths | Later |
+
+Reading the chat, asks, decisions or the avatar records nothing. Chat text lives only in the inbox and chat log
+files of §10.8. A code or CAPTCHA answer from the phone is not written to the inbox, the chat log, the event
+feed, any log line or a push.
 
 ## 12. Revoking
 
