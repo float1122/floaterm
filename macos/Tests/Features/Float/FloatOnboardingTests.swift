@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import Ghostty
@@ -14,6 +15,10 @@ import Testing
         let settings: URL
         var mcpRegistered = false
         var mcpCalls = 0
+        /// When set, register/unregister wait until `finishMCP` is called (like the real background shell).
+        var asyncMCP = false
+        var mcpResult: FloatOnboardingOutcome = .done
+        var pendingMCP: [() -> Void] = []
         var memoryRunning = false
         var controllerLaunches: [FloatPreset] = []
         var controllerSet = false
@@ -45,13 +50,19 @@ import Testing
                 home: home.path,
                 registerMCP: { [unowned self] done in
                     mcpCalls += 1
-                    mcpRegistered = true
-                    done(true, "default: 등록 완료")
+                    let finish = { [unowned self] in
+                        if case .failed = mcpResult {} else { mcpRegistered = true }
+                        done(mcpResult)
+                    }
+                    if asyncMCP { pendingMCP.append(finish) } else { finish() }
                 },
                 unregisterMCP: { [unowned self] done in
                     mcpCalls += 1
-                    mcpRegistered = false
-                    done(true, "default: 해제 완료")
+                    let finish = { [unowned self] in
+                        if case .failed = mcpResult {} else { mcpRegistered = false }
+                        done(mcpResult)
+                    }
+                    if asyncMCP { pendingMCP.append(finish) } else { finish() }
                 },
                 startMemory: { [unowned self] in memoryRunning = true },
                 stopMemory: { [unowned self] in memoryRunning = false },
@@ -99,17 +110,18 @@ import Testing
 
     // MARK: Detection
 
-    @Test func detectsClaudeInTheFirstCandidateFolder() throws {
+    @Test func detectsClaudeInTheResolvedFolderWhereverItIs() throws {
         let box = try Sandbox()
-        let bin = box.home.appendingPathComponent(".local/bin/claude")
+        // An npm-global / nvm / volta style folder, outside FloatShell's fixed candidates.
+        let bin = box.home.appendingPathComponent(".npm-global/bin/claude")
         try box.write("#!/bin/sh\n", to: bin)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
-        #expect(FloatOnboarding.detectClaude(home: box.home.path) == .found(directory: bin.deletingLastPathComponent().path))
+        let dir = bin.deletingLastPathComponent().path
+        #expect(FloatOnboarding.detectClaude(directory: dir) == .found(directory: dir))
     }
 
-    @Test func noClaudeAnywhereIsMissing() throws {
-        let box = try Sandbox()
-        #expect(FloatOnboarding.detectClaude(home: box.home.path, isExecutable: { _ in false }) == .missing)
+    @Test func noResolvedFolderIsMissing() {
+        #expect(FloatOnboarding.detectClaude(directory: nil) == .missing)
     }
 
     @Test func aClaudeFileWithoutExecutePermissionIsMissing() throws {
@@ -117,11 +129,7 @@ import Testing
         let bin = box.home.appendingPathComponent(".local/bin/claude")
         try box.write("#!/bin/sh\n", to: bin)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: bin.path)
-        // Only the scratch home's candidates count here (the Mac's /opt/homebrew is not the sandbox).
-        let found = FloatOnboarding.detectClaude(home: box.home.path) {
-            $0.hasPrefix(box.home.path) && FileManager.default.isExecutableFile(atPath: $0)
-        }
-        #expect(found == .missing)
+        #expect(FloatOnboarding.detectClaude(directory: bin.deletingLastPathComponent().path) == .missing)
     }
 
     @Test func statusFollowsClaudeThenLoginThenConnection() {
@@ -130,6 +138,25 @@ import Testing
         #expect(FloatOnboarding.status(claude: found, loggedIn: false, connected: false) == .needsLogin)
         #expect(FloatOnboarding.status(claude: found, loggedIn: true, connected: false) == .ready)
         #expect(FloatOnboarding.status(claude: found, loggedIn: true, connected: true) == .connected)
+    }
+
+    @Test func anUnknownLoginIsNeverReady() {
+        let found = FloatOnboarding.Claude.found(directory: "/x")
+        #expect(FloatOnboarding.status(claude: found, loggedIn: nil, connected: false) == .loginUnknown)
+        #expect(FloatOnboarding.Status.loginUnknown.failure == .loginUnknown)
+    }
+
+    @Test func aSlowLoginCheckIsUnknownNotPresent() {
+        let slow = FloatOnboarding.loginState(timeout: 0.1) { _ in Thread.sleep(forTimeInterval: 1); return true }
+        #expect(slow == nil)
+        #expect(FloatOnboarding.loginState(timeout: 2) { _ in true } == true)
+        #expect(FloatOnboarding.loginState(timeout: 2) { _ in false } == false)
+    }
+
+    @Test func controllerCountsOnlyWhenItsPaneIsStillOpen() {
+        #expect(!FloatOnboarding.controllerIsLive(paneID: nil) { _ in true })
+        #expect(!FloatOnboarding.controllerIsLive(paneID: "old-pane") { _ in false })
+        #expect(FloatOnboarding.controllerIsLive(paneID: "pane-a") { $0 == "pane-a" })
     }
 
     // MARK: Connect
@@ -175,10 +202,82 @@ import Testing
         #expect(second.outcomes[.bridge] == .alreadyDone)
         #expect(second.outcomes[.memory] == .alreadyDone)
         #expect(second.outcomes[.preset] == .alreadyDone)
-        #expect(second.outcomes[.controller] == .alreadyDone)
+        #expect(second.outcomes[.controller] == .skipped)
         #expect(second.outcomes[.welcomeTodo] == .alreadyDone)
         #expect(box.controllerLaunches.count == 1)
         #expect(box.todos.todos.count == 1)
+    }
+
+    @Test func controllerOpensOnlyAfterTheBrowserToolIsRegistered() throws {
+        let box = try Sandbox()
+        box.asyncMCP = true
+        var report: FloatOnboardingReport?
+        FloatOnboardingConnector(box.environment).connect { report = $0 }
+        // MCP still running: no claude pane yet, or its first session would miss floatterm-browser.
+        #expect(box.mcpCalls == 1)
+        #expect(box.controllerLaunches.isEmpty)
+        #expect(report == nil)
+        box.pendingMCP.forEach { $0() }
+        #expect(box.controllerLaunches.map(\.name) == ["control-room"])
+        #expect(report?.failure == nil)
+    }
+
+    @Test func existingControlRoomPresetIsNotLaunchedOnItsOwn() throws {
+        let box = try Sandbox()
+        let mine = FloatPresetStore(fileURL: box.presets.fileURL)
+        mine.add(FloatOnboarding.defaultPreset())
+        box.presets = FloatPresetStore(fileURL: mine.fileURL)
+        let report = try box.connect()
+        #expect(box.controllerLaunches.isEmpty)
+        #expect(report.outcomes[.controller] == .skipped)
+    }
+
+    @Test func aPresetThatCannotBeSavedIsReportedNotHidden() throws {
+        let box = try Sandbox()
+        // The presets folder path is a plain file, so the save fails.
+        let blocker = box.root.appendingPathComponent("blocker")
+        try box.write("x", to: blocker)
+        box.presets = FloatPresetStore(fileURL: blocker.appendingPathComponent("presets.json"))
+        let report = try box.connect()
+        guard case .failed = report.outcomes[.preset] else {
+            Issue.record("preset step should fail: \(String(describing: report.outcomes[.preset]))")
+            return
+        }
+        #expect(report.failure == .incomplete)
+        #expect(report.detail?.contains("프리셋") == true)
+        #expect(box.controllerLaunches.isEmpty)
+    }
+
+    @Test func presetStoreReportsAFailedSave() throws {
+        let box = try Sandbox()
+        let blocker = box.root.appendingPathComponent("blocker")
+        try box.write("x", to: blocker)
+        let store = FloatPresetStore(fileURL: blocker.appendingPathComponent("presets.json"))
+        #expect(!store.add(FloatOnboarding.defaultPreset()))
+        #expect(box.presets.add(FloatOnboarding.defaultPreset()))
+    }
+
+    @Test func aFailedMCPRegistrationIsOneLineWithRetry() throws {
+        let box = try Sandbox()
+        box.mcpResult = .failed("default: 등록 실패 (코드 1)")
+        let report = try box.connect()
+        #expect(report.failure == .incomplete)
+        #expect(FloatOnboardingFailure.incomplete.action == .retry)
+        #expect(report.detail?.contains("등록 실패") == true)
+    }
+
+    @Test func aHookWriteFailureLeavesSettingsAsTheyWere() throws {
+        let box = try Sandbox()
+        try box.write(#"{"model":"acct-a"}"#, to: box.settings)
+        // The memory hook script path is a folder, so the install throws before settings.json is written.
+        try FileManager.default.createDirectory(at: box.support.appendingPathComponent("claude-mem-hook.sh"),
+                                                withIntermediateDirectories: true)
+        let before = box.bytes(box.settings)
+        let report = try box.connect()
+        #expect(report.failure == .settingsWriteFailed)
+        #expect(box.bytes(box.settings) == before)
+        #expect(box.mcpCalls == 0)
+        #expect(!box.memoryRunning)
     }
 
     @Test func existingPresetsFileIsNeverTouched() throws {
@@ -246,6 +345,29 @@ import Testing
         #expect(report.kept.contains(box.support.appendingPathComponent("mem").path))
     }
 
+    @Test func disconnectKeepsMemoryOnWhenTheHooksCannotBeRemoved() throws {
+        let box = try Sandbox()
+        _ = try box.connect()
+        let claudeDir = box.settings.deletingLastPathComponent()
+        let before = box.bytes(box.settings)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: claudeDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claudeDir.path) }
+        let report = try box.disconnect()
+        #expect(report.failure == .settingsWriteFailed)
+        #expect(box.bytes(box.settings) == before)
+        #expect(box.memoryRunning)
+        #expect(box.mcpRegistered)
+    }
+
+    @Test func disconnectReportsAFailedMCPRemovalWithRetry() throws {
+        let box = try Sandbox()
+        _ = try box.connect()
+        box.mcpResult = .failed("default: 해제 실패 (코드 1)")
+        let report = try box.disconnect()
+        #expect(report.failure == .incomplete)
+        #expect(try !box.hookCommands().contains { $0.contains("claude-hook.sh") })
+    }
+
     @Test func disconnectWithBrokenSettingsChangesNothing() throws {
         let box = try Sandbox()
         try box.write("[1,2", to: box.settings)
@@ -258,22 +380,21 @@ import Testing
 
     // MARK: Failures and welcome
 
-    @Test func everyFailureHasOneMessageAndItsOwnAction() {
+    @Test func everyFailureTheWindowShowsHasOneMessageAndOneAction() {
         let all = FloatOnboardingFailure.allCases
-        #expect(all.count == 6)
-        #expect(Set(all.map(\.action)).count == all.count)
+        #expect(all == [.claudeMissing, .notLoggedIn, .loginUnknown, .settingsUnreadable, .settingsWriteFailed,
+                        .incomplete, .unsignedBuild])
         #expect(Set(all.map(\.message)).count == all.count)
         #expect(all.allSatisfy { !$0.message.contains("\n") && !$0.action.title.isEmpty })
         #expect(FloatOnboardingFailure.claudeMissing.message == "Claude Code가 안 보여. 먼저 설치해야 해")
         #expect(FloatOnboardingFailure.claudeMissing.action == .copyInstallCommand)
         #expect(FloatOnboardingFailure.notLoggedIn.message == "Claude 로그인이 아직이야")
         #expect(FloatOnboardingFailure.notLoggedIn.action == .loginInPane)
+        #expect(FloatOnboardingFailure.loginUnknown.action == .recheck)
         #expect(FloatOnboardingFailure.settingsUnreadable.message == "설정 파일을 못 읽었어. 건드리지 않았어")
         #expect(FloatOnboardingFailure.settingsUnreadable.action == .openSettingsFile)
-        #expect(FloatOnboardingFailure.keychainPrompt.message == "키체인 창이 뜨면 '허용'을 눌러")
-        #expect(FloatOnboardingFailure.keychainPrompt.action == .continueAfterKeychainHint)
-        #expect(FloatOnboardingFailure.permissionNeeded.message == "이 기능은 권한이 필요해. 지금 안 줘도 나머지는 다 돼")
-        #expect(FloatOnboardingFailure.permissionNeeded.action == .openPrivacySettings)
+        #expect(FloatOnboardingFailure.settingsWriteFailed.action == .openSettingsFile)
+        #expect(FloatOnboardingFailure.incomplete.action == .retry)
         #expect(FloatOnboardingFailure.unsignedBuild.message == "이 빌드는 서명이 없어서 권한을 다시 물어")
         #expect(FloatOnboardingFailure.unsignedBuild.action == .openSigningGuide)
     }
@@ -281,6 +402,7 @@ import Testing
     @Test func statusMapsToItsFailure() {
         #expect(FloatOnboarding.Status.needsClaude.failure == .claudeMissing)
         #expect(FloatOnboarding.Status.needsLogin.failure == .notLoggedIn)
+        #expect(FloatOnboarding.Status.loginUnknown.failure == .loginUnknown)
         #expect(FloatOnboarding.Status.ready.failure == nil)
         #expect(FloatOnboarding.Status.connected.failure == nil)
     }
@@ -303,5 +425,103 @@ import Testing
         #expect(!state.shouldShowOnLaunch)
         state.close(dontShowAgain: true)
         #expect(!FloatWelcomeState(defaults: store).shouldShowOnLaunch)
+    }
+
+    // MARK: Welcome window
+
+    @MainActor @Test func closingTheWelcomeWindowStopsTheRecheckAndReopeningStartsIt() throws {
+        let store = try #require(UserDefaults(suiteName: "floatterm-onboarding-\(UUID().uuidString)"))
+        FloatWelcomeWindowController.show(defaults: store)
+        let controller = try #require(FloatWelcomeWindowController.current)
+        #expect(controller.model.isWatching)
+        controller.window?.close()
+        #expect(!controller.model.isWatching)
+        FloatWelcomeWindowController.show(defaults: store)
+        #expect(controller.model.isWatching)
+        controller.window?.close()
+    }
+
+    // MARK: MCP registration
+
+    @Test func mcpRegistrationReadsTheExistingUserEntry() throws {
+        let config = #"{"mcpServers":{"floatterm-browser":{"type":"stdio","command":"/Apps/F.app/Contents/MacOS/floatterm-mcp","args":["--x"]}}}"#
+        let entry = try #require(FloatMCPRegistration.registered(inConfig: Data(config.utf8)))
+        #expect(entry.command == "/Apps/F.app/Contents/MacOS/floatterm-mcp")
+        #expect(entry.args == ["--x"])
+        #expect(FloatMCPRegistration.registered(inConfig: Data(#"{"mcpServers":{}}"#.utf8)) == nil)
+        #expect(FloatMCPRegistration.registered(inConfig: Data("nope".utf8)) == nil)
+    }
+
+    @Test func mcpRegistrationSkipsTheSameEntryAndNeverDropsAnOldOne() {
+        let quote = FloatClaudeBridge.shellQuoted
+        let helper = "/Apps/New.app/Contents/MacOS/floatterm-mcp"
+        let same = FloatMCPRegistration.Entry(command: helper, args: [])
+        #expect(FloatMCPRegistration.registerScript(existing: same, helper: helper, quote: quote) == nil)
+
+        let fresh = FloatMCPRegistration.registerScript(existing: nil, helper: helper, quote: quote)
+        #expect(fresh == "claude mcp add --scope user floatterm-browser -- '\(helper)'")
+
+        let old = FloatMCPRegistration.Entry(command: "/Apps/Old.app/Contents/MacOS/floatterm-mcp", args: ["--a"])
+        let swap = FloatMCPRegistration.registerScript(existing: old, helper: helper, quote: quote) ?? ""
+        // Remove, add the new one; when that add fails, put the old entry back.
+        #expect(swap.hasPrefix("claude mcp remove --scope user floatterm-browser >/dev/null 2>&1 && "))
+        #expect(swap.contains("{ claude mcp add --scope user floatterm-browser -- '\(helper)' || "))
+        #expect(swap.hasSuffix("{ claude mcp add --scope user floatterm-browser -- '\(old.command)' '--a'; false; }; }"))
+
+        #expect(FloatMCPRegistration.unregisterScript(existing: nil) == nil)
+        #expect(FloatMCPRegistration.unregisterScript(existing: old) == "claude mcp remove --scope user floatterm-browser")
+    }
+
+    // MARK: settings.json writes and hook markers
+
+    @Test func settingsWriteKeepsThePrivateModeAndLeavesNoTempFile() throws {
+        let box = try Sandbox()
+        try box.write("{}", to: box.settings)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: box.settings.path)
+        try FloatClaudeBridge.writeSettings(["model": "acct-a"], at: box.location)
+        let mode = try FileManager.default.attributesOfItem(atPath: box.settings.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+        let names = try FileManager.default.contentsOfDirectory(atPath: box.settings.deletingLastPathComponent().path)
+        #expect(names == ["settings.json"])
+        #expect(try box.settingsObject()["model"] as? String == "acct-a")
+    }
+
+    @Test func aNewSettingsFileIsCreatedPrivate() throws {
+        let box = try Sandbox()
+        try FloatClaudeBridge.writeSettings(["model": "acct-a"], at: box.location)
+        let mode = try FileManager.default.attributesOfItem(atPath: box.settings.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+    }
+
+    @Test func settingsWriteKeepsASymlinkedSettingsFile() throws {
+        let box = try Sandbox()
+        let real = box.root.appendingPathComponent("shared/settings.json")
+        try box.write("{}", to: real)
+        try FileManager.default.createDirectory(at: box.settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: box.settings, withDestinationURL: real)
+        try FloatClaudeBridge.writeSettings(["model": "acct-a"], at: box.location)
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: box.settings.path)) == real.path)
+        #expect(String(decoding: try Data(contentsOf: real), as: UTF8.self).contains("acct-a"))
+    }
+
+    @Test func aUserScriptWithTheSameFileNameIsNotOurs() throws {
+        let box = try Sandbox()
+        let mine = #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/opt/acct-a/claude-hook.sh Stop"}]},{"hooks":[{"type":"command","command":"/opt/acct-a/claude-mem-hook.sh Stop"}]}]}}"#
+        try box.write(mine, to: box.settings)
+        _ = try box.connect()
+        _ = try box.disconnect()
+        #expect(try box.hookCommands().sorted() == ["/opt/acct-a/claude-hook.sh Stop", "/opt/acct-a/claude-mem-hook.sh Stop"])
+    }
+
+    @Test func anOlderUnquotedInstallOfOurScriptIsStillFound() throws {
+        let box = try Sandbox()
+        let ours = box.location.hookScriptURL.path
+        let mem = FloatMemoryBridge.hookScriptURL(at: box.location).path
+        let older: [String: Any] = ["Stop": [
+            ["hooks": [["type": "command", "command": "\(ours) Stop"]]],
+            ["hooks": [["type": "command", "command": "\(mem) Stop"]]],
+        ]]
+        #expect(FloatClaudeBridge.removingOurHooks(from: older, at: box.location)["Stop"] != nil)
+        #expect(FloatMemoryBridge.removing(from: FloatClaudeBridge.removingOurHooks(from: older, at: box.location), at: box.location)["Stop"] == nil)
     }
 }

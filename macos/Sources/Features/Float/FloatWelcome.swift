@@ -54,10 +54,14 @@ struct FloatWelcomeState {
 /// The welcome window. One instance; Help ▸ Floaterm 시작 안내… reopens it.
 final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
     private static var shared: FloatWelcomeWindowController?
+    /// The open (or last opened) window, for tests.
+    static var current: FloatWelcomeWindowController? { shared }
     private static let menuTarget = MenuTarget()
     static let title = "Floaterm: Float AGI Project 시작 안내"
 
     private let state: FloatWelcomeState
+    /// Owned here, not by the view: the window is reused, so the re-check follows the window, not SwiftUI.
+    let model = FloatOnboardingModel()
 
     /// Called once at launch: adds the menu item and shows the window on the first launch only.
     static func installAndShowIfFirstLaunch(defaults: UserDefaults = .standard) {
@@ -75,6 +79,7 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
         shared = controller
         controller.showWindow(nil)
         controller.window?.makeKeyAndOrderFront(nil)
+        controller.model.start()
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -91,7 +96,7 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
         window.center()
         super.init(window: window)
         window.delegate = self
-        window.contentView = NSHostingView(rootView: FloatWelcomeView { [weak self] dontShowAgain in
+        window.contentView = NSHostingView(rootView: FloatWelcomeView(model: model) { [weak self] dontShowAgain in
             self?.dismiss(dontShowAgain: dontShowAgain)
         })
     }
@@ -107,6 +112,7 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
     /// The title bar close button counts as a plain Close.
     func windowWillClose(_ notification: Notification) {
         state.markShown()
+        model.stop()
     }
 
     private final class MenuTarget: NSObject {
@@ -115,8 +121,8 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
 }
 
 private struct FloatWelcomeView: View {
+    @ObservedObject var model: FloatOnboardingModel
     let onClose: (_ dontShowAgain: Bool) -> Void
-    @StateObject private var model = FloatOnboardingModel()
     @State private var copiedPrompt = false
 
     var body: some View {
@@ -194,7 +200,5 @@ private struct FloatWelcomeView: View {
         }
         .padding(20)
         .frame(width: 520, height: 400)
-        .onAppear { model.start() }
-        .onDisappear { model.stop() }
     }
 }

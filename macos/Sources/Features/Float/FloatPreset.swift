@@ -105,7 +105,9 @@ final class FloatPresetStore: ObservableObject {
         return next.count
     }
 
-    func add(_ preset: FloatPreset) {
+    /// False when the file could not be saved (the in-memory list still has the preset).
+    @discardableResult
+    func add(_ preset: FloatPreset) -> Bool {
         commit(presets + [preset])
     }
 
@@ -123,7 +125,8 @@ final class FloatPresetStore: ObservableObject {
         commit(next)
     }
 
-    private func commit(_ next: [FloatPreset]) {
+    @discardableResult
+    private func commit(_ next: [FloatPreset]) -> Bool {
         presets = next
         do {
             try FileManager.default.createDirectory(
@@ -132,8 +135,10 @@ final class FloatPresetStore: ObservableObject {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(next).write(to: fileURL, options: .atomic)
+            return true
         } catch {
             Self.logger.error("failed to save presets: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 }
