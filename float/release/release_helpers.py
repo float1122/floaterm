@@ -53,7 +53,7 @@ def sign_plan(app):
     """Everything to codesign in `app`, deepest first, the app itself last.
 
     Returns [(kind, relpath)]: kind is "helper" for executables directly in
-    Contents/MacOS (they run as the app and get its entitlements), "nested" for
+    Contents/MacOS (signed without the app's entitlements), "nested" for
     other code (frameworks, XPC services, plug-ins, dylibs), "app" for the app.
     A bundle's main executable is signed with its bundle, so it is not listed.
     Symlinks (framework Versions/Current etc.) are never followed.

@@ -157,8 +157,11 @@ class Pipeline(unittest.TestCase):
         self.assertIn("--entitlements", signs[-1])
         helper = [s for s in signs if s.endswith("/Contents/MacOS/helper")][0]
         plugin = [s for s in signs if s.endswith("/P.plugin")][0]
-        self.assertIn("--entitlements", helper)
+        # Only the app's main executable gets the app entitlements (TCC, Apple Events...):
+        # helpers and nested code are signed with hardened runtime and no entitlements.
+        self.assertNotIn("--entitlements", helper)
         self.assertNotIn("--entitlements", plugin)
+        self.assertEqual(sum("--entitlements" in s for s in signs), 1)
         # keychain locked after signing and again on exit, never unlocked through `security`
         self.assertFalse(any("unlock-keychain" in l for l in log))
         locks = [i for i, l in enumerate(log) if l.startswith("security lock-keychain")]

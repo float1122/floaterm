@@ -49,8 +49,9 @@ python3 -B "$HELPERS" plan "$APP" > "$W/plan.txt"
 while IFS=$'\t' read -r kind rel; do
   case "$kind" in
     app)    sign --entitlements "$ENTITLEMENTS" "$APP" ;;
-    helper) sign --entitlements "$ENTITLEMENTS" "$APP/$rel" ;;
-    nested) sign "$APP/$rel" ;;
+    # Helpers and nested code get hardened runtime only, no entitlements: the app's
+    # TCC/Apple Events entitlements stay with the main executable.
+    helper|nested) sign "$APP/$rel" ;;
     *) echo "unknown plan entry: $kind" >&2; exit 1 ;;
   esac
   echo "    signed $kind ${rel}"
