@@ -228,6 +228,15 @@ class Pipeline(unittest.TestCase):
         self.assertIn("Fake-2.0.0-macos.zip", gh[0])
         self.assertIn("SHA256SUMS", gh[0])
 
+    def test_clean_remote_removes_leftover_work_dirs_only(self):
+        for d in ("floaterm-release.aaaaaa", "floaterm-release.bbbbbb", "other-dir"):
+            os.makedirs(os.path.join(self.remote_tmp, d, "x"))
+        r = self.run_release("--clean-remote")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.remote_dirs_left(), [])
+        self.assertIn("other-dir", os.listdir(self.remote_tmp))
+        self.assertIn("removed 2", r.stdout)
+
     def test_without_password_file_keychain_is_left_alone(self):
         r = self.run_release("--app", self.app, "--out", self.out, SIGN_KEYCHAIN_PASSWORD_FILE="")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
