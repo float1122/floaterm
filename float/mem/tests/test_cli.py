@@ -107,7 +107,7 @@ def test_config_command_sets_owner_values(tmp_path, capsys, monkeypatch):
         "dream_idle_min": 30, "dream_min_new": 20, "dream_scope_daily_cents": 10, "dream_daily_cents": 50, "dream_auto": 1,
         "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
         "dream_packet_rows": 100,
-        "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0}
+        "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0, "context_total_pct": 0}
     import pytest
     with pytest.raises(SystemExit):  # non-dream values need FloatTerm's owner token
         run(capsys, "--db", db, "config", "--hot-days", "3")
@@ -129,7 +129,7 @@ def test_config_command_sets_owner_values(tmp_path, capsys, monkeypatch):
         "dream_idle_min": 30, "dream_min_new": 20, "dream_scope_daily_cents": 10, "dream_daily_cents": 50, "dream_auto": 1,
         "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
         "dream_packet_rows": 100,
-        "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0}
+        "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0, "context_total_pct": 0}
     for i in range(8):
         run(capsys, "--db", db, "--no-tag", "add", "--scope", "앱A", "--source", "s%d" % i, "메모 %d" % i)
     out = run(capsys, "--db", db, "--no-tag", "recall", "--scope", "appa")

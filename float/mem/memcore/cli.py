@@ -387,7 +387,8 @@ def cmd_config(args, conn, roles):
         updates["tree_max_entries"] = args.tree_max_entries
     for key in ("recall_max_age_days", "hot_days", "dream_idle_min", "dream_min_new", "dream_scope_daily_cents",
                 "dream_auto", "dream_daily_cents", "dream_subagent", "dream_every_min", "dream_packet_chars",
-                "dream_api", "dream_packet_rows", "dream_stamina_rows", "dream_stamina_packets", "dream_max_load"):
+                "dream_api", "dream_packet_rows", "dream_stamina_rows", "dream_stamina_packets", "dream_max_load",
+                "context_total_pct"):
         if getattr(args, key) is not None:
             updates[key] = getattr(args, key)
     guarded = [k for k in updates if k not in TOKENLESS_CONFIG_KEYS]
@@ -706,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
     cf.add_argument("--dream-stamina-packets", type=int, help="packets in one dream run (full sleep or nap)")
     cf.add_argument("--dream-max-load", type=int, help="no dream run while the 5-minute load is at/above this "
                                                        "(0: CPU cores x 0.8)")
+    cf.add_argument("--context-total-pct", type=int, help="memory stops once the session's context use reaches this "
+                                                          "%% of its window (0: fixed limits)")
 
     b = sub.add_parser("bundle")
     b.add_argument("file")

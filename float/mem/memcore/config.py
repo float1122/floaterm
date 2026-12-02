@@ -24,14 +24,19 @@ OWNER_DEFAULTS = {"recall_k": 20, "bundle_window_sec": 180,  # 20 recalled rows;
                   # 체력 (stamina): a scope with this many undreamed
                   # rows sleeps a run of up to dream_stamina_packets packets; one pane at a time, only while the 5-minute
                   # load average is under dream_max_load (0: CPU cores x 0.8, so dreaming never saturates the CPU)
-                  "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0}
+                  "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0,
+                  # context total: rhythm memory (recall + topic) stops once Claude Code's own use plus memory
+                  # reaches this % of the session's context window. 0 keeps the fixed limits (3,000 tokens at start,
+                  # 1,200 chars per prompt)
+                  "context_total_pct": 0}
 LIMITS = {"recall_k": (1, 100), "bundle_window_sec": (10, 3600), "tree_max_entries": (1, 100),
           "recall_max_age_days": (1, 3650), "hot_days": (1, 3650),
           "dream_idle_min": (5, 1440), "dream_min_new": (2, 1000), "dream_scope_daily_cents": (0, 1000),
           "dream_auto": (0, 1), "dream_daily_cents": (0, 5000),
           "dream_subagent": (0, 1), "dream_every_min": (30, 10080), "dream_packet_chars": (1000, 60000),
           "dream_api": (0, 1), "dream_packet_rows": (10, 150),
-          "dream_stamina_rows": (20, 100000), "dream_stamina_packets": (1, 50), "dream_max_load": (0, 1024)}
+          "dream_stamina_rows": (20, 100000), "dream_stamina_packets": (1, 50), "dream_max_load": (0, 1024),
+          "context_total_pct": (0, 95)}
 
 
 def path() -> str:
