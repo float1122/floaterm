@@ -19,31 +19,43 @@ enum FloatMCPRegistration {
 
     /// Runs in the background; `completion` gets a short per-login report on main.
     static func register(completion: @escaping (String) -> Void) {
+        register { _, report in completion(report) }
+    }
+
+    /// Same, with whether every login succeeded.
+    static func register(result: @escaping (_ ok: Bool, _ report: String) -> Void) {
         run(script: { quote in
             "claude mcp remove --scope user \(serverName) >/dev/null 2>&1; claude mcp add --scope user \(serverName) -- \(quote(helperURL.path))"
-        }, verb: "등록", completion: completion)
+        }, verb: "등록", completion: result)
     }
 
     static func unregister(completion: @escaping (String) -> Void) {
-        run(script: { _ in "claude mcp remove --scope user \(serverName)" }, verb: "해제", completion: completion)
+        unregister { _, report in completion(report) }
     }
 
-    private static func run(script: @escaping ((String) -> String) -> String, verb: String, completion: @escaping (String) -> Void) {
+    static func unregister(result: @escaping (_ ok: Bool, _ report: String) -> Void) {
+        run(script: { _ in "claude mcp remove --scope user \(serverName)" }, verb: "해제", completion: result)
+    }
+
+    private static func run(script: @escaping ((String) -> String) -> String, verb: String,
+                            completion: @escaping (_ ok: Bool, _ report: String) -> Void) {
         guard helperExists else {
-            return completion("브라우저 도구 파일이 앱에 없어 (\(helperURL.path)). float/build.sh 로 다시 빌드해줘.")
+            return completion(false, "브라우저 도구 파일이 앱에 없어 (\(helperURL.path)). float/build.sh 로 다시 빌드해줘.")
         }
         let profiles = FloatProfileStore.shared.all
         DispatchQueue.global(qos: .utility).async {
             var lines: [String] = []
+            var ok = true
             for profile in profiles {
                 try? FloatProfileStore.shared.prepare(profile)
                 var env = ProcessInfo.processInfo.environment
                 env.removeValue(forKey: "CLAUDE_CONFIG_DIR")
                 if let dir = profile.configDirectory { env["CLAUDE_CONFIG_DIR"] = dir.path }
                 let status = shell(script(FloatClaudeBridge.shellQuoted), environment: env)
+                ok = ok && status == 0
                 lines.append("\(profile.name): \(status == 0 ? "\(verb) 완료" : "\(verb) 실패 (코드 \(status))")")
             }
-            DispatchQueue.main.async { completion(lines.joined(separator: "\n")) }
+            DispatchQueue.main.async { completion(ok, lines.joined(separator: "\n")) }
         }
     }
 

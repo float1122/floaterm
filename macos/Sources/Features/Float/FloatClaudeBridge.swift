@@ -10,13 +10,29 @@ import OSLog
 enum FloatClaudeBridge {
     private static let logger = Logger(subsystem: "do.float.term", category: "bridge")
 
-    static var settingsURL: URL {
-        FloatProfileStore.sharedClaudeDirectory.appendingPathComponent("settings.json")
+    /// Where the bridge reads and writes. `.live` is the real ~/.claude and Application Support;
+    /// tests and onboarding pass a scratch one.
+    struct Location {
+        var settingsURL: URL
+        var supportDirectory: URL
+
+        static var live: Location {
+            Location(settingsURL: FloatProfileStore.sharedClaudeDirectory.appendingPathComponent("settings.json"),
+                     supportDirectory: FloatPaths.supportDirectory)
+        }
+
+        var scriptURL: URL { supportDirectory.appendingPathComponent("claude-statusline.sh") }
+        var hookScriptURL: URL { supportDirectory.appendingPathComponent("claude-hook.sh") }
+        var previousCommandURL: URL { supportDirectory.appendingPathComponent("statusline-previous") }
+        var usageDirectory: URL { supportDirectory.appendingPathComponent("usage", isDirectory: true) }
+        var backupURL: URL { settingsURL.deletingLastPathComponent().appendingPathComponent("settings.json.floatterm.bak") }
     }
-    static var scriptURL: URL { FloatPaths.supportDirectory.appendingPathComponent("claude-statusline.sh") }
-    static var hookScriptURL: URL { FloatPaths.supportDirectory.appendingPathComponent("claude-hook.sh") }
-    static var previousCommandURL: URL { FloatPaths.supportDirectory.appendingPathComponent("statusline-previous") }
-    static var backupURL: URL { settingsURL.deletingLastPathComponent().appendingPathComponent("settings.json.floatterm.bak") }
+
+    static var settingsURL: URL { Location.live.settingsURL }
+    static var scriptURL: URL { Location.live.scriptURL }
+    static var hookScriptURL: URL { Location.live.hookScriptURL }
+    static var previousCommandURL: URL { Location.live.previousCommandURL }
+    static var backupURL: URL { Location.live.backupURL }
 
     /// Hook events we register, with the tool matcher where one applies.
     static let hookEvents: [(event: String, matcher: String?)] = [
@@ -45,9 +61,19 @@ enum FloatClaudeBridge {
         }
     }
 
-    static var isInstalled: Bool {
-        guard let settings = try? readSettings() else { return false }
+    static var isInstalled: Bool { isInstalled(at: .live) }
+
+    static func isInstalled(at location: Location) -> Bool {
+        guard let settings = try? readSettings(at: location) else { return false }
         return statusLineIsOurs(settings)
+    }
+
+    /// Installed with the current script and every current hook event (nothing for install() to change).
+    static func isCurrent(at location: Location) -> Bool {
+        guard let settings = try? readSettings(at: location), statusLineIsOurs(settings) else { return false }
+        let scriptCurrent = (try? String(contentsOf: location.hookScriptURL, encoding: .utf8)) == hookScript
+            && (try? String(contentsOf: location.scriptURL, encoding: .utf8)) == script
+        return scriptCurrent && !hooksNeedUpgrade(settings["hooks"] as? [String: Any] ?? [:], at: location)
     }
 
     static let script = """
@@ -242,36 +268,36 @@ enum FloatClaudeBridge {
 
     """
 
-    static func install() throws {
-        try FloatPaths.ensureSupportDirectory()
-        try FileManager.default.createDirectory(at: FloatPaths.usageDirectory, withIntermediateDirectories: true)
-        try writeExecutable(script, to: scriptURL)
-        try writeExecutable(hookScript, to: hookScriptURL)
+    static func install(at location: Location = .live) throws {
+        try FileManager.default.createDirectory(at: location.supportDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: location.usageDirectory, withIntermediateDirectories: true)
+        try writeExecutable(script, to: location.scriptURL)
+        try writeExecutable(hookScript, to: location.hookScriptURL)
 
-        var settings = try readSettings() ?? [:]
-        try backupSettingsOnce()
+        var settings = try readSettings(at: location) ?? [:]
+        try backupSettingsOnce(at: location)
 
         var statusLine = settings["statusLine"] as? [String: Any] ?? [:]
         if !statusLineIsOurs(settings) {
             // Keep the user's existing status line by chaining it.
             let previous = statusLine["command"] as? String ?? ""
-            try previous.write(to: previousCommandURL, atomically: true, encoding: .utf8)
+            try previous.write(to: location.previousCommandURL, atomically: true, encoding: .utf8)
         }
         // Only replace type/command; keep other keys such as padding.
         statusLine["type"] = "command"
-        statusLine["command"] = shellQuoted(scriptURL.path)
+        statusLine["command"] = shellQuoted(location.scriptURL.path)
         settings["statusLine"] = statusLine
 
-        settings["hooks"] = addingOurHooks(to: removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:]))
-        try writeSettings(settings)
+        settings["hooks"] = addingOurHooks(to: removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:]), at: location)
+        try writeSettings(settings, at: location)
     }
 
-    static func uninstall() throws {
-        guard var settings = try readSettings() else { return }
+    static func uninstall(at location: Location = .live) throws {
+        guard var settings = try readSettings(at: location) else { return }
 
         // Only touch statusLine if it is still ours; never clobber a newer one.
         if statusLineIsOurs(settings) {
-            let previous = (try? String(contentsOf: previousCommandURL, encoding: .utf8))?
+            let previous = (try? String(contentsOf: location.previousCommandURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if previous.isEmpty {
                 settings.removeValue(forKey: "statusLine")
@@ -280,12 +306,12 @@ enum FloatClaudeBridge {
                 statusLine["command"] = previous
                 settings["statusLine"] = statusLine
             }
-            try? FileManager.default.removeItem(at: previousCommandURL)
+            try? FileManager.default.removeItem(at: location.previousCommandURL)
         }
 
         let hooks = removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:])
         if hooks.isEmpty { settings.removeValue(forKey: "hooks") } else { settings["hooks"] = hooks }
-        try writeSettings(settings)
+        try writeSettings(settings, at: location)
     }
 
     /// Re-writes the scripts and hooks when an older bridge is installed, so
@@ -303,9 +329,9 @@ enum FloatClaudeBridge {
     }
 
     /// True when one of our hook events is missing from settings.json.
-    static func hooksNeedUpgrade(_ hooks: [String: Any]) -> Bool {
+    static func hooksNeedUpgrade(_ hooks: [String: Any], at location: Location = .live) -> Bool {
         hookEvents.contains { event, _ in
-            let command = "\(shellQuoted(hookScriptURL.path)) \(event)"
+            let command = "\(shellQuoted(location.hookScriptURL.path)) \(event)"
             let groups = hooks[event] as? [[String: Any]] ?? []
             return !groups.contains { group in
                 let commands = (group["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String }
@@ -316,12 +342,12 @@ enum FloatClaudeBridge {
 
     // MARK: Hooks merge
 
-    static func addingOurHooks(to hooks: [String: Any]) -> [String: Any] {
+    static func addingOurHooks(to hooks: [String: Any], at location: Location = .live) -> [String: Any] {
         var result = hooks
         for (event, matcher) in hookEvents {
             var groups = result[event] as? [[String: Any]] ?? []
             var group: [String: Any] = [
-                "hooks": [["type": "command", "command": "\(shellQuoted(hookScriptURL.path)) \(event)", "timeout": 5]],
+                "hooks": [["type": "command", "command": "\(shellQuoted(location.hookScriptURL.path)) \(event)", "timeout": 5]],
             ]
             if let matcher { group["matcher"] = matcher }
             groups.append(group)
@@ -359,21 +385,21 @@ enum FloatClaudeBridge {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
-    static func readSettings() throws -> [String: Any]? {
-        guard FileManager.default.fileExists(atPath: settingsURL.path) else { return nil }
-        let data = try Data(contentsOf: settingsURL)
+    static func readSettings(at location: Location = .live) throws -> [String: Any]? {
+        guard FileManager.default.fileExists(atPath: location.settingsURL.path) else { return nil }
+        let data = try Data(contentsOf: location.settingsURL)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw BridgeError.unreadableSettings("JSON 객체가 아님")
         }
         return object
     }
 
-    static func writeSettings(_ settings: [String: Any]) throws {
-        try FileManager.default.createDirectory(at: settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    static func writeSettings(_ settings: [String: Any], at location: Location = .live) throws {
+        try FileManager.default.createDirectory(at: location.settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         // Resolve a symlinked settings.json so the link itself is preserved,
         // and keep the file's permissions (an atomic write would reset them).
-        let target = settingsURL.resolvingSymlinksInPath()
+        let target = location.settingsURL.resolvingSymlinksInPath()
         let permissions = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
         try data.write(to: target, options: .atomic)
         if let permissions {
@@ -382,10 +408,10 @@ enum FloatClaudeBridge {
     }
 
     /// Keep the very first original; never overwrite it on reinstall.
-    static func backupSettingsOnce() throws {
+    static func backupSettingsOnce(at location: Location = .live) throws {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: settingsURL.path), !fm.fileExists(atPath: backupURL.path) else { return }
-        try fm.copyItem(at: settingsURL.resolvingSymlinksInPath(), to: backupURL)
+        guard fm.fileExists(atPath: location.settingsURL.path), !fm.fileExists(atPath: location.backupURL.path) else { return }
+        try fm.copyItem(at: location.settingsURL.resolvingSymlinksInPath(), to: location.backupURL)
     }
 
     static func shellQuoted(_ path: String) -> String {

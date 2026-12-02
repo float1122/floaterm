@@ -774,7 +774,11 @@ final class FloatMemory {
 /// (otherwise one line on how to search); Stop leaves the transcript path for FloatTerm.
 enum FloatMemoryBridge {
     private static let logger = Logger(subsystem: "do.float.term", category: "memory")
-    static var hookScriptURL: URL { FloatPaths.supportDirectory.appendingPathComponent("claude-mem-hook.sh") }
+    static var hookScriptURL: URL { hookScriptURL(at: .live) }
+
+    static func hookScriptURL(at location: FloatClaudeBridge.Location) -> URL {
+        location.supportDirectory.appendingPathComponent("claude-mem-hook.sh")
+    }
     // UserPromptSubmit: newest memories on the prompt's rare words (mem topic, <=1,200 chars).
     static let events: [(event: String, timeout: Int)] = [("SessionStart", 10), ("UserPromptSubmit", 8), ("Stop", 5)]
 
@@ -845,26 +849,34 @@ enum FloatMemoryBridge {
 
     """#
 
-    static var isInstalled: Bool {
-        guard let settings = try? FloatClaudeBridge.readSettings() else { return false }
-        return !hooksNeedInstall(settings["hooks"] as? [String: Any] ?? [:])
+    static var isInstalled: Bool { isInstalled(at: .live) }
+
+    static func isInstalled(at location: FloatClaudeBridge.Location) -> Bool {
+        guard let settings = try? FloatClaudeBridge.readSettings(at: location) else { return false }
+        return !hooksNeedInstall(settings["hooks"] as? [String: Any] ?? [:], at: location)
     }
 
-    static func install() throws {
-        try FloatPaths.ensureSupportDirectory()
-        try hookScript.write(to: hookScriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScriptURL.path)
-        var settings = try FloatClaudeBridge.readSettings() ?? [:]
-        try FloatClaudeBridge.backupSettingsOnce()
-        settings["hooks"] = adding(to: removing(from: settings["hooks"] as? [String: Any] ?? [:]))
-        try FloatClaudeBridge.writeSettings(settings)
+    /// Hooks in place and the script on disk is the current one.
+    static func isCurrent(at location: FloatClaudeBridge.Location) -> Bool {
+        isInstalled(at: location) && (try? String(contentsOf: hookScriptURL(at: location), encoding: .utf8)) == hookScript
     }
 
-    static func uninstall() throws {
-        guard var settings = try FloatClaudeBridge.readSettings() else { return }
+    static func install(at location: FloatClaudeBridge.Location = .live) throws {
+        let script = hookScriptURL(at: location)
+        try FileManager.default.createDirectory(at: location.supportDirectory, withIntermediateDirectories: true)
+        try hookScript.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        var settings = try FloatClaudeBridge.readSettings(at: location) ?? [:]
+        try FloatClaudeBridge.backupSettingsOnce(at: location)
+        settings["hooks"] = adding(to: removing(from: settings["hooks"] as? [String: Any] ?? [:]), at: location)
+        try FloatClaudeBridge.writeSettings(settings, at: location)
+    }
+
+    static func uninstall(at location: FloatClaudeBridge.Location = .live) throws {
+        guard var settings = try FloatClaudeBridge.readSettings(at: location) else { return }
         let hooks = removing(from: settings["hooks"] as? [String: Any] ?? [:])
         if hooks.isEmpty { settings.removeValue(forKey: "hooks") } else { settings["hooks"] = hooks }
-        try FloatClaudeBridge.writeSettings(settings)
+        try FloatClaudeBridge.writeSettings(settings, at: location)
     }
 
     /// Rewrites an outdated script while the feature is on (app updates change the hook).
@@ -877,24 +889,24 @@ enum FloatMemoryBridge {
         }
     }
 
-    static func command(_ event: String) -> String {
-        "\(FloatClaudeBridge.shellQuoted(hookScriptURL.path)) \(event)"
+    static func command(_ event: String, at location: FloatClaudeBridge.Location = .live) -> String {
+        "\(FloatClaudeBridge.shellQuoted(hookScriptURL(at: location).path)) \(event)"
     }
 
-    static func hooksNeedInstall(_ hooks: [String: Any]) -> Bool {
+    static func hooksNeedInstall(_ hooks: [String: Any], at location: FloatClaudeBridge.Location = .live) -> Bool {
         events.contains { event, _ in
             let groups = hooks[event] as? [[String: Any]] ?? []
             return !groups.contains { group in
-                (group["hooks"] as? [[String: Any]] ?? []).contains { ($0["command"] as? String) == command(event) }
+                (group["hooks"] as? [[String: Any]] ?? []).contains { ($0["command"] as? String) == command(event, at: location) }
             }
         }
     }
 
-    static func adding(to hooks: [String: Any]) -> [String: Any] {
+    static func adding(to hooks: [String: Any], at location: FloatClaudeBridge.Location = .live) -> [String: Any] {
         var result = hooks
         for (event, timeout) in events {
             var groups = result[event] as? [[String: Any]] ?? []
-            groups.append(["hooks": [["type": "command", "command": command(event), "timeout": timeout]]])
+            groups.append(["hooks": [["type": "command", "command": command(event, at: location), "timeout": timeout]]])
             result[event] = groups
         }
         return result
