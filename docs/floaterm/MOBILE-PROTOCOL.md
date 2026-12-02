@@ -404,7 +404,12 @@ range or a pane id that is not 1–64 letters, digits and `-` answer `400 bad_re
   trailing blank lines too.
 - Before leaving the Mac the text goes through the secret registry scrub (values filled into pane browsers)
   and then `FloatRedact` (token shapes, `KEY=value` secrets in any letter case, card numbers, long opaque
-  runs). Every mask shows as `‹가림›`; `redacted` counts them.
+  runs). Every mask shows as `‹가림›`; `redacted` counts them in the text as sent.
+- Masking comes before any cutting: the whole text (screen plus scrollback) is masked first, then the tail
+  lines and the size cap are taken, so a cut never leaves half a key or token unrecognised. A raw text over
+  256 KiB is first cut to its last 256 KiB, dropping the first (partial) line. A `-----BEGIN … KEY-----`
+  line with no matching `END` is masked from there to the end, and an `-----END … KEY-----` line with no
+  `BEGIN` before it is masked from the start of the text down to it.
 - At most 96 KiB of UTF-8 text: a longer text keeps its **end**, starting at a whole line, and `truncated`
   is `true`.
 - `hash` = `hex(SHA256(text as sent))[0:16]`, so it never reflects a masked secret.
@@ -420,10 +425,11 @@ Same records as the Mac's `events_since` tool. `cursor` is a decimal byte offset
 1–500 (default 100); anything else answers `400 bad_request`. `rotated` is `true` when the cursor was past
 the end of the feed (it was rotated) and reading restarted at its start.
 
-Each record keeps `ts`, `type`, `paneID` and `sessionName`; its other keys go into `fields`, except the
-account e-mail, working folders and Claude session ids (`email`, `cwd`, `sessionID`, `session_id`,
-`folder`, `path`, also inside nested objects), which are never sent. Every string is masked like pane text
-(§10.2). A record larger than 16 KiB arrives with `"fields":{"truncated":true}`.
+Each record keeps `ts`, `type`, `paneID` and `sessionName`. `fields` holds only the keys allowlisted for
+that event type (`FloatMobileText.eventFieldAllowlist`, e.g. `turn_done` → `state`, `permission_prompt` →
+`title`, `detail`, `question`, `options`, `hash`, `untrusted`), and only plain values (strings, numbers,
+booleans, lists of those). An event type not on the list arrives with empty `fields`. Account e-mail,
+folders, session ids and any other key are never sent. Every string is masked like pane text (§10.2). A record larger than 16 KiB arrives with `"fields":{"truncated":true}`.
 
 ### 10.4 `POST /v1/panes/{id}/send` — Later
 

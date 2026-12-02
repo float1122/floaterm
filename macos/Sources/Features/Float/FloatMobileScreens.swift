@@ -77,28 +77,88 @@ enum FloatMobileText {
     /// Hash of the text as sent (never of the raw screen, so it says nothing about a masked secret).
     static func hash(_ text: String) -> String { String(FloatMobileProtocol.hex(FloatMobileProtocol.sha256(Data(text.utf8))).prefix(16)) }
 
+    /// Raw text longer than this is cut to its end before masking (its first, possibly partial, line is dropped).
+    static let maxRawBytes = 256 * 1024
+
     /// Raw pane text → what the phone gets. `tail` keeps the last `lines` lines; `visible` the whole screen.
+    /// Order matters: the whole text is masked first and only then cut, so a cut can never leave half of a
+    /// key block or token that the patterns would no longer recognise.
     static func shown(_ raw: String, scope: Scope, lines: Int, maxBytes: Int = maxTextBytes, scrub: (String) -> String) -> Shown {
-        let picked = scope == .tail ? tail(raw, lines: lines) : clean(raw)
-        let masked = redact(picked, scrub: scrub)
-        let cut = capped(masked.text, maxBytes: maxBytes)
-        return Shown(text: cut.text, hash: hash(cut.text), redacted: masked.count, truncated: cut.truncated)
+        var whole = raw
+        if whole.utf8.count > maxRawBytes {
+            var bytes = Array(whole.utf8.suffix(maxRawBytes))
+            // The cut lands mid-line: drop everything up to the first newline.
+            if let newline = bytes.firstIndex(of: 0x0A) { bytes.removeFirst(newline + 1) } else { bytes.removeAll() }
+            whole = String(decoding: bytes, as: UTF8.self)
+        }
+        let masked = maskUnpairedKeyBlocks(redact(clean(whole), scrub: scrub).text)
+        let picked = scope == .tail ? masked.components(separatedBy: "\n").suffix(max(0, lines)).joined(separator: "\n") : masked
+        let cut = capped(picked, maxBytes: maxBytes)
+        return Shown(text: cut.text, hash: hash(cut.text), redacted: occurrences(mask, in: cut.text), truncated: cut.truncated)
+    }
+
+    private static let keyMarker = try! NSRegularExpression(pattern: #"-----(BEGIN|END) [A-Z0-9 ]*KEY-----"#)
+
+    /// A `BEGIN … KEY` line with no `END` after it is masked from there to the end of the text; an `END … KEY`
+    /// line with no `BEGIN` before it is masked from the start of the text down to it (the start was cut off).
+    static func maskUnpairedKeyBlocks(_ text: String) -> String {
+        var out: [String] = []
+        var openAt: Int?
+        for line in text.components(separatedBy: "\n") {
+            let marker = keyMarker.firstMatch(in: line, range: NSRange(line.startIndex..., in: line))
+                .flatMap { Range($0.range(at: 1), in: line) }.map { String(line[$0]) }
+            switch marker {
+            case "BEGIN":
+                if openAt == nil { openAt = out.count }
+                out.append(line)
+            case "END" where openAt != nil:
+                openAt = nil
+                out.append(line)
+            case "END":
+                out = [mask]
+            default:
+                out.append(line)
+            }
+        }
+        if let openAt {
+            out.removeSubrange(openAt...)
+            out.append(mask)
+        }
+        return out.joined(separator: "\n")
     }
 
     // MARK: Events
 
-    /// Event keys a phone never gets: account e-mail, folders and Claude session ids.
-    static let privateEventKeys: Set<String> = ["email", "cwd", "sessionID", "session_id", "folder", "path"]
+    /// The `fields` keys each event type may send to the phone. Anything not listed (other keys, other event
+    /// types) stays on the Mac: an unknown type goes out as `ts`, `type`, `paneID` and `sessionName` only.
+    static let eventFieldAllowlist: [String: Set<String>] = [
+        "turn_done": ["state"],
+        "pane_idle": ["state"],
+        "claude_exited": ["unexpected", "state"],
+        "auth_expired": ["error"],
+        "permission_prompt": ["title", "detail", "question", "options", "hash", "untrusted"],
+        "permission_answered": ["choice", "by", "outcome", "title", "detail", "hash"],
+        "switch_started": ["from", "to", "reason", "subagents"],
+        "switch_completed": ["from", "to", "newSessionResumed"],
+        "switch_failed": ["to", "reason"],
+        "todo_added": ["id", "status", "assignee", "by"],
+        "todo_updated": ["id", "status", "note", "by"],
+        "todo_assigned": ["id", "from", "to", "by"],
+        "owner_asked": ["via"],
+        "schedule_delivered": ["id", "lateSec"],
+        "state_stale": ["offForSec"],
+    ]
 
-    /// One events.jsonl line → `{ts, type, paneID, sessionName, fields}`, every string masked.
+    /// One events.jsonl line → `{ts, type, paneID, sessionName, fields}`; `fields` holds only allowlisted keys
+    /// with plain values (strings, numbers, booleans, lists of those), every string masked.
     static func event(line: String, scrub: (String) -> String) -> [String: Any]? {
         guard let data = line.data(using: .utf8), let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = object["type"] as? String else { return nil }
         var fields: [String: Any] = [:]
-        for (key, value) in object where !["ts", "type", "paneID", "sessionName"].contains(key) && !privateEventKeys.contains(key) {
-            fields[key] = masked(value, scrub: scrub)
+        for key in eventFieldAllowlist[type] ?? [] {
+            if let value = object[key].flatMap({ plain($0, scrub: scrub) }) { fields[key] = value }
         }
-        var out: [String: Any] = ["ts": object["ts"] as? String ?? "", "type": type,
+        var out: [String: Any] = ["ts": object["ts"] as? String ?? "", "type": redact(type, scrub: scrub).text,
                                   "paneID": object["paneID"] as? String ?? "",
                                   "sessionName": (object["sessionName"] as? String).map { redact($0, scrub: scrub).text as Any } ?? NSNull(),
                                   "fields": fields]
@@ -108,15 +168,15 @@ enum FloatMobileText {
         return out
     }
 
-    private static func masked(_ value: Any, scrub: (String) -> String) -> Any {
+    /// A masked copy of a plain value; objects (and lists holding them) are dropped.
+    private static func plain(_ value: Any, scrub: (String) -> String) -> Any? {
         switch value {
         case let text as String: return redact(text, scrub: scrub).text
-        case let list as [Any]: return list.map { masked($0, scrub: scrub) }
-        case let object as [String: Any]:
-            var out: [String: Any] = [:]
-            for (key, inner) in object where !privateEventKeys.contains(key) { out[key] = masked(inner, scrub: scrub) }
-            return out
-        default: return value
+        case let number as NSNumber: return number
+        case let list as [Any]:
+            let items = list.map { plain($0, scrub: scrub) }
+            return items.contains { $0 == nil || $0 is [Any] } ? nil : items.compactMap { $0 }
+        default: return nil
         }
     }
 

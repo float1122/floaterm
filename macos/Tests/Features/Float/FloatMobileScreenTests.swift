@@ -230,8 +230,97 @@ struct FloatMobileScreenTests {
 
     @Test func oversizedEventsBecomeStubs() throws {
         let big = String(repeating: "a b ", count: 10_000)
-        let event = try #require(FloatMobileText.event(line: "{\"type\":\"x\",\"ts\":\"t\",\"paneID\":\"P1\",\"big\":\"\(big)\"}", scrub: { $0 }))
+        let event = try #require(FloatMobileText.event(line: "{\"type\":\"todo_updated\",\"ts\":\"t\",\"paneID\":\"P1\",\"note\":\"\(big)\"}", scrub: { $0 }))
         #expect((event["fields"] as? [String: Any])?["truncated"] as? Bool == true)
+    }
+
+    /// Fields outside the allowlist never leave the Mac, whatever their name.
+    @Test func eventFieldsOutsideTheAllowlistStayOnTheMac() throws {
+        let line = #"{"ts":"t","type":"turn_done","paneID":"P1","sessionName":"build","state":"done","home":"/Users/someone","#
+            + #""pwd":"/Users/someone/w","dir":"/tmp/x","anything":"secret-ish","nested":{"state":"x"}}"#
+        let event = try #require(FloatMobileText.event(line: line, scrub: { $0 }))
+        let fields = try #require(event["fields"] as? [String: Any])
+        #expect(Set(fields.keys) == ["state"])
+        #expect(fields["state"] as? String == "done")
+        // Allowlisted keys holding objects are dropped too.
+        let nested = #"{"ts":"t","type":"permission_prompt","paneID":"P1","title":{"path":"/Users/someone"},"options":[{"cwd":"/x"}]}"#
+        #expect((try #require(FloatMobileText.event(line: nested, scrub: { $0 }))["fields"] as? [String: Any])?.isEmpty == true)
+    }
+
+    /// Every event type the Mac records: listed ones send only their listed keys, the rest only the minimum.
+    @Test(.needsSourceTree) func everyRecordedEventTypeSendsOnlyAllowedFields() throws {
+        let sources = try FloatTestSource.url("macos/Sources")
+        let call = try Regex(#"FloatEvents\.record\("([a-z0-9_]+)""#)
+        var types: Set<String> = []
+        let files = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)
+        while let url = files?.nextObject() as? URL {
+            guard url.pathExtension == "swift", let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for match in text.matches(of: call) { if let name = match.output[1].substring { types.insert(String(name)) } }
+        }
+        #expect(types.count > 20)
+        let extra: [String: Any] = ["email": "private-mail-marker", "cwd": "/Users/someone", "sessionID": "s-private", "home": "/h",
+                                    "pwd": "/p", "dir": "/d", "folder": "/f", "path": "/q", "target": "chat-private", "pid": 42]
+        for type in types {
+            var record: [String: Any] = ["ts": "t", "type": type, "paneID": "P1", "sessionName": "build"]
+            for key in FloatMobileText.eventFieldAllowlist[type] ?? [] { record[key] = "v" }
+            record.merge(extra) { old, _ in old }
+            let line = String(decoding: try JSONSerialization.data(withJSONObject: record), as: UTF8.self)
+            let event = try #require(FloatMobileText.event(line: line, scrub: { $0 }))
+            #expect(Set(event.keys) == ["ts", "type", "paneID", "sessionName", "fields"], "\(type)")
+            let keys = Set((event["fields"] as? [String: Any] ?? [:]).keys)
+            #expect(keys == (FloatMobileText.eventFieldAllowlist[type] ?? []), "\(type)")
+            let wire = String(decoding: try JSONSerialization.data(withJSONObject: event), as: UTF8.self)
+            for leak in ["private-mail-marker", "/Users/someone", "s-private", "chat-private"] { #expect(!wire.contains(leak), "\(type) \(leak)") }
+        }
+    }
+
+    // MARK: Masking before cutting
+
+    static let pemBody = (1...30).map { _ in "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" }.joined(separator: "\n")
+
+    /// A key block that straddles the tail boundary: only its END half is in the last lines.
+    @Test func keyBlockAcrossTheTailBoundaryIsMasked() {
+        let raw = "before\n-----BEGIN RSA PRIVATE KEY-----\n\(Self.pemBody)\n-----END RSA PRIVATE KEY-----\nafter"
+        let shown = FloatMobileText.shown(raw, scope: .tail, lines: 5, scrub: { $0 })
+        #expect(!shown.text.contains("MIIEvQIBADAN"))
+        #expect(!shown.text.contains("PRIVATE KEY"))
+        #expect(shown.text.hasSuffix("after"))
+        #expect(shown.redacted >= 1)
+    }
+
+    /// The raw text is over the pre-cut size, so its start (and the key's BEGIN line) is cut off.
+    @Test func keyBlockWhoseBeginWasCutOffIsMasked() {
+        let filler = String(repeating: "x", count: 100)
+        let head = (1...3000).map { "\($0) \(filler)" }.joined(separator: "\n")
+        let raw = "-----BEGIN PRIVATE KEY-----\n" + head + "\n" + Self.pemBody + "\n-----END PRIVATE KEY-----\nafter"
+        #expect(raw.utf8.count > FloatMobileText.maxRawBytes)
+        let shown = FloatMobileText.shown(raw, scope: .tail, lines: 2000, scrub: { $0 })
+        #expect(!shown.text.contains("MIIEvQIBADAN"))
+        #expect(!shown.text.contains("END PRIVATE KEY"))
+        #expect(shown.text.hasSuffix("after"))
+        // An unpaired BEGIN masks to the end.
+        let open = FloatMobileText.maskUnpairedKeyBlocks("a\n-----BEGIN EC KEY-----\nsecret-body\nb")
+        #expect(open == "a\n\(FloatMobileText.mask)")
+        let paired = "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----"
+        #expect(FloatMobileText.maskUnpairedKeyBlocks(paired) == paired)
+    }
+
+    /// A long token cut in half by the byte cap or the line tail is masked before the cut, so no half survives.
+    @Test func longTokenAtTheCutIsMaskedWhole() {
+        let token = String(repeating: "Zq9", count: 40)
+        let filler = String(repeating: "y", count: 60)
+        let raw = (1...200).map { "\($0) \(filler)" }.joined(separator: "\n") + " " + token + "\nlast"
+        // Cap lands inside the token's line.
+        let byCap = FloatMobileText.shown(raw, scope: .visible, lines: 0, maxBytes: 70, scrub: { $0 })
+        #expect(!byCap.text.contains("Zq9Zq9"))
+        let byTail = FloatMobileText.shown(raw, scope: .tail, lines: 2, scrub: { $0 })
+        #expect(!byTail.text.contains("Zq9Zq9"))
+        #expect(byTail.text.contains(FloatMobileText.mask))
+        // A token over the pre-cut boundary: its first part is in the dropped partial line, its rest is masked.
+        let huge = String(repeating: "w", count: FloatMobileText.maxRawBytes) + String(repeating: "Kp7", count: 30) + "\ntail line"
+        let pre = FloatMobileText.shown(huge, scope: .visible, lines: 0, scrub: { $0 })
+        #expect(!pre.text.contains("Kp7"))
+        #expect(pre.text.hasSuffix("tail line"))
     }
 
     // MARK: WebSocket subscriptions and their throttle
@@ -313,7 +402,7 @@ struct FloatMobileScreenTests {
         let session = try #require(mobileWSSession(h, phone))
         #expect(h.server.wsMessage(phone.wsPayload(["t": "sub", "topic": "events"]), session: session) == .none)
         #expect(h.server.wsTick(session).isEmpty)
-        Self.appendEvent(h, "quota", fields: ["note": MobileFakeSecrets.dbPassword])
+        Self.appendEvent(h, "todo_updated", fields: ["note": MobileFakeSecrets.dbPassword])
         // Within the same second: not checked yet.
         h.clock.advance(0.5)
         #expect(h.server.wsTick(session).isEmpty)
@@ -321,7 +410,7 @@ struct FloatMobileScreenTests {
         let messages = h.server.wsTick(session).compactMap { phone.openWS($0) }
         #expect(messages.count == 1)
         let event = try #require(messages.first?["event"] as? [String: Any])
-        #expect(event["type"] as? String == "quota")
+        #expect(event["type"] as? String == "todo_updated")
         let note = try #require((event["fields"] as? [String: Any])?["note"] as? String)
         #expect(!note.contains("fake-pass-1234"))
         #expect(note.contains(FloatMobileText.mask))
