@@ -10,7 +10,7 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
 Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
-in stage 3. **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
+in stage 3, **S3b** = implemented in stage 3b (practice). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
 until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
@@ -393,6 +393,7 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/asks`, `POST /v1/asks/{id}/answer` | read / write | S3 |
 | `GET /v1/decisions`, `POST /v1/decisions/{id}/answer` | read / write | S3 |
 | `GET /v1/avatar` | read | S3 |
+| `GET /v1/practice` | read | S3b |
 | `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | Later (stage 5) |
 | `GET /v1/settings`, `PATCH /v1/settings` | read / write | Later (stage 6) |
 | `GET /v1/devices`, `DELETE /v1/devices/{id}` | read / write | Later |
@@ -697,6 +698,76 @@ fit and centered).
 - `GET /v1/avatar?gen=N` (read) → `{"generation":{…with shape…}}`, or `404 not_found`. A malformed `gen` →
   `400 bad_request`.
 
+### 10.10b `GET /v1/practice?session=<role>&limit=<n>` — S3b
+
+The practice page for one session role: its stage, how many records the next stage still needs, and the
+newest records. The phone can only read it; there is no write endpoint.
+
+- Grade: **read** (sign key `n`). Every check of §5 applies (device, node, session, ts, signature, nonce,
+  seq, rate). A missing signature, a bad signature or an expired session is refused before the store is
+  read. The answer is sealed m2c like every other read endpoint.
+- Query:
+  - `session` (required): a role name (letters, digits, `-`, `_`, `.`, starting with a letter or digit,
+    at most 40 characters). Anything else → `400 bad_request`.
+  - `limit` (optional): decimal, default **20**, clamped to **1…100**. Non-decimal → `400 bad_request`.
+- `200` body:
+
+```json
+{
+  "stage": 2,
+  "stageName": "익힘",
+  "nextAt": 41,
+  "records": [
+    {
+      "id": "p0a1b2c3d4e5f",
+      "ts": "2027-01-15T09:00:00Z",
+      "kind": "done",
+      "title": "split the parser",
+      "evidence": [{"type": "todo", "ref": "AB12CD34-0000-4000-8000-000000000001"},
+                   {"type": "commit", "ref": "deadbee"}],
+      "session": "worker-a"
+    }
+  ]
+}
+```
+
+  - `stage`: 1…5. It never drops: the Mac keeps the highest stage reached.
+  - `stageName`: 입문 / 익힘 / 다짐 / 깊어짐 / 두루.
+  - `nextAt`: how many more counted records the next stage needs, i.e. what the app shows as
+    「다음 단계까지 N건」. `null` at stage 5. No score and no other roles are sent (no ranking).
+  - `records`: newest first. `title` is masked again on the way out (secret-registry scrub, then
+    FloatRedact). Refs are full; the app shortens them for display (`todo:` + 8, `commit:` + 7).
+  - An unknown role is not an error: stage 1, `nextAt` 20, no records.
+- Stage thresholds (Mac config `practice.json`, defaults): 0 / 20 / 80 / 250 / 600. Score = `done` +
+  `fix` + `insight` records, plus each `mistake` that a `fix` shares an evidence ref with; an unfixed
+  mistake counts 0.
+
+#### Record schema (stored and collected)
+
+| key | type | rule |
+|---|---|---|
+| `id` | string | `p` + 12 lowercase hex, derived from session, kind and evidence (stored records only) |
+| `ts` | string | RFC 3339 UTC |
+| `kind` | string | `done` \| `mistake` \| `fix` \| `insight` |
+| `title` | string | 1…120 characters, masked before it is written |
+| `evidence` | array | 1…8 of `{type, ref}`; `todo` (8–64 letters/digits/`-`), `commit` (7–40 hex), `mem` (1–12 digits), `reward` (reward-ledger entry, 1–64 of letters/digits/`._:-`, collectors only) |
+| `session` | string | role, as above |
+
+No other keys. A record with no evidence is refused. Dedupe: a record whose kind already has a stored
+record sharing any `(type, ref)` is skipped (so `done` counts once per evidence ref; the same evidence
+under another kind is allowed).
+
+#### Avatar generation fields (added in S3b)
+
+Generation objects (`GET /v1/avatar` `current`, `generations[]`, `generation`) may carry:
+
+- `stage` (integer 1…5): the controller's practice stage when the generation was drawn.
+- `practiceRefs` (array of at most **10** distinct practice record ids, `p` + 12 hex): the records the
+  generation drew on.
+
+Both are absent on older generations. The validator refuses other values; the existing limits (256
+elements, 64 KiB shape, strict keys) are unchanged.
+
 ### 10.11 Dashboard — Later
 
 `GET /v1/dashboard` → `{"cards":[{"key":"example","title":"…","updatedAt":"…"}]}`.
@@ -762,6 +833,16 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 Reading the chat, asks, decisions or the avatar records nothing. Chat text lives only in the inbox and chat log
 files of §10.8. A code or CAPTCHA answer from the phone is not written to the inbox, the chat log, the event
 feed, any log line or a push.
+
+Practice events (S3b):
+
+| type | fields sent to the phone | when |
+|---|---|---|
+| `practice_added` | `session`, `kind`, `id` | a session stored a record with `practice_add` |
+| `practice_stage_up` | `session`, `stage`, `stageName` | a role reached a higher stage (tool or collector) |
+
+`practice_rejected` is also recorded on the Mac (field `session`) but is not allowlisted, so the phone gets
+only `ts`, `type`, `paneID` and `sessionName` for it.
 
 ## 12. Revoking
 
