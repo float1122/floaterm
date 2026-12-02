@@ -168,17 +168,18 @@ schedule_add(text: "아침 점검", at: "09:00", everyMinutes: 1440)
 
 ```text
 lists_all()                          # 이름·generatedAt·stale·행 수만 (행 내용 없음)
-list_get(name: "accounts")           # 행 포함, limit 기본 100·최대 500
+list_get(name: "todos")              # 행 포함, limit 기본 100·최대 500
 list_refresh(name: "demo-hosts")     # 지금 다시 만들기, 같은 목록은 30초에 한 번
 ```
 
 - 목록 하나 = `~/.config/floaterm/lists/<name>.json` 한 파일(`name`, `generatedAt`, `source`, `ttlSec`, `rows`, `truncated`). 이름은 `[a-z0-9-]` 1~32자, 행은 평평한 JSON(문자열·숫자·불리언). 행 500개·행당 2KiB·파일 256KiB를 넘으면 잘리고 `truncated: true`.
 - 내장 목록: `panes`(패널·역할·상태), `accounts`(계정별 남은 한도·리셋 시각, 토큰 없음), `jobs`(서브에이전트·예약), `todos`(열린 할 일). `panes`·`accounts`는 컨트롤러 패널만 읽고, 다른 패널은 `todos`·`jobs`에서 자기 세션·패널·역할 행만 봐요.
-- 수집기 목록: `~/.config/floaterm/lists.d/<name>` 실행 파일이 표준출력으로 `{"rows":[...], "ttlSec"?: 600}` JSON 한 개를 내요. practice.d와 같은 규칙으로만 돌아요(내 소유·group/other 쓰기 없음·폴더 700, 20초 넘으면 프로세스 그룹째 종료, 실패하면 이전 파일 유지). 예시: [examples/lists.d/demo-hosts](../../examples/lists.d/demo-hosts).
+- 수집기 목록: `~/.config/floaterm/lists.d/<name>` 실행 파일이 표준출력으로 `{"rows":[...], "ttlSec"?: 600}` JSON 한 개를 내요. practice.d와 같은 규칙으로만 돌아요(내 소유·group/other 쓰기 없음·폴더 700, 20초 넘으면 프로세스 그룹째 종료 — `setsid`로 새 세션을 만든 자식은 살아남을 수 있어요, 실패하면 이전 파일 유지). 예시: [examples/lists.d/demo-hosts](../../examples/lists.d/demo-hosts).
 - 갱신: 목록마다 `ttlSec`(기본 300, 최소 30, 수집기는 출력 또는 `lists.d/<name>.conf`의 `ttlSec=600`)마다 다시 만들어요. 한 목록은 한 번에 하나만 돌고, `generatedAt`이 `2×ttlSec`보다 오래되면 읽을 때 `stale: true`가 붙어요(지우지 않음).
 - 가리기: 저장 전에 모든 행을 비밀값 가리기에 통과시키고, 이름에 token·secret·password·key·cookie가 들어간 필드는 통째로 버려요. 에러·로그에는 목록 이름·행 수·사유 코드만 남아요.
-- 새 목록: `list_define(name, command, ttlSec)`는 큐(`lists.d/pending/`)에만 들어가요. 컨트롤러가 `list_approve()`로 대기 목록(명령은 가려서, 명령의 `sha256`과 함께)을 보고 `list_approve(name: ..., sha256: ...)`로 설치(또는 `reject: true`)해야 돌기 시작해요 — 목록 정의는 이 맥에서 명령을 실행하는 거라서. 같은 이름의 요청이 대기 중이면 새 요청은 거부되고, 검토 뒤 바뀐 요청은 `sha256`이 안 맞아 설치되지 않아요.
-- 세션 시작 때 「[목록] 쓸 수 있는 목록: …」 한 줄이 떠요(이름만).
+- 새 목록: `list_define(name, command, ttlSec)`는 큐(`lists.d/pending/`)에만 들어가요. 명령은 4KB까지, 줄바꿈·탭 말고는 제어·서식 문자가 없어야 하고, 가리기에 걸릴 값(비밀값)이 들어 있으면 거부돼요(`secret_in_command`: 수집기는 비밀값을 실행할 때 파일에서 읽어요). 대기는 전체 50개·요청한 패널당 10개까지(`pending_full`). 컨트롤러가 `list_approve()`로 대기 목록(저장된 명령 그대로와 그 `sha256`)을 보고 `list_approve(name: ..., sha256: ...)`로 설치(또는 `reject: true`)해야 돌기 시작해요 — 목록 정의는 이 맥에서 명령을 실행하는 거라서. 같은 이름의 요청이 대기 중이면 새 요청은 거부되고, 검토 뒤 바뀐 요청은 `sha256`이 안 맞아 설치되지 않아요.
+- 컨트롤러 승인은 샌드박스가 아니에요. 셸이나 파일 쓰기 권한이 있는 패널은 같은 사용자로 돌기 때문에 `lists.d`·`practice.d`에 파일을 직접 넣을 수 있어요. Claude Code 권한 설정에서 두 폴더 쓰기를 막아 두기를 권해요.
+- 세션 시작 때 「[목록] 쓸 수 있는 목록: …」 한 줄이 떠요(이름만, 컨트롤러 전용인 `panes`·`accounts`는 빼고).
 
 ## 패널 계정 고르기
 
