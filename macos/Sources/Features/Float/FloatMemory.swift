@@ -801,6 +801,22 @@ enum FloatMemoryBridge {
         fi
         # The session's own notes (note_set): task for this pane, carry for its role.
         MEM_DB="$dir/mem.db" "$py" -B "$cli" note render --pane "$id" --scope "$role" 2>/dev/null
+        # The controller's avatar: a new model draws a new generation (avatar-hint: controller pane, latest model).
+        hint="$HOME/Library/Application Support/FloatTerm/avatar-hint"
+        ctl=$(sed -n 1p "$hint" 2>/dev/null | tr 'a-z' 'A-Z')
+        if [ -n "$ctl" ] && [ "$ctl" = "$(printf '%s' "$id" | tr 'a-z' 'A-Z')" ]; then
+          want=$(sed -n 2p "$hint" 2>/dev/null)
+          flat=$(printf '%s' "$input" | tr '\n' ' ')
+          model=$(printf '%s' "$flat" | sed -n 's/.*"model" *: *"\([^"]*\)".*/\1/p')
+          [ -n "$model" ] || model=$(printf '%s' "$flat" | sed -n 's/.*"model" *: *{[^}]*"id" *: *"\([^"]*\)".*/\1/p')
+          if [ -z "$want" ]; then
+            printf '[아바타] 아직 네 아바타가 없어. avatar_save 로 직접 그려 첫 세대를 남겨 (modelID=네 모델 ID).\n'
+          elif [ -z "$model" ]; then
+            printf '[아바타] 최신 세대는 %s 가 그렸어. 네 모델 ID 가 다르면 avatar_list·avatar_get 으로 이전 세대를 보고 avatar_save 로 새 세대를 그려.\n' "$want"
+          elif [ "$model" != "$want" ]; then
+            printf '[아바타] 모델이 바뀌었어 (%s → %s). avatar_list·avatar_get 으로 이전 세대를 참고해서 avatar_save 로 새 세대를 그려.\n' "$want" "$model"
+          fi
+        fi
         ;;
       UserPromptSubmit)
         # Newest memories on this prompt's rare words; prints nothing for short or common prompts.

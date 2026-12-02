@@ -31,11 +31,13 @@ enum FloatController {
     static func designate(paneID id: String, sessionID session: String?) {
         UserDefaults.standard.set(id, forKey: defaultsKey)
         storeSessionID(session)
+        if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint(controllerPaneID: id) }
     }
 
     static func clear() {
         UserDefaults.standard.removeObject(forKey: defaultsKey)
         UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+        if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint(controllerPaneID: nil) }
     }
 
     /// Stores the controller's session ID; nil removes it.

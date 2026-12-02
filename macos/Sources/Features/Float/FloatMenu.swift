@@ -800,6 +800,7 @@ enum FloatTerm {
         FloatPeerService.shared.start()  // listens on the tailnet address only while a peer is paired
         FloatMobileServer.shared.start()  // same rule: tailnet address only, while a phone is paired or invited
         FloatMemoryBridge.upgradeIfInstalled()
+        if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint() }
         MainActor.assumeIsolated { FloatMemory.shared.startIfEnabled() }
 #if DEBUG
         // Screenshot hook for isolated test apps: opens one settings tab (e.g. "memory") at launch.

@@ -229,7 +229,7 @@ private func table() throws -> FloatMemoryRoleTable {
 
 struct FloatRecallInjectionTests {
     /// Runs the real hook script with a fake home and a fake `mem` that echoes its arguments.
-    private func runHook(recallOn: Bool) throws -> String {
+    private func runHook(recallOn: Bool, avatarHint: String? = nil, input stdin: String = "{}") throws -> String {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("recall-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
         let dir = home.appendingPathComponent("Library/Application Support/FloatTerm/mem")
@@ -240,6 +240,7 @@ struct FloatRecallInjectionTests {
         let cli = dir.appendingPathComponent("bin/mem")
         try Data("import sys\nprint('MEM ' + ' '.join(sys.argv[1:3]))\n".utf8).write(to: cli)
         if recallOn { try FloatRecallInjection.set(true, flag: dir.appendingPathComponent("recall-on")) }
+        if let avatarHint { try Data(avatarHint.utf8).write(to: dir.deletingLastPathComponent().appendingPathComponent("avatar-hint")) }
         let script = home.appendingPathComponent("hook.sh")
         try FloatMemoryBridge.hookScript.write(to: script, atomically: true, encoding: .utf8)
 
@@ -251,7 +252,7 @@ struct FloatRecallInjectionTests {
         process.standardInput = input
         process.standardOutput = output
         try process.run()
-        input.fileHandleForWriting.write(Data("{}".utf8))
+        input.fileHandleForWriting.write(Data(stdin.utf8))
         try input.fileHandleForWriting.close()
         process.waitUntilExit()
         return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -263,6 +264,22 @@ struct FloatRecallInjectionTests {
         #expect(out.contains("MEM note render"))
         #expect(out.contains("[기억] 자동 주입은 꺼져 있어"))
         #expect(out.contains("search \"키워드\" --scope appa"))
+    }
+
+    @Test func avatarNoticeOnlyForTheControllerWhenItsModelChanged() throws {
+        // Not the controller: silent.
+        #expect(!(try runHook(recallOn: false, avatarHint: "BBBB-2222\nmodel-a\n", input: #"{"model":"model-b"}"#)).contains("[아바타]"))
+        // Controller, same model: silent.
+        #expect(!(try runHook(recallOn: false, avatarHint: "aaaa-1111\nmodel-a\n", input: #"{"model":"model-a"}"#)).contains("[아바타]"))
+        // Controller, new model: names both.
+        let changed = try runHook(recallOn: false, avatarHint: "AAAA-1111\nmodel-a\n", input: #"{"model": {"id": "model-b", "display_name": "B"}}"#)
+        #expect(changed.contains("[아바타] 모델이 바뀌었어 (model-a → model-b)"))
+        // Controller, no generation yet.
+        #expect(try runHook(recallOn: false, avatarHint: "AAAA-1111\n\n").contains("[아바타] 아직 네 아바타가 없어"))
+        // Controller, model unknown: a softer hint naming the latest.
+        #expect(try runHook(recallOn: false, avatarHint: "AAAA-1111\nmodel-a\n").contains("최신 세대는 model-a"))
+        // No hint file at all: silent.
+        #expect(!(try runHook(recallOn: false)).contains("[아바타]"))
     }
 
     @Test func recallComesBackWhenTheFlagIsOn() throws {

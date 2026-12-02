@@ -33,6 +33,9 @@ enum FloatBrowserControl {
               (NSApp.delegate as? AppDelegate)?.findSurface(forUUID: uuid) != nil else {
             return rawCompletion(.failure(.init(message: "이 패널을 Floaterm에서 찾을 수 없어 (FLOATTERM_PANE_ID 확인)")))
         }
+        if FloatAvatarTools.handles(tool) {
+            return FloatAvatarTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
+        }
         if FloatNoteTools.handles(tool) {
             return FloatNoteTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
