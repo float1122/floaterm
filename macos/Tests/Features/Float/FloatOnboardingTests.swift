@@ -147,10 +147,13 @@ import Testing
     }
 
     @Test func aSlowLoginCheckIsUnknownNotPresent() {
-        let slow = FloatOnboarding.loginState(timeout: 0.1) { _ in Thread.sleep(forTimeInterval: 1); return true }
+        let release = DispatchSemaphore(value: 0)
+        let slow = FloatOnboarding.loginState(timeout: 0.1) { _ in release.wait(); return true }
+        release.signal()
         #expect(slow == nil)
-        #expect(FloatOnboarding.loginState(timeout: 2) { _ in true } == true)
-        #expect(FloatOnboarding.loginState(timeout: 2) { _ in false } == false)
+        // Wide budget: these check the answer is passed through, not the speed of a loaded test host.
+        #expect(FloatOnboarding.loginState(timeout: 30) { _ in true } == true)
+        #expect(FloatOnboarding.loginState(timeout: 30) { _ in false } == false)
     }
 
     @Test func controllerCountsOnlyWhenItsPaneIsStillOpen() {

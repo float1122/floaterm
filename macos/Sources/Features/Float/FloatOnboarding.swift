@@ -71,7 +71,8 @@ enum FloatOnboarding {
         let lock = NSLock()
         var answer: Bool?
         let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
+        // Own thread, not the shared GCD pool: a busy pool must not turn a quick answer into "unknown".
+        Thread.detachNewThread {
             let value = check(profile)
             lock.withLock { answer = value }
             done.signal()
