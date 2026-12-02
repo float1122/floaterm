@@ -173,12 +173,12 @@ struct FloatListSafetyTests {
 
     @Test func aFailedRunKeepsThePreviousFile() throws {
         let root = FakeLists.root()
-        let refresher = try FakeLists.refresher(root, timeout: 3)
+        let refresher = try FakeLists.refresher(root, timeout: 8)   // shell start-up is slow when suites run in parallel
         let dir = refresher.folder
         try FakeLists.script(dir, "demo-hosts", "echo '\(FakeLists.rowsJSON([["host": "demo-hosts"]]))'")
         #expect(refresher.refresh("demo-hosts", manual: false) == .refreshed(rows: 1))
         let before = try Data(contentsOf: refresher.store.file("demo-hosts"))
-        for body in ["exit 3", "echo 'not json'", "sleep 10", #"echo '{"rows":[]}' ; exit 1"#] {
+        for body in ["exit 3", "echo 'not json'", "sleep 30", #"echo '{"rows":[]}' ; exit 1"#] {
             try FakeLists.script(dir, "demo-hosts", body)
             if case .refreshed = refresher.refresh("demo-hosts", manual: false) { Issue.record("bad run stored: \(body)") }
             #expect(try Data(contentsOf: refresher.store.file("demo-hosts")) == before)
@@ -539,15 +539,71 @@ struct FloatListToolsTests {
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("demo-hosts").path))
     }
 
-    @Test func pendingCommandsAreMaskedForTheController() throws {
+    @Test func commandsMaskingWouldChangeAreRefused() throws {
         let root = FakeLists.root()
         let filled = "filled-value-123"
         let refresher = try FakeLists.refresher(root, scrub: { $0.replacingOccurrences(of: filled, with: "[FILLED]") })
-        _ = try FloatListDefine.request(name: "demo-hosts", command: "echo \(filled)", ttlSec: nil, requestedBy: "worker-a",
-                                        folder: refresher.folder, now: Date()).get()
+        // Anything the scrub, FloatRedact or the secret detector would change is refused, so nothing is ever masked.
+        for command in ["echo \(filled)", "echo \(FloatListMaskingTests.opaque); rm -rf /path/to/x"] {
+            let result = FloatListDefine.request(name: "demo-hosts", command: command, ttlSec: nil, requestedBy: "worker-a",
+                                                 folder: refresher.folder, scrub: refresher.store.scrub, now: Date())
+            guard case .failure(let problem) = result else { Issue.record("masked-looking command queued"); continue }
+            #expect(problem.code == "secret_in_command")
+        }
+        // Control characters (bidi overrides, carriage returns, escapes) could hide text from the reviewer.
+        for command in ["echo a\rrm -rf /path/to/x", "echo \u{202E}x", "echo \u{1B}[2Kx", "echo a\u{0}b"] {
+            let result = FloatListDefine.request(name: "demo-hosts", command: command, ttlSec: nil, requestedBy: "worker-a",
+                                                 folder: refresher.folder, scrub: refresher.store.scrub, now: Date())
+            guard case .failure(let problem) = result else { Issue.record("control character queued"); continue }
+            #expect(problem.code == "bad_command")
+        }
+        // Over 4 KB of UTF-8 is refused, even when under 4096 characters.
+        let long = "echo " + String(repeating: "가", count: 1400)
+        guard case .failure(let tooLong) = FloatListDefine.request(name: "demo-hosts", command: long, ttlSec: nil, requestedBy: "worker-a",
+                                                                   folder: refresher.folder, scrub: refresher.store.scrub, now: Date()) else {
+            Issue.record("long command queued"); return
+        }
+        #expect(tooLong.code == "bad_command")
+        #expect(!FileManager.default.fileExists(atPath: refresher.folder.appendingPathComponent("pending/demo-hosts.json").path))
+    }
+
+    @Test func thePendingListingShowsTheExactStoredCommand() throws {
+        let (refresher, _) = try setup()
+        let body = "for h in a b; do\n\techo \"$h\"\ndone | sed 's/^/x/' >/dev/null\necho '\(FakeLists.rowsJSON([["path": "/path/to/x"]]))'"
+        _ = try call("list_define", ["name": "demo-hosts", "command": body], refresher).get()
+        let file = refresher.folder.appendingPathComponent("pending/demo-hosts.json")
+        let stored = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])["command"] as? String
+        let entry = try #require((try object(call("list_approve", [:], refresher, as: Self.controller))["pending"] as? [[String: Any]])?.first)
+        let shown = try #require(entry["command"] as? String)
+        #expect(Data(shown.utf8) == Data(try #require(stored).utf8))
+        #expect(entry["sha256"] as? String == FloatListDefine.hash(shown))
+        // A pending file edited on disk to carry something masking would change is not shown, and cannot be approved.
+        var request = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        request["command"] = "echo \(FloatListMaskingTests.opaque)"
+        try JSONSerialization.data(withJSONObject: request).write(to: file)
         let text = try call("list_approve", [:], refresher, as: Self.controller).mapError { _ in CocoaError(.fileReadUnknown) }.get()
-        #expect(!text.contains(filled))
-        #expect(text.contains("[FILLED]"))
+        #expect(!text.contains(FloatListMaskingTests.opaque))
+        let tampered = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        let hash = FloatListDefine.hash((try JSONSerialization.jsonObject(with: Data(tampered.utf8)) as? [String: Any])?["command"] as? String ?? "")
+        if case .success = call("list_approve", ["name": "demo-hosts", "sha256": hash], refresher, as: Self.controller) {
+            Issue.record("unsafe command installed")
+        }
+    }
+
+    @Test func thePendingQueueIsCapped() throws {
+        let root = FakeLists.root()
+        let refresher = try FakeLists.refresher(root)
+        func ask(_ index: Int, by: String) -> Result<URL, FloatListProblem> {
+            FloatListDefine.request(name: "list-\(index)", command: "echo \(index)", ttlSec: nil, requestedBy: by,
+                                    folder: refresher.folder, scrub: { $0 }, now: Date())
+        }
+        for index in 0..<FloatListDefine.maxPendingPerRequester { _ = try ask(index, by: "worker-a").get() }
+        guard case .failure(let perRequester) = ask(99, by: "worker-a") else { Issue.record("11th request from one pane queued"); return }
+        #expect(perRequester.code == "pending_full")
+        for index in 10..<FloatListDefine.maxPending { _ = try ask(index, by: "worker-\(index / 10)").get() }
+        guard case .failure(let total) = ask(100, by: "worker-z") else { Issue.record("51st request queued"); return }
+        #expect(total.code == "pending_full")
+        #expect(FloatListDefine.pending(folder: refresher.folder, scrub: { $0 }).count == FloatListDefine.maxPending)
     }
 
     @Test(.needsSourceTree) func serverDeclaresTheTools() throws {

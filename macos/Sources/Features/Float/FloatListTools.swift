@@ -83,7 +83,7 @@ enum FloatListTools {
             }
             let ttl = (args["ttlSec"] as? NSNumber)?.intValue
             switch FloatListDefine.request(name: name, command: command, ttlSec: ttl, requestedBy: caller.label,
-                                           folder: refresher.folder, now: now) {
+                                           folder: refresher.folder, scrub: refresher.store.scrub, now: now) {
             case .failure(let problem): return refuse("\(name) 요청을 받지 않았어 (\(problem.code))")
             case .success:
                 return .success("\(name) 정의 요청을 큐에 넣었어. 컨트롤러가 list_approve 로 승인하면 설치되고, 그때부터 \(FloatListRules.clampTTL(ttl))초마다 갱신돼")
@@ -99,7 +99,8 @@ enum FloatListTools {
                 case .success: return .success("\(name) 요청을 거절했어")
                 }
             }
-            switch FloatListDefine.approve(name: name, sha256: args["sha256"] as? String, folder: refresher.folder) {
+            switch FloatListDefine.approve(name: name, sha256: args["sha256"] as? String, folder: refresher.folder,
+                                           scrub: refresher.store.scrub) {
             case .failure(let problem):
                 return refuse("\(name) 설치 못 했어 (\(problem.code)). list_approve 를 name 없이 불러 검토한 sha256 을 같이 줘")
             case .success: return .success("\(name) 수집기를 설치했어. 다음 갱신(30초 안)부터 목록이 생겨")

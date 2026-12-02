@@ -412,21 +412,45 @@ final class FloatListRefresher {
 /// list_define / list_approve: a session only queues a request (`lists.d/pending/<name>.json`); the controller
 /// approves it, and only then is it installed as an executable (a list definition runs a command on this Mac).
 enum FloatListDefine {
-    static let maxCommand = 4000
+    /// One request's command, in UTF-8 bytes.
+    static let maxCommandBytes = 4096
+    static let maxPending = 50
+    static let maxPendingPerRequester = 10
+    private static let queueLock = NSLock()
 
     static func pendingFolder(_ folder: URL) -> URL { folder.appendingPathComponent("pending", isDirectory: true) }
 
+    /// Why a command cannot be queued or installed, or nil. The controller is shown the command exactly as
+    /// stored, so nothing may hide text from it (control or format characters other than newline and tab) and
+    /// nothing may need masking: collectors read secrets from files at run time.
+    static func problem(in command: String, scrub: (String) -> String) -> FloatListProblem? {
+        guard !command.isEmpty, command.utf8.count <= maxCommandBytes else { return .init("bad_command") }
+        let hidden = CharacterSet.controlCharacters.union(.newlines).union(.illegalCharacters)
+        guard !command.unicodeScalars.contains(where: { $0 != "\n" && $0 != "\t" && hidden.contains($0) }) else {
+            return .init("bad_command")
+        }
+        guard FloatSecretDetector.rule(command) == nil, FloatRedact.redact(command) == command, scrub(command) == command else {
+            return .init("secret_in_command")
+        }
+        return nil
+    }
+
     static func request(name: String, command: String, ttlSec: Int?, requestedBy: String, folder: URL,
-                        now: Date) -> Result<URL, FloatListProblem> {
+                        scrub: (String) -> String = FloatPracticeStore.liveScrub, now: Date) -> Result<URL, FloatListProblem> {
         guard FloatListRules.isValidName(name) else { return .failure(.init("bad_name")) }
         guard !FloatListRules.reserved.contains(name) else { return .failure(.init("reserved_name")) }
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= maxCommand, !trimmed.contains("\0") else { return .failure(.init("bad_command")) }
-        guard FloatSecretDetector.rule(trimmed) == nil, FloatRedact.redact(trimmed) == trimmed else {
-            return .failure(.init("secret_in_command"))
-        }
+        if let problem = problem(in: trimmed, scrub: scrub) { return .failure(problem) }
         guard !FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) else {
             return .failure(.init("already_installed"))
+        }
+        let by = String(requestedBy.prefix(64))
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        let queued = queuedRequests(folder: folder)
+        guard queued.count < maxPending,
+              queued.filter({ $0["requestedBy"] as? String == by }).count < maxPendingPerRequester else {
+            return .failure(.init("pending_full"))
         }
         let pending = pendingFolder(folder)
         do {
@@ -436,7 +460,7 @@ enum FloatListDefine {
         }
         chmod(pending.path, 0o700)
         let object: [String: Any] = ["name": name, "command": trimmed, "ttlSec": FloatListRules.clampTTL(ttlSec),
-                                     "requestedBy": String(requestedBy.prefix(64)), "requestedAt": FloatMobileProtocol.timestamp(now)]
+                                     "requestedBy": by, "requestedAt": FloatMobileProtocol.timestamp(now)]
         let url = pending.appendingPathComponent(name + ".json")
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
             return .failure(.init("write"))
@@ -464,15 +488,24 @@ enum FloatListDefine {
         SHA256.hash(data: Data(command.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Queued requests, by name, for the controller: the command masked (redacted and scrubbed), plus the
-    /// sha256 of the command as stored, which list_approve must be given back.
+    private static func queuedRequests(folder: URL) -> [[String: Any]] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: pendingFolder(folder).path)) ?? []
+        return names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted().compactMap { load(String($0.dropLast(5)), folder: folder) }
+    }
+
+    /// Queued requests, by name, for the controller: the command exactly as stored and its sha256, which
+    /// list_approve must be given back. A file that would now need masking (edited on disk) shows no command,
+    /// only the reason, and cannot be approved.
     static func pending(folder: URL, scrub: (String) -> String) -> [[String: Any]] {
-        let pending = pendingFolder(folder)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: pending.path)) ?? []
-        return names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted().compactMap { file in
-            guard let request = load(String(file.dropLast(5)), folder: folder), let command = request["command"] as? String else { return nil }
-            var entry: [String: Any] = ["name": request["name"] ?? "", "command": FloatListRules.masked(command, scrub: scrub),
-                                        "sha256": hash(command)]
+        queuedRequests(folder: folder).compactMap { request in
+            guard let command = request["command"] as? String else { return nil }
+            var entry: [String: Any] = ["name": request["name"] ?? ""]
+            if let problem = problem(in: command, scrub: scrub) {
+                entry["refused"] = problem.code
+            } else {
+                entry["command"] = command
+                entry["sha256"] = hash(command)
+            }
             for key in ["ttlSec", "requestedBy", "requestedAt"] { entry[key] = request[key] }
             return entry
         }
@@ -489,10 +522,12 @@ enum FloatListDefine {
     /// Installs a queued request as `lists.d/<name>` (mode 700) plus `<name>.conf` with its TTL.
     /// `sha256` is the hash from the pending listing; the command is read once and installed only if its hash
     /// still matches, so a request swapped after review is refused.
-    static func approve(name: String, sha256: String?, folder: URL, uid: uid_t = getuid()) -> Result<URL, FloatListProblem> {
+    static func approve(name: String, sha256: String?, folder: URL, scrub: (String) -> String = FloatPracticeStore.liveScrub,
+                        uid: uid_t = getuid()) -> Result<URL, FloatListProblem> {
         guard let request = load(name, folder: folder), let command = request["command"] as? String else {
             return .failure(.init("no_request"))
         }
+        if let problem = problem(in: command, scrub: scrub) { return .failure(problem) }
         guard let reviewed = sha256?.lowercased(), !reviewed.isEmpty else { return .failure(.init("missing_sha256")) }
         guard hash(command) == reviewed else { return .failure(.init("sha256_mismatch")) }
         guard FloatCollectorRunner.folderIsPrivate(folder, uid: uid) else { return .failure(.init("folder_not_private")) }
