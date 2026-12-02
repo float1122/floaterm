@@ -791,8 +791,8 @@ enum FloatMemoryBridge {
     input=$(cat)
     case "$ev" in
       SessionStart)
-        # Auto lists: names only, never their rows.
-        lists=$(ls "$HOME/.config/floaterm/lists" 2>/dev/null | sed -n 's/^\([a-z0-9-]\{1,32\}\)\.json$/\1/p' | tr '\n' ' ' | sed 's/ *$//; s/ /, /g')
+        # Auto lists: names only, never their rows; panes and accounts are controller-only.
+        lists=$(ls "$HOME/.config/floaterm/lists" 2>/dev/null | sed -n 's/^\([a-z0-9-]\{1,32\}\)\.json$/\1/p' | grep -vxE 'panes|accounts' | tr '\n' ' ' | sed 's/ *$//; s/ /, /g')
         [ -n "$lists" ] && printf '[목록] 쓸 수 있는 목록: %s. 직접 조사하기 전에 list_get 먼저 (lists_all 로 갱신 시각 확인).\n' "$lists"
         cli="$dir/bin/mem"
         [ -e "$cli" ] || exit 0

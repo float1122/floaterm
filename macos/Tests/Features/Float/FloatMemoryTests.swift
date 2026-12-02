@@ -273,8 +273,12 @@ struct FloatRecallInjectionTests {
 
     @Test func sessionStartNamesTheAutoListsOnly() throws {
         #expect(!(try runHook(recallOn: false)).contains("[목록]"))
-        let out = try runHook(recallOn: false, lists: ["accounts.json", "demo-hosts.json", "Bad Name.json", ".tmp.json.x", "notes.txt"])
-        #expect(out.contains("[목록] 쓸 수 있는 목록: accounts, demo-hosts. 직접 조사하기 전에 list_get 먼저"))
+        let out = try runHook(recallOn: false, lists: ["accounts.json", "demo-hosts.json", "jobs.json", "panes.json",
+                                                       "Bad Name.json", ".tmp.json.x", "notes.txt"])
+        // panes and accounts are controller-only, so the card does not offer them.
+        #expect(out.contains("[목록] 쓸 수 있는 목록: demo-hosts, jobs. 직접 조사하기 전에 list_get 먼저"))
+        #expect(!out.contains("accounts") && !out.contains("panes"))
+        #expect(!(try runHook(recallOn: false, lists: ["panes.json", "accounts.json"])).contains("[목록]"))
         #expect(!out.contains("Bad Name") && !out.contains("notes"))
     }
 
