@@ -46,15 +46,18 @@ enum FloatMemoryPaths {
     }
 }
 
-/// The two values the owner decides, kept by `mem` in mem/config.json (`mem config`).
+/// The values the owner decides, kept by `mem` in mem/config.json (`mem config`).
 struct FloatMemoryConfig: Equatable {
-    /// Defaults: about 20 recalled rows; messages within 3 minutes form one bundle.
-    static let ownerDefaults = FloatMemoryConfig(recallK: 20, bundleWindowSec: 180)
+    /// Defaults: about 20 recalled rows; messages within 3 minutes form one bundle; no context total.
+    static let ownerDefaults = FloatMemoryConfig(recallK: 20, bundleWindowSec: 180, contextTotalPct: 0)
     static let recallRange = 1...100
     static let windowRange = 10...3600
+    /// 0 = off (fixed limits); otherwise memory stops once the session's context reaches this %.
+    static let contextTotalRange = 0...95
 
     var recallK: Int
     var bundleWindowSec: Int
+    var contextTotalPct: Int
 
     static var file: URL { FloatMemoryPaths.directory.appendingPathComponent("config.json") }
 
@@ -64,11 +67,13 @@ struct FloatMemoryConfig: Equatable {
         var config = ownerDefaults
         if let k = object["recall_k"] as? Int, recallRange.contains(k) { config.recallK = k }
         if let w = object["bundle_window_sec"] as? Int, windowRange.contains(w) { config.bundleWindowSec = w }
+        if let p = object["context_total_pct"] as? Int, contextTotalRange.contains(p) { config.contextTotalPct = p }
         return config
     }
 
     var arguments: [String] {
-        ["config", "--recall-k", String(recallK), "--bundle-window", String(bundleWindowSec)]
+        ["config", "--recall-k", String(recallK), "--bundle-window", String(bundleWindowSec),
+         "--context-total-pct", String(contextTotalPct)]
     }
 }
 
@@ -779,7 +784,8 @@ enum FloatMemoryBridge {
     static func hookScriptURL(at location: FloatClaudeBridge.Location) -> URL {
         location.supportDirectory.appendingPathComponent("claude-mem-hook.sh")
     }
-    // UserPromptSubmit: newest memories on the prompt's rare words (mem topic, <=1,200 chars).
+    // UserPromptSubmit: newest memories on the prompt's rare words (mem topic, <=1,200 chars, less when the
+    // owner's context total leaves less room: --usage hands mem this pane's status line).
     static let events: [(event: String, timeout: Int)] = [("SessionStart", 10), ("UserPromptSubmit", 8), ("Stop", 5)]
 
     /// Silent except SessionStart's recall block; always exits 0 so it never blocks Claude.
@@ -793,6 +799,8 @@ enum FloatMemoryBridge {
     role=$(head -n 1 "$dir/panes/$id" 2>/dev/null)
     case "$role" in ""|*[!a-z0-9]*) cat >/dev/null; exit 0 ;; esac
     input=$(cat)
+    # This pane's Claude Code status line: mem caps recall/topic by the owner's context total with it.
+    usage="$HOME/Library/Application Support/FloatTerm/usage/$id.json"
     case "$ev" in
       SessionStart)
         # Auto lists: names only, never their rows; panes and accounts are controller-only.
@@ -802,7 +810,7 @@ enum FloatMemoryBridge {
         [ -e "$cli" ] || exit 0
         py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
         if [ -e "$dir/recall-on" ]; then
-          MEM_DB="$dir/mem.db" "$py" -B "$cli" recall --scope "$role" 2>/dev/null
+          printf '%s' "$input" | MEM_DB="$dir/mem.db" "$py" -B "$cli" recall --scope "$role" --usage "$usage" 2>/dev/null
         else
           printf '[기억] 자동 주입은 꺼져 있어. 필요할 때만 찾아: MEM_DB="%s/mem.db" python3 "%s" search "키워드" --scope %s\n' "$dir" "$cli" "$role"
         fi
@@ -835,7 +843,7 @@ enum FloatMemoryBridge {
         cli="$dir/bin/mem"
         [ -e "$cli" ] || exit 0
         py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
-        printf '%s' "$input" | MEM_DB="$dir/mem.db" "$py" -B "$cli" topic --hook-json --scope "$role" 2>/dev/null
+        printf '%s' "$input" | MEM_DB="$dir/mem.db" "$py" -B "$cli" topic --hook-json --scope "$role" --usage "$usage" 2>/dev/null
         ;;
       Stop)
         tp=$(printf '%s' "$input" | tr '\n' ' ' | sed -n 's/.*"transcript_path" *: *"\([^"]*\)".*/\1/p')

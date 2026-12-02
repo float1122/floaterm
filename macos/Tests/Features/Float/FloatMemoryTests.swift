@@ -162,7 +162,9 @@ private func table() throws -> FloatMemoryRoleTable {
         let script = FloatMemoryBridge.hookScript
         #expect(script.hasPrefix("#!/bin/sh"))
         #expect(script.contains(#"case "$id" in ""|*[!A-Za-z0-9-]*) cat >/dev/null; exit 0 ;; esac"#))
-        #expect(script.contains("recall --scope \"$role\" 2>/dev/null"))   // count comes from the owner config
+        #expect(script.contains("recall --scope \"$role\" --usage \"$usage\" 2>/dev/null"))   // count comes from the owner config
+        #expect(script.contains("topic --hook-json --scope \"$role\" --usage \"$usage\" 2>/dev/null"))
+        #expect(script.contains(#"usage="$HOME/Library/Application Support/FloatTerm/usage/$id.json""#))
         #expect(!script.contains("--k "))
         #expect(script.contains("feed-transcript") == false)   // only FloatTerm feeds turns (owner token)
         #expect(script.hasSuffix("exit 0\n"))
@@ -212,7 +214,39 @@ private func table() throws -> FloatMemoryRoleTable {
         try Data(#"{"recall_k": 7, "bundle_window_sec": 99999}"#.utf8).write(to: url)
         let loaded = FloatMemoryConfig.load(url)
         #expect(loaded.recallK == 7 && loaded.bundleWindowSec == 180)
-        #expect(loaded.arguments == ["config", "--recall-k", "7", "--bundle-window", "180"])
+        #expect(loaded.contextTotalPct == 0)   // an older config.json without the key: off
+        #expect(loaded.arguments == ["config", "--recall-k", "7", "--bundle-window", "180", "--context-total-pct", "0"])
+    }
+
+    @Test func contextTotalPercentRoundTrips() throws {
+        let url = scratch("config.json")
+        #expect(FloatMemoryConfig.ownerDefaults.contextTotalPct == 0)
+        #expect(FloatMemoryConfig.contextTotalRange == 0...95)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"recall_k": 20, "bundle_window_sec": 180, "context_total_pct": 40}"#.utf8).write(to: url)
+        let loaded = FloatMemoryConfig.load(url)
+        #expect(loaded.contextTotalPct == 40)
+        #expect(Array(loaded.arguments.suffix(2)) == ["--context-total-pct", "40"])
+        try Data(#"{"context_total_pct": 96}"#.utf8).write(to: url)
+        #expect(FloatMemoryConfig.load(url).contextTotalPct == 0)   // out of range: off
+    }
+
+    @Test func hookWithoutUsageIsNotCurrent() throws {
+        let root = scratch("bridge")
+        let location = FloatClaudeBridge.Location(settingsURL: root.appendingPathComponent("claude/settings.json"),
+                                                  supportDirectory: root.appendingPathComponent("support"))
+        try FileManager.default.createDirectory(at: location.settingsURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try FloatMemoryBridge.install(at: location)
+        #expect(FloatMemoryBridge.isCurrent(at: location))
+        // The hook from before the context total: recall/topic without --usage.
+        let old = FloatMemoryBridge.hookScript
+            .replacingOccurrences(of: #" --usage "$usage""#, with: "")
+        #expect(old != FloatMemoryBridge.hookScript)
+        try old.write(to: FloatMemoryBridge.hookScriptURL(at: location), atomically: true, encoding: .utf8)
+        #expect(!FloatMemoryBridge.isCurrent(at: location))
+        try FloatMemoryBridge.install(at: location)
+        #expect(FloatMemoryBridge.isCurrent(at: location))
     }
 
     @Test func searchArgumentsAndRowParsing() throws {
@@ -230,6 +264,12 @@ private func table() throws -> FloatMemoryRoleTable {
 struct FloatRecallInjectionTests {
     /// Runs the real hook script with a fake home and a fake `mem` that echoes its arguments.
     private func runHook(recallOn: Bool, avatarHint: String? = nil, input stdin: String = "{}", lists: [String] = []) throws -> String {
+        try runHookLogged(recallOn: recallOn, avatarHint: avatarHint, input: stdin, lists: lists).output
+    }
+
+    /// Also returns what each `mem` call got: its arguments and its stdin, one line per call.
+    private func runHookLogged(event: String = "SessionStart", recallOn: Bool, avatarHint: String? = nil,
+                               input stdin: String = "{}", lists: [String] = []) throws -> (output: String, calls: String) {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("recall-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
         let dir = home.appendingPathComponent("Library/Application Support/FloatTerm/mem")
@@ -238,7 +278,13 @@ struct FloatRecallInjectionTests {
         let pane = "AAAA-1111"
         try Data("appa\n".utf8).write(to: dir.appendingPathComponent("panes/\(pane)"))
         let cli = dir.appendingPathComponent("bin/mem")
-        try Data("import sys\nprint('MEM ' + ' '.join(sys.argv[1:3]))\n".utf8).write(to: cli)
+        try Data("""
+        import os, sys
+        print('MEM ' + ' '.join(sys.argv[1:3]))
+        with open(os.path.join(os.environ['HOME'], 'mem-calls.log'), 'a') as f:
+            f.write(' '.join(sys.argv[1:]) + ' <<' + sys.stdin.read() + '\\n')
+
+        """.utf8).write(to: cli)
         if recallOn { try FloatRecallInjection.set(true, flag: dir.appendingPathComponent("recall-on")) }
         if let avatarHint { try Data(avatarHint.utf8).write(to: dir.deletingLastPathComponent().appendingPathComponent("avatar-hint")) }
         if !lists.isEmpty {
@@ -251,7 +297,7 @@ struct FloatRecallInjectionTests {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [script.path, "SessionStart"]
+        process.arguments = [script.path, event]
         process.environment = ["HOME": home.path, "FLOATTERM_PANE_ID": pane, "PATH": "/usr/bin:/bin"]
         let input = Pipe(), output = Pipe()
         process.standardInput = input
@@ -260,7 +306,23 @@ struct FloatRecallInjectionTests {
         input.fileHandleForWriting.write(Data(stdin.utf8))
         try input.fileHandleForWriting.close()
         process.waitUntilExit()
-        return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let out = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let calls = (try? String(contentsOf: home.appendingPathComponent("mem-calls.log"), encoding: .utf8)) ?? ""
+        return (out, calls)
+    }
+
+    @Test func recallAndTopicGetThePanesStatusLineAndTheHookInput() throws {
+        let usage = "Library/Application Support/FloatTerm/usage/AAAA-1111.json"
+        let start = try runHookLogged(recallOn: true, input: #"{"session_id":"S1","source":"resume"}"#).calls
+        let recall = start.split(separator: "\n").first { $0.hasPrefix("recall ") }.map(String.init) ?? ""
+        #expect(recall.contains("--usage ") && recall.contains(usage))
+        #expect(recall.hasSuffix(#"<<{"session_id":"S1","source":"resume"}"#))
+        // Memo slots (note render) run with or without room left: no --usage there.
+        #expect(start.split(separator: "\n").contains { $0.hasPrefix("note render") && !$0.contains("--usage") })
+        let prompt = try runHookLogged(event: "UserPromptSubmit", recallOn: true,
+                                       input: #"{"session_id":"S1","prompt":"배포 어떻게 됐어?"}"#).calls
+        #expect(prompt.hasPrefix("topic --hook-json --scope appa --usage "))
+        #expect(prompt.contains(usage) && prompt.contains(#"<<{"session_id":"S1","prompt":"배포 어떻게 됐어?"}"#))
     }
 
     @Test func sessionStartSkipsRecallByDefaultButKeepsNotesAndSaysHowToSearch() throws {
