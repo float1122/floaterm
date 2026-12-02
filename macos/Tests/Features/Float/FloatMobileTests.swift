@@ -41,6 +41,10 @@ struct MobileHarness {
     let screens: MobileScreens
     let registry: FloatSecretRegistry
     let eventLog: FloatEventLog
+    /// Temp chat files (never the user's): inbox, chat log, decisions.
+    let chatConfig: FloatMobileChatConfig
+    let asks: FloatMobileAsks
+    let avatars: FloatAvatarStore
 
     static func make(code: String = "K7P2QX9M", panes: [[String: Any]]? = nil) -> MobileHarness {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-mobile-\(UUID().uuidString)", isDirectory: true)
@@ -67,6 +71,15 @@ struct MobileHarness {
                   "quota": NSNull(), "claude_running": true,
                   "email": "private-mail-marker", "cwd": "/tmp/project", "sessionID": "s-123", "session_id": "s-123"]]
             })
+        let chatConfig = FloatMobileChatConfig(inbox: dir.appendingPathComponent("inbox.jsonl"),
+                                               chat: dir.appendingPathComponent("chat/chat.jsonl"),
+                                               decisions: dir.appendingPathComponent("decisions.jsonl"))
+        let asks = FloatMobileAsks()
+        asks.schedule = { $0() }
+        let avatars = FloatAvatarStore(directory: dir.appendingPathComponent("avatars", isDirectory: true), now: { clock.now })
+        env.chat = FloatMobileChat(config: chatConfig, now: { clock.now })
+        env.asks = asks
+        env.avatars = avatars
         env.makeCode = { code }
         env.listens = false
         env.paneText = { id, _ in screens.text(id) }
@@ -78,7 +91,8 @@ struct MobileHarness {
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
         }
         return MobileHarness(server: FloatMobileServer(environment: env), clock: clock, events: events, dir: dir,
-                             macKey: macKey, whois: whois, screens: screens, registry: registry, eventLog: eventLog)
+                             macKey: macKey, whois: whois, screens: screens, registry: registry, eventLog: eventLog,
+                             chatConfig: chatConfig, asks: asks, avatars: avatars)
     }
 
     var devicesFile: URL { dir.appendingPathComponent("mobile-devices.json") }
@@ -559,7 +573,8 @@ struct FloatMobileRequestTests {
         let (h, phone) = Self.ready()
         let realKeys = try #require(phone.keys)
         phone.keys = FloatMobileProtocol.SessionKeys(c2m: SymmetricKey(size: .bits256), m2c: realKeys.m2c, confirm: Data())
-        let response = h.server.handle(phone.request("POST", "/v1/chat/messages", json: ["text": "hi"], now: h.clock.now), remoteIP: phone.ip).response
+        let response = h.server.handle(phone.request("POST", "/v1/chat/messages", json: ["text": "hi"], key: "b", now: h.clock.now),
+                                       remoteIP: phone.ip).response
         phone.keys = realKeys
         #expect(response.status == 400)
         let opened = try #require(phone.open(response, seq: phone.seq))
@@ -662,14 +677,12 @@ struct FloatMobileRequestTests {
         for (method, path) in [("POST", "/v1/panes/X/send"), ("POST", "/v1/panes/X/prompt-answer"), ("POST", "/v1/panes/X/resume"),
                                ("POST", "/v1/panes/X/switch-account"), ("POST", "/v1/todos"), ("PATCH", "/v1/settings"),
                                ("DELETE", "/v1/devices/abc"), ("POST", "/v1/asks/k1/answer"), ("POST", "/v1/decisions/d1/answer"),
-                               ("POST", "/v1/push/register")] {
+                               ("POST", "/v1/push/register"), ("POST", "/v1/chat/messages"), ("POST", "/v1/chat/files")] {
             #expect(FloatMobileServer.route(method: method, path: path)?.grade == .write, "\(method) \(path)")
         }
-        for path in ["/v1/chat/messages", "/v1/chat/files", "/v1/chat/ack"] {
-            #expect(FloatMobileServer.route(method: "POST", path: path)?.grade == .chat)
-        }
+        #expect(FloatMobileServer.route(method: "POST", path: "/v1/chat/ack")?.grade == .chat)
         for path in ["/v1/panes/X/text", "/v1/events", "/v1/todos", "/v1/chat", "/v1/chat/search", "/v1/asks", "/v1/decisions",
-                     "/v1/dashboard", "/v1/dashboard/k", "/v1/settings", "/v1/devices"] {
+                     "/v1/dashboard", "/v1/dashboard/k", "/v1/settings", "/v1/devices", "/v1/avatar"] {
             #expect(FloatMobileServer.route(method: "GET", path: path)?.grade == .read, "\(path)")
         }
         #expect(FloatMobileServer.route(method: "GET", path: "/v2/panes") == nil)

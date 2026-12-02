@@ -667,6 +667,7 @@ enum FloatPromptAnswer {
                 guard let now = FloatPermissionWatch.current(paneID: paneID), now.hash == hash else { return .accept }
                 return replyCheck(text, options: now.options)
             },
+            mobile: .init(kind: .prompt, title: inApp.title, detail: inApp.message, choices: inApp.buttons, takesCode: false),
             asked: { channels, error in
                 let text = FloatOwnerBotText.askedPrompt(channels: channels, botError: error)
                 guard channels != .none, !(channels == .botOnly && error != nil) else {

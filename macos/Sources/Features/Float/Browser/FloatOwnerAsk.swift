@@ -127,7 +127,29 @@ enum FloatOwnerAsk {
 
     /// Saves the gridded screenshot and asks the owner. Completes with the image path and the tool
     /// text once the question is out (or fails when nothing could ask).
-    static func ask(paneID: String, question: String, host: String?, screenshot: NSBitmapImageRep,
+    /// How a paired phone shows the question (browser_ask_owner `kind`).
+    enum MobileKind: String {
+        case captcha, code, approve
+    }
+
+    /// The phone card for a page question. Pure apart from the JPEG.
+    static func mobileSpec(kind: MobileKind, question: String, host: String?, png: Data) -> FloatMobileAsks.Spec {
+        let title = (host ?? "페이지")
+        switch kind {
+        case .captcha:
+            return .init(kind: .captcha, title: "캡챠 / CAPTCHA: " + title, detail: question, choices: ["모르겠어 / Skip"],
+                         takesCode: true, image: FloatMobileAsks.jpeg(png), choiceAnswers: [.button(1)])
+        case .code:
+            return .init(kind: .code, title: "인증 코드 / Sign-in code: " + title, detail: question, choices: ["모르겠어 / Skip"],
+                         takesCode: true, image: FloatMobileAsks.jpeg(png), choiceAnswers: [.button(1)])
+        case .approve:
+            return .init(kind: .approve, title: "승인 필요 / Approval: " + title, detail: question,
+                         choices: ["완료했어 / Done", "못 했어 / Couldn't"], takesCode: false, image: FloatMobileAsks.jpeg(png),
+                         choiceAnswers: [.typed("완료했어 (폰에서 승인 끝) / Done on the phone"), .button(1)])
+        }
+    }
+
+    static func ask(paneID: String, question: String, host: String?, screenshot: NSBitmapImageRep, kind: MobileKind = .captcha,
                     completion: @escaping (Result<(path: String, text: String), FloatBrowserControl.ControlError>) -> Void) {
         guard let grid = gridded(screenshot), let png = grid.representation(using: .png, properties: [:]) else {
             return completion(.failure(.init(message: "격자 그림을 만들지 못했어")))
@@ -148,6 +170,7 @@ enum FloatOwnerAsk {
         open.handle = FloatOwnerQuestion.ask(
             paneID: paneID, inApp: inApp, botText: caption(question: question, host: host), botPhoto: png,
             timeout: questionLifetime,
+            mobile: mobileSpec(kind: kind, question: question, host: host, png: png),
             asked: { channels, error in
                 let text = FloatOwnerBotText.askedPage(channels: channels, botError: error, width: width, height: height)
                 guard channels != .none, !(channels == .botOnly && error != nil) else {

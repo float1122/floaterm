@@ -425,7 +425,7 @@ struct FloatMobileScreenTests {
     @Test func laterTopicsStayNotImplemented() throws {
         let (h, phone) = FloatMobileRequestTests.ready()
         let session = try #require(mobileWSSession(h, phone))
-        for topic in ["chat", "asks"] {
+        for topic in ["todos", "settings"] {
             let answer = phone.openWS(h.server.wsMessage(phone.wsPayload(["t": "sub", "topic": topic]), session: session))
             #expect(answer?["code"] as? String == "not_implemented", "\(topic)")
         }

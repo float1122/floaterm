@@ -88,6 +88,8 @@ enum FloatOwnerQuestion {
     static func ask(paneID: String?, inApp: InApp, botText: String, botPhoto: Data? = nil, timeout: TimeInterval,
                     bot: FloatOwnerBot = .shared,
                     check: ((String) -> FloatOwnerReplyCheck)? = nil,
+                    mobile: FloatMobileAsks.Spec? = nil,
+                    mobileAsks: FloatMobileAsks = .shared,
                     asked: @escaping (FloatOwnerChannels, FloatOwnerBotError?) -> Void,
                     done: @escaping (Answer?) -> Void,
                     kept: ((String, CloseReason) -> Void)? = nil) -> Handle {
@@ -107,6 +109,7 @@ enum FloatOwnerQuestion {
         var sheet: (window: NSWindow, alert: NSAlert)?
         var field: NSTextField?
         var botAsk: UUID?
+        var mobileID: String?
         // `reason` is set when the sheet (if any) closes without the owner pressing a button.
         let finish: (Answer?, Bool, CloseReason?) -> Void = { answer, notify, reason in
             guard !finished else { return }
@@ -118,9 +121,18 @@ enum FloatOwnerQuestion {
                 sheet.window.endSheet(sheet.alert.window, returnCode: .abort)
             }
             if let botAsk { bot.cancel(botAsk, reason: reason == .timedOut ? .expired : .closed) }
+            if let mobileID { mobileAsks.remove(mobileID) }
             if notify { done(answer) }
         }
         handle.close = { finish(nil, false, .replaced) }
+
+        // The same question as a card on a paired phone; its answer counts like any other channel's.
+        if let mobile {
+            let name = paneID.flatMap { FloatUsageMonitor.shared.byPane[$0]?.sessionName } ?? paneID ?? ""
+            mobileID = mobileAsks.add(mobile, paneID: paneID ?? "", sessionName: name, timeout: timeout) { answer in
+                finish(answer, true, .answeredElsewhere)
+            }
+        }
 
         if channels.usesInApp, let window {
             let alert = makeAlert(inApp)

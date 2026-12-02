@@ -211,8 +211,14 @@ struct FloatMobileSubscriptions {
     var panes: (tail: Int, sentAt: Date?)?
     /// The one pane being looked at; a new pane subscription replaces it.
     var pane: Pane?
+    /// Byte cursor into the chat log.
+    var chat: UInt64?
+    var chatCheckedAt: Date?
+    /// What the asks topic last sent (a change stamp), and when it last looked.
+    var asks: String?
+    var asksCheckedAt: Date?
 
-    var isEmpty: Bool { events == nil && panes == nil && pane == nil }
+    var isEmpty: Bool { events == nil && panes == nil && pane == nil && chat == nil && asks == nil }
 
     /// Throttles: the open pane at most once a second (and only on change), the list every 5 s,
     /// the event feed checked once a second.
@@ -220,4 +226,8 @@ struct FloatMobileSubscriptions {
     static let panesEvery: TimeInterval = 5
     static let eventsEvery: TimeInterval = 1
     static let eventsPerTick = 100
+    /// The chat log and the asks list are checked once a second.
+    static let chatEvery: TimeInterval = 1
+    static let chatPerTick = 50
+    static let asksEvery: TimeInterval = 1
 }

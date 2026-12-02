@@ -36,6 +36,9 @@ enum FloatBrowserControl {
         if FloatAvatarTools.handles(tool) {
             return FloatAvatarTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
+        if FloatChatTools.handles(tool) {
+            return FloatChatTools.run(callerPaneID: paneID, args: args, completion: rawCompletion)
+        }
         if FloatNoteTools.handles(tool) {
             return FloatNoteTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
@@ -574,7 +577,8 @@ enum FloatBrowserControl {
                     view.screenshotScale = CGFloat(rep.pixelsWide) / view.bounds.width
                 }
                 let host = model.url?.host
-                FloatOwnerAsk.ask(paneID: model.paneID, question: question, host: host, screenshot: rep) { result in
+                let kind = FloatOwnerAsk.MobileKind(rawValue: args["kind"] as? String ?? "") ?? .captcha
+                FloatOwnerAsk.ask(paneID: model.paneID, question: question, host: host, screenshot: rep, kind: kind) { result in
                     completion(result.map { .init(text: $0.text, imagePath: $0.path) })
                 }
             }

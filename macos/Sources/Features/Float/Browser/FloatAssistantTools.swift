@@ -53,6 +53,7 @@ enum FloatAssistantTools {
         FloatOwnerQuestion.ask(paneID: paneID, inApp: inApp, botText: question,
                                timeout: min(max(timeout, 5), FloatOwnerAsk.maxReplyTimeout),
                                check: replyCheck,
+                               mobile: .init(kind: .confirm, title: inApp.title, detail: inApp.message, choices: inApp.buttons, takesCode: false),
                                asked: { channels, error in via = FloatOwnerBotText.askedConfirm(channels: channels, botError: error) },
                                done: { answer in
                                    switch plan(answer, kind: kind) {

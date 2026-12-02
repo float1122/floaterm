@@ -94,6 +94,13 @@ struct FloatMobileEnvironment {
     var makeCode: () -> String = { FloatPeerPairing.makeCode() }
     var makeEphemeral: () -> Curve25519.KeyAgreement.PrivateKey = { Curve25519.KeyAgreement.PrivateKey() }
     var random: (Int) -> Data = { FloatMobileProtocol.random($0) }
+    /// The phone chat (§10.8) and decision cards; nil answers `unavailable`. The live one reads
+    /// `mobile-chat.json` once, when the server starts.
+    var chat: FloatMobileChat? = nil
+    /// Owner-hand request cards (§10.9). The live server uses the app-wide registry.
+    var asks = FloatMobileAsks()
+    /// The controller's avatar generations; nil = none.
+    var avatars: FloatAvatarStore? = nil
     /// False in unit tests: no socket is opened.
     var listens = true
 
@@ -122,6 +129,9 @@ struct FloatMobileEnvironment {
             Thread.isMainThread ? FloatSecretRegistry.shared.scrub(text) : DispatchQueue.main.sync { FloatSecretRegistry.shared.scrub(text) }
         }
         env.events = { FloatEventLog.shared.read(since: $0, limit: $1) }
+        env.chat = FloatMobileChat(config: FloatMobileChatConfig.load())
+        env.asks = .shared
+        env.avatars = FloatAvatarStore()
         env.eventsEnd = {
             let attributes = try? FileManager.default.attributesOfItem(atPath: FloatEventLog.shared.file.path)
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
@@ -815,12 +825,16 @@ final class FloatMobileServer {
         case ("GET", 1, "events"): return ("events", .read, true)
         case ("GET", 1, "todos"): return ("todos", .read, false)
         case ("POST", 1, "todos"): return ("todo_add", .write, false)
-        case ("GET", 1, "chat"): return ("chat", .read, false)
-        case ("GET", 2, "chat") where rest[1] == "search": return ("chat_search", .read, false)
-        case ("POST", 2, "chat") where ["messages", "files", "ack"].contains(rest[1]): return ("chat_" + rest[1], .chat, false)
-        case ("GET", 1, "asks"), ("GET", 1, "decisions"): return (rest[0], .read, false)
+        case ("GET", 1, "chat"): return ("chat", .read, true)
+        case ("GET", 2, "chat") where rest[1] == "search": return ("chat_search", .read, true)
+        // An owner message reaches the controller's inbox: only with the biometric key.
+        case ("POST", 2, "chat") where rest[1] == "messages": return ("chat_messages", .write, true)
+        case ("POST", 2, "chat") where rest[1] == "files": return ("chat_files", .write, false)
+        case ("POST", 2, "chat") where rest[1] == "ack": return ("chat_ack", .chat, true)
+        case ("GET", 1, "asks"), ("GET", 1, "decisions"): return (rest[0], .read, true)
         case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
-            return (rest[0] + "_answer", .write, false)
+            return (rest[0] + "_answer", .write, true)
+        case ("GET", 1, "avatar"): return ("avatar", .read, true)
         case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, false)
         case ("GET", 1, "settings"): return ("settings", .read, false)
         case ("PATCH", 1, "settings"): return ("settings_patch", .write, false)
@@ -903,7 +917,6 @@ final class FloatMobileServer {
             }
             payload = object
         }
-        _ = payload  // No stage 2 endpoint takes a body.
         guard route.implemented else { return sealed(501, FloatMobileError.notImplemented.body) }
         switch route.name {
         case "ws":
@@ -928,9 +941,131 @@ final class FloatMobileServer {
         case "events":
             let answer = eventsAnswer(query: request.query)
             return sealed(answer.status, answer.body)
+        case "chat", "chat_search", "chat_messages", "chat_ack", "decisions", "decisions_answer":
+            let answer = chatAnswer(route.name, path: request.path, query: request.query, payload: payload, by: "mobile:" + device.id8)
+            return sealed(answer.status, answer.body)
+        case "asks":
+            return sealed(200, ["asks": env.asks.list(now: now)])
+        case "asks_answer":
+            let answer = askAnswer(id: request.path.split(separator: "/")[2].description, payload: payload, by: "mobile:" + device.id8)
+            return sealed(answer.status, answer.body)
+        case "avatar":
+            let answer = avatarAnswer(query: request.query)
+            return sealed(answer.status, answer.body)
         default:
             return sealed(501, FloatMobileError.notImplemented.body)
         }
+    }
+
+    // MARK: Chat, asks, decisions, avatar (stage 3)
+
+    /// §10.8 and §10.10. Owner text only gets here after every signature check passed with the bio key.
+    func chatAnswer(_ name: String, path: String, query: [String: String], payload: [String: Any], by: String)
+        -> (status: Int, body: [String: Any]) {
+        let bad = (400, FloatMobileError.badRequest.body)
+        guard let chat = env.chat else { return (503, FloatMobileError.unavailable.body) }
+        switch name {
+        case "chat":
+            guard let cursorValue = Self.decimal(query["cursor"], maxDigits: 19), let limitValue = Self.decimal(query["limit"], maxDigits: 3)
+            else { return bad }
+            let limit = limitValue.map { Int($0) } ?? 50
+            guard (1...FloatMobileChat.maxPage).contains(limit) else { return bad }
+            let page = chat.page(cursor: cursorValue, limit: limit)
+            return (200, ["cursor": String(page.cursor), "messages": page.messages])
+        case "chat_search":
+            guard let q = query["q"], (1...100).contains(q.count), let limitValue = Self.decimal(query["limit"], maxDigits: 2) else { return bad }
+            let limit = limitValue.map { Int($0) } ?? 20
+            guard (1...FloatMobileChat.maxSearch).contains(limit) else { return bad }
+            if let before = query["before"], !FloatMobileChat.isValidID(before) { return bad }
+            let found = chat.search(q, before: query["before"], limit: limit)
+            return (200, ["messages": found.messages, "more": found.more])
+        case "chat_messages":
+            guard Set(payload.keys).isSubset(of: ["text", "replyTo", "clientID"]), let text = payload["text"] as? String,
+                  payload["replyTo"] == nil || payload["replyTo"] is String, payload["clientID"] == nil || payload["clientID"] is String
+            else { return bad }
+            switch chat.postOwner(text: text, replyTo: payload["replyTo"] as? String, clientID: payload["clientID"] as? String) {
+            case .created(let message):
+                env.record("mobile_chat_message", ["by": by, "length": text.count])
+                return (201, ["message": message])
+            case .existing(let message):
+                return (200, ["message": message, "duplicate": true])
+            case .invalid:
+                return bad
+            case .failed:
+                return (500, FloatMobileError.internalError.body)
+            }
+        case "chat_ack":
+            guard payload.count == 1, let upTo = payload["upTo"] as? String else { return bad }
+            return chat.ack(upTo: upTo) ? (200, [:]) : (404, FloatMobileError.notFound.body)
+        case "decisions":
+            let status = query["status"] ?? "open"
+            guard status == "open" || status == "all" else { return bad }
+            return (200, ["decisions": FloatMobileDecisions.list(file: chat.config.decisions, includeAnswered: status == "all")])
+        case "decisions_answer":
+            let id = path.split(separator: "/")[2].description
+            guard Set(payload.keys).isSubset(of: ["option", "note"]), let option = payload["option"] as? String,
+                  payload["note"] == nil || payload["note"] is String else { return bad }
+            let note = payload["note"] as? String
+            switch FloatMobileDecisions.answer(id: id, option: option, note: note, file: chat.config.decisions, chat: chat) {
+            case .answered:
+                env.record("mobile_decision_answered", ["by": by, "noteLength": note?.count ?? 0])
+                return (200, ["answered": true])
+            case .notFound: return (404, FloatMobileError.notFound.body)
+            case .invalid: return bad
+            case .failed: return (500, FloatMobileError.internalError.body)
+            }
+        default:
+            return (501, FloatMobileError.notImplemented.body)
+        }
+    }
+
+    /// `POST /v1/asks/{id}/answer`. The code goes to the waiting question only; the record keeps its length.
+    func askAnswer(id: String, payload: [String: Any], by: String) -> (status: Int, body: [String: Any]) {
+        guard (2...12).contains(id.count), id.hasPrefix("k"), id.dropFirst().allSatisfy({ ("0"..."9").contains($0) }),
+              let reply = FloatMobileAsks.Reply.parse(payload) else { return (400, FloatMobileError.badRequest.body) }
+        switch env.asks.answer(id, reply, now: env.now()) {
+        case .delivered(let kind):
+            var fields = reply.recordFields
+            fields["by"] = by
+            fields["kind"] = kind.rawValue
+            env.record("mobile_ask_answered", fields)
+            return (200, ["delivered": true])
+        case .notFound: return (404, FloatMobileError.notFound.body)
+        case .invalid: return (400, FloatMobileError.badRequest.body)
+        }
+    }
+
+    /// `GET /v1/avatar[?gen=N]`: the latest generation with its drawing, and the list of all of them
+    /// (drawings included while the answer stays small).
+    func avatarAnswer(query: [String: String]) -> (status: Int, body: [String: Any]) {
+        guard let genValue = Self.decimal(query["gen"], maxDigits: 6) else { return (400, FloatMobileError.badRequest.body) }
+        let generations = env.avatars?.list() ?? []
+        if let gen = genValue {
+            guard let found = generations.first(where: { $0.gen == Int(gen) }) else { return (404, FloatMobileError.notFound.body) }
+            return (200, ["generation": found.json()])
+        }
+        var budget = 160 * 1024
+        let rows = generations.reversed().map { generation -> [String: Any] in
+            let bytes = FloatAvatarShape.summary(generation.drawing)["bytes"] as? Int ?? Int.max
+            let include = bytes <= budget
+            if include { budget -= bytes }
+            return generation.json(includeShape: include)
+        }
+        return (200, ["current": generations.last.map { $0.json() } ?? NSNull(), "generations": rows])
+    }
+
+    func asksMessage() -> [String: Any] {
+        let decisions = env.chat.map { FloatMobileDecisions.list(file: $0.config.decisions, includeAnswered: false) } ?? []
+        return ["t": "asks", "asks": env.asks.list(now: env.now()), "decisions": decisions]
+    }
+
+    /// A change stamp for the asks topic: the registry revision and the decisions file's size and date.
+    func asksStamp() -> String {
+        var stamp = String(env.asks.currentRevision)
+        if let file = env.chat?.config.decisions, let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) {
+            stamp += "-\((attributes[.size] as? NSNumber)?.intValue ?? 0)-\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        }
+        return stamp
     }
 
     private static func decimal(_ text: String?, maxDigits: Int) -> UInt64?? {
@@ -1049,6 +1184,8 @@ final class FloatMobileServer {
                 case "events": session.subscriptions.events = nil
                 case "panes": session.subscriptions.panes = nil
                 case "pane": session.subscriptions.pane = nil
+                case "chat": session.subscriptions.chat = nil
+                case "asks": session.subscriptions.asks = nil
                 default: break
                 }
             }
@@ -1100,6 +1237,26 @@ final class FloatMobileServer {
                 session.subscriptions.pane = .init(id: paneID, scope: scope, lines: lines, hash: shown.hash, sentAt: now, checkedAt: now)
             }
             return wsFrame(Self.paneMessage(paneID, shown), session: session)
+        case "chat":
+            guard let chat = env.chat else { return wsError(.unavailable, session: session) }
+            let end = chat.fileSize(chat.config.chat)
+            var cursor = end
+            if let text = object["cursor"] as? String {
+                guard let value = Self.decimal(text, maxDigits: 19), let value else { return wsError(.badRequest, session: session) }
+                cursor = min(value, end)
+            }
+            locked {
+                session.subscriptions.chat = cursor
+                session.subscriptions.chatCheckedAt = nil
+            }
+            return .none
+        case "asks":
+            let stamp = asksStamp()
+            locked {
+                session.subscriptions.asks = stamp
+                session.subscriptions.asksCheckedAt = now
+            }
+            return wsFrame(asksMessage(), session: session)
         default:
             return wsError(.notImplemented, session: session)
         }
@@ -1160,6 +1317,23 @@ final class FloatMobileServer {
                 guard let event = FloatMobileText.event(line: line, scrub: env.scrub) else { continue }
                 push(wsFrame(["t": "event", "cursor": String(next), "event": event], session: session))
             }
+        }
+        if let cursor = subs.chat, let chat = env.chat,
+           now.timeIntervalSince(subs.chatCheckedAt ?? .distantPast) >= FloatMobileSubscriptions.chatEvery {
+            let items = chat.after(cursor: cursor, limit: FloatMobileSubscriptions.chatPerTick)
+            locked {
+                session.subscriptions.chatCheckedAt = now
+                if session.subscriptions.chat == cursor, let last = items.last { session.subscriptions.chat = last.end }
+            }
+            for item in items { push(wsFrame(["t": "chat", "cursor": String(item.end), "message": item.message], session: session)) }
+        }
+        if let stamp = subs.asks, now.timeIntervalSince(subs.asksCheckedAt ?? .distantPast) >= FloatMobileSubscriptions.asksEvery {
+            let current = asksStamp()
+            locked {
+                session.subscriptions.asksCheckedAt = now
+                if session.subscriptions.asks != nil { session.subscriptions.asks = current }
+            }
+            if current != stamp { push(wsFrame(asksMessage(), session: session)) }
         }
         return out
     }

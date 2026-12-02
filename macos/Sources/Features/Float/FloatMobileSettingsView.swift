@@ -10,6 +10,7 @@ struct FloatMobileSettingsView: View {
     @State private var portText = ""
     @State private var message: String?
     @State private var confirmRevokeAll = false
+    @State private var avatars: [FloatAvatarGeneration] = []
 
     private var server: FloatMobileServer { .shared }
 
@@ -101,6 +102,26 @@ struct FloatMobileSettingsView: View {
                 }
             }
 
+            Section("컨트롤러 아바타") {
+                if let latest = avatars.last {
+                    HStack(alignment: .top, spacing: 12) {
+                        FloatAvatarView(drawing: latest.drawing)
+                            .frame(width: 72, height: 72)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(latest.gen)세대 · \(latest.modelID)").bold()
+                            if !latest.note.isEmpty { Text(latest.note).font(.caption).foregroundStyle(.secondary) }
+                            Text("모두 \(avatars.count)세대. 폰 채팅에서 컨트롤러 말풍선 옆에 보여.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Text("아직 없어. 컨트롤러가 avatar_save 로 직접 그려 (모델이 바뀌면 새 세대를 그려).")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if let message {
                 Section { Text(message).foregroundStyle(.secondary) }
             }
@@ -121,6 +142,7 @@ struct FloatMobileSettingsView: View {
 
     private func refresh() {
         snapshot = server.snapshot()
+        avatars = FloatTerm.isUnitTestHost ? [] : FloatAvatarStore().list()
         if portText.isEmpty { portText = String(snapshot["port"] as? Int ?? Int(FloatMobileProtocol.defaultPort)) }
         if snapshot["inviteOpen"] as? Bool != true, snapshot["pending"] == nil {
             invite = nil
