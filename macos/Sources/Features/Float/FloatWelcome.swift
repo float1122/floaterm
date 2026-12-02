@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// First-launch welcome: "open your AI and give it this", the setup guide link, a Copy button for the
-/// one-line prompt, and a note on connecting the owner bot.
+/// First-launch welcome: one "Claude Code 연결" button (FloatOnboarding), with the older
+/// "give your AI the setup guide" prompt kept under a disclosure.
 enum FloatWelcome {
     static let guideURL = URL(string: "https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md")!
     /// README "첫 설정" section, which explains the owner bot.
@@ -81,7 +81,7 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
     private init(state: FloatWelcomeState) {
         self.state = state
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 360),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 400),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false)
@@ -116,7 +116,8 @@ final class FloatWelcomeWindowController: NSWindowController, NSWindowDelegate {
 
 private struct FloatWelcomeView: View {
     let onClose: (_ dontShowAgain: Bool) -> Void
-    @State private var copied = false
+    @StateObject private var model = FloatOnboardingModel()
+    @State private var copiedPrompt = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -125,46 +126,75 @@ private struct FloatWelcomeView: View {
                     .resizable()
                     .frame(width: 40, height: 40)
                     .accessibilityHidden(true)
-                Text("쓰는 AI를 켜고 이걸 주세요")
+                Text("Claude Code 하나만 연결하면 돼")
                     .font(.title2.bold())
             }
-            Text("Open the AI you use (Claude Code etc.) and give it this guide. It walks you through install, setup and daily use.")
+            Text("이 Mac의 Claude 로그인을 그대로 써. 상태등·알림, 패널 브라우저 도구, 공유 기억, 할 일, 컨트롤러 패널이 바로 켜져.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Link("SETUP-FOR-AI.md — 설치·설정 안내 열기", destination: FloatWelcome.guideURL)
-            HStack {
-                Button(copied ? "복사했어요 / Copied" : "프롬프트 복사 / Copy prompt") {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(FloatWelcome.prompt, forType: .string)
-                    copied = true
+
+            HStack(spacing: 10) {
+                Button(model.status == .connected ? "연결됨" : FloatOnboarding.connectTitle) { model.connect() }
+                    .controlSize(.large)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.busy || model.status != .ready)
+                if model.busy || !model.checked { ProgressView().controlSize(.small) }
+                if !model.checked { Text("확인 중…").font(.caption).foregroundStyle(.secondary) }
+            }
+
+            if let failure = model.failure {
+                HStack(spacing: 8) {
+                    Text(failure.message).font(.callout.weight(.medium)).foregroundStyle(.orange)
+                    Button(failure.action == .copyInstallCommand && model.copied ? "복사했어" : failure.action.title) {
+                        model.perform(failure.action)
+                    }
+                    .controlSize(.small)
                 }
-                Text("AI에게 그대로 붙여 넣으세요")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if failure == .claudeMissing {
+                    Text(FloatOnboarding.installCommand).font(.caption.monospaced()).textSelection(.enabled)
+                    Text("터미널에 붙여 넣고 끝나면 여기서 저절로 다시 찾아.").font(.caption).foregroundStyle(.secondary)
+                }
             }
-            HStack {
-                Button(FloatAssistantLauncher.menuTitle) { FloatAssistantLauncher.open() }
-                Text("심부름(로그인·구매·메일·SNS)을 맡길 칸, 돈·보내기 전엔 물어봐요")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if let detail = model.detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 4) {
-                Text("자리를 비울 때도 답하려면 설정 ▸ 오너 봇을 연결하세요.")
-                    .font(.callout)
-                Link("방법 보기 (README)", destination: FloatWelcome.messengerURL)
-                    .font(.callout)
+            if let line = model.resultLine {
+                Text(line).font(.callout).fixedSize(horizontal: false, vertical: true)
             }
+            if model.unsigned {
+                HStack(spacing: 8) {
+                    Text(FloatOnboardingFailure.unsignedBuild.message).font(.caption).foregroundStyle(.secondary)
+                    Button(FloatOnboardingFailure.unsignedBuild.action.title) { model.perform(.openSigningGuide) }
+                        .controlSize(.mini)
+                }
+            }
+
             Spacer(minLength: 0)
+            DisclosureGroup("다른 방법: AI에게 설치 안내 주기") {
+                HStack {
+                    Link("SETUP-FOR-AI.md", destination: FloatWelcome.guideURL)
+                    Button(copiedPrompt ? "복사했어요 / Copied" : "프롬프트 복사 / Copy prompt") {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(FloatWelcome.prompt, forType: .string)
+                        copiedPrompt = true
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption)
             HStack {
                 Button("다시 보지 않기 / Don't show again") { onClose(true) }
                 Spacer()
                 Button("닫기 / Close") { onClose(false) }
-                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 520, height: 360)
+        .frame(width: 520, height: 400)
+        .onAppear { model.start() }
+        .onDisappear { model.stop() }
     }
 }

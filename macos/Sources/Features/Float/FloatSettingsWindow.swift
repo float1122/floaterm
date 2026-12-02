@@ -336,6 +336,11 @@ struct FloatUsageSettingsView: View {
                     FloatMCPRegistration.register { mcpStatus = $0 }
                 }
                 .controlSize(.small)
+                Button(FloatOnboarding.disconnectTitle, action: disconnect)
+                    .controlSize(.small)
+                Text("연결 해제: 상태 hooks·기억 hooks·브라우저 도구(MCP)를 빼. 프리셋·폴더·기억 DB는 지우지 않아 (남는 경로를 아래에 보여 줘).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             if let errorMessage {
@@ -344,6 +349,25 @@ struct FloatUsageSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear { installed = FloatClaudeBridge.isInstalled }
+    }
+
+    /// Undoes 「Claude Code 연결」: bridge + memory hooks + MCP. Lists what is kept; deletes nothing.
+    private func disconnect() {
+        mcpStatus = "연결 해제 중…"
+        FloatOnboardingConnector(.live).disconnect { report in
+            installed = FloatClaudeBridge.isInstalled
+            FloatStatusItem.shared.refresh()
+            if let failure = report.failure {
+                errorMessage = [failure.message, report.detail].compactMap { $0 }.joined(separator: "\n")
+                mcpStatus = nil
+                return
+            }
+            errorMessage = nil
+            var lines = ["연결 해제했어."]
+            if case .failed(let text) = report.outcomes[.mcp] { lines.append(text) }
+            if !report.kept.isEmpty { lines.append("남겨 둔 것 (필요 없으면 직접 지워): " + report.kept.joined(separator: ", ")) }
+            mcpStatus = lines.joined(separator: "\n")
+        }
     }
 
     private func setInstalled(_ on: Bool) {

@@ -320,3 +320,101 @@ struct FloatOnboardingConnector {
         return env.todos.add(todo) ? .done : .failed("할 일을 저장하지 못했어")
     }
 }
+
+/// The welcome window's state: what is missing, the connect button, and the failure action.
+/// Re-checks every few seconds while something is missing, so installing or logging in shows up by itself.
+@MainActor
+final class FloatOnboardingModel: ObservableObject {
+    static let recheckInterval: TimeInterval = 3
+
+    @Published private(set) var status: FloatOnboarding.Status = .needsClaude
+    @Published private(set) var failure: FloatOnboardingFailure?
+    @Published private(set) var detail: String?
+    @Published private(set) var busy = false
+    /// False until the first check finishes (the window says 「확인 중」 meanwhile).
+    @Published private(set) var checked = false
+    @Published private(set) var resultLine: String?
+    @Published var copied = false
+    let unsigned = FloatOnboarding.isAdHocSigned()
+    private var timer: Timer?
+
+    func start() {
+        refresh()
+        timer?.invalidate()
+        let timer = Timer(timeInterval: Self.recheckInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.status == .needsClaude || self.status == .needsLogin else { return }
+                self.refresh()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    /// File checks plus the login presence check (never reads a Keychain item, so no prompt), off main.
+    func refresh() {
+        let claude = FloatOnboarding.detectClaude(home: NSHomeDirectory())
+        let connected = FloatClaudeBridge.isInstalled && FloatMemoryBridge.isInstalled
+        let profile = FloatProfileStore.shared.profile(id: FloatProfile.defaultID)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let loggedIn = claude == .missing ? false : FloatClaudeLoginCache.shared.hasLogin(profile)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.apply(FloatOnboarding.status(claude: claude, loggedIn: loggedIn, connected: connected)) }
+            }
+        }
+    }
+
+    private func apply(_ next: FloatOnboarding.Status) {
+        checked = true
+        status = next
+        // A settings failure stays until the next press; the status failure follows the checks.
+        if failure != .settingsUnreadable { failure = next.failure }
+        if next == .connected, resultLine == nil { resultLine = FloatOnboarding.welcomeLine }
+    }
+
+    func connect() {
+        guard !busy else { return }
+        busy = true
+        failure = nil
+        detail = nil
+        FloatOnboardingConnector(.live).connect { [weak self] report in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.busy = false
+                self.failure = report.failure
+                self.detail = report.detail
+                if report.failure == nil {
+                    FloatStatusItem.shared.refresh()
+                    self.resultLine = FloatOnboarding.welcomeLine
+                    if case .failed(let text) = report.outcomes[.mcp] { self.detail = text }
+                }
+                self.refresh()
+            }
+        }
+    }
+
+    func perform(_ action: FloatOnboardingAction) {
+        switch action {
+        case .copyInstallCommand:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(FloatOnboarding.installCommand, forType: .string)
+            copied = true
+        case .loginInPane:
+            // A plain `claude` pane; the person logs in there (nothing is typed for them).
+            FloatPresetLauncher.launch(FloatPreset(name: "claude", command: "claude", folder: ""), target: .window)
+        case .openSettingsFile:
+            NSWorkspace.shared.activateFileViewerSelecting([FloatClaudeBridge.settingsURL])
+        case .continueAfterKeychainHint:
+            failure = nil
+        case .openPrivacySettings:
+            if let url = FloatPermission.accessibility.settingsURL { NSWorkspace.shared.open(url) }
+        case .openSigningGuide:
+            NSWorkspace.shared.open(FloatOnboarding.signingGuideURL)
+        }
+    }
+}
