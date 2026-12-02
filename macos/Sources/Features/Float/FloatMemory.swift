@@ -868,13 +868,13 @@ enum FloatMemoryBridge {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         var settings = try FloatClaudeBridge.readSettings(at: location) ?? [:]
         try FloatClaudeBridge.backupSettingsOnce(at: location)
-        settings["hooks"] = adding(to: removing(from: settings["hooks"] as? [String: Any] ?? [:]), at: location)
+        settings["hooks"] = adding(to: removing(from: settings["hooks"] as? [String: Any] ?? [:], at: location), at: location)
         try FloatClaudeBridge.writeSettings(settings, at: location)
     }
 
     static func uninstall(at location: FloatClaudeBridge.Location = .live) throws {
         guard var settings = try FloatClaudeBridge.readSettings(at: location) else { return }
-        let hooks = removing(from: settings["hooks"] as? [String: Any] ?? [:])
+        let hooks = removing(from: settings["hooks"] as? [String: Any] ?? [:], at: location)
         if hooks.isEmpty { settings.removeValue(forKey: "hooks") } else { settings["hooks"] = hooks }
         try FloatClaudeBridge.writeSettings(settings, at: location)
     }
@@ -912,21 +912,9 @@ enum FloatMemoryBridge {
         return result
     }
 
-    /// Removes only our groups (matched by script name); everything else stays.
-    static func removing(from hooks: [String: Any]) -> [String: Any] {
-        let marker = hookScriptURL.lastPathComponent
-        var result: [String: Any] = [:]
-        for (event, value) in hooks {
-            guard let groups = value as? [[String: Any]] else {
-                result[event] = value
-                continue
-            }
-            let kept = groups.filter { group in
-                !(group["hooks"] as? [[String: Any]] ?? []).contains { ($0["command"] as? String)?.contains(marker) == true }
-            }
-            if !kept.isEmpty { result[event] = kept }
-        }
-        return result
+    /// Removes only our groups (matched by the script's full path); everything else stays.
+    static func removing(from hooks: [String: Any], at location: FloatClaudeBridge.Location = .live) -> [String: Any] {
+        FloatClaudeBridge.removingGroups(from: hooks, runningScript: hookScriptURL(at: location).path)
     }
 
     /// Turns the whole feature on or off: hooks + FloatTerm side.

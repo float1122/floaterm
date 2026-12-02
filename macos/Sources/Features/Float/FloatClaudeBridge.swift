@@ -268,7 +268,10 @@ enum FloatClaudeBridge {
 
     """
 
-    static func install(at location: Location = .live) throws {
+    /// - Parameter extraHooks: applied to the hooks after ours, in the same single write (onboarding adds the
+    ///   memory hooks here, so settings.json is either fully updated or left as it was).
+    static func install(at location: Location = .live,
+                        extraHooks: ([String: Any]) -> [String: Any] = { $0 }) throws {
         try FileManager.default.createDirectory(at: location.supportDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: location.usageDirectory, withIntermediateDirectories: true)
         try writeExecutable(script, to: location.scriptURL)
@@ -288,15 +291,19 @@ enum FloatClaudeBridge {
         statusLine["command"] = shellQuoted(location.scriptURL.path)
         settings["statusLine"] = statusLine
 
-        settings["hooks"] = addingOurHooks(to: removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:]), at: location)
+        let hooks = addingOurHooks(to: removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:], at: location), at: location)
+        settings["hooks"] = extraHooks(hooks)
         try writeSettings(settings, at: location)
     }
 
-    static func uninstall(at location: Location = .live) throws {
+    /// - Parameter extraHooks: applied after ours are removed, in the same single write.
+    static func uninstall(at location: Location = .live,
+                          extraHooks: ([String: Any]) -> [String: Any] = { $0 }) throws {
         guard var settings = try readSettings(at: location) else { return }
 
         // Only touch statusLine if it is still ours; never clobber a newer one.
-        if statusLineIsOurs(settings) {
+        let restoresStatusLine = statusLineIsOurs(settings)
+        if restoresStatusLine {
             let previous = (try? String(contentsOf: location.previousCommandURL, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if previous.isEmpty {
@@ -306,12 +313,13 @@ enum FloatClaudeBridge {
                 statusLine["command"] = previous
                 settings["statusLine"] = statusLine
             }
-            try? FileManager.default.removeItem(at: location.previousCommandURL)
         }
 
-        let hooks = removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:])
+        let hooks = extraHooks(removingOurHooks(from: settings["hooks"] as? [String: Any] ?? [:], at: location))
         if hooks.isEmpty { settings.removeValue(forKey: "hooks") } else { settings["hooks"] = hooks }
         try writeSettings(settings, at: location)
+        // Only after the write: a failed write keeps the saved previous status line for the next try.
+        if restoresStatusLine { try? FileManager.default.removeItem(at: location.previousCommandURL) }
     }
 
     /// Re-writes the scripts and hooks when an older bridge is installed, so
@@ -356,8 +364,23 @@ enum FloatClaudeBridge {
         return result
     }
 
-    static func removingOurHooks(from hooks: [String: Any]) -> [String: Any] {
-        let marker = hookScriptURL.lastPathComponent
+    /// Removes only groups that run our script by its full path (quoted, or unquoted as older installs may
+    /// have it). A user script that merely shares the file name stays.
+    static func removingOurHooks(from hooks: [String: Any], at location: Location = .live) -> [String: Any] {
+        removingGroups(from: hooks, runningScript: location.hookScriptURL.path)
+    }
+
+    /// True when `command` runs `scriptPath` (quoted or not), with or without arguments.
+    static func runsScript(_ command: String, _ scriptPath: String) -> Bool {
+        let trimmed = command.trimmingCharacters(in: .whitespaces)
+        for head in [shellQuoted(scriptPath), scriptPath] where trimmed.hasPrefix(head) {
+            let rest = trimmed.dropFirst(head.count)
+            if rest.isEmpty || rest.first == " " { return true }
+        }
+        return false
+    }
+
+    static func removingGroups(from hooks: [String: Any], runningScript scriptPath: String) -> [String: Any] {
         var result: [String: Any] = [:]
         for (event, value) in hooks {
             guard let groups = value as? [[String: Any]] else {
@@ -366,7 +389,7 @@ enum FloatClaudeBridge {
             }
             let kept = groups.filter { group in
                 let commands = (group["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String }
-                return !commands.contains { $0.contains(marker) }
+                return !commands.contains { runsScript($0, scriptPath) }
             }
             if !kept.isEmpty { result[event] = kept }
         }
@@ -397,13 +420,36 @@ enum FloatClaudeBridge {
     static func writeSettings(_ settings: [String: Any], at location: Location = .live) throws {
         try FileManager.default.createDirectory(at: location.settingsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        // Resolve a symlinked settings.json so the link itself is preserved,
-        // and keep the file's permissions (an atomic write would reset them).
+        // Resolve a symlinked settings.json so the link itself is preserved.
         let target = location.settingsURL.resolvingSymlinksInPath()
-        let permissions = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions]
-        try data.write(to: target, options: .atomic)
-        if let permissions {
-            try? FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: target.path)
+        let existing = (try? FileManager.default.attributesOfItem(atPath: target.path))?[.posixPermissions] as? NSNumber
+        try writeAtomically(data, to: target, permissions: mode_t(existing?.uint16Value ?? 0o600))
+    }
+
+    /// Writes a temp file in the same folder, created with `permissions` from the start (never wider), then
+    /// renames it over `target`. A new settings file is private (0600).
+    static func writeAtomically(_ data: Data, to target: URL, permissions: mode_t) throws {
+        let dir = target.deletingLastPathComponent()
+        let temp = dir.appendingPathComponent(".\(target.lastPathComponent).floatterm-\(UUID().uuidString).tmp")
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL, permissions & 0o777)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: target.path]) }
+        var ok = fchmod(fd, permissions & 0o777) == 0
+        if ok {
+            ok = data.withUnsafeBytes { buffer -> Bool in
+                var offset = 0
+                while offset < buffer.count {
+                    let written = write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                    if written <= 0 { return false }
+                    offset += written
+                }
+                return true
+            }
+        }
+        ok = ok && fsync(fd) == 0
+        close(fd)
+        guard ok, rename(temp.path, target.path) == 0 else {
+            unlink(temp.path)
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: target.path])
         }
     }
 
