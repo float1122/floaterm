@@ -9,11 +9,17 @@ struct FloatAvatarGeneration: Equatable {
     var createdAt: Date
     var note: String
     var drawing: FloatAvatarShape.Drawing
+    /// The controller's practice stage (1-5) when this generation was drawn; nil for older generations.
+    var stage: Int? = nil
+    /// Practice record ids this generation drew on (at most `FloatAvatarStore.maxPracticeRefs`).
+    var practiceRefs: [String] = []
 
     func json(includeShape: Bool = true) -> [String: Any] {
         var out: [String: Any] = ["gen": gen, "modelID": modelID, "createdAt": FloatMobileProtocol.timestamp(createdAt), "note": note,
                                   "summary": FloatAvatarShape.summary(drawing)]
         out["shape"] = includeShape ? FloatAvatarShape.json(drawing) : NSNull()
+        if let stage { out["stage"] = stage }
+        if !practiceRefs.isEmpty { out["practiceRefs"] = practiceRefs }
         return out
     }
 }
@@ -21,6 +27,7 @@ struct FloatAvatarGeneration: Equatable {
 struct FloatAvatarStore {
     static let maxNote = 500
     static let maxModelID = 100
+    static let maxPracticeRefs = 10
     static var defaultDirectory: URL { FloatPeerPaths.configDirectory.appendingPathComponent("avatars", isDirectory: true) }
 
     let directory: URL
@@ -36,6 +43,28 @@ struct FloatAvatarStore {
         return id.unicodeScalars.allSatisfy { scalar in
             scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || "._:@/[]-".unicodeScalars.contains(scalar))
         }
+    }
+
+    /// `stage` (nil or 1...5) and `practiceRefs` (nil or at most 10 practice record ids), checked.
+    static func practiceFields(stage: Any?, refs: Any?) -> Result<(Int?, [String]), FloatAvatarShape.Problem> {
+        var outStage: Int?
+        if let stage, !(stage is NSNull) {
+            guard let number = stage as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue == Double(number.intValue),
+                  (1...FloatPracticeRules.stageNames.count).contains(number.intValue) else {
+                return .failure(.init("stage: 1-\(FloatPracticeRules.stageNames.count)"))
+            }
+            outStage = number.intValue
+        }
+        var outRefs: [String] = []
+        if let refs, !(refs is NSNull) {
+            guard let list = refs as? [Any], list.count <= maxPracticeRefs,
+                  let ids = list as? [String], ids.allSatisfy(FloatPracticeRules.isValidID), Set(ids).count == ids.count else {
+                return .failure(.init("practiceRefs: at most \(maxPracticeRefs) distinct practice record ids (p + 12 hex)"))
+            }
+            outRefs = ids
+        }
+        return .success((outStage, outRefs))
     }
 
     static func isValidNote(_ note: String) -> Bool {
@@ -54,19 +83,27 @@ struct FloatAvatarStore {
         let url = file(gen)
         guard let data = try? Data(contentsOf: url), data.count <= FloatAvatarShape.maxBytes + 4096,
               let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              Set(object.keys).isSubset(of: ["gen", "modelID", "createdAt", "note", "shape"]),
+              Set(object.keys).isSubset(of: ["gen", "modelID", "createdAt", "note", "shape", "stage", "practiceRefs"]),
               (object["gen"] as? NSNumber)?.intValue == gen,
               let modelID = object["modelID"] as? String, Self.isValidModelID(modelID),
               let note = object["note"] as? String, Self.isValidNote(note),
               let created = (object["createdAt"] as? String).flatMap(Self.date),
-              let shape = object["shape"], case .success(let drawing) = FloatAvatarShape.validate(object: shape) else { return nil }
-        return FloatAvatarGeneration(gen: gen, modelID: modelID, createdAt: created, note: note, drawing: drawing)
+              let shape = object["shape"], case .success(let drawing) = FloatAvatarShape.validate(object: shape),
+              case .success(let practice) = Self.practiceFields(stage: object["stage"], refs: object["practiceRefs"]) else { return nil }
+        return FloatAvatarGeneration(gen: gen, modelID: modelID, createdAt: created, note: note, drawing: drawing,
+                                     stage: practice.0, practiceRefs: practice.1)
     }
 
     /// Validates and appends the next generation.
-    func save(modelID: String, note: String, shape: Any) -> Result<FloatAvatarGeneration, FloatAvatarShape.Problem> {
+    func save(modelID: String, note: String, shape: Any, stage: Any? = nil,
+              practiceRefs: Any? = nil) -> Result<FloatAvatarGeneration, FloatAvatarShape.Problem> {
         guard Self.isValidModelID(modelID) else { return .failure(.init("modelID: 1-\(Self.maxModelID) letters, digits or ._:@/[]-")) }
         guard Self.isValidNote(note) else { return .failure(.init("note: at most \(Self.maxNote) characters, no control characters")) }
+        let practice: (Int?, [String])
+        switch Self.practiceFields(stage: stage, refs: practiceRefs) {
+        case .failure(let problem): return .failure(problem)
+        case .success(let fields): practice = fields
+        }
         let parsed: Result<FloatAvatarShape.Drawing, FloatAvatarShape.Problem>
         if let text = shape as? String {
             parsed = FloatAvatarShape.validate(data: Data(text.utf8))
@@ -79,7 +116,8 @@ struct FloatAvatarStore {
         }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         let gen = (names.compactMap(Self.number(fileName:)).max() ?? 0) + 1
-        let generation = FloatAvatarGeneration(gen: gen, modelID: modelID, createdAt: now(), note: note, drawing: drawing)
+        let generation = FloatAvatarGeneration(gen: gen, modelID: modelID, createdAt: now(), note: note, drawing: drawing,
+                                               stage: practice.0, practiceRefs: practice.1)
         var object = generation.json()
         object["summary"] = nil
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return .failure(.init("could not encode")) }
@@ -121,13 +159,16 @@ struct FloatAvatarStore {
     /// new generation when its model differs.
     static var hintFile: URL { FloatPaths.supportDirectory.appendingPathComponent("avatar-hint") }
 
-    static func hintText(controllerPaneID: String?, latestModelID: String?) -> String {
-        (controllerPaneID ?? "") + "\n" + (latestModelID ?? "") + "\n"
+    /// A third line names the controller's practice stage when it is above the latest generation's stage.
+    static func hintText(controllerPaneID: String?, latestModelID: String?, practiceStage: (stage: Int, name: String)? = nil) -> String {
+        (controllerPaneID ?? "") + "\n" + (latestModelID ?? "") + "\n" + (practiceStage.map { "\($0.stage) \($0.name)\n" } ?? "")
     }
 
     static func refreshHint(store: FloatAvatarStore = FloatAvatarStore(), controllerPaneID: String? = FloatController.paneID,
-                            to url: URL = hintFile) {
-        let text = hintText(controllerPaneID: controllerPaneID, latestModelID: store.latest?.modelID)
+                            practice: ((Int?) -> (stage: Int, name: String)?)? = nil, to url: URL = hintFile) {
+        let latest = store.latest
+        let pending = (practice ?? { FloatTerm.isUnitTestHost ? nil : FloatPracticeHint.live(latestAvatarStage: $0) })(latest?.stage)
+        let text = hintText(controllerPaneID: controllerPaneID, latestModelID: latest?.modelID, practiceStage: pending)
         try? FloatPeerFiles.writePrivate(Data(text.utf8), to: url)
     }
 }
@@ -147,7 +188,8 @@ enum FloatAvatarTools {
             guard let modelID = args["modelID"] as? String, let shape = args["shape"] else {
                 return .failure(.init(message: "modelID 와 shape 가 필요해"))
             }
-            switch store.save(modelID: modelID, note: args["note"] as? String ?? "", shape: shape) {
+            switch store.save(modelID: modelID, note: args["note"] as? String ?? "", shape: shape,
+                              stage: args["stage"], practiceRefs: args["practiceRefs"]) {
             case .success(let generation):
                 return .success(.init(text: "저장했어: gen \(generation.gen) (\(generation.modelID), 요소 \(generation.drawing.elements.count)개)"))
             case .failure(let problem):

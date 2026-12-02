@@ -1,0 +1,11 @@
+#!/bin/sh
+# Example practice collector (fake data). Copy it to ~/.config/floaterm/practice.d/ (folder mode 700,
+# file yours, mode 700) and replace the echo with your own source, e.g. a reward ledger or a log.
+# Print one JSON record per line; Floaterm checks every line against the schema and drops bad ones.
+#   kind:     done | mistake | fix | insight
+#   title:    at most 120 characters, no secrets or chat text (titles are masked anyway)
+#   evidence: 1-8 of {"type": "todo|commit|mem|reward", "ref": "..."}; a record without evidence is dropped
+#   session:  the session role the record belongs to
+#   ts:       optional RFC 3339 time
+# Each run has a timeout and an output cap; a run that fails, times out or prints too much gives nothing.
+echo '{"kind":"done","title":"example: shipped the parser split","evidence":[{"type":"commit","ref":"deadbee"}],"session":"worker-a"}'

@@ -101,6 +101,8 @@ struct FloatMobileEnvironment {
     var asks = FloatMobileAsks()
     /// The controller's avatar generations; nil = none.
     var avatars: FloatAvatarStore? = nil
+    /// Practice records per session role (read only from the phone); nil = none.
+    var practice: FloatPracticeStore? = nil
     /// False in unit tests: no socket is opened.
     var listens = true
 
@@ -132,6 +134,7 @@ struct FloatMobileEnvironment {
         env.chat = FloatMobileChat(config: FloatMobileChatConfig.load())
         env.asks = .shared
         env.avatars = FloatAvatarStore()
+        env.practice = .shared
         env.eventsEnd = {
             let attributes = try? FileManager.default.attributesOfItem(atPath: FloatEventLog.shared.file.path)
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
@@ -835,6 +838,7 @@ final class FloatMobileServer {
         case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
             return (rest[0] + "_answer", .write, true)
         case ("GET", 1, "avatar"): return ("avatar", .read, true)
+        case ("GET", 1, "practice"): return ("practice", .read, true)
         case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, false)
         case ("GET", 1, "settings"): return ("settings", .read, false)
         case ("PATCH", 1, "settings"): return ("settings_patch", .write, false)
@@ -952,6 +956,9 @@ final class FloatMobileServer {
         case "avatar":
             let answer = avatarAnswer(query: request.query)
             return sealed(answer.status, answer.body)
+        case "practice":
+            let answer = practiceAnswer(query: request.query)
+            return sealed(answer.status, answer.body)
         default:
             return sealed(501, FloatMobileError.notImplemented.body)
         }
@@ -1052,6 +1059,28 @@ final class FloatMobileServer {
             return generation.json(includeShape: include)
         }
         return (200, ["current": generations.last.map { $0.json() } ?? NSNull(), "generations": rows])
+    }
+
+    static let practiceDefaultLimit = 20
+    static let practiceMaxLimit = 100
+
+    /// `GET /v1/practice?session=<role>&limit=N`: the role's stage, how many records the next stage needs, and the
+    /// newest records (titles masked again on the way out). No scores, no other roles.
+    func practiceAnswer(query: [String: String]) -> (status: Int, body: [String: Any]) {
+        guard let role = query["session"], FloatPracticeRules.isValidSession(role) else { return (400, FloatMobileError.badRequest.body) }
+        guard let limitValue = Self.decimal(query["limit"], maxDigits: 6) else { return (400, FloatMobileError.badRequest.body) }
+        let limit = min(max(limitValue.map { Int($0) } ?? Self.practiceDefaultLimit, 1), Self.practiceMaxLimit)
+        let records = env.practice?.records(role) ?? []
+        let status = env.practice?.status(role)
+            ?? .init(stage: 1, stageName: FloatPracticeRules.stageName(1),
+                     nextAt: FloatPracticeRules.remaining(score: 0, stage: 1, thresholds: FloatPracticeRules.defaultThresholds), score: 0)
+        let rows = records.suffix(limit).reversed().map { record -> [String: Any] in
+            var row = record.json()
+            row["title"] = FloatPracticeRules.maskedTitle(record.title, scrub: env.scrub)
+            return row
+        }
+        return (200, ["stage": status.stage, "stageName": status.stageName,
+                      "nextAt": status.nextAt.map { $0 as Any } ?? NSNull(), "records": rows])
     }
 
     func asksMessage() -> [String: Any] {

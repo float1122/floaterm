@@ -147,6 +147,8 @@ enum FloatMobileText {
         "owner_asked": ["via"],
         "schedule_delivered": ["id", "lateSec"],
         "state_stale": ["offForSec"],
+        "practice_added": ["session", "kind", "id"],
+        "practice_stage_up": ["session", "stage", "stageName"],
     ]
 
     /// One events.jsonl line → `{ts, type, paneID, sessionName, fields}`; `fields` holds only allowlisted keys

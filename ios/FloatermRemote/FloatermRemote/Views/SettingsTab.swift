@@ -21,6 +21,20 @@ struct SettingsTab: View {
                     }
                 }
                 Section("프로필") {
+                    if let practice = model.practice {
+                        LabeledContent("수행 단계", value: practice.stageName)
+                        Text(practice.nextText).font(.subheadline).foregroundStyle(.secondary)
+                        if practice.records.isEmpty {
+                            Text("아직 수행 기록이 없어").foregroundStyle(.secondary)
+                        }
+                        ForEach(practice.records) { record in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(record.title).font(.body)
+                                Text(record.kindLabel + " · " + String(record.ts.prefix(10))).font(.caption).foregroundStyle(.secondary)
+                                Text(record.refsText).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                        }
+                    }
                     if model.avatars.isEmpty {
                         Text("컨트롤러가 아직 아바타를 그리지 않았어").foregroundStyle(.secondary)
                     }

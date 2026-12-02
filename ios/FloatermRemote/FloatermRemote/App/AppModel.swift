@@ -32,6 +32,8 @@ final class AppModel: ObservableObject {
     @Published var decisions: [RemoteDecision] = []
     @Published var avatar: RemoteAvatar?
     @Published var avatars: [RemoteAvatar] = []
+    /// The controller role's practice stage and newest records (read only).
+    @Published var practice: RemotePractice?
     @Published var queue = ChatQueue.load()
     @Published var chatProblem: String?
     var chatCursor = ""
@@ -60,6 +62,7 @@ final class AppModel: ObservableObject {
             decisions = arguments.string(forKey: "Screen") == "chat" ? FakeData.decisions : []
             avatars = FakeData.avatars
             avatar = FakeData.avatars.first
+            practice = FakeData.practice
             queue = ChatQueue()
             if let pane = arguments.string(forKey: "OpenPane") {
                 openPane = pane

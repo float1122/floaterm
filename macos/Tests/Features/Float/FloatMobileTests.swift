@@ -45,6 +45,8 @@ struct MobileHarness {
     let chatConfig: FloatMobileChatConfig
     let asks: FloatMobileAsks
     let avatars: FloatAvatarStore
+    /// Temp practice records (never the user's).
+    let practice: FloatPracticeStore
 
     static func make(code: String = "K7P2QX9M", panes: [[String: Any]]? = nil) -> MobileHarness {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-mobile-\(UUID().uuidString)", isDirectory: true)
@@ -80,6 +82,9 @@ struct MobileHarness {
         env.chat = FloatMobileChat(config: chatConfig, now: { clock.now })
         env.asks = asks
         env.avatars = avatars
+        let practice = FloatPracticeStore(directory: dir.appendingPathComponent("practice", isDirectory: true), config: FloatPracticeConfig(),
+                                          now: { clock.now }, scrub: { registry.scrub($0) })
+        env.practice = practice
         env.makeCode = { code }
         env.listens = false
         env.paneText = { id, _ in screens.text(id) }
@@ -92,7 +97,7 @@ struct MobileHarness {
         }
         return MobileHarness(server: FloatMobileServer(environment: env), clock: clock, events: events, dir: dir,
                              macKey: macKey, whois: whois, screens: screens, registry: registry, eventLog: eventLog,
-                             chatConfig: chatConfig, asks: asks, avatars: avatars)
+                             chatConfig: chatConfig, asks: asks, avatars: avatars, practice: practice)
     }
 
     var devicesFile: URL { dir.appendingPathComponent("mobile-devices.json") }

@@ -12,11 +12,18 @@ extension AppModel {
             let avatar = try await client.avatar()
             self.avatar = avatar.current
             avatars = avatar.generations
+            await loadPractice()
             await flushQueue()
             ackShown()
         } catch {
             chatProblem = Self.describe(error)
         }
+    }
+
+    /// The controller pane's role: its practice stage and newest records. Nothing when the controller has no role.
+    func loadPractice() async {
+        guard let client, let role = panes.first(where: \.isController)?.role, !role.isEmpty else { return }
+        practice = try? await client.practice(session: role)
     }
 
     /// A message from the chat topic. An owner message replaces its queued copy; a controller message marks

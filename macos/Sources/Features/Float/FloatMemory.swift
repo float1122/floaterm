@@ -816,6 +816,11 @@ enum FloatMemoryBridge {
           elif [ "$model" != "$want" ]; then
             printf '[아바타] 모델이 바뀌었어 (%s → %s). avatar_list·avatar_get 으로 이전 세대를 참고해서 avatar_save 로 새 세대를 그려.\n' "$want" "$model"
           fi
+          # Practice stage above the latest generation's (third line, e.g. "3 다짐").
+          stage=$(sed -n 3p "$hint" 2>/dev/null)
+          if [ -n "$stage" ]; then
+            printf '[아바타] 수행 단계가 올랐어 (%s). avatar_list·avatar_get 으로 이전 세대를 보고 practice_summary 로 수행 요약을 읽은 뒤 avatar_save 로 새 세대를 그려 (stage·practiceRefs 포함).\n' "$stage"
+          fi
         fi
         ;;
       UserPromptSubmit)

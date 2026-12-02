@@ -67,6 +67,15 @@ enum FakeData {
                        recommend: "b"),
     ]
 
+    /// Stage 3b: a made-up practice page (`worker-a` style data, fake refs).
+    static let practice = RemotePractice(stage: 2, stageName: "익힘", nextAt: 41, records: [
+        RemotePracticeRecord(id: "p0a1b2c3d4e5f", kind: "done", title: "파서를 둘로 나누고 테스트 37개 통과", ts: "2027-01-15T09:00:00Z",
+                             evidence: [.init(type: "todo", ref: "AB12CD34-0000-4000-8000-000000000001"),
+                                        .init(type: "commit", ref: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d")]),
+        RemotePracticeRecord(id: "p1b2c3d4e5f60", kind: "insight", title: "큰 파일은 먼저 쪼개고 고치면 빨라", ts: "2027-01-14T18:00:00Z",
+                             evidence: [.init(type: "mem", ref: "4021")]),
+    ])
+
     /// Two generations drawn from plain shapes.
     static let avatars: [RemoteAvatar] = [
         avatar(gen: 2, model: "model-b", face: "#8FD3FE", cheek: "#FF8FA3", mouth: [["M", 22, 42], ["Q", 32, 50, 42, 42]]),

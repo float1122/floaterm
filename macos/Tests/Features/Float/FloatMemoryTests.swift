@@ -280,6 +280,11 @@ struct FloatRecallInjectionTests {
         #expect(try runHook(recallOn: false, avatarHint: "AAAA-1111\nmodel-a\n").contains("최신 세대는 model-a"))
         // No hint file at all: silent.
         #expect(!(try runHook(recallOn: false)).contains("[아바타]"))
+        // A practice stage above the latest generation (third line): the controller is asked for a new one.
+        let staged = try runHook(recallOn: false, avatarHint: "AAAA-1111\nmodel-a\n2 익힘\n", input: #"{"model":"model-a"}"#)
+        #expect(staged.contains("[아바타] 수행 단계가 올랐어 (2 익힘)"))
+        #expect(staged.contains("practice_summary"))
+        #expect(!(try runHook(recallOn: false, avatarHint: "BBBB-2222\nmodel-a\n2 익힘\n")).contains("[아바타]"))
     }
 
     @Test func recallComesBackWhenTheFlagIsOn() throws {

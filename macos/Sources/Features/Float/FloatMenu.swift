@@ -801,6 +801,7 @@ enum FloatTerm {
         FloatMobileServer.shared.start()  // same rule: tailnet address only, while a phone is paired or invited
         FloatMemoryBridge.upgradeIfInstalled()
         if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint() }
+        if !FloatTerm.isUnitTestHost { FloatPracticeCollector.startLive() }  // practice.d collectors + finished to-dos
         MainActor.assumeIsolated { FloatMemory.shared.startIfEnabled() }
 #if DEBUG
         // Screenshot hook for isolated test apps: opens one settings tab (e.g. "memory") at launch.
