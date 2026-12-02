@@ -547,6 +547,8 @@ def recall(conn, scope: str, query: str = "", k: int = 20, label: Callable[[str]
 
     No query (session start): the query tags are the role's own recent tag tree.
     """
+    if budget <= 0:
+        return ""
     scopes = recall_scopes(scope)
     tree_tags = recent_tags(conn, scopes)
     tree = tg.render_tree(tree_tags, max_entries=tree_max)
@@ -559,18 +561,27 @@ def recall(conn, scope: str, query: str = "", k: int = 20, label: Callable[[str]
     topic_ids = {t["id"] for t in topics}
     hits = [h for h in hits if h["id"] not in topic_ids and not is_reserved_source(h.get("source") or "")]
     lines: List[str] = []
+
+    def fits(extra: List[str]) -> bool:
+        """Tree, topic blocks and headers count toward the budget too: add `extra` only if all of it fits."""
+        if est_tokens("\n".join(lines + extra)) > budget:
+            return False
+        lines.extend(extra)
+        return True
+
     if tree:
-        lines.append(tree)
-    if topics:
-        if lines:
-            lines.append("")
-        lines.append("[주제 기억 — 꿈으로 정리된 큰 전제 + 최근 타임라인]")
-        lines.extend(topic_block(t) for t in topics)
+        fits([tree])
+    topic_head = False
+    for t in topics:
+        extra = [topic_block(t)]
+        if not topic_head:
+            extra = ([""] if lines else []) + ["[주제 기억 — 꿈으로 정리된 큰 전제 + 최근 타임라인]"] + extra
+        topic_head = fits(extra) or topic_head
     if hits:
         shown = (query_tags if query_tags is not None else _terms(query))[:tree_max]
-        if lines:
-            lines.append("")
-        lines.append("[관련 과거 요약 — 태그: %s]" % ", ".join(shown) if shown else "[관련 과거 요약]")
+        head = "[관련 과거 요약 — 태그: %s]" % ", ".join(shown) if shown else "[관련 과거 요약]"
+        if not fits(([""] if lines else []) + [head]):
+            hits = []
     used = est_tokens("\n".join(lines))
     blocks = []
     from . import stale  # 옛 상태 labels (stale imports store)
@@ -613,7 +624,7 @@ def topic_memories(conn, scopes: Optional[List[str]], terms: List[str], now: Opt
 def topic_block(row: dict, timeline_lines: int = 3) -> str:
     parts = row["text"].splitlines()
     tl = [ln for ln in parts if ln.startswith("- ")]
-    return "\n".join([parts[0]] + tl[-timeline_lines:] +
+    return "\n".join([_cap_chars(parts[0])] + tl[-timeline_lines:] +
                      ["(#%d · %s · 전체 타임라인·원본: mem expand %d)" % (row["id"], age_label(row["ts"]), row["id"])])
 
 
@@ -797,7 +808,7 @@ def is_auto_prompt(prompt: str) -> bool:
 def topic(conn, prompt: str, scopes: Optional[List[str]] = None, k: int = TOPIC_K,
           max_chars: int = TOPIC_MAX_CHARS, now: Optional[float] = None) -> str:
     prompt = (prompt or "").strip()
-    if len(prompt) < TOPIC_MIN_PROMPT or is_auto_prompt(prompt):
+    if max_chars <= 0 or len(prompt) < TOPIC_MIN_PROMPT or is_auto_prompt(prompt):
         return ""
     where, params = _live_where(scopes)
     cands = {}
@@ -827,14 +838,19 @@ def topic(conn, prompt: str, scopes: Optional[List[str]] = None, k: int = TOPIC_
     # newest first: a later memory on the topic must beat an older one that happens to share more words
     # rows naming two or more topic words first (one shared word drifts to other subjects), each group newest first
     rows.sort(key=lambda r: (min(score[r["id"]], 2), ts_epoch(r["ts"]), r["id"]), reverse=True)
+    head = "[주제 기억 — 키워드: %s · 최신순. 로컬 파일·옛 메모와 다르면 이 최신 기억과 라이브 원본을 먼저 믿어. 더: mem expand <id>]" % ", ".join(chosen)
+    if len(head) + 1 > max_chars:
+        return ""
+    lines, used, seen_hash = [head], len(head) + 1, set()
     lines_top = []
     for t in chosen:  # a dreamed topic memory (전제 + 타임라인) goes first: premise + its latest timeline lines
         r = _topic_memory(conn, t, scopes)
         if r:
-            lines_top.append(topic_block(dict(r), TOPIC_TIMELINE_LINES))
-    head = "[주제 기억 — 키워드: %s · 최신순. 로컬 파일·옛 메모와 다르면 이 최신 기억과 라이브 원본을 먼저 믿어. 더: mem expand <id>]" % ", ".join(chosen)
-    lines = [head] + lines_top
-    used, seen_hash = sum(len(x) + 1 for x in lines), set()
+            block = topic_block(dict(r), TOPIC_TIMELINE_LINES)
+            if used + len(block) + 1 <= max_chars:  # dream blocks count toward max_chars like the row lines
+                lines_top.append(block)
+                used += len(block) + 1
+    lines += lines_top
     from . import stale  # 옛 상태 labels (stale imports store)
     olds = stale.marks_for(conn, [r["id"] for r in rows])
     newest = max((ts_epoch(r["ts"]) for r in rows), default=0.0)
