@@ -38,6 +38,8 @@ final class AppModel: ObservableObject {
     @Published var practice: RemotePractice?
     @Published var queue = ChatQueue.load()
     @Published var chatProblem: String?
+    /// The owner's own service and admin links (phone only).
+    let links: OwnerLinkStore
     var chatCursor = ""
     var sending = false
 
@@ -54,6 +56,7 @@ final class AppModel: ObservableObject {
 
     init(arguments: UserDefaults = .standard) {
         fakeData = arguments.bool(forKey: "FakeData")
+        links = fakeData ? OwnerLinkStore(memory: FakeData.links) : OwnerLinkStore()
         if let mode = arguments.string(forKey: "ChatMode").flatMap(ChatMode.init) { chatMode = mode }
         if fakeData {
             mac = FakeData.mac

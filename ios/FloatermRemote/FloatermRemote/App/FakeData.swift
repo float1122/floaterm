@@ -50,6 +50,9 @@ enum FakeData {
         return nil
     }
 
+    /// One sample owner link (example.com only).
+    static let links = [OwnerLink(name: "예시 서비스", url: URL(string: "https://example.com")!)]
+
     static func text(for pane: String) -> RemotePaneText? {
         guard let row = panes.first(where: { $0.id == pane }) else { return nil }
         let body = (1...18).map { "  line \($0) of earlier output" }.joined(separator: "\n") + "\n" + (row.tail ?? "")

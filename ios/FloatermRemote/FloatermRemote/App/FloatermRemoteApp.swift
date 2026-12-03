@@ -22,8 +22,8 @@ struct FloatermRemoteApp: App {
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
-    /// `-Screen profile` opens on 설정 for screenshots.
-    @State private var tab = UserDefaults.standard.string(forKey: "Screen") == "profile" ? 2 : 0
+    /// `-Screen profile` opens on 설정 and `-Screen dashboard` on 대시보드, for screenshots.
+    @State private var tab = ["profile": 2, "dashboard": 1][UserDefaults.standard.string(forKey: "Screen") ?? ""] ?? 0
 
     var body: some View {
         if model.locked {
