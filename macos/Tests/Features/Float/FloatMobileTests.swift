@@ -27,6 +27,18 @@ final class MobileScreens {
     func text(_ id: String) -> String? { lock.lock(); defer { lock.unlock() }; reads += 1; return texts[id] }
 }
 
+/// Fake pane commands (stage 4): records each call and answers with `outcome`.
+final class MobileCommands {
+    private let lock = NSLock()
+    private var items: [String] = []
+    var outcome: FloatMobileCommandOutcome = .ok
+    var controllerPanes: Set<String> = []
+    var prompts: [String: [String: Any]] = [:]
+    var profiles: [[String: Any]] = [["profileID": "p1", "profileName": "Account 1"], ["profileID": "p2", "profileName": "Account 2"]]
+    func call(_ text: String) -> FloatMobileCommandOutcome { lock.lock(); defer { lock.unlock() }; items.append(text); return outcome }
+    func calls() -> [String] { lock.lock(); defer { lock.unlock() }; return items }
+}
+
 final class MobileWhois {
     var table: [String: String] = ["100.64.0.20": "nodekey:phone", "100.64.0.21": "nodekey:other", "100.64.0.22": "nodekey:third"]
 }
@@ -47,6 +59,7 @@ struct MobileHarness {
     let avatars: FloatAvatarStore
     /// Temp practice records (never the user's).
     let practice: FloatPracticeStore
+    let commands: MobileCommands
 
     static func make(code: String = "K7P2QX9M", panes: [[String: Any]]? = nil) -> MobileHarness {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-mobile-\(UUID().uuidString)", isDirectory: true)
@@ -85,6 +98,14 @@ struct MobileHarness {
         let practice = FloatPracticeStore(directory: dir.appendingPathComponent("practice", isDirectory: true), config: FloatPracticeConfig(),
                                           now: { clock.now }, scrub: { registry.scrub($0) })
         env.practice = practice
+        let commands = MobileCommands()
+        env.sendText = { commands.call("send:\($0):\($1)") }
+        env.answerPrompt = { commands.call("answer:\($0):\($1):\($2)") }
+        env.resume = { commands.call("resume:\($0)") }
+        env.switchAccount = { commands.call("switch:\($0):\($1)") }
+        env.isController = { commands.controllerPanes.contains($0) }
+        env.prompt = { commands.prompts[$0] }
+        env.profiles = { commands.profiles }
         env.makeCode = { code }
         env.listens = false
         env.paneText = { id, _ in screens.text(id) }
@@ -97,7 +118,7 @@ struct MobileHarness {
         }
         return MobileHarness(server: FloatMobileServer(environment: env), clock: clock, events: events, dir: dir,
                              macKey: macKey, whois: whois, screens: screens, registry: registry, eventLog: eventLog,
-                             chatConfig: chatConfig, asks: asks, avatars: avatars, practice: practice)
+                             chatConfig: chatConfig, asks: asks, avatars: avatars, practice: practice, commands: commands)
     }
 
     var devicesFile: URL { dir.appendingPathComponent("mobile-devices.json") }
@@ -590,7 +611,7 @@ struct FloatMobileRequestTests {
         #expect(h.events.types().contains("mobile_denied"))
         let later = h.server.handle(phone.request("POST", "/v1/panes/P1/send", json: ["text": "ls"], key: "b", now: h.clock.now),
                                     remoteIP: phone.ip).response
-        #expect(later.status == 501)
+        #expect(later.status == 200)
         #expect(h.server.handle(phone.request("GET", "/v1/nope", now: h.clock.now), remoteIP: phone.ip).response.status == 404)
     }
 

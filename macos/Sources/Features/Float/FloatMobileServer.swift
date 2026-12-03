@@ -103,6 +103,16 @@ struct FloatMobileEnvironment {
     var avatars: FloatAvatarStore? = nil
     /// Practice records per session role (read only from the phone); nil = none.
     var practice: FloatPracticeStore? = nil
+    /// Pane commands (§10.4–10.6): the Mac's own tools with their own gates. Called from a connection thread.
+    var sendText: (_ paneID: String, _ text: String) -> FloatMobileCommandOutcome = { _, _ in .notFound }
+    var answerPrompt: (_ paneID: String, _ hash: String, _ choice: Int) -> FloatMobileCommandOutcome = { _, _, _ in .notFound }
+    var resume: (_ paneID: String) -> FloatMobileCommandOutcome = { _ in .notFound }
+    var switchAccount: (_ paneID: String, _ profileID: String) -> FloatMobileCommandOutcome = { _, _ in .notFound }
+    var isController: (_ paneID: String) -> Bool = { _ in false }
+    /// The open permission dialog of an asking pane (masked), nil when none.
+    var prompt: (_ paneID: String) -> [String: Any]? = { _ in nil }
+    /// The logins a pane can switch to: `profileID` and `profileName` only.
+    var profiles: () -> [[String: Any]] = { [] }
     /// False in unit tests: no socket is opened.
     var listens = true
 
@@ -135,6 +145,15 @@ struct FloatMobileEnvironment {
         env.asks = .shared
         env.avatars = FloatAvatarStore()
         env.practice = .shared
+        env.sendText = { FloatMobileLiveCommands.sendText(paneID: $0, text: $1) }
+        env.answerPrompt = { FloatMobileLiveCommands.answerPrompt(paneID: $0, hash: $1, choice: $2) }
+        env.resume = { FloatMobileLiveCommands.resume(paneID: $0) }
+        env.switchAccount = { FloatMobileLiveCommands.switchAccount(paneID: $0, profileID: $1) }
+        env.isController = { id in
+            Thread.isMainThread ? FloatController.isController(id) : DispatchQueue.main.sync { FloatController.isController(id) }
+        }
+        env.prompt = { FloatMobileLiveCommands.prompt(paneID: $0) }
+        env.profiles = { FloatMobileLiveCommands.profiles() }
         env.eventsEnd = {
             let attributes = try? FileManager.default.attributesOfItem(atPath: FloatEventLog.shared.file.path)
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
@@ -301,6 +320,8 @@ final class FloatMobileServer {
     private var listener: FloatMobileListener?
     private var listenerBinding: (address: String, port: UInt16)?
     private var timer: Timer?
+    /// clientIDs of sends that went through (a retry never types twice).
+    let sentBook = FloatMobileSentBook()
 
     init(environment: FloatMobileEnvironment) {
         env = environment
@@ -824,7 +845,7 @@ final class FloatMobileServer {
         case ("GET", 1, "panes"): return ("panes", .read, true)
         case ("GET", 3, "panes") where rest[2] == "text": return ("pane_text", .read, true)
         case ("POST", 3, "panes") where ["send", "prompt-answer", "resume", "switch-account"].contains(rest[2]):
-            return ("pane_" + rest[2], .write, false)
+            return ("pane_" + rest[2], .write, true)
         case ("GET", 1, "events"): return ("events", .read, true)
         case ("GET", 1, "todos"): return ("todos", .read, false)
         case ("POST", 1, "todos"): return ("todo_add", .write, false)
@@ -938,7 +959,11 @@ final class FloatMobileServer {
             changed()
             return .upgrade(FloatMobileWebSocket.upgradeResponse(key: wsKey), session)
         case "panes":
-            return sealed(200, ["panes": env.panes().map { Self.mobilePane($0, scrub: env.scrub) }])
+            return sealed(200, ["panes": mobilePaneRows(), "profiles": env.profiles()])
+        case "pane_send", "pane_prompt-answer", "pane_resume", "pane_switch-account":
+            let answer = commandAnswer(route.name, paneID: request.path.split(separator: "/")[2].description, payload: payload,
+                                       device: deviceID)
+            return sealed(answer.status, answer.body)
         case "pane_text":
             let answer = paneTextAnswer(paneID: request.path.split(separator: "/")[2].description, query: request.query)
             return sealed(answer.status, answer.body)
@@ -1130,7 +1155,7 @@ final class FloatMobileServer {
 
     /// The `panes` topic rows: the GET /v1/panes fields plus, when asked, each card's last lines.
     func panesMessage(tail: Int) -> [String: Any] {
-        var rows = env.panes().map { Self.mobilePane($0, scrub: env.scrub) }
+        var rows = mobilePaneRows()
         if tail > 0 {
             rows = rows.map { row in
                 var row = row
