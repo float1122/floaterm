@@ -32,24 +32,49 @@ enum FloatMobileCommandOutcome: Equatable {
 }
 
 /// Remembers the clientIDs of sends that went through, so a retried request never types twice.
+/// A clientID is reserved before the send starts (check and reserve under one lock), so two requests
+/// racing with the same clientID never both reach the pane. A refused send releases its reservation.
 final class FloatMobileSentBook {
     static let memory: TimeInterval = 600
     static let maxEntries = 512
+
+    enum Reservation: Equatable {
+        /// Nobody holds this clientID: the caller owns it now and must `confirm` or `release` it.
+        case reserved
+        /// Another request with this clientID is still sending.
+        case inFlight
+        /// A send with this clientID already went through.
+        case sent
+    }
+
     private let lock = NSLock()
     private var sent: [String: Date] = [:]
+    private var pending: Set<String> = []
 
-    func contains(_ key: String, now: Date) -> Bool {
+    func reserve(_ key: String, now: Date) -> Reservation {
         lock.lock()
         defer { lock.unlock() }
         sent = sent.filter { now.timeIntervalSince($0.value) < Self.memory }
-        return sent[key] != nil
+        if sent[key] != nil { return .sent }
+        if pending.contains(key) { return .inFlight }
+        pending.insert(key)
+        return .reserved
     }
 
-    func add(_ key: String, now: Date) {
+    /// The reserved send went through: remember it for `memory` seconds.
+    func confirm(_ key: String, now: Date) {
         lock.lock()
         defer { lock.unlock() }
+        pending.remove(key)
         if sent.count >= Self.maxEntries, let oldest = sent.min(by: { $0.value < $1.value }) { sent[oldest.key] = nil }
         sent[key] = now
+    }
+
+    /// The reserved send did not go through: a retry with the same clientID may try again.
+    func release(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.remove(key)
     }
 }
 
@@ -76,13 +101,24 @@ extension FloatMobileServer {
                 return Self.refusal(.badRequest, reason: problem)
             }
             let key = (clientID as? String).map { "\(device)|\(paneID)|\($0)" }
-            if let key, sentBook.contains(key, now: env.now()) {
-                fields["result"] = "duplicate"
-                env.record("mobile_send", fields)
-                return (200, ["sent": true, "duplicate": true])
+            if let key {
+                switch sentBook.reserve(key, now: env.now()) {
+                case .reserved: break
+                case .sent:
+                    fields["result"] = "duplicate"
+                    env.record("mobile_send", fields)
+                    return (200, ["sent": true, "duplicate": true])
+                case .inFlight:
+                    let outcome = FloatMobileCommandOutcome.refused("같은 요청을 아직 보내는 중이야. 잠시 뒤 다시 확인해 줘")
+                    fields["result"] = outcome.result
+                    env.record("mobile_send", fields)
+                    return Self.answer(outcome, ok: [:])
+                }
             }
             let outcome = env.sendText(paneID, text)
-            if outcome == .ok, let key { sentBook.add(key, now: env.now()) }
+            if let key {
+                if outcome == .ok { sentBook.confirm(key, now: env.now()) } else { sentBook.release(key) }
+            }
             fields["result"] = outcome.result
             env.record("mobile_send", fields)
             return Self.answer(outcome, ok: ["sent": true])

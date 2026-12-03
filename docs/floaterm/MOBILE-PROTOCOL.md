@@ -475,7 +475,9 @@ folders, session ids and any other key are never sent. Every string is masked li
 done, with no subagent or background shell → otherwise `409 busy` with `reason` (the Mac's own words, e.g.
 "Claude가 아직 작업 중이거나 답을 기다리는 중이라 안 보냈어 (state: running)"). There is no mobile bypass of this gate.
 `clientID` is optional; a send that went through is remembered for 10 minutes per device, pane and clientID,
-and a repeat answers `200 {"sent":true,"duplicate":true}` without typing again. A refused send is not remembered.
+and a repeat answers `200 {"sent":true,"duplicate":true}` without typing again. The clientID is reserved before
+the send starts, so a second request with the same clientID while the first is still sending is `409 busy` with
+`reason` and never types. A refused send releases the clientID, so a retry tries again.
 
 Command error bodies (§10.4–10.6) are the usual `{"error":{…}}` plus a top-level `"reason"` string the app shows
 as is. Reasons are fixed Mac texts; they never echo the request.

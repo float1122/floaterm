@@ -128,6 +128,53 @@ struct FloatMobileCommandTests {
         #expect(h.commands.calls().count == 3)
     }
 
+    @Test func twoConcurrentSendsWithTheSameClientIDTypeOnce() {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        // The first send stays inside the Mac tool until the second request has its answer.
+        h.commands.during = { _ in
+            entered.signal()
+            _ = release.wait(timeout: .now() + 30)
+        }
+        let payload: [String: Any] = ["text": "ls", "clientID": "client-0009"]
+        let firstDone = DispatchSemaphore(value: 0)
+        let firstBox = FloatMobileOutcomeBox()
+        // A thread of its own: a busy GCD pool (the whole suite runs in parallel) must not delay it.
+        Thread {
+            let first = h.server.commandAnswer("pane_send", paneID: "P1", payload: payload, device: phone.device)
+            firstBox.set(first.status == 200 ? .ok : .failed("\(first.status)"))
+            firstDone.signal()
+        }.start()
+        #expect(entered.wait(timeout: .now() + 30) == .success)
+        h.commands.during = nil
+        let second = h.server.commandAnswer("pane_send", paneID: "P1", payload: payload, device: phone.device)
+        release.signal()
+        #expect(firstDone.wait(timeout: .now() + 30) == .success)
+        #expect(firstBox.value == .ok)
+        #expect(second.status == 409)
+        #expect(Self.error(second.body).code == "busy")
+        #expect(Self.error(second.body).reason?.isEmpty == false)
+        #expect(h.commands.calls() == ["send:P1:ls"])
+        // Once the first went through, the same clientID is a duplicate, still typed once.
+        let third = h.server.commandAnswer("pane_send", paneID: "P1", payload: payload, device: phone.device)
+        #expect(third.status == 200)
+        #expect(third.body["duplicate"] as? Bool == true)
+        #expect(h.commands.calls().count == 1)
+    }
+
+    @Test func aRefusedSendReleasesItsClientIDReservation() {
+        let book = FloatMobileSentBook()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(book.reserve("k", now: now) == .reserved)
+        #expect(book.reserve("k", now: now) == .inFlight)
+        book.release("k")
+        #expect(book.reserve("k", now: now) == .reserved)
+        book.confirm("k", now: now)
+        #expect(book.reserve("k", now: now) == .sent)
+        #expect(book.reserve("k", now: now.addingTimeInterval(FloatMobileSentBook.memory + 1)) == .reserved)
+    }
+
     @Test func unknownPaneIsNotFound() {
         let (h, phone) = FloatMobileRequestTests.ready()
         h.commands.outcome = .notFound

@@ -35,7 +35,17 @@ final class MobileCommands {
     var controllerPanes: Set<String> = []
     var prompts: [String: [String: Any]] = [:]
     var profiles: [[String: Any]] = [["profileID": "p1", "profileName": "Account 1"], ["profileID": "p2", "profileName": "Account 2"]]
-    func call(_ text: String) -> FloatMobileCommandOutcome { lock.lock(); defer { lock.unlock() }; items.append(text); return outcome }
+    /// Runs inside each call after it is recorded, outside the lock (a test can hold a send in flight).
+    var during: ((String) -> Void)?
+    func call(_ text: String) -> FloatMobileCommandOutcome {
+        lock.lock()
+        items.append(text)
+        let result = outcome
+        let hook = during
+        lock.unlock()
+        hook?(text)
+        return result
+    }
     func calls() -> [String] { lock.lock(); defer { lock.unlock() }; return items }
 }
 
