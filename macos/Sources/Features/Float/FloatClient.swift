@@ -90,7 +90,8 @@ enum FloatClientAdapters {
         }
 
         /// Typed argv are quoted once; custom shell programs retain their exact bytes.
-        func nonClaudeInput(command: String, client: FloatClient? = nil) -> String {
+        func nonClaudeInput(command: String, client: FloatClient? = nil,
+                            clientDirectory: (String) -> String? = FloatShell.clientDirectory) -> String {
             let cleanup = "unset $(/usr/bin/env | /usr/bin/sed -n 's/^\\(CLAUDE_[A-Za-z0-9_]*\\)=.*/\\1/p') ANTHROPIC_API_KEY; "
             if case .unknown = client, FloatClaudeCommand.isClaude(command.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 return cleanup + "printf '%s\\n' '알 수 없는 클라이언트: Claude 실행 차단'\n"
@@ -98,11 +99,17 @@ enum FloatClientAdapters {
             let program: String
             switch self {
             case .codex: program = "codex"
-            // UNVERIFIED: Gemini CLI launch/options require installed-version validation.
-            case .gemini: program = "gemini"
+            case .gemini:
+                let first = (try? Self.arguments(command: command, program: ""))?.first
+                if let first, first == "gemini" || first == "agy" {
+                    program = first
+                } else {
+                    program = clientDirectory("agy") != nil ? "agy"
+                        : (clientDirectory("gemini") != nil ? "gemini" : "agy")
+                }
             default: return cleanup + command + "\n"
             }
-            let directory = FloatShell.clientDirectory(program)
+            let directory = clientDirectory(program)
             let executable = directory.map { $0 + "/" + program } ?? program
             guard let arguments = try? Self.arguments(command: command, program: program) else {
                 return cleanup + "printf '%s\\n' '명령 오류: 따옴표 또는 이스케이프 확인 필요'\n"

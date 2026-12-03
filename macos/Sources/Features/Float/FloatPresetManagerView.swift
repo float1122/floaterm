@@ -103,7 +103,7 @@ private struct FloatPresetEditor: View {
             Picker("클라이언트", selection: clientSelection) {
                 Text("Claude Code").tag(FloatClient.claude)
                 Text("Codex").tag(FloatClient.codex)
-                Text("Gemini").tag(FloatClient.gemini)
+                Text("Gemini (Antigravity)").tag(FloatClient.gemini)
                 Text("Custom").tag(FloatClient.custom)
             }
             fieldBlock("명령") {
@@ -169,7 +169,7 @@ private struct FloatPresetEditor: View {
             switch client {
             case .claude: draft.command = "claude"
             case .codex: draft.command = "codex"
-            case .gemini: draft.command = "gemini"
+            case .gemini: draft.command = "agy"
             default: draft.command = ""
             }
         })

@@ -83,6 +83,50 @@ final class FloatClientTests: XCTestCase {
         XCTAssertTrue(FloatClientAdapters.LaunchAdapter.custom.nonClaudeInput(command: command).hasSuffix(command + "\n"))
     }
 
+    func testGeminiResolutionOrderAndMissingExecutable() {
+        let adapter = FloatClientAdapters.LaunchAdapter.gemini
+        var lookedUp: [String] = []
+        let preferred = adapter.nonClaudeInput(command: "", clientDirectory: { program in
+            lookedUp.append(program)
+            return "/fixture/bin"
+        })
+        XCTAssertTrue(preferred.contains("then '/fixture/bin/agy';"))
+        XCTAssertFalse(lookedUp.contains("gemini"))
+        let fallback = adapter.nonClaudeInput(command: "", clientDirectory: {
+            $0 == "gemini" ? "/fixture/bin" : nil
+        })
+        XCTAssertTrue(fallback.contains("then '/fixture/bin/gemini';"))
+        let missing = adapter.nonClaudeInput(command: "", clientDirectory: { _ in nil })
+        XCTAssertTrue(missing.contains("if command -v 'agy'"))
+        XCTAssertTrue(missing.contains("else printf '%s\\n' '실행 파일 없음: agy'; fi"))
+    }
+
+    func testGeminiPreservesExplicitProgramAndQuotesArguments() {
+        let adapter = FloatClientAdapters.LaunchAdapter.gemini
+        for program in ["agy", "gemini"] {
+            let input = adapter.nonClaudeInput(command: program + " --model x --effort high",
+                                              clientDirectory: { _ in "/fixture/bin" })
+            XCTAssertTrue(input.contains("then '/fixture/bin/" + program
+                + "' '--model' 'x' '--effort' 'high';"))
+            let missing = adapter.nonClaudeInput(command: program, clientDirectory: { _ in nil })
+            XCTAssertTrue(missing.contains("if command -v '" + program + "'"))
+        }
+        let defaultInput = adapter.nonClaudeInput(command: "--model x --effort high",
+                                                 clientDirectory: { _ in nil })
+        XCTAssertTrue(defaultInput.contains("then 'agy' '--model' 'x' '--effort' 'high';"))
+    }
+
+    func testGeminiPaneHasNoClaudeEnvironment() {
+        let launch = FloatLaunch(presetName: "Gemini", command: "agy --model x --effort high", client: .gemini)
+        let restored = FloatPresetLauncher.restoration(of: launch, workingDirectory: "/tmp", autoMemoryOff: true)
+        let environment = FloatClientAdapters.surfaceEnvironment(
+            restored.config.environmentVariables.merging(["CLAUDE_FUTURE": "secret"]) { _, inherited in inherited },
+            client: restored.config.client)
+        XCTAssertFalse(environment.keys.contains { $0.hasPrefix("CLAUDE_") })
+        XCTAssertEqual(environment["FLOATTERM_ISOLATE_CLAUDE"], "1")
+        XCTAssertTrue(restored.config.initialInput?.hasPrefix("unset ") ?? false)
+    }
+
     func testNonClaudeEnvironmentIsolation() {
         let inherited = ["CLAUDE_CONFIG_DIR": "private", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
                          "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "20",
