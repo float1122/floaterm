@@ -58,6 +58,10 @@ final class AppModel: ObservableObject {
     @Published var settings: RemoteSettings?
     @Published var settingsProblem: String?
     @Published var settingsLoading = false
+    @Published var devices: [RemoteDevice] = []
+    @Published var devicesProblem: String?
+    @Published var devicesLoading = false
+    private var devicesRefreshAgain = false
     private var settingsRefreshAgain = false
     @Published var queue = ChatQueue.load()
     @Published var chatProblem: String?
@@ -77,7 +81,7 @@ final class AppModel: ObservableObject {
     /// Lines of tail on each card of 화면으로 보기.
     static let cardLines = 12
 
-    init(arguments: UserDefaults = .standard) {
+    init(arguments: UserDefaults = .standard, client: RemoteClient? = nil) {
         #if DEBUG
         fakeData = arguments.bool(forKey: "FakeData") || ProcessInfo.processInfo.arguments.contains("-fake")
         #else
@@ -99,6 +103,9 @@ final class AppModel: ObservableObject {
             practice = FakeData.practice
             dashboardCards = FakeData.dashboard
             settings = FakeData.settings
+            #if DEBUG
+            devices = FakeData.devices
+            #endif
             queue = ChatQueue()
             if let pane = arguments.string(forKey: "OpenPane") {
                 openPane = pane
@@ -107,6 +114,32 @@ final class AppModel: ObservableObject {
         } else {
             mac = PairedMac.load()
             locked = mac != nil
+        }
+        self.client = client
+    }
+
+    func loadDevices() async {
+        #if DEBUG
+        if fakeData { return }
+        #endif
+        guard let client, !locked else { return }
+        guard !devicesLoading else { devicesRefreshAgain = true; return }
+        devicesLoading = true
+        defer {
+            devicesLoading = false
+            if devicesRefreshAgain {
+                devicesRefreshAgain = false
+                Task { await self.loadDevices() }
+            }
+        }
+        do {
+            let latest = try await client.devices()
+            guard self.client === client, !locked else { return }
+            devices = latest
+            devicesProblem = nil
+        } catch {
+            guard self.client === client, !locked else { return }
+            devicesProblem = Self.describe(error)
         }
     }
 
@@ -299,6 +332,8 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "PushRegistrationDigest")
         settings = nil
         settingsProblem = nil
+        devices = []
+        devicesProblem = nil
         link = .unpaired
     }
 
@@ -310,6 +345,8 @@ final class AppModel: ObservableObject {
             pushBook = RemotePushBook()
             settings = nil
             settingsProblem = nil
+            devices = []
+            devicesProblem = nil
         }
         self.mac = mac
         locked = false

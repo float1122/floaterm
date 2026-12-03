@@ -18,8 +18,6 @@ struct SettingsTab: View {
                         LabeledContent("이름", value: mac.name.isEmpty ? mac.host : mac.name)
                         LabeledContent("주소", value: "\(mac.host):\(mac.port)")
                         LabeledContent("이 기기", value: String(mac.device.prefix(8)))
-                        Button("맥과 연결 해제", role: .destructive) { confirmUnpair = true }
-                            .disabled(model.link != .connected || model.locked)
                         Button("이 폰에서 연결 지우기", role: .destructive) { confirmForget = true }
                     } else {
                         Text("연결된 맥이 없어").foregroundStyle(.secondary)
@@ -27,6 +25,21 @@ struct SettingsTab: View {
                     }
                 }
                 if model.mac != nil {
+                    Section("기기") {
+                        ForEach(model.devices) { device in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(device.name + (device.isSelf ? " · 이 폰" : ""))
+                                Text(device.id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }
+                        }
+                        if model.devicesLoading { ProgressView() }
+                        if let problem = model.devicesProblem { Text(problem).foregroundStyle(.orange) }
+                        Text("다른 기기 해제는 Mac에서").font(.caption).foregroundStyle(.secondary)
+                        Button("이 폰 연결 해제", role: .destructive) { confirmUnpair = true }
+                            .disabled(model.link != .connected || model.locked)
+                        Button("기기 목록 새로고침") { Task { await model.loadDevices() } }
+                            .disabled(model.devicesLoading || model.locked)
+                    }
                     Section("알림") {
                         Button("알림 허용 및 등록") { Task { await model.enableNotifications() } }
                         Toggle("알림 미리보기", isOn: $model.pushPreview)
@@ -97,15 +110,21 @@ struct SettingsTab: View {
             .sheet(item: $pending) { edit in
                 SettingsConfirmSheet(pending: edit, onDone: clearDraft)
             }
-            .task { await model.loadSettings() }
-            .refreshable { await model.loadSettings() }
+            .task { await model.loadSettings(); await model.loadDevices() }
+            .refreshable { await model.loadSettings(); await model.loadDevices() }
             .onChange(of: model.settings?.revision) { _, revision in
                 if pending == nil, !changes.isEmpty, revision != draftRevision {
                     clearDraft()
                     model.settingsProblem = RemoteSettings.conflictMessage
                 }
             }
-            .onChange(of: model.mac) { _, _ in clearDraft() }
+            .onChange(of: model.mac) { _, mac in
+                clearDraft()
+                if mac == nil { pairing = true }
+            }
+            .onChange(of: model.link) { _, link in
+                if link == .connected { Task { await model.loadDevices() } }
+            }
             .confirmationDialog("맥에서 이 폰과 푸시 등록을 지울까?", isPresented: $confirmUnpair, titleVisibility: .visible) {
                 Button("Face ID로 연결 해제", role: .destructive) { Task { await model.unpairMac() } }
             }

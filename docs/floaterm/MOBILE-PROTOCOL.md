@@ -406,7 +406,7 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/practice` | read | S3b |
 | `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | S5 |
 | `GET /v1/settings`, `PATCH /v1/settings` | read / write | S6 |
-| `GET /v1/devices` | read | Later |
+| `GET /v1/devices` | read | S9 |
 | `DELETE /v1/devices/{id}` | write (self only) | S8 |
 | `POST /v1/push/register` | write | S8 |
 
@@ -991,10 +991,20 @@ Providers must use their existing save paths, leave their store unchanged on a f
 captured state on rollback, and only expose allowlisted non-secret values. Auto-switch/auto-control groups
 are not part of this public build, and no stand-ins are created.
 
-### 10.13 Devices — Later
+### 10.13 Devices — S9
 
 `GET /v1/devices` → `{"devices":[{"id":"<hex16>","name":"Phone","pairedAt":"…","expiresAt":"…","lastSeen":"…","self":true}]}`.
 `DELETE /v1/devices/{id}` (write, S8): only the calling device itself (to unpair from the phone), returning `200 {}`. It removes the push registration too.
+The read response includes all entries in the existing paired-device store, including expired entries,
+with exactly `id`, `name`, `pairedAt`, `expiresAt`, `lastSeen`, and `self` per device. `id` is the existing
+16 lowercase hex device ID; no keys, node keys, IP addresses, or tailnet names are exposed as fields.
+`name` passes through the mobile text redactor. Dates are ISO 8601 strings; `lastSeen` is `null` until
+seen since this server started. Existing authenticated session/HTTP/WebSocket activity updates it in
+memory only, with no additional device-file writes. `self` identifies the requesting phone.
+
+The phone's Settings ▸ 기기 lists devices and marks this phone. “이 폰 연결 해제” uses the existing
+Face ID write confirmation, clears the local pairing and keys only after authenticated success, and
+returns to pairing. Other devices are read-only with “다른 기기 해제는 Mac에서”.
 Revoking other devices is done on the Mac.
 
 ### 10.14 Push and alert levels — S8

@@ -926,7 +926,7 @@ final class FloatMobileServer {
         case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, true)
         case ("GET", 1, "settings"): return ("settings", .read, true)
         case ("PATCH", 1, "settings"): return ("settings_patch", .write, true)
-        case ("GET", 1, "devices"): return ("devices", .read, false)
+        case ("GET", 1, "devices"): return ("devices", .read, true)
         case ("DELETE", 2, "devices"): return ("device_delete", .write, true)
         case ("POST", 2, "push") where rest[1] == "register": return ("push_register", .write, true)
         default: return nil
@@ -1068,6 +1068,16 @@ final class FloatMobileServer {
                 env.record("mobile_denied", ["route": "todo_add", "reason": "bad_request"])
             }
             return sealed(answer.status, answer.body)
+        case "devices":
+            // Copy under the lock; registry redaction can dispatch to the main thread.
+            let rows = locked { file.devices.map { ($0, lastSeen[$0.id]) } }
+            return sealed(200, ["devices": rows.map { device, seen -> [String: Any] in
+                ["id": device.id, "name": FloatMobileText.redact(device.name, scrub: env.scrub).text,
+                 "pairedAt": FloatMobileProtocol.timestamp(device.pairedAt),
+                 "expiresAt": FloatMobileProtocol.timestamp(device.expiresAt),
+                 "lastSeen": seen.map { FloatMobileProtocol.timestamp($0) as Any } ?? NSNull(),
+                 "self": device.id == deviceID]
+            }])
         case "device_delete":
             guard request.path.split(separator: "/").last.map(String.init) == deviceID else {
                 return sealed(403, FloatMobileError.forbidden.body)

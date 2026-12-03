@@ -23,7 +23,8 @@ final class RemoteTodosPushTests: XCTestCase {
         XCTAssertEqual(add.body["note"] as? String, "Example note")
     }
 
-    private func client(response: [String: Any], inspect: @escaping (RemoteCommandTests.SentRequest, [String: Any]) throws -> Void) -> RemoteClient {
+    private func client(response: [String: Any], status: Int = 200,
+                        inspect: @escaping (RemoteCommandTests.SentRequest, [String: Any]) throws -> Void) -> RemoteClient {
         let keys = RemoteKeyStore.Keys(sign: SoftwareSigner(key: P256.Signing.PrivateKey()), bio: SoftwareSigner(key: P256.Signing.PrivateKey()),
                                        kx: Curve25519.KeyAgreement.PrivateKey())
         let mac = PairedMac(host: "mac.example-tailnet.ts.net", port: 47822, name: "Example", device: keys.device, macKx: "", expiresAt: "")
@@ -44,7 +45,7 @@ final class RemoteTodosPushTests: XCTestCase {
             try inspect(request, body)
             let sealed = try XCTUnwrap(RemoteProtocol.seal(try JSONSerialization.data(withJSONObject: response), key: session.keys.m2c,
                                                          direction: .m2c, channel: .http, session: session.id, seq: seq))
-            return RemoteHTTPResponse(status: 200, headers: ["content-type": "application/octet-stream", "x-ft-seq": String(seq)], body: sealed)
+            return RemoteHTTPResponse(status: status, headers: ["content-type": "application/octet-stream", "x-ft-seq": String(seq)], body: sealed)
         }
         return client
     }
@@ -91,4 +92,98 @@ final class RemoteTodosPushTests: XCTestCase {
         XCTAssertNil(RemoteNotificationRoute(["kind": "unknown", "id": "example-1", "level": "normal"]))
         XCTAssertNil(RemoteNotificationRoute(["kind": "chat", "id": "../../other", "level": "normal"]))
     }
+
+    private var deviceRow: [String: Any] {
+        ["id": "0123456789abcdef", "name": "Example phone", "pairedAt": "2026-01-01T00:00:00Z",
+         "expiresAt": "2027-03-01T00:00:00Z", "lastSeen": NSNull(), "self": true]
+    }
+
+    func testDeviceDecodeAndReadUsesEverydayKey() async throws {
+        let own = try XCTUnwrap(RemoteDevice(deviceRow))
+        XCTAssertTrue(own.isSelf)
+        XCTAssertNil(own.lastSeen)
+        var other = deviceRow
+        other["id"] = "fedcba9876543210"
+        other["self"] = false
+        other["lastSeen"] = "2026-12-04T00:00:00Z"
+        XCTAssertFalse(try XCTUnwrap(RemoteDevice(other)).isSelf)
+        XCTAssertEqual(RemoteDevice(other)?.lastSeen, "2026-12-04T00:00:00Z")
+        let reader = client(response: ["devices": [deviceRow, other]]) { request, body in
+            XCTAssertEqual(request.line, "GET /v1/devices HTTP/1.1")
+            XCTAssertEqual(request.headers["x-ft-key"], "n")
+            XCTAssertTrue(body.isEmpty)
+        }
+        let devices = try await reader.devices()
+        XCTAssertEqual(devices.map(\.id), [own.id, "fedcba9876543210"])
+        for (field, value) in [("id", "not-an-id"), ("pairedAt", "not-a-date"), ("expiresAt", "not-a-date"),
+                               ("lastSeen", "not-a-date"), ("self", "true")] {
+            var invalid = deviceRow
+            invalid[field] = value
+            XCTAssertNil(RemoteDevice(invalid), field)
+        }
+        var invalid = deviceRow
+        invalid["self"] = 1
+        XCTAssertNil(RemoteDevice(invalid))
+        invalid = deviceRow
+        invalid["lastSeen"] = nil
+        XCTAssertNil(RemoteDevice(invalid))
+    }
+
+    func testDeviceListRefusesMalformedRowsAndDuplicateIDs() async throws {
+        var invalid = deviceRow
+        invalid["id"] = "bad"
+        for rows in [[invalid], [deviceRow, deviceRow]] {
+            let reader = client(response: ["devices": rows]) { _, _ in }
+            do {
+                _ = try await reader.devices()
+                XCTFail("Malformed device list accepted")
+            } catch RemoteClientError.malformed { }
+        }
+    }
+
+    #if DEBUG
+    /// A memory-only stand-in for local pairing/key storage; tests never touch the Keychain.
+    private final class MemoryPairingStore {
+        var hasKeys = true
+        var forgetCount = 0
+        func forget() { hasKeys = false; forgetCount += 1 }
+    }
+
+    @MainActor
+    func testSelfUnpairUsesBiometricKeyAndClearsInjectedKeyStore() async throws {
+        let store = MemoryPairingStore()
+        let writer = client(response: [:]) { request, _ in
+            XCTAssertEqual(request.line, "DELETE /v1/devices/0123456789abcdef HTTP/1.1")
+            XCTAssertEqual(request.headers["x-ft-key"], "b")
+            XCTAssertTrue(store.hasKeys, "Local keys must survive until authenticated success")
+        }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "unpair-tests-\(UUID().uuidString)"))
+        defaults.set(true, forKey: "FakeData")
+        let model = AppModel(arguments: defaults, client: writer)
+        model.forgetStored = { store.forget() }
+        XCTAssertFalse(model.devices.isEmpty)
+        await model.unpairMac()
+        XCTAssertFalse(store.hasKeys)
+        XCTAssertEqual(store.forgetCount, 1)
+        XCTAssertNil(model.mac)
+        XCTAssertNil(model.client)
+        XCTAssertEqual(model.link, .unpaired)
+        XCTAssertTrue(model.devices.isEmpty)
+    }
+
+    @MainActor
+    func testUnpairRefusalKeepsInjectedKeysAndPairing() async throws {
+        let store = MemoryPairingStore()
+        let writer = client(response: ["error": ["code": "forbidden"]], status: 403) { _, _ in }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "unpair-refused-tests-\(UUID().uuidString)"))
+        defaults.set(true, forKey: "FakeData")
+        let model = AppModel(arguments: defaults, client: writer)
+        model.forgetStored = { store.forget() }
+        await model.unpairMac()
+        XCTAssertTrue(store.hasKeys)
+        XCTAssertEqual(store.forgetCount, 0)
+        XCTAssertNotNil(model.mac)
+        XCTAssertNotNil(model.settingsProblem)
+    }
+    #endif
 }

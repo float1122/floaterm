@@ -2,6 +2,14 @@ import Foundation
 
 /// Made-up panes for previews and screenshots (`-FakeData YES`). No network, no keys.
 enum FakeData {
+    #if DEBUG
+    static let devices: [RemoteDevice] = [
+        ["id": "0123456789abcdef", "name": "내 폰", "pairedAt": "2026-01-01T00:00:00Z",
+         "expiresAt": "2027-03-01T00:00:00Z", "lastSeen": "2026-12-04T00:00:00Z", "self": true],
+        ["id": "fedcba9876543210", "name": "다른 폰", "pairedAt": "2026-02-01T00:00:00Z",
+         "expiresAt": "2027-03-01T00:00:00Z", "lastSeen": NSNull(), "self": false],
+    ].compactMap(RemoteDevice.init)
+    #endif
     static let settings = RemoteSettings([
         "schemaVersion": 1, "revision": 1, "groups": [
             ["id": "terminal", "title": "터미널", "items": [

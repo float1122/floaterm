@@ -18,6 +18,7 @@ targets:
       # Stage 8 includes Protocol/RemoteTodos.swift, Protocol/RemotePush.swift,
       # App/AppModel+TodosPush.swift, App/MobileNotifications.swift and Views/TodoAddSheet.swift.
       # All stage 8 files are also registered in the local generated project.
+      # Stage 9 includes Protocol/RemoteDevices.swift (also registered locally).
       - FloatermRemote
       - path: ../../macos/Sources/Features/Float/FloatAvatarShape.swift
         group: Shared

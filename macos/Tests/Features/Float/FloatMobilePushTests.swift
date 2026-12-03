@@ -4,6 +4,72 @@ import XCTest
 @testable import Ghostty
 
 final class FloatMobilePushTests: XCTestCase {
+    func testDeviceListExactPublicShapeRedactionAndSelf() throws {
+        let h = MobileHarness.make(configure: { env in
+            env.scrub = { $0.replacingOccurrences(of: "example-private-marker", with: "‹가림›") }
+        })
+        let phone = FakePhone()
+        phone.name = "P example-private-marker token=fake-12"
+        let other = FakePhone(ip: "100.64.0.21")
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobilePair(h, other))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        let storedBefore = try Data(contentsOf: h.devicesFile)
+        func list(_ caller: FakePhone) throws -> [[String: Any]] {
+            let response = h.server.handle(caller.request("GET", "/v1/devices", now: h.clock.now), remoteIP: caller.ip).response
+            XCTAssertEqual(response.status, 200)
+            let body = try XCTUnwrap(caller.open(response, seq: caller.seq))
+            XCTAssertEqual(Set(body.keys), ["devices"])
+            let rows = try XCTUnwrap(body["devices"] as? [[String: Any]])
+            XCTAssertEqual(rows.count, 2)
+            for row in rows {
+                XCTAssertEqual(Set(row.keys), ["id", "name", "pairedAt", "expiresAt", "lastSeen", "self"])
+                XCTAssertTrue(FloatMobileProtocol.isLowerHex(try XCTUnwrap(row["id"] as? String), count: 16))
+                XCTAssertNotNil(ISO8601DateFormatter().date(from: try XCTUnwrap(row["pairedAt"] as? String)))
+                XCTAssertNotNil(ISO8601DateFormatter().date(from: try XCTUnwrap(row["expiresAt"] as? String)))
+                XCTAssertEqual(row["self"] as? Bool, row["id"] as? String == caller.device)
+            }
+            return rows
+        }
+        let rows = try list(phone)
+        let own = try XCTUnwrap(rows.first { $0["id"] as? String == phone.device })
+        XCTAssertEqual(own["name"] as? String, FloatMobileText.redact(phone.name, scrub: {
+            $0.replacingOccurrences(of: "example-private-marker", with: "‹가림›")
+        }).text)
+        XCTAssertFalse((own["name"] as? String ?? "").contains("example-private-marker"))
+        XCTAssertFalse((own["name"] as? String ?? "").contains("fake-12"))
+        XCTAssertEqual(own["lastSeen"] as? String, FloatMobileProtocol.timestamp(h.clock.now))
+        XCTAssertTrue(try XCTUnwrap(rows.first { $0["id"] as? String == other.device })["lastSeen"] is NSNull)
+        h.clock.advance(10)
+        let refreshed = try list(phone)
+        XCTAssertEqual(refreshed.first?["lastSeen"] as? String, FloatMobileProtocol.timestamp(h.clock.now))
+        // Existing activity is memory-only: reads never rewrite the private devices file.
+        XCTAssertEqual(try Data(contentsOf: h.devicesFile), storedBefore)
+        XCTAssertTrue(mobileOpenSession(h, other))
+        _ = try list(other)
+    }
+
+    func testDeviceDeleteRefusesOtherAndRequiresBiometricForSelf() throws {
+        let h = MobileHarness.make()
+        let phone = FakePhone()
+        let other = FakePhone(ip: "100.64.0.21")
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobilePair(h, other))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        let refused = h.server.handle(phone.request("DELETE", "/v1/devices/" + other.device, key: "b", now: h.clock.now),
+                                      remoteIP: phone.ip).response
+        XCTAssertEqual(refused.status, 403)
+        XCTAssertEqual((phone.open(refused, seq: phone.seq)?["error"] as? [String: Any])?["code"] as? String, "forbidden")
+        XCTAssertEqual(FloatMobileDeviceFile.load(h.devicesFile).devices.count, 2)
+        let ordinary = h.server.handle(phone.request("DELETE", "/v1/devices/" + phone.device, now: h.clock.now), remoteIP: phone.ip).response
+        XCTAssertEqual(ordinary.status, 403)
+        let accepted = h.server.handle(phone.request("DELETE", "/v1/devices/" + phone.device, key: "b", now: h.clock.now),
+                                       remoteIP: phone.ip).response
+        XCTAssertEqual(accepted.status, 200)
+        XCTAssertEqual(phone.open(accepted, seq: phone.seq)?.count, 0)
+        XCTAssertEqual(FloatMobileDeviceFile.load(h.devicesFile).devices.map(\.id), [other.device])
+    }
+
     private final class Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("MobilePushTests-\(UUID().uuidString)")
         let clock = MobileClock()
