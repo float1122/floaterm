@@ -15,9 +15,17 @@ targets:
     sources:
       # Includes Protocol/RemoteDashboard.swift (also registered in the local generated project).
       # Stage 6 includes Protocol/RemoteSettings.swift (also registered in the local generated project).
+      # Stage 8 includes Protocol/RemoteTodos.swift, Protocol/RemotePush.swift,
+      # App/AppModel+TodosPush.swift, App/MobileNotifications.swift and Views/TodoAddSheet.swift.
+      # All stage 8 files are also registered in the local generated project.
       - FloatermRemote
       - path: ../../macos/Sources/Features/Float/FloatAvatarShape.swift
         group: Shared
+    entitlements:
+      path: FloatermRemote/FloatermRemote.entitlements
+      properties:
+        aps-environment: $(APNS_ENVIRONMENT)
+        com.apple.developer.usernotifications.time-sensitive: true
     info:
       path: FloatermRemote/Info.plist
       properties:
@@ -36,15 +44,22 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.floatermremote
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: FloatermRemote/FloatermRemote.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+      configs:
+        Debug:
+          APNS_ENVIRONMENT: development
+        Release:
+          APNS_ENVIRONMENT: production
   FloatermRemoteTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       # Includes RemoteDashboardTests.swift.
       # Stage 6 includes RemoteSettingsTests.swift.
+      # Stage 8 includes RemoteTodosPushTests.swift (also registered locally).
       - FloatermRemoteTests
       - path: ../../macos/Tests/Features/Float/Fixtures/mobile-vectors.json
         buildPhase: resources

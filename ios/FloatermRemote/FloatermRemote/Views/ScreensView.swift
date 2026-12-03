@@ -37,7 +37,18 @@ struct ScreensView: View {
         }
         .navigationDestination(for: String.self) { id in PaneDetailView(paneID: id) }
         .navigationDestination(item: $launchPane) { id in PaneDetailView(paneID: id) }
+        .onChange(of: model.notificationRoute) { _, route in
+            if let route, route.destination == .screens {
+                launchPane = route.id
+                model.notificationRoute = nil
+            }
+        }
         .onAppear {
+            if let route = model.notificationRoute, route.destination == .screens {
+                launchPane = route.id
+                model.notificationRoute = nil
+                return
+            }
             guard model.fakeData, !Self.launchPaneShown, let id = UserDefaults.standard.string(forKey: "OpenPane") else { return }
             Self.launchPaneShown = true
             launchPane = id

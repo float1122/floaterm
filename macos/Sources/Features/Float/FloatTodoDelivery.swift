@@ -1,6 +1,6 @@
 import Foundation
 
-/// Who made a to-do change. Only a person typing in the FloatTerm to-do window is "오너(UI)".
+/// Who made a to-do change. Mac UI and authenticated phone owner edits share "오너(UI)" attribution.
 /// Anything a session does (its MCP tools) carries that session's name, so a session can never
 /// pass itself off as the owner.
 enum FloatTodoAuthor: Equatable {
@@ -43,6 +43,20 @@ enum FloatTodoDelivery {
         case .session(let id): [controllerTarget, sessionTarget(id)]
         case .controller, .owner: [controllerTarget]
         }
+    }
+
+    /// Queues authenticated owner edits through the same targets and line format on Mac and mobile.
+    @discardableResult
+    static func enqueueOwnerEdit(_ action: String, _ todo: FloatTodo, reply: String? = nil,
+                                 store: FloatTodoStore, now: Date,
+                                 recorder: FloatTodoTools.Recorder = FloatTodoTools.recordEvent) -> Bool {
+        let text = line(author: .ownerUI, action: action, todo: todo, reply: reply)
+        var ok = true
+        for target in targets(for: todo.assignee) where !store.enqueue(target: target, todoID: todo.id, text: text, now: now) {
+            ok = false
+            recorder("todo_enqueue_failed", "", ["target": target, "todo": todo.id], now)
+        }
+        return ok
     }
 
     /// Who a to-do is with (the assignee, not the author).

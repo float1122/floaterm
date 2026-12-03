@@ -4,10 +4,29 @@ import SwiftUI
 struct DashboardTab: View {
     @EnvironmentObject private var model: AppModel
 
+    @State private var addingTodo = false
+
     var body: some View {
         NavigationStack {
             List {
                 LinksSection(store: model.links)
+                Section("할 일") {
+                    Button("할 일 추가", systemImage: "plus") { addingTodo = true }
+                        .disabled(model.locked || model.mac == nil)
+                    if let problem = model.todosProblem { Text(problem).font(.caption).foregroundStyle(.secondary) }
+                    if model.todosLoading && model.todos.isEmpty { ProgressView() }
+                    ForEach(["open", "blocked"], id: \.self) { status in
+                        ForEach(model.todos.filter { $0.status == status }) { todo in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(todo.title)
+                                Text("\(todo.holder) · \(todo.status == "blocked" ? "막힘" : "진행") · \(todo.updatedAt)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if let note = todo.note { Text(note).font(.caption) }
+                            }
+                        }
+                    }
+                    if model.todos.isEmpty && !model.todosLoading { Text("아직 할 일이 없어").foregroundStyle(.secondary) }
+                }
                 Section("카드") {
                     if model.collectorsDisabled == "folder_not_private" {
                         Text("수집기 폴더 권한을 700으로 해 줘").font(.caption).foregroundStyle(.secondary)
@@ -27,8 +46,9 @@ struct DashboardTab: View {
             }
             .tabBarClearance()
             .navigationTitle("대시보드")
-            .task { await model.loadDashboard() }
-            .refreshable { await model.loadDashboard() }
+            .sheet(isPresented: $addingTodo) { TodoAddSheet() }
+            .task { await model.loadDashboard(); await model.loadTodos() }
+            .refreshable { await model.loadDashboard(); await model.loadTodos() }
         }
     }
 }

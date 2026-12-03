@@ -14,7 +14,7 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
 Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
-in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands), **S5** = implemented in stage 5 (dashboard), **S6** = implemented in stage 6 (settings). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
+in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands), **S5** = implemented in stage 5 (dashboard), **S6** = implemented in stage 6 (settings), **S8** = implemented in stage 8 (to-dos and push). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
 until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
@@ -290,6 +290,7 @@ Plaintext messages (JSON, field `t` = type):
 | `{"t":"sub","topic":"asks"}` | `{"t":"asks","asks":[…],"decisions":[…]}` (the full open lists of §10.9 and §10.10) at once, then again whenever either changes | S3 |
 | `{"t":"unsub","topic":"events\|pane\|panes\|chat\|asks"}` | — | S2 (S3 for chat, asks) |
 | — | `{"t":"settings_changed","revision":12}` | S6 |
+| — | `{"t":"todos_changed"}` | S8 |
 | — | `{"t":"error","code":"…","message":"…"}` | S1 |
 
 Subscription rules:
@@ -394,7 +395,7 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `POST /v1/panes/{id}/prompt-answer` | write | S4 |
 | `POST /v1/panes/{id}/resume` | write | S4 |
 | `POST /v1/panes/{id}/switch-account` | write | S4 |
-| `GET /v1/todos`, `POST /v1/todos` | read / write | Later (stage 5) |
+| `GET /v1/todos`, `POST /v1/todos` | read / write | S8 |
 | `GET /v1/chat`, `GET /v1/chat/search` | read | S3 |
 | `POST /v1/chat/messages` | write | S3 |
 | `POST /v1/chat/ack` | chat | S3 |
@@ -405,8 +406,9 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/practice` | read | S3b |
 | `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | S5 |
 | `GET /v1/settings`, `PATCH /v1/settings` | read / write | S6 |
-| `GET /v1/devices`, `DELETE /v1/devices/{id}` | read / write | Later |
-| `POST /v1/push/register` | write | Later |
+| `GET /v1/devices` | read | Later |
+| `DELETE /v1/devices/{id}` | write (self only) | S8 |
+| `POST /v1/push/register` | write | S8 |
 
 ### 10.1 `GET /v1/panes` — S1
 
@@ -524,7 +526,7 @@ other panes get the existing `409 busy` refusal with `reason`.
 
 An unknown pane is `404 not_found` for all four commands.
 
-### 10.7 To-dos — Later
+### 10.7 To-dos — S8
 
 `GET /v1/todos?status=open|blocked|done&limit=N`
 
@@ -535,7 +537,22 @@ An unknown pane is `404 not_found` for all four commands.
 
 `POST /v1/todos` (write): `{"title":"…","holder":"<pane session name or \"controller\">","note":"…","clientID":"<uuid>"}`
 → `201 {"todo":{…}}`. Same title and note limits as the Mac's `todo_add` tool. A repeated `clientID`
-returns the first result instead of a duplicate.
+returns the first result instead of a duplicate. `clientID` is a UUID, scoped to the paired device;
+the newest 1000 mobile creation IDs are remembered across restarts, together with the original redacted
+response. Creation and the receipt are one store commit, so retries after a crash do not create a second item.
+`status` defaults to `open`; `limit` defaults to 100 and must be 1–500. Invalid values return 400.
+`open` includes every unfinished item (including blocked); `blocked` is its subset; `done` reads the
+existing archive. The mobile statuses `open`/`blocked`/`done` project the Mac's more detailed workflow statuses.
+Holder names resolve to exactly one live pane session or `controller`; ambiguous or missing names are refused.
+The same `FloatTodoTools.add` validation and store are used: trimmed title 1–200 characters, note at most
+500 characters. `source` is always `app`; the caller cannot override it. All outbound text is redacted
+through the same secret-registry and FloatRedact path as other mobile text. Responses over 200 KiB return 413.
+POST requires the biometric key; a sign-key request fails before the store is touched.
+
+Each connected WebSocket gets unsolicited `{"t":"todos_changed"}` on its first check and after a store
+change, coalesced to at most once per second per session, even with no subscriptions. Dashboard fetches
+fresh open items on this signal, on opening, and on pull-to-refresh. Its add sheet freezes the title,
+holder and note for confirmation, then signs with Face ID. DEBUG builds provide invented sample items.
 
 ### 10.8 Chat with the controller — S3
 
@@ -977,12 +994,17 @@ are not part of this public build, and no stand-ins are created.
 ### 10.13 Devices — Later
 
 `GET /v1/devices` → `{"devices":[{"id":"<hex16>","name":"Phone","pairedAt":"…","expiresAt":"…","lastSeen":"…","self":true}]}`.
-`DELETE /v1/devices/{id}` (write): only the calling device itself (to unpair from the phone).
+`DELETE /v1/devices/{id}` (write, S8): only the calling device itself (to unpair from the phone), returning `200 {}`. It removes the push registration too.
 Revoking other devices is done on the Mac.
 
-### 10.14 Push and alert levels — Later
+### 10.14 Push and alert levels — S8
 
 `POST /v1/push/register` (write): `{"token":"<hex APNs token>","env":"production|sandbox","preview":false}` → `200 {}`.
+The token is 64–200 lowercase hex characters (whole bytes); `preview` must be a JSON boolean and `env`
+one of the two values shown. Invalid registration returns 400. Registration remains available when sending
+is disabled. One registration per paired device persists in `mobile-push-devices.json`, file 600/directory
+700, beside `mobile-devices.json`, through the same private-file writer. Mac revoke and signed self-unpair
+remove it; expired devices are never push targets. A late APNs failure cannot remove a newer registration.
 
 The Mac sends pushes straight to APNs. Levels:
 
@@ -991,9 +1013,41 @@ The Mac sends pushes straight to APNs. Levels:
 | `normal` | `interruption-level: active` (or `passive` for quiet info) | Chat replies, finished work |
 | `urgent` | `interruption-level: time-sensitive` (needs the Time Sensitive entitlement) | Owner-action requests, decision cards, crashed panes |
 
-Push text is "1 new message" unless the owner turns on previews. Payload carries only
-`{"kind":"chat|ask|decision|pane","id":"…","level":"normal|urgent"}`. If an urgent item stays unanswered,
-what happens next is local configuration on the Mac, not part of this protocol.
+The payload is only `{"aps":{"alert":{"body":"1 new message"},"interruption-level":"active",
+"sound":"default"},"kind":"chat|ask|decision|pane","id":"…","level":"normal|urgent"}`.
+Normal uses `active`, urgent uses `time-sensitive`; finished-work information uses `passive` with no sound.
+Text stays "1 new message" unless that device opted into previews. Preview text is redacted before cutting
+to 120 characters; ask cards always use the fixed text because a title may contain a one-time code.
+No code answer, key, JWT or device token appears in logs, events or push content.
+
+The Mac watches controller chat replies (normal), newly observed ask/decision cards (urgent),
+`claude_exited` with `unexpected:true` (urgent), and the existing `turn_done` event (normal/passive).
+The utility-queue watcher works without WebSocket subscribers and starts at the current feed end;
+existing cards/chat at startup are not pushed again. Phone-created items (`source:app`) are excluded.
+At most one push per kind, per 10 seconds, per device is sent. APNs HTTP/2 requests time out after 10 s.
+A 410 or 400 `BadDeviceToken` removes that registration. Diagnostics record only `kind`, `level`, `status`.
+
+**Local sender configuration.** Pushes are **off without** a safe owner-only local file
+`~/.config/floaterm/mobile-push.json`. It is never sent to the phone. Example (placeholders only):
+
+```json
+{"keyPath":"/ABSOLUTE/PRIVATE/PATH/AuthKey.p8","keyID":"EXAMPLEKEYID","teamID":"EXAMPLETEAMID","topic":"com.example.floatermremote"}
+```
+
+Keep this file and the `.p8` owned by the current user, mode 600 (no group/other access).
+Symlink files, unsafe permissions, missing configuration or an unreadable key disable sending with
+one fixed-reason log line. No key contents, paths, JWTs or APNs tokens are logged. The sender signs ES256
+provider JWTs locally, retaining a JWT for less than 50 minutes, and runs away from the main thread.
+The topic must match the locally signed app's bundle identifier. The public project uses placeholders;
+local signing supplies actual identifiers. Debug uses the APNs sandbox, Release production.
+
+On the phone, Settings ▸ 알림 requests permission only after pairing, once through the OS permission
+flow. Existing permission is restored after connecting. Tokens register with the bio key only when the
+token, target Mac, APNs environment or phone-local 알림 미리보기 toggle changes; only a successful
+registration digest is persisted locally. Failed registrations can be retried from Settings.
+Tapping chat/ask/decision opens 대화 and the matching item; pane notifications open 화면으로 보기.
+The project includes APNs and Time Sensitive entitlements, with no background mode.
+If an urgent item stays unanswered, further behavior is local Mac configuration, outside this protocol.
 
 ## 11. Events the Mac records
 
@@ -1011,6 +1065,8 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 | `mobile_prompt_answer` | `by`, `pane`, `choice`, `result` (`ok`, `conflict`, `forbidden`, `not_found`, …). | S4 |
 | `mobile_resume` | `by`, `pane`, `result`. | S4 |
 | `mobile_switch_account` | `by`, `pane`, `result`; `profileID` only when it is a validated existing profile. | S4 |
+| `mobile_todo_added` | `by`, `titleLength`, only for a newly created item. No title or note. | S8 |
+| `mobile_push` | `kind`, `level`, numeric APNs `status` only. | S8 |
 | `mobile_settings_patch` | `by`, HTTP `result`; successful PATCHes also carry sorted changed `keys`. One event per PATCH reaching the settings handler, no values (including string values). | S6 |
 
 Phone ask-card and prompt refusals record exactly one `mobile_denied` event containing only route,

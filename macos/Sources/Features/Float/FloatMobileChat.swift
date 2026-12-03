@@ -395,6 +395,7 @@ enum FloatMobileDecisions {
         var recommend: String?
         var createdAt: String
         var answer: String?
+        var source: String? = nil
 
         static func == (a: Card, b: Card) -> Bool {
             a.id == b.id && a.title == b.title && a.answer == b.answer && a.options.map(\.id) == b.options.map(\.id)
@@ -433,7 +434,7 @@ enum FloatMobileDecisions {
             guard (1...8).contains(options.count), !cards.contains(where: { $0.id == id }) else { continue }
             cards.append(Card(id: id, title: String(title.prefix(500)), from: String((object["from"] as? String ?? "").prefix(80)),
                               options: options, recommend: object["recommend"] as? String,
-                              createdAt: object["createdAt"] as? String ?? ""))
+                              createdAt: object["createdAt"] as? String ?? "", source: object["source"] as? String))
         }
         return cards.map { card in
             var card = card

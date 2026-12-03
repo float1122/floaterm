@@ -123,6 +123,8 @@ struct FloatMobileEnvironment {
     /// Composed by each build. Unit tests default to no providers and never open user settings.
     var settingsGroups: () -> [FloatMobileSettingsGroup] = { [] }
     var settingsOnMain = false
+    var todos: FloatMobileTodos? = nil
+    var push: FloatMobilePush? = nil
     /// False in unit tests: no socket is opened.
     var listens = true
 
@@ -178,6 +180,17 @@ struct FloatMobileEnvironment {
         env.profiles = { FloatMobileLiveCommands.profiles() }
         env.settingsGroups = { FloatMobileSettingsGroup.publicGroups() }
         env.settingsOnMain = true
+        env.todos = FloatMobileTodos(store: .shared, live: {
+            FloatTodoSessions.live().map { session in
+                let name = FloatUsageMonitor.shared.byPane[session.paneID]?.sessionName
+                return FloatLiveSession(sessionID: session.sessionID, name: name ?? session.name,
+                                        paneID: session.paneID, busy: session.busy)
+            }
+        }, onMain: true, scrub: env.scrub)
+        let mobileDirectory = env.devicesFile.deletingLastPathComponent()
+        env.push = FloatMobilePush(file: mobileDirectory.appendingPathComponent("mobile-push-devices.json"),
+                                   config: { FloatMobilePush.loadConfig(mobileDirectory.appendingPathComponent("mobile-push.json")) },
+                                   scrub: env.scrub, record: env.record)
         env.eventsEnd = {
             let attributes = try? FileManager.default.attributesOfItem(atPath: FloatEventLog.shared.file.path)
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
@@ -246,6 +259,8 @@ final class FloatMobileSession {
     var wsSeq: UInt64 = 0
     var subscriptions = FloatMobileSubscriptions()
     var settingsRevision: Int?
+    var todosFingerprint: String?
+    var todosCheckedAt: Date?
     weak var socket: FloatMobileConnection?
 
     init(id: String, device: String, keys: FloatMobileProtocol.SessionKeys, now: Date) {
@@ -345,13 +360,18 @@ final class FloatMobileServer {
     private var listener: FloatMobileListener?
     private var listenerBinding: (address: String, port: UInt16)?
     private var timer: Timer?
+    private var pushTimer: Timer?
     /// clientIDs of sends that went through (a retry never types twice).
     let sentBook = FloatMobileSentBook()
     let dashboard = FloatMobileDashboard()
     let settings: FloatMobileSettings
+    let push: FloatMobilePush
+    private let pushMonitor = FloatMobilePushMonitor()
 
     init(environment: FloatMobileEnvironment) {
         env = environment
+        push = environment.push ?? FloatMobilePush(file: environment.devicesFile.deletingLastPathComponent().appendingPathComponent("mobile-push-devices.json"),
+                                                   now: environment.now, scrub: environment.scrub, record: environment.record)
         file = FloatMobileDeviceFile.load(environment.devicesFile)
         let groups = environment.settingsOnMain && !Thread.isMainThread
             ? DispatchQueue.main.sync { environment.settingsGroups() } : environment.settingsGroups()
@@ -380,12 +400,15 @@ final class FloatMobileServer {
     func start() {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, timer == nil else { return }
         tickNow()
+        pushTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.pollPush() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] _ in self?.tickNow() }
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        pushTimer?.invalidate()
+        pushTimer = nil
         let (old, open) = locked { () -> (FloatMobileListener?, [FloatMobileConnection]) in
             let old = listener
             listener = nil
@@ -409,7 +432,15 @@ final class FloatMobileServer {
             return connections.values.filter { $0.device.map { !liveDevices.contains($0) } ?? false }
         }
         expiredSockets.forEach { $0.cut() }
+        pollPush()
         ensureListener()
+    }
+
+    private func pollPush() {
+        pushMonitor.schedule(environment: env, sender: push) { [weak self] in
+            guard let self else { return [] }
+            return self.locked { Set(self.file.devices.filter { !$0.isExpired(now: self.env.now()) }.map(\.id)) }
+        }
     }
 
     /// Listens while a device is paired or an invite is open, on the tailnet address only.
@@ -546,7 +577,8 @@ final class FloatMobileServer {
             let ids = Set(removed.map(\.id))
             var next = file
             next.devices.removeAll { ids.contains($0.id) }
-            try? next.save(env.devicesFile)
+            for id in ids { guard push.remove(device: id) else { return ([], []) } }
+            do { try next.save(env.devicesFile) } catch { return ([], []) }
             file = next
             sessions = sessions.filter { !ids.contains($0.value.device) }
             for id in ids {
@@ -878,8 +910,8 @@ final class FloatMobileServer {
         case ("POST", 3, "panes") where ["send", "prompt-answer", "resume", "switch-account"].contains(rest[2]):
             return ("pane_" + rest[2], .write, true)
         case ("GET", 1, "events"): return ("events", .read, true)
-        case ("GET", 1, "todos"): return ("todos", .read, false)
-        case ("POST", 1, "todos"): return ("todo_add", .write, false)
+        case ("GET", 1, "todos"): return ("todos", .read, true)
+        case ("POST", 1, "todos"): return ("todo_add", .write, true)
         case ("GET", 1, "chat"): return ("chat", .read, true)
         case ("GET", 2, "chat") where rest[1] == "search": return ("chat_search", .read, true)
         // An owner message reaches the controller's inbox: only with the biometric key.
@@ -895,8 +927,8 @@ final class FloatMobileServer {
         case ("GET", 1, "settings"): return ("settings", .read, true)
         case ("PATCH", 1, "settings"): return ("settings_patch", .write, true)
         case ("GET", 1, "devices"): return ("devices", .read, false)
-        case ("DELETE", 2, "devices"): return ("device_delete", .write, false)
-        case ("POST", 2, "push") where rest[1] == "register": return ("push_register", .write, false)
+        case ("DELETE", 2, "devices"): return ("device_delete", .write, true)
+        case ("POST", 2, "push") where rest[1] == "register": return ("push_register", .write, true)
         default: return nil
         }
     }
@@ -1023,6 +1055,33 @@ final class FloatMobileServer {
             let key = request.path.split(separator: "/").dropFirst(2).first.map(String.init)
             let answer = dashboard.answer(key: key, environment: env)
             return sealed(answer.status, answer.body)
+        case "todos":
+            guard let todos = env.todos else { return sealed(503, FloatMobileError.unavailable.body) }
+            let answer = todos.get(query: request.query)
+            return sealed(answer.status, answer.body)
+        case "todo_add":
+            guard let todos = env.todos else { return sealed(503, FloatMobileError.unavailable.body) }
+            let answer = todos.post(payload, device: deviceID, now: now)
+            if answer.created {
+                env.record("mobile_todo_added", ["by": "mobile:" + device.id8, "titleLength": (payload["title"] as? String)?.count ?? 0])
+            } else if answer.status >= 400 {
+                env.record("mobile_denied", ["route": "todo_add", "reason": "bad_request"])
+            }
+            return sealed(answer.status, answer.body)
+        case "device_delete":
+            guard request.path.split(separator: "/").last.map(String.init) == deviceID else {
+                return sealed(403, FloatMobileError.forbidden.body)
+            }
+            let answer = sealed(200, [:])
+            guard revoke(deviceID) else { return sealed(500, FloatMobileError.unavailable.body) }
+            return answer
+        case "push_register":
+            let status = locked {
+                guard deviceLocked(deviceID) != nil else { return 401 }
+                return push.register(device: deviceID, body: payload)
+            }
+            if status != 200 { env.record("mobile_denied", ["route": "push_register", "reason": "registration_refused"]) }
+            return sealed(status, status == 200 ? [:] : FloatMobileError.badRequest.body)
         case "settings":
             let answer = settings.get()
             return sealed(answer.status, answer.body)
@@ -1428,6 +1487,21 @@ final class FloatMobileServer {
                 return true
             }
             if send { push(wsFrame(["t": "settings_changed", "revision": revision], session: session)) }
+        }
+        let checkTodos = locked { () -> Bool in
+            guard now.timeIntervalSince(session.todosCheckedAt ?? .distantPast) >= 1 else { return false }
+            session.todosCheckedAt = now
+            return true
+        }
+        if let todos = env.todos, checkTodos {
+            let fingerprint = todos.fingerprint()
+            let changed = locked { () -> Bool in
+                session.todosCheckedAt = now
+                guard session.todosFingerprint != fingerprint else { return false }
+                session.todosFingerprint = fingerprint
+                return true
+            }
+            if changed { push(wsFrame(["t": "todos_changed"], session: session)) }
         }
         guard !subs.isEmpty else { return out }
 

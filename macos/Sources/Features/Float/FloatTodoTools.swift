@@ -74,6 +74,21 @@ enum FloatTodoTools {
         }
     }
 
+    typealias Recorder = (_ type: String, _ paneID: String, _ fields: [String: Any], _ now: Date) -> Void
+
+    static func recordEvent(_ type: String, _ paneID: String, _ fields: [String: Any], _ now: Date) {
+        FloatEvents.record(type, paneID: paneID, fields: fields, now: now)
+    }
+
+    /// Shared post-save path for authenticated owner additions from the Mac window and phone.
+    @discardableResult
+    static func ownerAdded(_ todo: FloatTodo, store: FloatTodoStore, live: [FloatLiveSession], now: Date,
+                           recorder: Recorder = FloatTodoTools.recordEvent) -> Bool {
+        recordEvents(old: nil, new: todo, by: .owner, live: live, now: now, recorder: recorder)
+        return FloatTodoDelivery.enqueueOwnerEdit(FloatTodoDelivery.summary(old: nil, new: todo), todo,
+                                                  store: store, now: now, recorder: recorder)
+    }
+
     // MARK: Tools
 
     /// Open to-dos only; done ones live in the archive (todo_done_list). status=done answers with the newest
@@ -115,7 +130,7 @@ enum FloatTodoTools {
         return format.date(from: raw)
     }
 
-    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, mobileClientID: String? = nil, recorder: Recorder = FloatTodoTools.recordEvent, receipt: ((FloatTodo) -> Data?)? = nil) -> Result<String, FloatBrowserControl.ControlError> {
         guard let title = FloatTodoRules.validTitle(args["title"] as? String ?? "") else {
             return refuse("title 이 비었거나 \(FloatTodoRules.maxTitle)자를 넘어")
         }
@@ -128,10 +143,25 @@ enum FloatTodoTools {
         case .set(let value): assignee = value
         case .invalid: return refuse("assigneeSessionID 를 찾을 수 없어 (panes_list 의 sessionID, \"controller\", 또는 \"owner\")")
         }
+        // `note` is not in the todo_add schema: retain the tool's original behavior.
+        let mobile = mobileClientID != nil
+        guard let note = FloatTodoRules.validText(mobile ? args["note"] as? String ?? "" : "", limit: FloatTodoRules.maxNote) else {
+            return refuse("note 가 너무 길어")
+        }
         let source = (args["source"] as? String).flatMap { String($0.prefix(100)) }
-        let todo = FloatTodoRules.make(title: title, detail: detail, assignee: assignee, source: source, by: .controller, now: now)
+        var todo = FloatTodoRules.make(title: title, detail: detail, assignee: assignee, source: source, by: mobile ? .owner : .controller, now: now)
+        todo.note = note
+        todo.mobileClientID = mobileClientID
+        if let receipt {
+            guard let data = receipt(todo) else { return refuse("to-do 응답을 저장하지 못했어") }
+            todo.mobileReceipt = data
+        }
         guard store.add(todo) else { return refuse("to-do 목록을 저장하지 못했어") }
-        recordEvents(old: nil, new: todo, by: .controller, live: live, now: now)
+        if mobile {
+            ownerAdded(todo, store: store, live: live, now: now, recorder: recorder)
+        } else {
+            recordEvents(old: nil, new: todo, by: .controller, live: live, now: now, recorder: recorder)
+        }
         return .success(json(["ok": true, "todo": row(todo, live: live)]))
     }
 
@@ -228,23 +258,23 @@ enum FloatTodoTools {
     /// todo_updated (status, title, detail or note changed). `sessionID` is set when a session
     /// made the change, so the feed shows the actor as that session.
     static func recordEvents(old: FloatTodo?, new: FloatTodo, by: FloatTodoActor, sessionID: String? = nil,
-                             live: [FloatLiveSession], now: Date) {
+                             live: [FloatLiveSession], now: Date, recorder: Recorder = FloatTodoTools.recordEvent) {
         let paneID = FloatTodoSessions.paneID(for: new.assignee, live: live)
         guard let old else {
-            FloatEvents.record("todo_added", paneID: paneID,
-                               fields: actorFields(["id": new.id, "status": new.status.rawValue, "assignee": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
-                               now: now)
+            recorder("todo_added", paneID,
+                               actorFields(["id": new.id, "status": new.status.rawValue, "assignee": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
+                               now)
             return
         }
         if old.assignee != new.assignee {
-            FloatEvents.record("todo_assigned", paneID: paneID,
-                               fields: actorFields(["id": new.id, "from": old.assignee?.stored ?? NSNull(), "to": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
-                               now: now)
+            recorder("todo_assigned", paneID,
+                               actorFields(["id": new.id, "from": old.assignee?.stored ?? NSNull(), "to": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
+                               now)
         }
         if old.status != new.status || old.note != new.note || old.title != new.title || old.detail != new.detail {
-            FloatEvents.record("todo_updated", paneID: paneID,
-                               fields: actorFields(["id": new.id, "status": new.status.rawValue, "note": new.note], by: by, sessionID: sessionID),
-                               now: now)
+            recorder("todo_updated", paneID,
+                               actorFields(["id": new.id, "status": new.status.rawValue, "note": new.note], by: by, sessionID: sessionID),
+                               now)
         }
     }
 

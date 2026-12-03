@@ -5,6 +5,7 @@ struct SettingsTab: View {
     @EnvironmentObject private var model: AppModel
     @State private var pairing = false
     @State private var confirmForget = false
+    @State private var confirmUnpair = false
     @State private var changes: [String: RemoteSettingValue] = [:]
     @State private var draftRevision: Int?
     @State private var pending: PendingSettings?
@@ -17,10 +18,19 @@ struct SettingsTab: View {
                         LabeledContent("이름", value: mac.name.isEmpty ? mac.host : mac.name)
                         LabeledContent("주소", value: "\(mac.host):\(mac.port)")
                         LabeledContent("이 기기", value: String(mac.device.prefix(8)))
+                        Button("맥과 연결 해제", role: .destructive) { confirmUnpair = true }
+                            .disabled(model.link != .connected || model.locked)
                         Button("이 폰에서 연결 지우기", role: .destructive) { confirmForget = true }
                     } else {
                         Text("연결된 맥이 없어").foregroundStyle(.secondary)
                         Button("맥 연결하기") { pairing = true }
+                    }
+                }
+                if model.mac != nil {
+                    Section("알림") {
+                        Button("알림 허용 및 등록") { Task { await model.enableNotifications() } }
+                        Toggle("알림 미리보기", isOn: $model.pushPreview)
+                        if let problem = model.pushProblem { Text(problem).font(.caption).foregroundStyle(.secondary) }
                     }
                 }
                 Section("프로필") {
@@ -96,6 +106,9 @@ struct SettingsTab: View {
                 }
             }
             .onChange(of: model.mac) { _, _ in clearDraft() }
+            .confirmationDialog("맥에서 이 폰과 푸시 등록을 지울까?", isPresented: $confirmUnpair, titleVisibility: .visible) {
+                Button("Face ID로 연결 해제", role: .destructive) { Task { await model.unpairMac() } }
+            }
             .confirmationDialog("이 폰의 키와 연결 정보를 지울까? 맥 쪽 기기 목록은 맥 설정에서 지워.", isPresented: $confirmForget,
                                 titleVisibility: .visible) {
                 Button("지우기", role: .destructive) { model.forgetMac() }

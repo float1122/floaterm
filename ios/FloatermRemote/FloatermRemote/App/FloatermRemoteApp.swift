@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct FloatermRemoteApp: App {
+    @UIApplicationDelegateAdaptor(MobileNotifications.self) private var notifications
     @StateObject private var model = AppModel()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -9,6 +10,7 @@ struct FloatermRemoteApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .onAppear { model.installNotificationHandlers() }
                 .background(PrivacyCover(covered: PrivacyCover.shouldCover(scenePhase)))
                 .onChange(of: scenePhase) { _, phase in
                     switch phase {
@@ -30,7 +32,7 @@ struct RootView: View {
         if model.locked {
             LockView()
         } else {
-            TabView(selection: $tab) {
+            TabView(selection: $model.selectedTab) {
                 ChatTab()
                     .tabItem { Label("대화", systemImage: "bubble.left.and.bubble.right") }
                     .tag(0)

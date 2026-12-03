@@ -97,6 +97,10 @@ struct FloatTodo: Codable, Equatable, Identifiable {
     var updatedAt: Date
     var doneAt: Date?
     var note: String
+    /// Device-scoped mobile creation ID, persisted for idempotent retries.
+    var mobileClientID: String? = nil
+    /// Original redacted mobile response, saved atomically with its creation ID.
+    var mobileReceipt: Data? = nil
     /// The owner's answer to the assignee, sent with the reply button. Nil until the owner answers.
     var ownerReply: String? = nil
     /// When the controller last got a line about this to-do from an owner edit. Nil until delivered.

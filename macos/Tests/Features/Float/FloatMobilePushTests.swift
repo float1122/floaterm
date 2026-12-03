@@ -1,0 +1,216 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import Ghostty
+
+final class FloatMobilePushTests: XCTestCase {
+    private final class Fixture {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MobilePushTests-\(UUID().uuidString)")
+        let clock = MobileClock()
+        let key = P256.Signing.PrivateKey()
+        var keyReads = 0
+        var requests: [URLRequest] = []
+        var events: [[String: Any]] = []
+        var response = FloatMobilePush.Response(status: 200)
+        var enabled = true
+        let config = FloatMobilePush.Config(keyPath: "/example/key.p8", keyID: "EXAMPLEKEY", teamID: "EXAMPLETEAM", topic: "com.example.floatermremote")
+        lazy var sender = FloatMobilePush(file: root.appendingPathComponent("push-devices.json"), config: { self.enabled ? self.config : nil },
+                                         keyLoader: { _ in self.keyReads += 1; return self.key },
+                                         transport: { request, completion in self.requests.append(request); completion(self.response) },
+                                         now: { self.clock.now }, scrub: { $0.replacingOccurrences(of: "private-marker", with: "•••") },
+                                         record: { _, fields in self.events.append(fields) })
+        func body(preview: Bool = false) -> [String: Any] { ["token": String(repeating: "ab", count: 32), "env": "sandbox", "preview": preview] }
+        func register(preview: Bool = false) { XCTAssertEqual(sender.register(device: "phone", body: body(preview: preview)), 200) }
+        func deliver(_ kind: String = "chat", level: FloatMobilePush.Level = .normal, passive: Bool = false, phone: Bool = false) {
+            sender.deliver(.init(kind: kind, id: "example", level: level, preview: "private-marker " + String(repeating: "x", count: 150), passive: passive, fromPhone: phone), devices: ["phone"])
+        }
+        func payload(_ index: Int = 0) throws -> [String: Any] {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(requests[index].httpBody)) as? [String: Any])
+        }
+    }
+
+    func testRegistrationValidationAndPrivatePersistence() throws {
+        let f = Fixture()
+        for bad in [["token": "short"], ["env": "other"], ["preview": "true"], ["preview": 1], ["token": String(repeating: "g", count: 64)]] as [[String: Any]] {
+            XCTAssertEqual(f.sender.register(device: "phone", body: f.body().merging(bad) { _, new in new }), 400)
+        }
+        f.register()
+        let file = f.root.appendingPathComponent("push-devices.json")
+        XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: f.root.path)[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+        let restart = FloatMobilePush(file: file)
+        XCTAssertNotNil(restart.registration(device: "phone"))
+        XCTAssertTrue(restart.remove(device: "phone"))
+        XCTAssertNil(FloatMobilePush(file: file).registration(device: "phone"))
+    }
+
+    func testHeadersPayloadLevelsPreviewAndRedaction() throws {
+        let f = Fixture()
+        f.register()
+        f.deliver()
+        let request = try XCTUnwrap(f.requests.first)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.url?.host, "api.sandbox.push.apple.com")
+        XCTAssertEqual(request.timeoutInterval, 10)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-topic"), f.config.topic)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-push-type"), "alert")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "apns-priority"), "10")
+        XCTAssertTrue(request.value(forHTTPHeaderField: "authorization")?.hasPrefix("bearer ") == true)
+        let authorization = try XCTUnwrap(request.value(forHTTPHeaderField: "authorization"))
+        let parts = String(authorization.dropFirst("bearer ".count)).split(separator: ".").map(String.init)
+        XCTAssertEqual(parts.count, 3)
+        func decode(_ part: String) throws -> Data {
+            let base = part.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            return try XCTUnwrap(Data(base64Encoded: base + String(repeating: "=", count: (4 - base.count % 4) % 4)))
+        }
+        let header = try XCTUnwrap(try JSONSerialization.jsonObject(with: decode(parts[0])) as? [String: Any])
+        let claims = try XCTUnwrap(try JSONSerialization.jsonObject(with: decode(parts[1])) as? [String: Any])
+        XCTAssertEqual(header["alg"] as? String, "ES256")
+        XCTAssertEqual(header["kid"] as? String, f.config.keyID)
+        XCTAssertEqual(claims["iss"] as? String, f.config.teamID)
+        XCTAssertEqual(claims["iat"] as? Int, Int(f.clock.now.timeIntervalSince1970))
+        let signature = try P256.Signing.ECDSASignature(rawRepresentation: decode(parts[2]))
+        XCTAssertTrue(f.key.publicKey.isValidSignature(signature, for: Data((parts[0] + "." + parts[1]).utf8)))
+        let first = try f.payload()
+        XCTAssertEqual(Set(first.keys), ["aps", "kind", "id", "level"])
+        let aps = try XCTUnwrap(first["aps"] as? [String: Any])
+        XCTAssertEqual((aps["alert"] as? [String: String])?["body"], "1 new message")
+        XCTAssertEqual(aps["interruption-level"] as? String, "active")
+        f.clock.advance(10)
+        f.register(preview: true)
+        f.deliver("decision", level: .urgent)
+        let urgent = try XCTUnwrap(try f.payload(1)["aps"] as? [String: Any])
+        let preview = try XCTUnwrap((urgent["alert"] as? [String: String])?["body"])
+        XCTAssertTrue(preview.hasPrefix("‹가림›"))
+        XCTAssertLessThanOrEqual(preview.count, 120)
+        XCTAssertEqual(urgent["interruption-level"] as? String, "time-sensitive")
+        f.deliver("pane", passive: true)
+        let passive = try XCTUnwrap(try f.payload(2)["aps"] as? [String: Any])
+        XCTAssertEqual(passive["interruption-level"] as? String, "passive")
+        XCTAssertNil(passive["sound"])
+        XCTAssertEqual(Set(try XCTUnwrap(f.events.first).keys), ["kind", "level", "status"])
+        XCTAssertFalse(String(describing: f.events).contains("private-marker"))
+        XCTAssertFalse(String(describing: f.events).contains(String(repeating: "ab", count: 32)))
+    }
+
+    func testJWTReuseExpiryCoalescingPhoneSuppressionAndInvalidation() throws {
+        let f = Fixture()
+        f.register()
+        f.deliver()
+        f.deliver()
+        XCTAssertEqual(f.requests.count, 1)
+        f.clock.advance(10)
+        f.deliver()
+        XCTAssertEqual(f.keyReads, 1)
+        XCTAssertEqual(f.requests[0].value(forHTTPHeaderField: "authorization"), f.requests[1].value(forHTTPHeaderField: "authorization"))
+        f.clock.advance(50 * 60)
+        f.deliver()
+        XCTAssertEqual(f.keyReads, 2)
+        f.deliver("ask", phone: true)
+        XCTAssertEqual(f.requests.count, 3)
+        f.clock.advance(10)
+        f.response = .init(status: 400, reason: "BadDeviceToken")
+        f.deliver()
+        XCTAssertNil(f.sender.registration(device: "phone"))
+        f.register()
+        f.response = .init(status: 410)
+        f.deliver("pane", level: .urgent)
+        XCTAssertNil(f.sender.registration(device: "phone"))
+        let bearer = try XCTUnwrap(f.requests[0].value(forHTTPHeaderField: "authorization"))
+        XCTAssertFalse(String(describing: f.events).contains(bearer))
+    }
+
+    func testMissingUnsafeConfigAndDisabledRegistration() throws {
+        let f = Fixture()
+        f.enabled = false
+        f.register()
+        f.deliver()
+        XCTAssertTrue(f.requests.isEmpty)
+        XCTAssertEqual(f.keyReads, 0)
+        let file = f.root.appendingPathComponent("mobile-push.json")
+        XCTAssertNil(FloatMobilePush.loadConfig(file))
+        try FloatPeerFiles.writePrivate(try JSONEncoder().encode(f.config), to: file)
+        XCTAssertNotNil(FloatMobilePush.loadConfig(file))
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        XCTAssertNil(FloatMobilePush.loadConfig(file))
+    }
+
+    func testSignedRegistrationAndRevokeRemoveToken() throws {
+        let f = Fixture()
+        let h = MobileHarness.make(configure: { $0.push = f.sender })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        let denied = h.server.handle(phone.request("POST", "/v1/push/register", json: f.body(), now: h.clock.now), remoteIP: phone.ip).response
+        XCTAssertEqual(denied.status, 403)
+        XCTAssertNil(f.sender.registration(device: phone.device))
+        let accepted = h.server.handle(phone.request("POST", "/v1/push/register", json: f.body(), key: "b", now: h.clock.now), remoteIP: phone.ip).response
+        XCTAssertEqual(accepted.status, 200)
+        XCTAssertNotNil(f.sender.registration(device: phone.device))
+        XCTAssertTrue(h.server.revoke(phone.device))
+        XCTAssertNil(f.sender.registration(device: phone.device))
+    }
+    func testExistingSignalsDriveAllPushKindsWithoutSocketAndSkipPhoneItems() throws {
+        let f = Fixture()
+        f.register(preview: true)
+        var captured: FloatMobileEnvironment?
+        let h = MobileHarness.make(configure: { captured = $0 })
+        var env = try XCTUnwrap(captured)
+        var lines: [String] = []
+        env.events = { _, _ in .init(lines: lines, next: UInt64(lines.count), rotated: false) }
+        env.eventsEnd = { 0 }
+        let monitor = FloatMobilePushMonitor()
+        monitor.poll(environment: env, sender: f.sender, devices: ["phone"])
+        XCTAssertNotNil(env.chat?.postController(text: "Example reply", replyTo: nil))
+        _ = env.asks.add(.init(kind: .code, title: "Do not preview this code", detail: "Private", choices: [], takesCode: true),
+                         paneID: "P1", sessionName: "example", now: h.clock.now, timeout: 60, deliver: { _ in })
+        XCTAssertTrue(FloatMobileChat.appendLine(["id": "decision-example", "title": "Example decision", "from": "example",
+                                                  "options": [["id": "a", "label": "Example"]], "createdAt": "2026-01-01T00:00:00Z"],
+                                                 to: h.chatConfig.decisions))
+        // EventLog records fields at the top level, not nested under `fields`.
+        lines = ["{\"type\":\"claude_exited\",\"paneID\":\"P1\",\"unexpected\":true}"]
+        monitor.poll(environment: env, sender: f.sender, devices: ["phone"])
+        f.sender.flush()
+        XCTAssertEqual(f.requests.count, 4)
+        let payloads = try f.requests.indices.map { try f.payload($0) }
+        XCTAssertEqual(Set(payloads.compactMap { $0["kind"] as? String }), ["chat", "ask", "decision", "pane"])
+        let ask = try XCTUnwrap(payloads.first { $0["kind"] as? String == "ask" }?["aps"] as? [String: Any])
+        XCTAssertEqual((ask["alert"] as? [String: String])?["body"], "1 new message")
+        XCTAssertFalse(String(describing: payloads).contains("Do not preview this code"))
+        monitor.poll(environment: env, sender: f.sender, devices: ["phone"])
+        f.sender.flush()
+        XCTAssertEqual(f.requests.count, 4)
+        f.clock.advance(10)
+        _ = env.chat?.postOwner(text: "Phone message", replyTo: nil, clientID: UUID().uuidString)
+        XCTAssertTrue(FloatMobileChat.appendLine(["id": "phone-decision", "title": "Phone item", "source": "app",
+                                                  "options": [["id": "a", "label": "Example"]]], to: h.chatConfig.decisions))
+        lines = ["{\"type\":\"turn_done\",\"paneID\":\"P1\",\"state\":\"done\"}"]
+        monitor.poll(environment: env, sender: f.sender, devices: ["phone"])
+        f.sender.flush()
+        XCTAssertEqual(f.requests.count, 5)
+        let passive = try XCTUnwrap(try f.payload(4)["aps"] as? [String: Any])
+        XCTAssertEqual(passive["interruption-level"] as? String, "passive")
+    }
+
+    func testCoalescingIsPerDeviceAndLateFailureKeepsReplacement() throws {
+        let f = Fixture()
+        f.register()
+        var replies: [(FloatMobilePush.Response) -> Void] = []
+        let sender = FloatMobilePush(file: f.root.appendingPathComponent("other-push.json"), config: { f.config },
+                                     keyLoader: { _ in f.key }, transport: { _, completion in replies.append(completion) }, now: { f.clock.now })
+        XCTAssertEqual(sender.register(device: "one", body: f.body()), 200)
+        XCTAssertEqual(sender.register(device: "two", body: f.body()), 200)
+        let item = FloatMobilePush.Item(kind: "chat", id: "example", level: .normal)
+        sender.deliver(item, devices: ["one", "two"])
+        sender.deliver(item, devices: ["one", "two"])
+        XCTAssertEqual(replies.count, 2)
+        var replacement = f.body()
+        replacement["token"] = String(repeating: "cd", count: 32)
+        XCTAssertEqual(sender.register(device: "one", body: replacement), 200)
+        // Whichever device the old response belongs to, it cannot delete a changed registration.
+        replies.forEach { $0(.init(status: 400, reason: "BadDeviceToken")) }
+        XCTAssertNotNil(sender.registration(device: "one"))
+        XCTAssertNil(sender.registration(device: "two"))
+    }
+
+}

@@ -87,8 +87,8 @@ struct ConversationView: View {
                             ForEach(results) { MessageRow(message: $0, avatar: model.avatar) }
                         }
                     } else {
-                        ForEach(model.asks) { AskCard(ask: $0).listRowSeparator(.hidden).listRowInsets(Self.cardInsets) }
-                        ForEach(model.decisions) { DecisionCard(decision: $0).listRowSeparator(.hidden).listRowInsets(Self.cardInsets) }
+                        ForEach(model.asks) { AskCard(ask: $0).id($0.id).listRowSeparator(.hidden).listRowInsets(Self.cardInsets) }
+                        ForEach(model.decisions) { DecisionCard(decision: $0).id($0.id).listRowSeparator(.hidden).listRowInsets(Self.cardInsets) }
                         if model.messages.isEmpty && model.queue.items.isEmpty && model.asks.isEmpty && model.decisions.isEmpty {
                             ContentUnavailableView("대화 기록이 없어", systemImage: "bubble.left",
                                                    description: Text("컨트롤러와 주고받은 말이 여기에 쌓여."))
@@ -120,10 +120,16 @@ struct ConversationView: View {
                 .onAppear {
                     // Screenshots only (`-ScrollToTop YES` with fake data): stay at the top of the list.
                     if model.fakeData, UserDefaults.standard.bool(forKey: "ScrollToTop") { return }
-                    if let last = model.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                    if !scrollNotification(proxy), let last = model.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                }
+                .onChange(of: model.notificationRoute) { _, route in
+                    if route != nil { _ = scrollNotification(proxy) }
+                }
+                .onChange(of: model.asks.map(\.id) + model.decisions.map(\.id)) { _, _ in
+                    _ = scrollNotification(proxy)
                 }
                 .onChange(of: model.messages.count) { _, _ in
-                    if let last = model.messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    if !scrollNotification(proxy), let last = model.messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
                 }
             }
             .searchable(text: $query, prompt: "대화 검색")
@@ -139,6 +145,21 @@ struct ConversationView: View {
         }
         .onChange(of: dictation.text) { _, text in if !text.isEmpty { draft = text } }
     }
+    private func scrollNotification(_ proxy: ScrollViewProxy) -> Bool {
+        guard let route = model.notificationRoute, route.destination != .screens else { return false }
+        let present: Bool
+        switch route.destination {
+        case .chat: present = model.messages.contains { $0.id == route.id }
+        case .ask: present = model.asks.contains { $0.id == route.id }
+        case .decision: present = model.decisions.contains { $0.id == route.id }
+        case .screens: present = false
+        }
+        guard present else { return false }
+        proxy.scrollTo(route.id, anchor: .top)
+        model.notificationRoute = nil
+        return true
+    }
+
 }
 
 /// One bubble. Controller messages carry the avatar on the left.

@@ -40,6 +40,21 @@ final class AppModel: ObservableObject {
     @Published var dashboardCards: [RemoteDashboardCard] = []
     @Published var dashboardProblem: String?
     @Published var dashboardLoading = false
+    @Published var todos: [RemoteTodo] = []
+    @Published var todosProblem: String?
+    @Published var todosLoading = false
+    var todosRefreshAgain = false
+    @Published var selectedTab = ["profile": 2, "dashboard": 1][UserDefaults.standard.string(forKey: "Screen") ?? ""] ?? 0
+    @Published var notificationRoute: RemoteNotificationRoute?
+    @Published var pushPreview = UserDefaults.standard.bool(forKey: "PushPreview") {
+        didSet {
+            UserDefaults.standard.set(pushPreview, forKey: "PushPreview")
+            Task { await self.registerPushIfNeeded() }
+        }
+    }
+    @Published var pushProblem: String?
+    var pushBook = RemotePushBook(registered: UserDefaults.standard.string(forKey: "PushRegistrationDigest"))
+    var pushRegistering = false
     @Published var settings: RemoteSettings?
     @Published var settingsProblem: String?
     @Published var settingsLoading = false
@@ -93,6 +108,20 @@ final class AppModel: ObservableObject {
             mac = PairedMac.load()
             locked = mac != nil
         }
+    }
+
+    func installNotificationHandlers() {
+        guard !fakeData else { return }
+        MobileNotifications.shared.tokenChanged = { [weak self] _ in
+            Task { @MainActor in await self?.registerPushIfNeeded() }
+        }
+        MobileNotifications.shared.registrationFailed = { [weak self] in
+            Task { @MainActor in self?.pushProblem = "알림 토큰을 받지 못했어" }
+        }
+        MobileNotifications.shared.tapped = { [weak self] route in
+            Task { @MainActor in self?.routeNotification(route) }
+        }
+        if let route = MobileNotifications.shared.route { routeNotification(route) }
     }
 
     func loadDashboard() async {
@@ -224,6 +253,8 @@ final class AppModel: ObservableObject {
                     self.link = .connected
                     self.subscribe()
                     Task { await self.loadDashboard() }
+                    Task { await self.loadTodos() }
+                    Task { await self.restoreNotifications(); await self.registerPushIfNeeded() }
                     await self.loadChat()
                 } catch {
                     self.connectFailed(error)
@@ -261,6 +292,11 @@ final class AppModel: ObservableObject {
         collectorsDisabled = nil
         dashboardCards = []
         dashboardProblem = nil
+        todos = []
+        todosProblem = nil
+        notificationRoute = nil
+        pushBook = RemotePushBook()
+        UserDefaults.standard.removeObject(forKey: "PushRegistrationDigest")
         settings = nil
         settingsProblem = nil
         link = .unpaired
@@ -268,6 +304,10 @@ final class AppModel: ObservableObject {
 
     func paired(_ mac: PairedMac) {
         if self.mac != mac {
+            todos = []
+            todosProblem = nil
+            notificationRoute = nil
+            pushBook = RemotePushBook()
             settings = nil
             settingsProblem = nil
         }
@@ -326,6 +366,8 @@ final class AppModel: ObservableObject {
         case "asks":
             asks = (message["asks"] as? [[String: Any]] ?? []).compactMap(RemoteAsk.init)
             decisions = (message["decisions"] as? [[String: Any]] ?? []).compactMap(RemoteDecision.init)
+        case "todos_changed":
+            Task { await self.loadTodos() }
         case "settings_changed":
             if let revision = RemoteSetting.integer(message["revision"]), revision > (settings?.revision ?? -1) {
                 Task { await self.loadSettings() }

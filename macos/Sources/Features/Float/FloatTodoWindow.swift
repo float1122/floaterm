@@ -43,14 +43,14 @@ enum FloatTodoOwnerEdits {
         let queued: Bool
     }
 
-    static func add(_ raw: String, store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<Saved, FloatTodoInputError> {
+    static func add(_ raw: String, store: FloatTodoStore, live: [FloatLiveSession], now: Date,
+                    recorder: FloatTodoTools.Recorder = FloatTodoTools.recordEvent) -> Result<Saved, FloatTodoInputError> {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(.empty) }
         guard let title = FloatTodoRules.validTitle(raw) else { return .failure(.tooLong(limit: FloatTodoRules.maxTitle)) }
         let todo = FloatTodoRules.make(title: title, assignee: nil, source: "직접 입력", by: .owner, now: now)
         guard store.add(todo) else { return .failure(.saveFailed) }
-        FloatTodoTools.recordEvents(old: nil, new: todo, by: .owner, live: live, now: now)
-        let queued = deliver(FloatTodoDelivery.summary(old: nil, new: todo), todo, store: store, now: now)
+        let queued = FloatTodoTools.ownerAdded(todo, store: store, live: live, now: now, recorder: recorder)
         return .success(Saved(todo: todo, queued: queued))
     }
 
@@ -74,14 +74,7 @@ enum FloatTodoOwnerEdits {
     /// a queue could not be saved; that is recorded as todo_enqueue_failed (target and id only).
     @discardableResult
     static func deliver(_ action: String, _ todo: FloatTodo, reply: String? = nil, store: FloatTodoStore, now: Date) -> Bool {
-        // Only this window is the owner: MCP calls from sessions never reach this path.
-        let text = FloatTodoDelivery.line(author: .ownerUI, action: action, todo: todo, reply: reply)
-        var ok = true
-        for target in FloatTodoDelivery.targets(for: todo.assignee) where !store.enqueue(target: target, todoID: todo.id, text: text, now: now) {
-            ok = false
-            FloatEvents.record("todo_enqueue_failed", paneID: "", fields: ["target": target, "todo": todo.id])
-        }
-        return ok
+        FloatTodoDelivery.enqueueOwnerEdit(action, todo, reply: reply, store: store, now: now)
     }
 
     /// "send failed, text kept": the kind and the to-do id, never the text.
