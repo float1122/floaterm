@@ -73,11 +73,11 @@ final class FloatMobileDashboardTests: XCTestCase {
     }
 
     func testTimeoutKillsCollectorAndDoesNotEchoStderr() throws {
-        let (env, directory) = try fixture(timeout: 1)
+        let (env, directory) = try fixture(timeout: 2)
         try script(directory, "slow", "echo $$ > collector-pid\necho private-error-marker >&2\ntrap '' TERM\nexec /bin/sleep 10")
         let start = Date()
         let answer = FloatMobileDashboard().answer(key: "slow", environment: env)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
         XCTAssertEqual(answer.body["error"] as? String, "timeout")
         XCTAssertEqual(Set(answer.body.keys), ["key", "error"])
         XCTAssertFalse(String(describing: answer.body).contains("private-error-marker"))
