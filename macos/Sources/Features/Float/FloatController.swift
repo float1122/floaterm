@@ -256,6 +256,7 @@ enum FloatScheduledApply {
 /// Controller-only tools. Dispatched by FloatBrowserControl with the caller's pane ID.
 enum FloatControllerTools {
     static let names: Set<String> = Set(["panes_list", "events_since", "pane_send_text", "presets_list", "preset_launch", "sessions_restore_all", "pane_resume", "app_apply_update", "pane_answer_prompt", "pane_prompt_ask_owner"])
+        .union(FloatClientJobs.names)
         .union(FloatTodoTools.names)
         .union(FloatPaneOpenTools.names)
         .union(FloatPaneCloseTools.names)
@@ -273,6 +274,8 @@ enum FloatControllerTools {
             return completion(.failure(.init(message: FloatController.notDesignated)))
         }
         switch tool {
+        case _ where FloatClientJobs.names.contains(tool):
+            completion(FloatClientExecTools.run(tool: tool, args: args))
         case "panes_list":
             completion(.success(.init(text: json(panesList()))))
         case "events_since":

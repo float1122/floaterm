@@ -1,0 +1,187 @@
+import Foundation
+import XCTest
+@testable import Ghostty
+
+private final class FloatJobLaunchCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func launch(_ process: Process) throws {
+        lock.lock(); value += 1; lock.unlock()
+        try process.run()
+    }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+final class FloatClientJobsTests: XCTestCase {
+    private func fixture(_ body: String) throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let script = root.appendingPathComponent("codex")
+        try Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        // Temporary fixtures are intentionally retained; no deletion is needed by the runner.
+        return script
+    }
+
+    private func wait(_ jobs: FloatClientJobs, _ id: String, timeout: TimeInterval = 5,
+                      file: StaticString = #filePath, line: UInt = #line) throws -> FloatClientJobs.Snapshot {
+        let until = Date().addingTimeInterval(timeout)
+        while Date() < until {
+            if let value = jobs.status(id), value.exitStatus != nil || value.state == .failed {
+                return value
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTFail("Job did not finish", file: file, line: line)
+        throw FloatClientJobs.InputError.invalid("Test deadline")
+    }
+
+    private var cwd: String { FileManager.default.temporaryDirectory.path }
+
+    func testStdinArgumentsEnvironmentAndSplitEvents() throws {
+        // Seven typed arguments, with cwd kept as one argument.
+        let valid = try fixture(#"""
+        [ "$#" -eq 7 ] || exit 21
+        [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = -C ] || exit 22
+        [ "$5" = -s ] && [ "$6" = workspace-write ] && [ "$7" = - ] || exit 23
+        [ -z "$CLAUDE_TEST" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$FLOATTERM_PANE_ID" ] || exit 24
+        [ "$KEEP_TEST" = kept ] || exit 25
+        text=$(/bin/cat)
+        [ "$text" = 'literal $(exit 99)' ] || exit 26
+        printf '%s' '{"type":"item.completed","item":{"type":"agent_'
+        /bin/sleep 0.02
+        printf '%s\n' 'message","text":"done"}}' 'broken' '{"type":"future.event"}'
+        printf '%s' 'diagnostic' >&2
+        """#)
+        let jobs = FloatClientJobs(environment: ["CLAUDE_TEST": "secret", "ANTHROPIC_API_KEY": "secret",
+                                                 "FLOATTERM_PANE_ID": "fake", "KEEP_TEST": "kept"],
+                                   executable: { valid })
+        let job = try jobs.start(client: "codex", cwd: cwd, prompt: "literal $(exit 99)")
+        let result = try wait(jobs, job.id)
+        XCTAssertEqual(result.state, .succeeded)
+        XCTAssertEqual(result.finalMessage, "done")
+        XCTAssertEqual(result.malformedEvents, 1)
+        XCTAssertEqual(result.stderr, "diagnostic\n")
+        XCTAssertEqual(result.exitStatus, 0)
+        XCTAssertNotNil(result.startedAt)
+        XCTAssertNotNil(result.endedAt)
+        XCTAssertTrue(result.json.contains("agent_output"))
+    }
+
+    func testBoundsMalformedAndNonzero() throws {
+        let script = try fixture(#"""
+        /bin/cat >/dev/null
+        i=0
+        while [ "$i" -lt 2000 ]; do printf x; printf e >&2; i=$((i+1)); done
+        printf '\n%s' '{"type":"item.completed","item":{"type":"agent_message","text":"tail"}}'
+        exit 7
+        """#)
+        let jobs = FloatClientJobs(outputCap: 256, executable: { script })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.exitStatus, 7)
+        XCTAssertTrue(result.stdoutTruncated)
+        XCTAssertTrue(result.stderrTruncated)
+        XCTAssertLessThanOrEqual(result.stdout.utf8.count, 256)
+        XCTAssertLessThanOrEqual(result.stderr.utf8.count, 256)
+        XCTAssertEqual(result.finalMessage, "tail")
+        XCTAssertEqual(result.malformedEvents, 1)
+    }
+
+    func testBlockedPreservesExactMessage() throws {
+        let message = "MCP tool call requires approval, but approval policy is never"
+        let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '{\"type\":\"error\",\"message\":\"\(message)\"}'\nexit 1")
+        let jobs = FloatClientJobs(executable: { script })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(result.state, .blocked)
+        XCTAssertEqual(result.message, message)
+    }
+
+    func testDeadlineCancelQueueAndNoRetry() throws {
+        let script = try fixture("/bin/cat >/dev/null\ntrap '' TERM\nexec /bin/sleep 3")
+        let launches = FloatJobLaunchCounter()
+        let jobs = FloatClientJobs(concurrency: 1, grace: 0.02, executable: { script },
+                                   launcher: { try launches.launch($0) })
+        let first = try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: 0.15)
+        let second = try jobs.start(client: "codex", cwd: cwd, prompt: "task")
+        XCTAssertEqual(jobs.status(second.id)?.state, .queued)
+        XCTAssertEqual(jobs.cancel(second.id)?.state, .cancelled)
+        XCTAssertNil(jobs.status(second.id)?.startedAt)
+        let result = try wait(jobs, first.id)
+        XCTAssertEqual(result.state, .timed_out)
+        XCTAssertEqual(jobs.status(second.id)?.state, .cancelled)
+        let third = try jobs.start(client: "codex", cwd: cwd, prompt: "task")
+        // Wait until the managed process has started before cancelling it.
+        let until = Date().addingTimeInterval(2)
+        while launches.count < 2, Date() < until { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(launches.count, 2)
+        XCTAssertEqual(jobs.cancel(third.id)?.state, .cancelled)
+        XCTAssertEqual(try wait(jobs, third.id).state, .cancelled)
+        XCTAssertEqual(jobs.status(first.id)?.startedAt, result.startedAt)
+        XCTAssertEqual(launches.count, 2)
+    }
+
+    func testValidationAndMissingExecutable() throws {
+        let jobs = FloatClientJobs(executable: { nil })
+        for path in ["relative", "", "/nonexistent-fixture-directory"] {
+            XCTAssertThrowsError(try jobs.start(client: "codex", cwd: path, prompt: "task"))
+        }
+        XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: cwd, prompt: "task"))
+        for timeout in [0.0, -1, .infinity, .nan, 1801] {
+            XCTAssertThrowsError(try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: timeout))
+        }
+        let script = try fixture("exit 0")
+        XCTAssertThrowsError(try jobs.start(client: "codex", cwd: script.path, prompt: "task"))
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd + "/./", prompt: "task").id)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.message, "Codex executable not found")
+        XCTAssertEqual(result.cwd, URL(fileURLWithPath: cwd).standardizedFileURL.path)
+    }
+
+    func testStderrRefusalSurvivesTailAndSecretsAreRedactedBeforeTruncation() throws {
+        let script = try fixture(#"""
+        /bin/cat >/dev/null
+        printf '%s\n' 'approval required: synthetic tool' >&2
+        printf 'API_KEY=%060d\n' 1
+        i=0
+        while [ "$i" -lt 100 ]; do printf '%s\n' 'diagnostic filler' >&2; i=$((i+1)); done
+        """#)
+        let jobs = FloatClientJobs(outputCap: 256, executable: { script })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(result.state, .blocked)
+        XCTAssertEqual(result.message, "approval required: synthetic tool")
+        XCTAssertTrue(result.stderrTruncated)
+        XCTAssertFalse(result.stdout.contains("000000"))
+        XCTAssertTrue(result.stdout.contains("[REDACTED]"))
+    }
+
+    func testFailedJobIsNeverRetriedAndLauncherErrorsAreReported() throws {
+        let script = try fixture("/bin/cat >/dev/null\nexit 9")
+        let launches = FloatJobLaunchCounter()
+        let jobs = FloatClientJobs(executable: { script }, launcher: { try launches.launch($0) })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.exitStatus, 9)
+        XCTAssertEqual(launches.count, 1)
+        _ = jobs.cancel(result.id)
+        XCTAssertEqual(jobs.status(result.id)?.state, .failed)
+        XCTAssertEqual(launches.count, 1)
+        let failing = FloatClientJobs(executable: { script }, launcher: { _ in
+            throw FloatClientJobs.InputError.invalid("Synthetic launch failure")
+        })
+        let failure = try wait(failing, failing.start(client: "codex", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(failure.state, .failed)
+        XCTAssertEqual(failure.message, "Synthetic launch failure")
+    }
+
+    func testControllerOnlyDispatch() {
+        for tool in FloatClientJobs.names {
+            XCTAssertTrue(FloatControllerTools.handles(tool))
+            var refused = false
+            FloatControllerTools.run(tool: tool, callerPaneID: "unregistered-job-test", args: [:]) { result in
+                if case .failure = result { refused = true }
+            }
+            XCTAssertTrue(refused)
+        }
+    }
+}

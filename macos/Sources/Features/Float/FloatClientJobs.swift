@@ -1,0 +1,393 @@
+import Foundation
+import Darwin
+import CoreFoundation
+
+/// Owns only fresh exec children; no pane identity, owner-input recording, or retries.
+final class FloatClientJobs: @unchecked Sendable {
+    static let shared = FloatClientJobs()
+    static let names: Set<String> = ["client_exec_start", "client_exec_status", "client_exec_cancel"]
+    static let defaultTimeout: TimeInterval = 300
+    static let maximumTimeout: TimeInterval = 1800
+
+    enum State: String { case queued, running, succeeded, failed, blocked, cancelled, timed_out }
+
+    struct Snapshot {
+        let id: String
+        let client: String
+        let cwd: String
+        var state: State = .queued
+        var startedAt: Date?
+        var endedAt: Date?
+        var stdout = ""
+        var stderr = ""
+        var finalMessage = ""
+        var message = ""
+        var stdoutTruncated = false
+        var stderrTruncated = false
+        var malformedEvents = 0
+        var exitStatus: Int32?
+
+        var json: String {
+            let row: [String: Any] = [
+                "job_id": id, "client": client, "cwd": cwd, "state": state.rawValue,
+                "started_at": startedAt.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
+                "ended_at": endedAt.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
+                "stdout": stdout, "stderr": stderr, "final_message": finalMessage, "message": message,
+                "stdout_truncated": stdoutTruncated, "stderr_truncated": stderrTruncated,
+                "malformed_events": malformedEvents, "exit_status": exitStatus as Any? ?? NSNull(),
+                "provenance": "agent_output"
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return "{}" }
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    private final class Job: @unchecked Sendable {
+        var result: Snapshot
+        var prompt: Data
+        let timeout: TimeInterval
+        var process: Process?
+        var pending = Data()
+        var discardingLine = false
+        var errorPending = Data()
+        var discardingErrorLine = false
+        var stdoutBytes = 0
+        var stderrBytes = 0
+        var output = Data()
+        var errors = Data()
+        var blockedMessage: String?
+        var eventFailure: String?
+        init(client: String, cwd: String, prompt: String, timeout: TimeInterval) {
+            result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
+            self.prompt = Data(prompt.utf8)
+            self.timeout = timeout
+        }
+    }
+
+    private let lock = NSLock()
+    private var jobs: [String: Job] = [:]
+    private var queue: [String] = []
+    private var active = 0
+    private let limit: Int
+    private let cap: Int
+    private let grace: TimeInterval
+    private let executable: @Sendable () -> URL?
+    private let launcher: @Sendable (Process) throws -> Void
+    private let environment: [String: String]
+
+    init(concurrency: Int = 2, outputCap: Int = 262_144, grace: TimeInterval = 1,
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         executable: @escaping @Sendable () -> URL? = {
+             FloatShell.clientDirectory("codex").map { URL(fileURLWithPath: $0).appendingPathComponent("codex") }
+         }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() }) {
+        limit = max(1, concurrency)
+        cap = max(256, outputCap)
+        self.grace = max(0.01, grace)
+        self.environment = environment
+        self.executable = executable
+        self.launcher = launcher
+    }
+
+    enum InputError: LocalizedError {
+        case invalid(String)
+        var errorDescription: String? { if case .invalid(let message) = self { return message }; return nil }
+    }
+
+    func start(client: String, cwd: String, prompt: String, timeout: TimeInterval? = nil) throws -> Snapshot {
+        guard client == "codex" else { throw InputError.invalid("Unsupported client: \(client)") }
+        var directory: ObjCBool = false
+        guard cwd.hasPrefix("/"), !cwd.contains("\0"),
+              FileManager.default.fileExists(atPath: cwd, isDirectory: &directory), directory.boolValue else {
+            throw InputError.invalid("cwd must be an existing absolute directory")
+        }
+        let seconds = timeout ?? Self.defaultTimeout
+        guard seconds.isFinite, seconds > 0, seconds <= Self.maximumTimeout else {
+            throw InputError.invalid("timeout_seconds must be > 0 and <= 1800")
+        }
+        guard !prompt.isEmpty, prompt.utf8.count <= 1_048_576 else {
+            throw InputError.invalid("prompt must contain 1...1048576 UTF-8 bytes")
+        }
+        let job = Job(client: client, cwd: URL(fileURLWithPath: cwd).standardizedFileURL.path,
+                      prompt: prompt, timeout: seconds)
+        lock.lock()
+        guard jobs.count < 256 else {
+            lock.unlock()
+            throw InputError.invalid("Job store full (256 jobs); restart the app to clear it")
+        }
+        jobs[job.result.id] = job
+        queue.append(job.result.id)
+        let snapshot = job.result
+        scheduleLocked()
+        lock.unlock()
+        return snapshot
+    }
+
+    func status(_ id: String) -> Snapshot? {
+        lock.lock(); defer { lock.unlock() }
+        guard let job = jobs[id] else { return nil }
+        var snapshot = job.result
+        snapshot.stdout = bounded(String(decoding: job.output, as: UTF8.self))
+        snapshot.stderr = bounded(String(decoding: job.errors, as: UTF8.self))
+        return snapshot
+    }
+
+    @discardableResult func cancel(_ id: String) -> Snapshot? {
+        lock.lock(); defer { lock.unlock() }
+        guard let job = jobs[id] else { return nil }
+        stopLocked(job, state: .cancelled)
+        return job.result
+    }
+
+    private func scheduleLocked() {
+        while active < limit, !queue.isEmpty {
+            let id = queue.removeFirst()
+            guard let job = jobs[id], job.result.state == .queued else { continue }
+            active += 1
+            job.result.state = .running
+            job.result.startedAt = Date()
+            DispatchQueue.global(qos: .utility).async { self.execute(id) }
+        }
+    }
+
+    private func stopLocked(_ job: Job, state: State) {
+        guard job.result.state == .queued || job.result.state == .running else { return }
+        job.result.state = state
+        job.result.endedAt = Date()
+        job.prompt = Data()
+        guard let process = job.process, process.isRunning else { return }
+        process.terminate()
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) { [self] in
+            lock.lock(); defer { lock.unlock() }
+            // Never signal a PID after waitUntilExit has reaped this child.
+            if job.process === process, process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
+        }
+    }
+
+    private func execute(_ id: String) {
+        let process = Process()
+        let input = Pipe(), output = Pipe(), errors = Pipe()
+        lock.lock()
+        guard let job = jobs[id], job.result.state == .running else {
+            active -= 1; scheduleLocked(); lock.unlock(); return
+        }
+        guard let path = executable(), path.path.hasPrefix("/"),
+              FileManager.default.isExecutableFile(atPath: path.path) else {
+            job.result.message = "Codex executable not found"
+            finishLocked(job, status: nil); lock.unlock(); return
+        }
+        process.executableURL = path
+        process.arguments = ["exec", "--json", "-C", job.result.cwd, "-s", "workspace-write", "-"]
+        process.currentDirectoryURL = URL(fileURLWithPath: job.result.cwd)
+        var env = FloatClientAdapters.isolatedEnvironment(environment)
+        // Exec children have no authority to impersonate a pane MCP helper.
+        for key in env.keys.filter({ $0.hasPrefix("FLOATTERM_") }) { env.removeValue(forKey: key) }
+        process.environment = env
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = errors
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let prompt = job.prompt
+        job.prompt = Data()
+        do { try launcher(process) } catch {
+            job.result.message = bounded(error.localizedDescription)
+            finishLocked(job, status: nil); lock.unlock(); return
+        }
+        job.process = process
+        lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + job.timeout) { [self] in
+            lock.lock(); defer { lock.unlock() }
+            if job.process === process { stopLocked(job, state: .timed_out) }
+        }
+        let readers = DispatchGroup()
+        for (pipe, isError) in [(output, false), (errors, true)] {
+            readers.enter()
+            DispatchQueue.global(qos: .utility).async { [self] in
+                let handle = pipe.fileHandleForReading
+                let descriptor = handle.fileDescriptor
+                _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
+                var bytes = [UInt8](repeating: 0, count: 8192)
+                var postExitBytes = 0
+                var drainDeadline: Date?
+                while true {
+                    let exited = !process.isRunning
+                    if exited {
+                        if drainDeadline == nil { drainDeadline = Date().addingTimeInterval(0.25) }
+                        // Storage size and drain budget are independent; small tails still see final events.
+                        if postExitBytes >= 1_048_576 || drainDeadline.map({ Date() >= $0 }) == true {
+                            lock.lock()
+                            if isError { job.result.stderrTruncated = true }
+                            else { job.result.stdoutTruncated = true }
+                            lock.unlock()
+                            break
+                        }
+                    }
+                    let count = Darwin.read(descriptor, &bytes, bytes.count)
+                    if count > 0 {
+                        if exited { postExitBytes += count }
+                        lock.lock()
+                        consume(Data(bytes.prefix(count)), job: job, isError: isError)
+                        lock.unlock()
+                    } else if count == 0 { break }
+                    else if errno == EAGAIN || errno == EINTR {
+                        // Descendants may inherit the pipe; never wait for them after our child exits.
+                        if !process.isRunning { break }
+                        Thread.sleep(forTimeInterval: 0.01)
+                    } else { break }
+                }
+                try? handle.close()
+                readers.leave()
+            }
+        }
+        // A pipe writer may block on large prompts; keep cancellation and draining independent.
+        DispatchQueue.global(qos: .utility).async {
+            try? input.fileHandleForWriting.write(contentsOf: prompt)
+            try? input.fileHandleForWriting.close()
+        }
+        process.waitUntilExit()
+        readers.wait()
+        lock.lock()
+        if !job.pending.isEmpty, !job.discardingLine { collectLine(job.pending, job: job, isError: false) }
+        if !job.errorPending.isEmpty, !job.discardingErrorLine {
+            collectLine(job.errorPending, job: job, isError: true)
+        }
+        job.pending = Data()
+        job.errorPending = Data()
+        job.process = nil
+        finishLocked(job, status: process.terminationStatus)
+        lock.unlock()
+    }
+
+    private func finishLocked(_ job: Job, status: Int32?) {
+        job.result.exitStatus = status
+        job.result.stdout = bounded(String(decoding: job.output, as: UTF8.self))
+        job.result.stderr = bounded(String(decoding: job.errors, as: UTF8.self))
+        if job.result.state == .running {
+            let refusal = job.blockedMessage ?? refusalMessage(job.result.stderr)
+            if let refusal { job.result.state = .blocked; job.result.message = bounded(refusal) }
+            else {
+                job.result.state = status == 0 && job.eventFailure == nil ? .succeeded : .failed
+                if let failure = job.eventFailure { job.result.message = bounded(failure) }
+            }
+            job.result.endedAt = Date()
+        }
+        active -= 1
+        scheduleLocked()
+    }
+
+    private func bounded(_ text: String) -> String {
+        var value = String(decoding: Data(FloatRedact.redact(text).utf8).suffix(cap), as: UTF8.self)
+        while value.utf8.count > cap { value.removeFirst() }
+        return value
+    }
+
+    private func consume(_ data: Data, job: Job, isError: Bool) {
+        if isError {
+            job.stderrBytes = min(cap + 1, job.stderrBytes + data.count)
+            job.result.stderrTruncated = job.result.stderrTruncated || job.stderrBytes > cap
+        } else {
+            job.stdoutBytes = min(cap + 1, job.stdoutBytes + data.count)
+            job.result.stdoutTruncated = job.result.stdoutTruncated || job.stdoutBytes > cap
+        }
+        var pending = isError ? job.errorPending : job.pending
+        var discarding = isError ? job.discardingErrorLine : job.discardingLine
+        if isError { job.errorPending = Data() } else { job.pending = Data() }
+        for byte in data {
+            if byte == 10 {
+                if !discarding, !pending.isEmpty { collectLine(pending, job: job, isError: isError) }
+                pending.removeAll(keepingCapacity: true)
+                discarding = false
+            } else if !discarding {
+                if pending.count < cap { pending.append(byte) }
+                else {
+                    // Never expose a fragment whose secret prefix may have been dropped.
+                    if isError, refusalMessage(String(decoding: pending, as: UTF8.self)) != nil {
+                        job.blockedMessage = "Approval/interaction refusal in overlong stderr line (message truncated)"
+                    }
+                    pending.removeAll(keepingCapacity: true)
+                    discarding = true
+                    if isError { job.result.stderrTruncated = true }
+                    else { job.result.malformedEvents += 1; job.result.stdoutTruncated = true }
+                    appendSafe("[overlong line omitted]", job: job, isError: isError)
+                }
+            }
+        }
+        if isError { job.errorPending = pending; job.discardingErrorLine = discarding }
+        else { job.pending = pending; job.discardingLine = discarding }
+    }
+
+    private func collectLine(_ data: Data, job: Job, isError: Bool) {
+        let text = String(decoding: data, as: UTF8.self)
+        if isError {
+            if let refusal = refusalMessage(text) { job.blockedMessage = bounded(refusal) }
+        } else { parse(data, job: job) }
+        appendSafe(text, job: job, isError: isError)
+    }
+
+    private func appendSafe(_ text: String, job: Job, isError: Bool) {
+        let safe = Data((FloatRedact.redact(text) + "\n").utf8)
+        if isError {
+            job.errors.append(safe); job.errors = Data(job.errors.suffix(cap))
+        } else {
+            job.output.append(safe); job.output = Data(job.output.suffix(cap))
+        }
+    }
+
+    private func refusalMessage(_ text: String) -> String? {
+        let lower = text.lowercased()
+        let markers = ["requires approval", "approval required", "approval_required", "approval policy",
+                       "requires interaction", "interactive input", "unsupported interaction", "not a terminal"]
+        return markers.contains(where: lower.contains) ? text : nil
+    }
+
+    private func parse(_ data: Data, job: Job) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = object["type"] as? String else { job.result.malformedEvents += 1; return }
+        if type == "item.completed", let item = object["item"] as? [String: Any],
+           item["type"] as? String == "agent_message", let text = item["text"] as? String {
+            job.result.finalMessage = bounded(text)
+        }
+        let error = object["error"] as? [String: Any]
+        let item = object["item"] as? [String: Any]
+        let itemError = item?["error"] as? [String: Any]
+        let message = object["message"] as? String ?? error?["message"] as? String
+            ?? object["error"] as? String ?? itemError?["message"] as? String
+            ?? item?["message"] as? String ?? object["reason"] as? String
+        let diagnostic = message ?? item?["aggregated_output"] as? String
+        if let diagnostic, let refusal = refusalMessage(diagnostic) { job.blockedMessage = bounded(refusal) }
+        if type == "approval_required" || type == "unsupported_interaction" {
+            job.blockedMessage = bounded(message ?? type)
+        }
+        if type == "error" || type == "turn.failed" || item?["type"] as? String == "error" {
+            job.eventFailure = bounded(message ?? type)
+        }
+    }
+}
+
+/// Called only behind FloatControllerTools' authenticated controller gate.
+enum FloatClientExecTools {
+    static func run(tool: String, args: [String: Any], jobs: FloatClientJobs = .shared)
+        -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+        do {
+            let snapshot: FloatClientJobs.Snapshot
+            if tool == "client_exec_start" {
+                guard let client = args["client"] as? String, let cwd = args["cwd"] as? String,
+                      let prompt = args["prompt"] as? String else {
+                    throw FloatClientJobs.InputError.invalid("client, cwd and prompt are required")
+                }
+                if let value = args["timeout_seconds"],
+                   !(value is NSNumber) || CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
+                    throw FloatClientJobs.InputError.invalid("timeout_seconds must be a number")
+                }
+                snapshot = try jobs.start(client: client, cwd: cwd, prompt: prompt,
+                                          timeout: (args["timeout_seconds"] as? NSNumber)?.doubleValue)
+            } else {
+                guard let id = args["job_id"] as? String,
+                      let found = tool == "client_exec_cancel" ? jobs.cancel(id) : jobs.status(id) else {
+                    throw FloatClientJobs.InputError.invalid("Unknown job_id")
+                }
+                snapshot = found
+            }
+            return .success(.init(text: snapshot.json))
+        } catch { return .failure(.init(message: error.localizedDescription)) }
+    }
+}

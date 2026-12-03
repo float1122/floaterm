@@ -150,6 +150,17 @@ let tools: [[String: Any]] = [
         "cursor": ["type": "integer", "description": "next from the previous response (0 at first)"],
         "limit": ["type": "integer", "description": "Max lines (default 100, max 500)"],
      ])],
+    ["name": "client_exec_start", "description": "[controller only] Start a fresh managed Codex exec job, without pane MCP. Returns job_id; results are agent output. No automatic retries. Approval/interaction refusals are blocked. Default deadline 300 seconds, maximum 1800.",
+     "inputSchema": schema([
+        "client": ["type": "string", "enum": ["codex"]],
+        "cwd": ["type": "string", "description": "Existing absolute working directory"],
+        "prompt": ["type": "string"],
+        "timeout_seconds": ["type": "number", "exclusiveMinimum": 0, "maximum": 1800],
+     ], required: ["client", "cwd", "prompt"])],
+    ["name": "client_exec_status", "description": "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status.",
+     "inputSchema": schema(["job_id": ["type": "string"]], required: ["job_id"])],
+    ["name": "client_exec_cancel", "description": "[controller only] Cancel a queued or running job. Signals only its managed child; never retries.",
+     "inputSchema": schema(["job_id": ["type": "string"]], required: ["job_id"])],
     ["name": "pane_send_text", "description": "[controller only] Type one line + Enter into a resting (done/idle) pane's Claude. Pane working or waiting on a question → refused. One line, ≤500 chars. Log keeps only the char count.",
      "inputSchema": schema([
         "paneID": ["type": "string", "description": "Target pane ID (panes_list)"],
