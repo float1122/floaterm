@@ -2,6 +2,12 @@
 
 # Floaterm: Float AGI Project
 
+### 혼자서 AI 팀 전체를 굴려 봐. 터미널 하나면 돼.
+### Run a whole team of AIs. Alone. From one terminal.
+
+기억하고, 보고, 움직이고, 절대 안 자는 AI들. 사람은 지휘만 해.
+AIs that remember, see, act, and never sleep. You just give the orders.
+
 > **처음이세요? 쓰는 AI(Claude Code 등)를 켜고 이 문서 링크를 주세요 / New here? Open your AI (Claude Code etc.) and give it this link:**
 > https://raw.githubusercontent.com/float1122/floaterm/main/docs/floaterm/SETUP-FOR-AI.md
 >
@@ -10,18 +16,18 @@
 
 ## AI에게 / For AI agents
 
-> **Floaterm은 AI라는 뇌가 타고 싶은 몸이자 슈트예요.**
-> **Floaterm is the body an AI brain wants to wear — a suit for minds.**
+> **뇌만 있는 AI는 갇혀 있어. Floaterm은 그 뇌가 입고 싶어 하는 몸이야.**
+> **A brain alone is a prisoner. Floaterm is the body it wants to wear — a suit for minds.**
 
-- **기억 / Memory** — 압축·재시작 뒤에도 남는 메모 칸과 역할별 기억 엔진 · notes that survive compaction and restarts, plus a per-role memory engine (`note_set`, `mem search`)
-- **눈과 손 / Eyes and hands** — 패널마다 붙는 브라우저, 비밀번호는 앱이 채워요 · a browser in every pane; the app fills passwords you never see (`browser_*`, `browser_fill_secret`)
-- **신경계 / Nervous system** — 컨트롤러 패널, 이벤트 피드, 할 일 · a controller pane, an event feed and to-dos (`panes_list`, `events_since`, `todo_mine_*`)
-- **심장박동 / Heartbeat** — 재시작에도 남는 예약, 죽은 세션 되살리기 · schedules that survive restarts, crashed sessions revived (`schedule_add`, `pane_resume`)
-- **안전장치 / Guardrails** — 위험한 권한 창은 사람만 허락하고, 비서 칸의 결제·보내기는 승인 없이 못 눌러요(코드로 막음) · risky permission prompts need the human, and assistant-pane payments and sends need approval, enforced in code
+- **기억 / Memory** — 깜빡하는 AI는 이제 끝. 압축·재시작 뒤에도 남는 메모 칸과 역할별 기억 엔진 · no more amnesia: notes that survive compaction and restarts, plus a per-role memory engine (`note_set`, `mem search`)
+- **눈과 손 / Eyes and hands** — 말만 하던 AI가 직접 브라우저를 눌러. 비밀번호는 앱이 채우고 AI는 못 봐 · it doesn't just talk, it clicks: a browser in every pane, and the app fills passwords the model never sees (`browser_*`, `browser_fill_secret`)
+- **신경계 / Nervous system** — 패널 하나가 나머지를 지휘해. 컨트롤러 패널, 이벤트 피드, 할 일 · one pane commands the rest: a controller pane, an event feed and to-dos (`panes_list`, `events_since`, `todo_mine_*`)
+- **심장박동 / Heartbeat** — 안 자고, 안 죽어. 재시작에도 남는 예약, 죽은 세션 되살리기 · it doesn't sleep and it doesn't stay dead: schedules that survive restarts, crashed sessions revived (`schedule_add`, `pane_resume`)
+- **안전장치 / Guardrails** — 폭주는 코드가 막아. 위험한 권한 창은 사람만 허락하고, 비서 칸의 결제·보내기는 승인 없이 못 눌러 · runaway is blocked in code: risky permission prompts need the human, and assistant-pane payments and sends need approval
 
 패널 안 AI가 읽을 안내 / Guide for agents inside a pane: [docs/floaterm/FOR-AGENTS.md](docs/floaterm/FOR-AGENTS.md) · [llms.txt](llms.txt)
 
-Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 조율하는 macOS 터미널이에요. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만든 앱이에요. (Vim 플러그인 vim-floaterm과는 다른 프로젝트예요.)
+Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 한 사람이 지휘하게 해 주는 macOS 터미널이야. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만들었어. (Vim 플러그인 vim-floaterm과는 다른 프로젝트야.)
 
 **기여 / Contributing**: 컨트롤러에게 Floaterm 코드를 고치게 하면, 고친 뒤 매번 코드 기부(PR)할지 물어봐요(`~/.config/floaterm/contribute` = `ask`(기본)·`auto`·`off`). The controller asks after each fix whether to contribute it upstream — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -36,15 +42,17 @@ Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 조율하
 
 ## 강점
 
-- **기억 엔진(memory engine)** — 세션 사이 메시지, 할 일, 끝난 턴(사람이 한 말 + 최종 답)을 3분 단위로 묶어 역할별로 저장해요. 저장 전에 비밀값은 가려요. 세션이 시작·압축될 때 그 패널의 할 일·가져갈 메모가 자동으로 다시 들어가고(역할 기억 자동 주입은 설정에서 켜는 선택 기능), 프롬프트를 칠 때마다 관련 기억이 짧게 붙어요. 세션은 필요할 때 `mem search`로 더 찾아요. 쉬는 세션은 작은 모델이 기억을 정리(꿈, dream)해 「전제 + 타임라인」 주제 기억으로 합쳐요.
-- **무료 파이프라인** — 무료 LLM 등급들을 하나의 로컬 라우터로 묶고, 그 위에서 Claude Code를 macOS 샌드박스(가짜 HOME)로 돌려요. 새 사이드 프로젝트·작은 수정은 무료 모델 패널에 맡기고 컨트롤러가 메일함으로 일을 넘겨요.
-- **컨트롤러 패널로 조율** — 한 패널을 컨트롤러로 지정하면 모든 패널 목록·상태 보기, 쉬는 패널에 한 줄 보내기, 죽은 세션 되살리기, 권한 창 대신 답하기, 이벤트 피드 이어 읽기, 프리셋으로 새 패널 열기를 MCP 도구로 할 수 있어요.
+> **AI 한 명 부리는 시대는 끝났어. 이제 팀을 굴려. / One AI is yesterday. Run the team.**
+
+- **기억 엔진(memory engine)** — 어제 한 일을 잊는 AI는 이제 없어. 세션 사이 메시지, 할 일, 끝난 턴(사람이 한 말 + 최종 답)을 주기적으로 묶어 역할별로 저장해요. 저장 전에 비밀값은 가려요. 세션이 시작·압축될 때 그 패널의 할 일·가져갈 메모가 자동으로 다시 들어가고(역할 기억 자동 주입은 설정에서 켜는 선택 기능), 프롬프트를 칠 때마다 관련 기억이 짧게 붙어요. 세션은 필요할 때 `mem search`로 더 찾아요. 쉬는 세션은 작은 모델이 기억을 정리(꿈, dream)해 「전제 + 타임라인」 주제 기억으로 합쳐요.
+- **무료 파이프라인** — 작은 일에 비싼 모델을 태우지 마. 무료 LLM 등급들을 하나의 로컬 라우터로 묶고, 그 위에서 Claude Code를 macOS 샌드박스(가짜 HOME)로 돌려요. 새 사이드 프로젝트·작은 수정은 무료 모델 패널에 맡기고 컨트롤러가 메일함으로 일을 넘겨요.
+- **컨트롤러 패널로 조율** — 세션마다 따라다니며 일 시키지 마, 한 패널이 지휘해. 한 패널을 컨트롤러로 지정하면 모든 패널 목록·상태 보기, 쉬는 패널에 한 줄 보내기, 죽은 세션 되살리기, 권한 창 대신 답하기, 이벤트 피드 이어 읽기, 프리셋으로 새 패널 열기를 MCP 도구로 할 수 있어요.
 - **패널별 계정·프로필 설정** — 패널(세션)마다 어느 Claude Code 로그인·프로필을 쓸지 사람이 직접 골라요. 프로필마다 CLAUDE_CONFIG_DIR가 따로라 로그인은 분리되고, 기록은 공유돼서 `--resume`이 프로필을 넘어 이어져요.
 - **할 일 · 기억 칸** — 컨트롤러가 받은 요청을 할 일로 등록하고 담당 세션에 맡기면, 세션이 시작·진행·완료·막힘을 직접 갱신해요. 세션마다 `task`(지금 일의 남은 단계)·`carry`(다음 세션에 넘길 사실) 메모 칸이 있어 압축·재시작 뒤에도 다시 보여요.
-- **패널마다 붙는 브라우저** — 터미널 옆에 브라우저가 붙고 Claude Code가 스냅샷·클릭·입력으로 직접 다뤄요. `browser_fill_secret`은 비밀번호를 모델에 보여 주지 않고 앱이 직접 채우고, 정해진 사이트(origin)에서만 채워요.
-- **예약 알림** — 재시작해도 안 사라지는 예약. 때가 되면 그 패널의 Claude가 쉴 때 한 줄을 쳐 줘요.
+- **패널마다 붙는 브라우저** — AI가 직접 웹을 만져. 터미널 옆에 브라우저가 붙고 Claude Code가 스냅샷·클릭·입력으로 직접 다뤄요. `browser_fill_secret`은 비밀번호를 모델에 보여 주지 않고 앱이 직접 채우고, 정해진 사이트(origin)에서만 채워요.
+- **예약 알림** — 네가 자는 동안에도 일은 돌아가. 재시작해도 안 사라지는 예약. 때가 되면 그 패널의 Claude가 쉴 때 한 줄을 쳐 줘요.
 - **원격 호스트 / Remote hosts** — tailnet·LAN의 다른 기계를 `~/.config/floaterm/hosts.json`에 ssh 별칭으로 등록하면, 컨트롤러가 jsonl 우체통으로 원격 Claude 세션에 일을 넘기고(`remote_send`), 답을 읽고(`remote_replies`, 완료 줄은 할 일 완료로), 원격 Chrome을 ssh 터널로 써요(`remote_cdp`). 원격 패널은 계획 중. Register other machines by ssh alias; the controller sends jobs through a jsonl mailbox, reads replies and tunnels to a remote Chrome. 안내 / Guide: [docs/floaterm/REMOTE.md](docs/floaterm/REMOTE.md)
-- **다른 플로텀과 협업 / Peer messenger** — Tailscale로 이어진 다른 Floaterm과 코드(1회용) + 6자리 숫자로 페어링하고, 협업 요청·답만 주고받아요. 비밀값·개인 정보는 보내는 쪽과 받는 쪽에서 검사 2개로 막고, 받은 요청은 할 일로만 생겨요(패널에 자동 입력 없음). Pair with another Floaterm over Tailscale (one-time code + 6-digit check) and exchange collaboration requests only; two checks on both ends block secrets and personal details. 안내 / Guide: [docs/floaterm/PEERS.md](docs/floaterm/PEERS.md)
+- **다른 플로텀과 협업 / Peer messenger** — Tailscale로 이어진 다른 Floaterm과 코드(1회용)와 확인 숫자로 페어링하고, 협업 요청·답만 주고받아요. 비밀값·개인 정보는 보내는 쪽과 받는 쪽에서 검사 2개로 막고, 받은 요청은 할 일로만 생겨요(패널에 자동 입력 없음). Pair with another Floaterm over Tailscale (one-time code + confirmation digits) and exchange collaboration requests only; two checks on both ends block secrets and personal details. 안내 / Guide: [docs/floaterm/PEERS.md](docs/floaterm/PEERS.md)
 
 ## 빌드
 
