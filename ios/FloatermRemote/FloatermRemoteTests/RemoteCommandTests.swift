@@ -115,6 +115,18 @@ final class RemoteCommandTests: XCTestCase {
         }
     }
 
+    func testAnswerConfirmationShowsTheWholeDetailButSendsOnlyHashAndChoice() {
+        let long = "echo " + String(repeating: "x", count: 1200) + " && make release-tail-marker"
+        let command = RemoteCommand.answer(hash: "ab12", choice: 1, label: "Yes", detail: long)
+        // The sheet shows every character of the command and the choice, nothing cut.
+        XCTAssertTrue(command.preview.contains(long))
+        XCTAssertTrue(command.preview.hasSuffix("1. Yes"))
+        XCTAssertEqual(command.body.count, 2)
+        XCTAssertEqual(command.body["hash"] as? String, "ab12")
+        XCTAssertEqual(command.body["choice"] as? Int, 1)
+        XCTAssertEqual(RemoteCommand.answer(hash: "ab12", choice: 2, label: "No").preview, "2. No")
+    }
+
     func testSendTextIsCheckedBeforeFaceID() {
         XCTAssertNil(RemoteCommand.sendProblem("make test"))
         XCTAssertNil(RemoteCommand.sendProblem(String(repeating: "가", count: 500)))

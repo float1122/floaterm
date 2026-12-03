@@ -222,13 +222,17 @@ enum FloatMobileLiveCommands {
         }
     }
 
-    /// pane_answer_prompt with the owner's authority (the phone is the owner, Face ID per request).
+    /// pane_answer_prompt with the owner's authority (the phone is the owner, Face ID per request), minus what
+    /// the phone may not approve (FloatPromptAnswer.phoneRefusal): a dialog not read to its top, an allow-always choice.
     static func answerPrompt(paneID: String, hash: String, choice: Int) -> FloatMobileCommandOutcome {
         onMain {
             guard FloatControllerTools.surface(paneID) != nil else { return .notFound }
             guard !FloatController.isController(paneID) else { return .forbidden("컨트롤러 패널의 권한 창은 폰에서 답하지 않아") }
             guard let state = FloatUsageMonitor.shared.states[paneID], FloatPermissionWatch.isPermissionWait(state) else {
                 return .conflict("그 패널은 지금 권한 확인을 기다리는 상태가 아니야")
+            }
+            if let reason = FloatPromptAnswer.phoneRefusal(current: FloatPermissionWatch.current(paneID: paneID), hash: hash, choice: choice) {
+                return .forbidden(reason)
             }
             switch FloatPromptAnswer.answer(paneID: paneID, choice: choice, hash: hash, by: .owner) {
             case .success: return .ok

@@ -105,6 +105,46 @@ struct FloatPromptAnswerTests {
         #expect(prompt("npm test").complete)
     }
 
+    @Test func thePhoneMayNotApproveACutDialogOrAnAllowAlwaysChoice() throws {
+        let p = prompt("npm test")
+        // A full dialog: "Yes" once and "No" are the phone's to press.
+        #expect(FloatPromptAnswer.phoneRefusal(current: p, hash: p.hash, choice: 1) == nil)
+        #expect(FloatPromptAnswer.phoneRefusal(current: p, hash: p.hash, choice: 3) == nil)
+        // "Yes, and don't ask again" keeps allowing: never from the phone, with a reason.
+        let always = try #require(FloatPromptAnswer.phoneRefusal(current: p, hash: p.hash, choice: 2))
+        #expect(always.contains("다시 묻지 않기"))
+        // A dialog read without its top: no approval from the phone, "No" still goes.
+        let screen = """
+         Bash command
+           npm test
+         Do you want to proceed?
+         ❯ 1. Yes
+           2. No, and tell Claude what to do differently (esc)
+        """
+        let cut = try #require(FloatPermissionPrompt.parse(screen, paneID: "11111111-2222-3333-4444-555555555555"))
+        #expect(!cut.complete)
+        #expect(FloatPromptAnswer.phoneRefusal(current: cut, hash: cut.hash, choice: 1)?.contains("위쪽") == true)
+        #expect(FloatPromptAnswer.phoneRefusal(current: cut, hash: cut.hash, choice: 2) == nil)
+        // A gone or changed dialog and a missing choice are the normal conflict path, not a phone rule.
+        #expect(FloatPromptAnswer.phoneRefusal(current: nil, hash: p.hash, choice: 1) == nil)
+        #expect(FloatPromptAnswer.phoneRefusal(current: p, hash: "other", choice: 2) == nil)
+        #expect(FloatPromptAnswer.phoneRefusal(current: p, hash: p.hash, choice: 9) == nil)
+        // Other allow-always wordings count too.
+        let session = """
+        ╭──────────────────────────────────────────────╮
+        │ Edit file
+        │   src/main.swift
+        │ Do you want to make this edit to main.swift?
+        │ ❯ 1. Yes
+        │   2. Yes, allow all edits during this session (shift+tab)
+        │   3. No, and tell Claude what to do differently (esc)
+        ╰──────────────────────────────────────────────╯
+        """
+        let edit = try #require(FloatPermissionPrompt.parse(session, paneID: "11111111-2222-3333-4444-555555555555"))
+        #expect(FloatPromptAnswer.phoneRefusal(current: edit, hash: edit.hash, choice: 2) != nil)
+        #expect(FloatPromptAnswer.phoneRefusal(current: edit, hash: edit.hash, choice: 1) == nil)
+    }
+
     @Test func hookToolInputIsFlattened() throws {
         let json = #"{"tool_name":"Bash","tool_input":{"command":"git status","description":"check"}}"#
         #expect(FloatPromptAnswer.toolInputText(Data(json.utf8)) == "Bash\ngit status\ncheck")

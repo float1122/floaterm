@@ -491,7 +491,11 @@ as is. Reasons are fixed Mac texts; they never echo the request.
 Exactly these two keys; `hash` 1–128 letters and digits, `choice` an integer 1–9. The answer is pressed with
 the owner's authority (`FloatPromptAnswer`, answerer `owner`) and only while the dialog on screen still has
 that hash. `200 {"answered":true}`; `409 conflict` with `reason` when the pane is no longer asking or the hash
-changed; `403 forbidden` for the controller pane's own prompt.
+changed; `403 forbidden` for the controller pane's own prompt. The phone keeps the controller's two floors
+(`FloatPromptAnswer.phoneRefusal`): it may not approve a dialog the Mac did not read to its top, and it may not
+pick a choice that keeps allowing beyond this dialog ("don't ask again", "allow all … during this session",
+"always"). Both are `403 forbidden` with `reason`; "No" is always allowed. The app shows the dialog's whole
+`detail` (scrolling when long), never a cut preview.
 
 ### 10.6 `POST /v1/panes/{id}/resume`, `POST /v1/panes/{id}/switch-account` — S4
 

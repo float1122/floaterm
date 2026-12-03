@@ -4,7 +4,8 @@ import Foundation
 /// phone asks for Face ID on each send.
 enum RemoteCommand: Equatable {
     case send(text: String, clientID: String)
-    case answer(hash: String, choice: Int, label: String)
+    /// `detail` is the dialog's whole command or path, shown on the confirmation sheet; it is never sent.
+    case answer(hash: String, choice: Int, label: String, detail: String = "")
     case resume
     case switchAccount(profileID: String, name: String)
 
@@ -28,7 +29,7 @@ enum RemoteCommand: Equatable {
     var body: [String: Any] {
         switch self {
         case .send(let text, let clientID): ["text": text, "clientID": clientID]
-        case .answer(let hash, let choice, _): ["hash": hash, "choice": choice]
+        case .answer(let hash, let choice, _, _): ["hash": hash, "choice": choice]
         case .resume: [:]
         case .switchAccount(let profileID, _): ["profileID": profileID]
         }
@@ -47,7 +48,7 @@ enum RemoteCommand: Equatable {
     var preview: String {
         switch self {
         case .send(let text, _): text
-        case .answer(_, let choice, let label): "\(choice). \(label)"
+        case .answer(_, let choice, let label, let detail): detail.isEmpty ? "\(choice). \(label)" : "\(detail)\n\n\(choice). \(label)"
         case .resume: "같은 패널에서 같은 세션을 이어서 띄워."
         case .switchAccount(_, let name): name
         }

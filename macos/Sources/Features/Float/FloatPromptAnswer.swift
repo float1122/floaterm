@@ -539,6 +539,22 @@ enum FloatPromptAnswer {
         return nil
     }
 
+    /// nil when the phone may press `choice` on `current`; otherwise why not. The phone answers with the owner's
+    /// authority but sees only a masked, possibly cut copy of the dialog, so it keeps the controller's two
+    /// floors: no approving a dialog whose top was not read, and no choice that keeps allowing beyond this
+    /// one dialog. A changed hash or a missing choice is left to `refusal` (a conflict, not a phone rule).
+    static func phoneRefusal(current: FloatPermissionPrompt?, hash: String, choice: Int) -> String? {
+        guard let current, current.hash == hash,
+              let option = current.options.first(where: { $0.number == choice }), approves(option) else { return nil }
+        if !current.complete {
+            return "창 위쪽까지 다 읽지 못해서 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
+        }
+        if widens(option) {
+            return "「다시 묻지 않기」처럼 앞으로도 허용하는 선택지는 폰에서 고를 수 없어. 이번만 허용하는 선택지를 고르거나 Mac에서 눌러 줘"
+        }
+        return nil
+    }
+
     /// Presses `choice` on the pane's dialog named `hash`. Returns the tool text.
     static func answer(paneID: String, choice: Int, hash: String, by: Answerer) -> Result<String, FloatBrowserControl.ControlError> {
         let current = FloatPermissionWatch.current(paneID: paneID)

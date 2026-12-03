@@ -22,11 +22,22 @@ struct CommandBar: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(prompt.question.isEmpty ? "권한 질문" : prompt.question).font(.subheadline.bold())
                     if !prompt.detail.isEmpty {
-                        Text(prompt.detail).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(3)
+                        // The whole command, never cut: a long one scrolls inside a capped box.
+                        ScrollView {
+                            Text(prompt.detail)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     ForEach(prompt.options) { option in
                         Button("\(option.number). \(option.label)") {
-                            pending = PendingCommand(command: .answer(hash: prompt.hash, choice: option.number, label: option.label))
+                            pending = PendingCommand(command: .answer(hash: prompt.hash, choice: option.number, label: option.label,
+                                                                      detail: prompt.detail))
                         }
                         .buttonStyle(.bordered)
                         .tint(.red)
@@ -110,11 +121,17 @@ struct CommandConfirmSheet: View {
                     Text(profile).font(.subheadline).foregroundStyle(.secondary)
                 }
                 Text(pending.command.title).font(.headline)
-                Text(pending.command.preview)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 10))
+                ScrollView {
+                    Text(pending.command.preview)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                }
+                .frame(maxHeight: 280)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 10))
                 if let refusal {
                     Label(refusal, systemImage: "exclamationmark.octagon")
                         .font(.subheadline)
