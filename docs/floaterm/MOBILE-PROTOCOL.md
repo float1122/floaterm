@@ -5,8 +5,9 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 
 - No accounts and no server of ours: the Mac shows a QR code once, the phone registers itself with
   keys kept on the phone, and every later request is signed by that phone.
-- The Mac only listens on its **tailnet address** (Tailscale, `100.64.0.0/10`). Nothing is open to
-  the internet or the LAN.
+- The Mac only listens on its **tailnet address** (Tailscale, `100.64.0.0/10`) on a `utun*` interface.
+  Live bind selection reads only local interfaces; it never runs the Tailscale CLI or waits for status.
+  Nothing is open to the internet or the LAN.
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
 Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
@@ -50,7 +51,8 @@ All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `
 - **Device id** = `hex(SHA256(signPub))[0:16]` (16 hex). `id8` = first 8 of that, used in logs (`mobile:<id8>`).
 - **Mac fingerprint** `fp` = `hex(SHA256(macKxPub))[0:16]`.
 - The app should lock itself and ask for Face ID (or the device passcode) each time it opens and after
-  5 minutes in the background, before any key is used.
+  5 minutes in the background, before any key is used. A plain privacy window covers all UI, including
+  sheets, while the scene is inactive or backgrounded.
 
 ## 3. QR code (Mac → phone, out of band)
 
@@ -86,6 +88,10 @@ phone                                              Mac
   | <-- 202 waiting ... (poll every 2 s)            | and clicks 「같아」 on the Mac
   | <-- 200 paired {device, expiresAt}              | device saved
 ```
+
+The phone creates new keys under temporary Keychain names. Existing pairing keys stay active throughout
+start/finish, rejection, cancellation and failure. Only after `state: paired` does one atomic active-set
+pointer update publish the new keys and paired Mac together; failed persistence keeps the old set active.
 
 ### 4.1 Derivations
 
@@ -505,7 +511,9 @@ pick a choice that keeps allowing beyond this dialog ("don't ask again", "allow 
 `switch-account`: `{"profileID":"p2"}` (one of `GET /v1/panes` `profiles`, 1–64 characters) →
 `200 {"profileID":"p2"}` once the switch started (its result arrives as `switch_*` events). An unknown login is
 `400 bad_request` with `reason`; a pane that is working is `409 busy` with `reason`. `{"best":true}` (the
-account with the most room) is not taken yet: `400 bad_request`.
+account with the most room) is not taken yet: `400 bad_request`. Mobile switching additionally requires
+launch client nil or `claude` and a live pane-rooted Claude process or a recorded Claude session ID;
+other panes get the existing `409 busy` refusal with `reason`.
 
 An unknown pane is `404 not_found` for all four commands.
 
@@ -630,6 +638,12 @@ Endpoints:
   `mobile_ask_answered` with the card kind, the answer kind and, for a code, its **length** (§11). The phone does
   not keep it after sending.
 
+Permission prompts forwarded by `pane_prompt_ask_owner` retain the same phone limits as
+`/v1/panes/{id}/prompt-answer`: no approval when the prompt top was unreadable, and no "always" /
+"don't ask again" choice. A refused mobile ask answer returns HTTP 403 with the same
+`{"error":{"code":"forbidden","message":"…"},"reason":"…"}` shape and keeps the card open.
+Mac/owner UI and other owner channels keep their existing behavior.
+
 ### 10.10 Decision cards — S3
 
 A decision with options; the owner taps one. Cards come from the `decisions` file of §10.8: any local program
@@ -645,7 +659,9 @@ Card line (written by a local program):
   `from` at 80. A repeated card `id` is ignored. `recommend` is optional.
 
 Answer line (appended by the Mac): `{"answer":"d4","option":"a","note":"…","ts":"…","by":"mobile"}`. The first
-answer line for a card counts.
+answer line for a card counts. Checking for an existing answer, posting the owner message and appending
+the answer are serialized under the chat lock. If the owner message cannot be posted, no answer line
+is appended and the card stays open.
 
 Card object (what the phone receives): the card line plus `"recommend": null` when absent, and `"answer":"a"`
 when answered (only with `status=all`).
@@ -817,6 +833,11 @@ on a cold list, so their deadlines do not add up. Dashboard HTTP reads allow 35 
 other endpoints keep their existing timeout.
 
 **Collectors.** Only executables directly inside `~/.config/floaterm/dashboard.d/` are discovered.
+The directory must be owner-owned, not a symlink, and mode 700; otherwise only built-ins are listed.
+Entries use the practice/list runner's existing safety checks: owner-owned regular executable files,
+no group/other write bits. Symlinks inside `dashboard.d` remain supported, including links to another
+folder, when the resolved target passes those file checks and its parent is owner-owned, non-symlink,
+mode 700. The original entry and directory are checked again immediately before spawning.
 Regular files and symlinks to regular executable files are accepted; directories, non-executables,
 broken links and invalid names are ignored. Key = file name without its final extension, matching
 `[a-z0-9_-]{1,32}`. Built-in keys are reserved. If multiple entries have the same key, the first
@@ -842,22 +863,26 @@ replaces it with its own UTC completion timestamp. A list too large for the resp
 
 - `accounts`: one row per account using the app's display name, `today` = remaining 5h quota %, `d7` =
   remaining 7d quota %. Other columns are null. Reset times appear in the note, with display names.
-  No emails, credentials or tokens are sent.
+  Labels and reset-note names pass through the mobile text redactor; names containing `@` become
+  `Account N`. No emails, credentials or tokens are sent.
 - `todos`: `open` (all unfinished), `blocked` (subset), `stale` (unfinished and last updated more than
   72 hours ago); each count is in `today`. Other columns are null.
 - `hosts`: one row per configured host, `today` = last observed alive state (1/0), or null before an
   existing host check has run. Dashboard never triggers SSH or Tailscale checks. A `peers` row contains
-  the paired-peer count. Other columns are null.
+  the paired-peer count. Labels pass through the mobile text redactor; names containing `@` become
+  `Host N`. Other columns are null.
 
 **Install the fake example** (run from the repository root):
 
 ```sh
 mkdir -p ~/.config/floaterm/dashboard.d
+chmod 700 ~/.config/floaterm/dashboard.d
 cp docs/floaterm/examples/dashboard.d/example.sh ~/.config/floaterm/dashboard.d/example.sh
 chmod +x ~/.config/floaterm/dashboard.d/example.sh
 ```
 
-Or symlink the executable example using an absolute source path. Keep the filename `example.sh`
+Or symlink the executable example from an owner-owned mode-700 source folder using an absolute
+source path. Keep the filename `example.sh`
 so its key matches the JSON. This example contains only invented labels and fake values.
 
 ### 10.12 Settings — S6
@@ -888,7 +913,8 @@ Unknown future item types are ignored by the phone. Public groups and stable key
 restores the existing default; empty `hangulFontFamily` disables the existing map. `autoCompactExclude` uses
 the Mac UI's comma-separated representation and parsing. No setting defaults or meanings change.
 Font names use the Mac config's existing validation; strings are at most 4000 characters without control
-characters. String snapshots are scrubbed through the secret registry and FloatRedact; text containing
+characters or Unicode newline/paragraph separators (including U+2028 and U+2029). String snapshots are
+scrubbed through the secret registry and FloatRedact; text containing
 path separators or `@` is masked entirely. Masked text is never automatically written back by the phone.
 Revision hashes cover the original snapshot so changes to masked text still advance the revision.
 
@@ -918,7 +944,8 @@ An existing unreadable or corrupt revision file fails closed with 500 rather tha
 The phone batches edits into one frozen confirmation sheet and only then signs the PATCH with the bio key
 (Face ID). On 409 it replaces its displayed settings with `latest`, clears the refused edits, and shows
 「맥에서 바뀌었어, 다시 확인해 줘」. It does not automatically retry against the new revision. Phone-only
-connection and profile sections remain local. `-fake` and the existing `-FakeData YES` use made-up schema data.
+connection and profile sections remain local. In DEBUG builds only, `-fake` and the existing `-FakeData YES`
+use made-up schema data; release builds ignore both.
 
 **Providers.** `FloatMobileSettingsGroup` supplies an ID, title, items snapshot, pure prepare/validation
 closure returning commit/rollback closures, and optional existing save notifications. Live operations are
@@ -964,7 +991,7 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 | `mobile_send` | `by`, `pane`, `length` (characters), `result` (`ok`, `busy`, `bad_request`, `not_found`, `failed`, `duplicate`). Never the text. | S4 |
 | `mobile_prompt_answer` | `by`, `pane`, `choice`, `result` (`ok`, `conflict`, `forbidden`, `not_found`, …). | S4 |
 | `mobile_resume` | `by`, `pane`, `result`. | S4 |
-| `mobile_switch_account` | `by`, `pane`, `profileID`, `result`. | S4 |
+| `mobile_switch_account` | `by`, `pane`, `result`; `profileID` only when it is a validated existing profile. | S4 |
 | `mobile_settings_patch` | `by`, HTTP `result`; successful PATCHes also carry sorted changed `keys`. One event per PATCH reaching the settings handler, no values (including string values). | S6 |
 
 Reading the chat, asks, decisions or the avatar records nothing. Chat text lives only in the inbox and chat log

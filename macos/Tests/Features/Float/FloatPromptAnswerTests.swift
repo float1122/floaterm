@@ -20,6 +20,36 @@ struct FloatPromptAnswerTests {
     /// A project folder inside home (it need not exist).
     private let proj = NSHomeDirectory() + "/float-test-proj"
 
+    @MainActor @Test func mobileAskCardsApplyPhoneFloorsAndKeepRefusedCardOpen() throws {
+        let full = prompt("npm test")
+        let cut = try #require(FloatPermissionPrompt.parse("""
+         Bash command
+           npm test
+         Do you want to proceed?
+         ❯ 1. Yes
+           2. No, and tell Claude what to do differently (esc)
+        """, paneID: "11111111-2222-3333-4444-555555555555"))
+        let h = MobileHarness.make()
+        for current in [full, cut] {
+            let sheet = FloatPromptAnswer.ownerSheet(name: "worker", prompt: current, note: nil)
+            let spec = FloatPromptAnswer.mobileSpec(inApp: sheet.inApp, sheetOptions: sheet.options, hash: current.hash) { current }
+            var delivered: [FloatOwnerQuestion.Answer] = []
+            let id = h.asks.add(spec, paneID: "P2", sessionName: "worker", now: h.clock.now, timeout: 60) { delivered.append($0) }
+            let choice = current.complete ? 1 : 0
+            let refusal = h.server.askAnswer(id: id, payload: ["choice": choice], by: "mobile:test")
+            #expect(refusal.status == 403)
+            #expect((refusal.body["error"] as? [String: Any])?["code"] as? String == "forbidden")
+            #expect(refusal.body["reason"] as? String == FloatPromptAnswer.phoneRefusal(current: current, hash: current.hash, choice: choice + 1))
+            #expect(delivered.isEmpty)
+            #expect(h.asks.list(now: h.clock.now).contains { $0["id"] as? String == id })
+            // Mac's owner policy still allows this choice.
+            #expect(FloatPromptAnswer.refusal(current: current, hash: current.hash, choice: choice + 1, by: .owner) == nil)
+            let allowed = h.server.askAnswer(id: id, payload: ["choice": current.complete ? 0 : 1], by: "mobile:test")
+            #expect(allowed.status == 200)
+            #expect(delivered.count == 1)
+        }
+    }
+
     @Test func ownerOnlyCommands() {
         #expect(FloatPromptAnswer.ownerOnlyReason(prompt("git push --force origin main")) == "강제 푸시")
         #expect(FloatPromptAnswer.ownerOnlyReason(prompt("git push origin +main")) == "강제 푸시")

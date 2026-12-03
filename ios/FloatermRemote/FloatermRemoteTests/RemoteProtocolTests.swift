@@ -1,5 +1,6 @@
 import CryptoKit
 import XCTest
+import SwiftUI
 @testable import FloatermRemote
 
 /// The phone side against the vectors the Mac tests check too (MOBILE-PROTOCOL.md §13).
@@ -248,4 +249,78 @@ final class AppModelRepairTests: XCTestCase {
         XCTAssertEqual(forgotten(), 0)
         XCTAssertEqual(model.link, .unreachable(AppModel.describe(RemoteTransportError.unreachable)))
     }
+}
+
+/// Stage 7: injected storage contains made-up bytes only; these tests never open device keys.
+final class RemotePairingKeySwapTests: XCTestCase {
+    private final class MemoryStore {
+        var values: [String: Data] = [:]
+        var failingAccount: String?
+        var storage: RemoteKeyStore.Storage {
+            .init(read: { self.values[$0] }, write: { account, data in
+                if account == self.failingAccount { throw RemoteKeyError.keychain(-1) }
+                self.values[account] = data
+            })
+        }
+        func stage(_ prefix: String) {
+            for name in ["sign", "bio", "kx"] { values[prefix + name] = Data((prefix + name).utf8) }
+        }
+    }
+
+    private let old = "pending-00000000-0000-0000-0000-000000000001."
+    private let fresh = "pending-00000000-0000-0000-0000-000000000002."
+    private var mac: PairedMac {
+        PairedMac(host: "mac.example-tailnet.ts.net", port: 47822, name: "Example", device: "fake-device", macKx: "fake-public", expiresAt: "")
+    }
+
+    func testStagingAndFailedPairingPreserveActiveKeys() throws {
+        let store = MemoryStore()
+        store.stage(old)
+        try RemoteKeyStore.activate(prefix: old, mac: mac, storage: store.storage)
+        let before = store.values
+        store.stage(fresh)
+        XCTAssertEqual(try RemoteKeyStore.activePrefix(storage: store.storage), old)
+        for account in ["paired-mac", "active-key-set"] {
+            store.failingAccount = account == "paired-mac" ? fresh + account : account
+            XCTAssertThrowsError(try RemoteKeyStore.activate(prefix: fresh, mac: mac, storage: store.storage))
+            XCTAssertEqual(try RemoteKeyStore.activePrefix(storage: store.storage), old)
+            for name in ["sign", "bio", "kx", "paired-mac"] { XCTAssertEqual(store.values[old + name], before[old + name]) }
+        }
+    }
+
+    func testPairedCommitPublishesAllKeysAndMacTogether() throws {
+        let store = MemoryStore()
+        store.values["sign"] = Data("legacy-sign".utf8)
+        XCTAssertEqual(try RemoteKeyStore.activePrefix(storage: store.storage), "")
+        store.stage(fresh)
+        try RemoteKeyStore.activate(prefix: fresh, mac: mac, storage: store.storage)
+        XCTAssertEqual(try RemoteKeyStore.activePrefix(storage: store.storage), fresh)
+        let data = try XCTUnwrap(store.values[fresh + "paired-mac"])
+        XCTAssertEqual(try JSONDecoder().decode(PairedMac.self, from: data), mac)
+        XCTAssertEqual(store.values["sign"], Data("legacy-sign".utf8))
+        XCTAssertNotNil(store.values[fresh + "sign"])
+        XCTAssertNotNil(store.values[fresh + "bio"])
+        XCTAssertNotNil(store.values[fresh + "kx"])
+    }
+
+    func testIncompletePendingKeysCannotReplaceLegacyKeys() {
+        let store = MemoryStore()
+        store.values["sign"] = Data("legacy-sign".utf8)
+        XCTAssertThrowsError(try RemoteKeyStore.activate(prefix: fresh, mac: mac, storage: store.storage))
+        XCTAssertNil(store.values["active-key-set"])
+    }
+
+    @MainActor func testPrivacyCoverIncludesInactiveAndBackground() {
+        XCTAssertFalse(PrivacyCover.shouldCover(.active))
+        XCTAssertTrue(PrivacyCover.shouldCover(.inactive))
+        XCTAssertTrue(PrivacyCover.shouldCover(.background))
+    }
+
+    @MainActor func testConnectionFailurePublishesOnlyNumericCode() {
+        let error = NSError(domain: "fake-private-host.invalid", code: -1009, userInfo: [NSLocalizedDescriptionKey: "fake-private-detail"])
+        XCTAssertEqual(AppModel.connectionFailureCode(error), -1009)
+    }
+
+    // Compile-time release floor: AppModel's #else unconditionally assigns fakeData = false.
+    // Neither -fake nor UserDefaults FakeData is read in that branch.
 }

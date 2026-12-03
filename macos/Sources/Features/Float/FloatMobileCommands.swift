@@ -142,7 +142,11 @@ extension FloatMobileServer {
                   (1...Self.maxProfileID).contains(profileID.count),
                   profileID.unicodeScalars.allSatisfy({ !FloatNudgeGate.isUnsafe($0) }) else { return bad }
             let outcome = env.switchAccount(paneID, profileID)
-            env.record("mobile_switch_account", ["by": by, "pane": paneID, "profileID": profileID, "result": outcome.result])
+            var fields: [String: Any] = ["by": by, "pane": paneID, "result": outcome.result]
+            if env.profiles().contains(where: { $0["profileID"] as? String == profileID }) {
+                fields["profileID"] = profileID
+            }
+            env.record("mobile_switch_account", fields)
             return Self.answer(outcome, ok: ["profileID": profileID])
         default:
             return (501, FloatMobileError.notImplemented.body)
@@ -263,11 +267,26 @@ enum FloatMobileLiveCommands {
         return box.value ?? .failed("재개 결과를 받지 못했어")
     }
 
+    static func switchAccountRefusal(client: FloatClient?, liveClaude: Bool, sessionID: String?) -> String? {
+        guard client == nil || client == .claude,
+              liveClaude || sessionID?.isEmpty == false else { return "Claude 세션이 있는 패널만 계정을 바꿀 수 있어" }
+        return nil
+    }
+
     /// pane_switch_account: the pane's Claude session moves to the named login.
     static func switchAccount(paneID: String, profileID: String) -> FloatMobileCommandOutcome {
         onMain {
             guard let pane = FloatControllerTools.surface(paneID) else { return .notFound }
             if let reason = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+                return .refused(reason)
+            }
+            let liveClaude = FloatPaneRoots.shared.root(for: paneID).flatMap { root in
+                FloatPeerAuth.liveClaudeStartMicros(paneID: paneID, root: root,
+                                                    trusted: FloatPeerAuth.trustedClaudeExecutables(),
+                                                    in: FloatProcessTable.candidates())
+            } != nil
+            if let reason = switchAccountRefusal(client: pane.floatLaunch?.client, liveClaude: liveClaude,
+                                                 sessionID: FloatUsageMonitor.shared.byPane[paneID]?.sessionID) {
                 return .refused(reason)
             }
             guard let profile = FloatProfileStore.shared.exactProfile(id: profileID) else { return .invalid("그런 계정이 없어") }

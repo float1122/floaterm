@@ -3,6 +3,15 @@ import XCTest
 @testable import Ghostty
 
 final class FloatMobileSettingsTests: XCTestCase {
+    func testUnicodeLineAndParagraphSeparatorsAreRejected() {
+        let item = FloatMobileSetting(key: "autoCompactExclude", type: .string, value: "", writable: true)
+        for separator in ["\u{2028}", "\u{2029}", "\n", "\r"] {
+            XCTAssertFalse(item.accepts("one" + separator + "two"))
+            XCTAssertEqual(FloatSettings.safeExcludeEntries(["safe", "one" + separator + "two"]), ["safe"])
+        }
+        XCTAssertTrue(item.accepts("one,two"))
+    }
+
     private final class Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("FloatSettingsTests-\(UUID().uuidString)")
         var reloads = 0

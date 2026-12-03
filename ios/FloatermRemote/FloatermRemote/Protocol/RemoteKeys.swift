@@ -40,19 +40,22 @@ struct RemoteKeyStore {
         let sign: RemoteSigner
         let bio: RemoteSigner
         let kx: Curve25519.KeyAgreement.PrivateKey
+        var storagePrefix: String? = nil
         var device: String { RemoteProtocol.deviceID(signKey: sign.publicKey) }
     }
 
     /// The keys, or nil when this phone has none yet.
     static func load(context: LAContext? = nil) throws -> Keys? {
-        guard let signData = try read("sign"), let bioData = try read("bio"), let kxData = try read("kx") else { return nil }
+        let prefix = try activePrefix()
+        guard let signData = try read(prefix + "sign"), let bioData = try read(prefix + "bio"),
+              let kxData = try read(prefix + "kx") else { return nil }
         let sign = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: signData)
         let bio = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: bioData, authenticationContext: context)
         let kx = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: kxData)
         return Keys(sign: EnclaveSigner(key: sign), bio: EnclaveSigner(key: bio), kx: kx)
     }
 
-    /// Makes a fresh set (a new pairing), replacing any old one.
+    /// Makes a staged set. Active keys are untouched until the Mac reports paired.
     static func create() throws -> Keys {
         guard SecureEnclave.isAvailable else { throw RemoteKeyError.enclaveUnavailable }
         var error: Unmanaged<CFError>?
@@ -64,14 +67,41 @@ struct RemoteKeyStore {
         let sign = try SecureEnclave.P256.Signing.PrivateKey(accessControl: plain)
         let bio = try SecureEnclave.P256.Signing.PrivateKey(accessControl: biometric)
         let kx = Curve25519.KeyAgreement.PrivateKey()
-        try write("sign", sign.dataRepresentation)
-        try write("bio", bio.dataRepresentation)
-        try write("kx", kx.rawRepresentation)
-        return Keys(sign: EnclaveSigner(key: sign), bio: EnclaveSigner(key: bio), kx: kx)
+        let prefix = "pending-" + UUID().uuidString + "."
+        try write(prefix + "sign", sign.dataRepresentation)
+        try write(prefix + "bio", bio.dataRepresentation)
+        try write(prefix + "kx", kx.rawRepresentation)
+        return Keys(sign: EnclaveSigner(key: sign), bio: EnclaveSigner(key: bio), kx: kx, storagePrefix: prefix)
+    }
+
+    /// Injectable storage for commit/failure tests; tests never access the Keychain.
+    struct Storage {
+        var read: (String) throws -> Data?
+        var write: (String, Data) throws -> Void
+        static var live: Storage { Storage(read: { try RemoteKeyStore.read($0) }, write: { try RemoteKeyStore.write($0, $1) }) }
+    }
+
+    static func activePrefix(storage: Storage = .live) throws -> String {
+        guard let data = try storage.read("active-key-set") else { return "" }
+        guard let prefix = String(data: data, encoding: .utf8), prefix.hasPrefix("pending-"),
+              prefix.hasSuffix("."), UUID(uuidString: String(prefix.dropFirst(8).dropLast())) != nil else { throw RemoteKeyError.missing }
+        return prefix
+    }
+
+    /// One atomic Keychain update publishes keys and pairing together. Failure preserves the old pointer.
+    static func activate(prefix: String, mac: PairedMac, storage: Storage = .live) throws {
+        guard prefix.hasPrefix("pending-"), prefix.hasSuffix("."),
+              UUID(uuidString: String(prefix.dropFirst(8).dropLast())) != nil else { throw RemoteKeyError.missing }
+        for name in ["sign", "bio", "kx"] {
+            guard try storage.read(prefix + name) != nil else { throw RemoteKeyError.missing }
+        }
+        try storage.write(prefix + "paired-mac", JSONEncoder().encode(mac))
+        try storage.write("active-key-set", Data(prefix.utf8))
     }
 
     static func forget() {
-        for account in ["sign", "bio", "kx"] {
+        let prefix = (try? activePrefix()) ?? ""
+        for account in Set(["sign", "bio", "kx", "paired-mac"].map { prefix + $0 } + ["sign", "bio", "kx", "active-key-set"]) {
             SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account] as CFDictionary)
         }
     }
@@ -89,7 +119,9 @@ struct RemoteKeyStore {
 
     static func write(_ account: String, _ data: Data, service: String = service) throws {
         let query = [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account] as CFDictionary
-        SecItemDelete(query)
+        let updated = SecItemUpdate(query, [kSecValueData: data] as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw RemoteKeyError.keychain(updated) }
         let status = SecItemAdd([kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account,
                                  kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecValueData: data] as CFDictionary, nil)
         guard status == errSecSuccess else { throw RemoteKeyError.keychain(status) }
@@ -109,14 +141,20 @@ struct PairedMac: Codable, Equatable {
     private static let account = "paired-mac"
 
     static func load() -> PairedMac? {
-        guard let data = try? RemoteKeyStore.read(account) else { return nil }
+        guard let prefix = try? RemoteKeyStore.activePrefix(),
+              let data = try? RemoteKeyStore.read(prefix + account) else { return nil }
         return try? JSONDecoder().decode(PairedMac.self, from: data)
     }
 
-    func save() throws { try RemoteKeyStore.write(Self.account, try JSONEncoder().encode(self)) }
+    func save() throws {
+        try RemoteKeyStore.write(RemoteKeyStore.activePrefix() + Self.account, JSONEncoder().encode(self))
+    }
 
     static func forget() {
-        SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: RemoteKeyStore.service,
-                       kSecAttrAccount: account] as CFDictionary)
+        let prefix = (try? RemoteKeyStore.activePrefix()) ?? ""
+        for name in Set([account, prefix + account]) {
+            SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: RemoteKeyStore.service,
+                           kSecAttrAccount: name] as CFDictionary)
+        }
     }
 }

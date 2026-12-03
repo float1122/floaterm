@@ -22,6 +22,31 @@ struct FloatMobileCommandTests {
         h.events.all().filter { ["mobile_send", "mobile_prompt_answer", "mobile_resume", "mobile_switch_account"].contains($0.0) }
     }
 
+    @Test func switchAccountRequiresAClaudePaneWithLiveOrRecordedSession() {
+        for client: FloatClient in [.codex, .gemini, .custom, .unknown("future")] {
+            #expect(FloatMobileLiveCommands.switchAccountRefusal(client: client, liveClaude: true, sessionID: "s1") != nil)
+        }
+        for client: FloatClient? in [nil, .claude] {
+            #expect(FloatMobileLiveCommands.switchAccountRefusal(client: client, liveClaude: false, sessionID: nil) != nil)
+            #expect(FloatMobileLiveCommands.switchAccountRefusal(client: client, liveClaude: false, sessionID: "") != nil)
+            #expect(FloatMobileLiveCommands.switchAccountRefusal(client: client, liveClaude: true, sessionID: nil) == nil)
+            #expect(FloatMobileLiveCommands.switchAccountRefusal(client: client, liveClaude: false, sessionID: "s1") == nil)
+        }
+        let reply = FloatMobileServer.answer(.refused("Claude 세션이 없어"), ok: [:])
+        #expect(reply.status == 409)
+        #expect(Self.error(reply.body).code == "busy")
+    }
+
+    @Test func switchAccountEventOmitsUnvalidatedProfileID() {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        h.commands.outcome = .invalid("그런 계정이 없어")
+        let result = Self.post(h, phone, "/v1/panes/P1/switch-account", ["profileID": "unregistered@example.invalid"])
+        #expect(result.status == 400)
+        let event = Self.commandEvents(h).last
+        #expect(event?.1["profileID"] == nil)
+        #expect(event?.1["result"] as? String == "bad_request")
+    }
+
     // MARK: Routes
 
     @Test func commandRoutesAreLiveWriteRoutes() {

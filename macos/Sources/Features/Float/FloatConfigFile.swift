@@ -152,7 +152,7 @@ struct FloatSettings: Equatable {
     /// Trimmed, non-empty entries without control characters. Commas already split the config value.
     static func safeExcludeEntries(_ entries: [String]) -> [String] {
         entries.map { $0.trimmingCharacters(in: .whitespaces) }.filter { entry in
-            !entry.isEmpty && !entry.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+            !entry.isEmpty && !entry.unicodeScalars.contains { CharacterSet.controlCharacters.union(.newlines).contains($0) }
         }
     }
 

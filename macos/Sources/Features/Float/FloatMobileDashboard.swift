@@ -16,17 +16,17 @@ final class FloatMobileDashboard {
         }
     }
 
-    /// Direct entries only. Resolve links before checking the target's type and executable bit.
+    /// Direct entries of a private folder only, under the practice/list runner's safety rules.
     func collectors(in directory: URL) -> [String: URL] {
+        guard FloatCollectorRunner.folderIsPrivate(directory) else { return [:] }
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         var entries: [String: URL] = [:]
         for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let key = file.deletingPathExtension().lastPathComponent
             guard Self.validKey(key), !Self.builtIns.contains(key), entries[key] == nil else { continue }
-            let resolved = file.resolvingSymlinksInPath()
-            guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true,
-                  FileManager.default.isExecutableFile(atPath: resolved.path) else { continue }
-            entries[key] = resolved
+            guard case .success = FloatCollectorRunner.runnable(file) else { continue }
+            // Keep the entry so a changed symlink is checked again before launch.
+            entries[key] = file
         }
         return entries
     }
@@ -91,7 +91,7 @@ final class FloatMobileDashboard {
         let result: [String: Any]
         if let executable {
             switch FloatCollectorRunner.runResult(executable, in: executable.deletingLastPathComponent(),
-                                                  timeout: env.dashboardTimeout, maxOutput: Self.outputCap) {
+                                                  timeout: env.dashboardTimeout, maxOutput: Self.outputCap, safeEntry: executable) {
             case .failure(let failure): result = ["key": key, "error": failure.rawValue]
             case .success(let data):
                 if let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -149,20 +149,25 @@ final class FloatMobileDashboard {
         ["label": label, "today": today, "yesterday": yesterday, "d7": d7, "total": total]
     }
 
+    static func label(_ raw: String, fallback: String, scrub: (String) -> String) -> String {
+        let redacted = FloatMobileText.redact(raw, scrub: scrub).text
+        return raw.contains("@") || redacted.contains("@") ? fallback : String(redacted.prefix(80))
+    }
+
     private func builtIn(_ key: String, environment env: FloatMobileEnvironment) -> [String: Any] {
         var rows: [[String: Any]] = []
         var note: Any = NSNull()
         switch key {
         case "accounts":
             let accounts = env.dashboardAccounts()
-            rows = accounts.map { account in
-                Self.row(String((account["name"] as? String ?? "Account").prefix(80)),
+            rows = accounts.enumerated().map { index, account in
+                Self.row(Self.label(account["name"] as? String ?? "Account", fallback: "Account \(index + 1)", scrub: env.scrub),
                          today: account["remaining5h"] ?? NSNull(), d7: account["remaining7d"] ?? NSNull())
             }
             // Only display names, quota numbers and reset timestamps leave this source.
-            let resets = accounts.compactMap { account -> String? in
+            let resets = accounts.enumerated().compactMap { index, account -> String? in
                 guard let reset = account["resetsAt"] as? String, ISO8601DateFormatter().date(from: reset) != nil else { return nil }
-                return String((account["name"] as? String ?? "Account").prefix(80)) + ": " + reset
+                return Self.label(account["name"] as? String ?? "Account", fallback: "Account \(index + 1)", scrub: env.scrub) + ": " + reset
             }
             note = String(("Remaining % · today = 5h · 7d = 7d" + (resets.isEmpty ? "" : "\n" + resets.joined(separator: "\n"))).prefix(1000))
         case "todos":
@@ -176,8 +181,8 @@ final class FloatMobileDashboard {
                     Self.row("blocked", today: todos.filter { $0["status"] as? String == "blocked" }.count),
                     Self.row("stale", today: stale)]
         case "hosts":
-            rows = env.dashboardHosts().map { host in
-                Self.row(String((host["name"] as? String ?? "Host").prefix(80)),
+            rows = env.dashboardHosts().enumerated().map { index, host in
+                Self.row(Self.label(host["name"] as? String ?? "Host", fallback: "Host \(index + 1)", scrub: env.scrub),
                          today: (host["alive"] as? Bool).map { $0 ? 1 : 0 } as Any? ?? NSNull())
             }
             rows.append(Self.row("peers", today: env.dashboardPeerCount()))

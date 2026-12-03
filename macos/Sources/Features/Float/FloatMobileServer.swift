@@ -1109,6 +1109,7 @@ final class FloatMobileServer {
             return (200, ["delivered": true])
         case .notFound: return (404, FloatMobileError.notFound.body)
         case .invalid: return (400, FloatMobileError.badRequest.body)
+        case .forbidden(let reason): return Self.refusal(.forbidden, reason: reason)
         }
     }
 

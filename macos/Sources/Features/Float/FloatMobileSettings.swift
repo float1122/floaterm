@@ -31,7 +31,7 @@ struct FloatMobileSetting {
             return range?.contains(integer) ?? true
         case .string:
             guard let text = candidate as? String, text.count <= 4000 else { return false }
-            return !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+            return !text.unicodeScalars.contains { CharacterSet.controlCharacters.union(.newlines).contains($0) }
         case .enumeration:
             guard let text = candidate as? String else { return false }
             return options?.contains(text) == true

@@ -390,6 +390,36 @@ struct FloatMobileDecisionTests {
         #expect(FloatMobileChat.appendLine(line, to: h.chatConfig.decisions))
     }
 
+    @Test func concurrentDecisionAnswersLandOnlyOnce() throws {
+        let h = MobileHarness.make()
+        try Self.addCard(h)
+        let chat = try #require(h.server.env.chat)
+        DispatchQueue.concurrentPerform(iterations: 8) { index in
+            _ = FloatMobileDecisions.answer(id: "d4", option: index.isMultiple(of: 2) ? "a" : "b", note: nil,
+                                            file: h.chatConfig.decisions, chat: chat)
+        }
+        #expect(h.inboxLines().count == 1)
+        #expect(chat.messages().count == 1)
+        let data = try Data(contentsOf: h.chatConfig.decisions)
+        let answers = data.split(separator: 0x0A).compactMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+            .filter { $0["answer"] as? String == "d4" }
+        #expect(answers.count == 1)
+    }
+
+    @Test func failedOwnerPostLeavesDecisionUnanswered() throws {
+        for blockInbox in [true, false] {
+            let h = MobileHarness.make()
+            try Self.addCard(h)
+            // A directory at the file path deterministically fails the write, even for privileged test hosts.
+            let blocked = blockInbox ? h.chatConfig.inbox : h.chatConfig.chat
+            try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+            let chat = try #require(h.server.env.chat)
+            #expect(FloatMobileDecisions.answer(id: "d4", option: "a", note: nil,
+                                                file: h.chatConfig.decisions, chat: chat) == .failed)
+            #expect(FloatMobileDecisions.cards(file: h.chatConfig.decisions).first?.answer == nil)
+        }
+    }
+
     @Test func anAnswerIsRecordedAndReachesTheController() throws {
         let (h, phone) = FloatMobileRequestTests.ready()
         try Self.addCard(h)

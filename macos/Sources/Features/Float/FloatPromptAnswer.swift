@@ -683,6 +683,9 @@ enum FloatPromptAnswer {
         pending[paneID] = nil
         let name = FloatUsageMonitor.shared.byPane[paneID]?.sessionName ?? paneID
         let (inApp, sheetOptions) = ownerSheet(name: name, prompt: prompt, note: note)
+        let mobile = mobileSpec(inApp: inApp, sheetOptions: sheetOptions, hash: hash) {
+            FloatPermissionWatch.current(paneID: paneID)
+        }
         let question = FloatOwnerQuestion.ask(
             paneID: paneID, inApp: inApp, botText: telegramText(prompt: prompt, pane: name, note: note), timeout: ownerWait,
             check: { text in
@@ -690,7 +693,7 @@ enum FloatPromptAnswer {
                 guard let now = FloatPermissionWatch.current(paneID: paneID), now.hash == hash else { return .accept }
                 return replyCheck(text, options: now.options)
             },
-            mobile: .init(kind: .prompt, title: inApp.title, detail: inApp.message, choices: inApp.buttons, takesCode: false),
+            mobile: mobile,
             asked: { channels, error in
                 let text = FloatOwnerBotText.askedPrompt(channels: channels, botError: error)
                 guard channels != .none, !(channels == .botOnly && error != nil) else {
@@ -701,6 +704,22 @@ enum FloatPromptAnswer {
             },
             done: { answer in ownerAnswered(paneID: paneID, hash: hash, answer: answer, sheetOptions: sheetOptions) })
         pending[paneID] = Pending(hash: hash, question: question, sentAt: Date())
+    }
+
+    /// Keep phone restrictions on the ask-card channel, without changing Mac/bot owner answers.
+    static func mobileSpec(inApp: FloatOwnerQuestion.InApp, sheetOptions: [FloatPermissionPrompt.Option],
+                           hash: String, current: @escaping () -> FloatPermissionPrompt?) -> FloatMobileAsks.Spec {
+        var spec = FloatMobileAsks.Spec(kind: .prompt, title: inApp.title, detail: inApp.message,
+                                       choices: inApp.buttons, takesCode: false)
+        spec.mobileRefusal = { answer in
+            let check = { () -> String? in
+                let prompt = current()
+                guard let choice = choice(from: answer, sheetOptions: sheetOptions, currentOptions: prompt?.options ?? []) else { return nil }
+                return phoneRefusal(current: prompt, hash: hash, choice: choice)
+            }
+            return Thread.isMainThread ? check() : DispatchQueue.main.sync(execute: check)
+        }
+        return spec
     }
 
     private static func ownerAnswered(paneID: String, hash: String, answer: FloatOwnerQuestion.Answer?,

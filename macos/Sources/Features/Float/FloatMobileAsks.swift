@@ -26,6 +26,9 @@ final class FloatMobileAsks {
         /// Answer for each choice; nil entries mean `.button(index)`.
         var choiceAnswers: [FloatOwnerQuestion.Answer?] = []
 
+        /// Mobile-only floor checks; owner UI answers never pass through this callback.
+        var mobileRefusal: ((FloatOwnerQuestion.Answer) -> String?)? = nil
+
         /// The sheet answer for a phone reply, or nil when the reply does not fit this card. Pure.
         func answer(for reply: Reply) -> FloatOwnerQuestion.Answer? {
             switch reply {
@@ -149,6 +152,7 @@ final class FloatMobileAsks {
         case delivered(kind: Kind)
         case notFound
         case invalid
+        case forbidden(String)
     }
 
     /// First answer wins: the card is taken out before delivery, so a second answer is `notFound`.
@@ -158,10 +162,20 @@ final class FloatMobileAsks {
             lock.unlock()
             return .notFound
         }
+        // Prompt validation and immediate delivery share the main-thread turn, like prompt-answer.
+        if item.spec.mobileRefusal != nil, !Thread.isMainThread {
+            lock.unlock()
+            return DispatchQueue.main.sync { self.answer(id, reply, now: now) }
+        }
         guard let answer = item.spec.answer(for: reply) else {
             lock.unlock()
             return .invalid
         }
+        // Permission state is main-thread owned. Never wait for main with the asks lock held.
+        lock.unlock()
+        if let reason = item.spec.mobileRefusal?(answer) { return .forbidden(reason) }
+        lock.lock()
+        guard open[id] != nil else { lock.unlock(); return .notFound }
         open[id] = nil
         revision += 1
         lock.unlock()

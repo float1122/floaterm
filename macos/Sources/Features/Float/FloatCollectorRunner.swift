@@ -63,7 +63,7 @@ enum FloatCollectorRunner {
         try? runResult(executable, in: folder, timeout: timeout, maxOutput: maxOutput).get()
     }
 
-    static func runResult(_ executable: URL, in folder: URL, timeout: TimeInterval, maxOutput: Int) -> Result<Data, RunFailure> {
+    static func runResult(_ executable: URL, in folder: URL, timeout: TimeInterval, maxOutput: Int, safeEntry: URL? = nil) -> Result<Data, RunFailure> {
         var pipeFDs: [Int32] = [-1, -1]
         guard pipe(&pipeFDs) == 0 else { return .failure(.collectorFailed) }
         let readFD = pipeFDs[0], writeFD = pipeFDs[1]
@@ -77,7 +77,6 @@ enum FloatCollectorRunner {
         posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
         posix_spawn_file_actions_addclose(&actions, writeFD)
         posix_spawn_file_actions_addclose(&actions, readFD)
-        posix_spawn_file_actions_addchdir_np(&actions, folder.path)  // the non-_np name needs macOS 26
 
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
@@ -94,12 +93,26 @@ enum FloatCollectorRunner {
         for signal in [SIGPIPE, SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGCHLD] { sigaddset(&defaults, signal) }
         posix_spawnattr_setsigdefault(&attributes, &defaults)
 
+        // Dashboard retains the original entry; resolve and check it at the spawn boundary.
+        var launch = executable
+        if let safeEntry {
+            guard folderIsPrivate(safeEntry.deletingLastPathComponent()),
+                  case .success(let checked) = runnable(safeEntry),
+                  fileIsSafe(checked.path, uid: getuid()) else {
+                close(writeFD)
+                close(readFD)
+                return .failure(.collectorFailed)
+            }
+            launch = checked
+        }
+        posix_spawn_file_actions_addchdir_np(&actions, safeEntry == nil ? folder.path : launch.deletingLastPathComponent().path)
+
         let environment = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=\(NSHomeDirectory())", "LANG=en_US.UTF-8"]
-        let argv = [executable.path]
+        let argv = [launch.path]
         var pid: pid_t = 0
         let spawned = withCStrings(argv) { cArgv in
             withCStrings(environment) { cEnv in
-                posix_spawn(&pid, executable.path, &actions, &attributes, cArgv, cEnv)
+                posix_spawn(&pid, launch.path, &actions, &attributes, cArgv, cEnv)
             }
         }
         close(writeFD)

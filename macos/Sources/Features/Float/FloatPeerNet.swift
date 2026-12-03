@@ -25,9 +25,23 @@ enum FloatPeerTailnet {
 
     /// This machine's tailnet IPv4 address, or nil when Tailscale is down.
     static func localAddress() -> String? {
+        localAddress(interfaces: interfaceAddresses(), status: nil)
+    }
+
+    /// Injectable facts: only a tunnel address matching Tailscale's Self IPv4 may bind.
+    static func localAddress(interfaces: [(name: String, address: String)], status: Data?) -> String? {
+        let tunnels = interfaces.filter { $0.name.hasPrefix("utun") && isTailnetIPv4($0.address) }
+        guard let status else { return tunnels.first?.address }
+        guard let root = (try? JSONSerialization.jsonObject(with: status)) as? [String: Any],
+              let me = root["Self"] as? [String: Any], let addresses = me["TailscaleIPs"] as? [String] else { return nil }
+        return tunnels.first { addresses.contains($0.address) }?.address
+    }
+
+    private static func interfaceAddresses() -> [(name: String, address: String)] {
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
         defer { freeifaddrs(head) }
+        var addresses: [(name: String, address: String)] = []
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = cursor {
             defer { cursor = entry.pointee.ifa_next }
@@ -35,9 +49,9 @@ enum FloatPeerTailnet {
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let text = String(cString: host)
-            if isTailnetIPv4(text) { return text }
+            addresses.append((String(cString: entry.pointee.ifa_name), text))
         }
-        return nil
+        return addresses
     }
 
     static func tailscaleExecutable() -> URL? {

@@ -206,6 +206,20 @@ final class FloatMobileChat {
         if let clientID, !Self.isValidClientID(clientID) { return .invalid }
         lock.lock()
         defer { lock.unlock() }
+        return postOwnerLocked(text: text, replyTo: replyTo, clientID: clientID)
+    }
+
+    fileprivate func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    /// Caller holds lock; retain the public post path's validation and cleaning.
+    fileprivate func postOwnerLocked(text raw: String, replyTo: String?, clientID: String?) -> PostResult {
+        guard let text = Self.cleanText(raw) else { return .invalid }
+        if let replyTo, !Self.isValidID(replyTo) { return .invalid }
+        if let clientID, !Self.isValidClientID(clientID) { return .invalid }
         let list = messages()
         if let clientID, let found = list.last(where: { $0.clientID == clientID && $0.from == "owner" }),
            let date = Self.date(found.ts), now().timeIntervalSince(date) <= Self.dedupeWindow {
@@ -400,18 +414,20 @@ enum FloatMobileDecisions {
         guard isValidID(id), isValidID(option) else { return .invalid }
         let cleanNote = note.flatMap { FloatMobileChat.cleanText($0) }.map { String($0.prefix(1000)) }
         if let note, !note.isEmpty, cleanNote == nil { return .invalid }
-        guard let card = cards(file: file).first(where: { $0.id == id }), card.answer == nil else { return .notFound }
-        guard let picked = card.options.first(where: { $0.id == option }) else { return .invalid }
-        var line: [String: Any] = ["answer": id, "option": option, "ts": FloatMobileProtocol.timestamp(chat.now()), "by": "mobile"]
-        if let cleanNote { line["note"] = cleanNote }
-        guard FloatMobileChat.appendLine(line, to: file) else { return .failed }
-        var text = "[결정 \(id)] \(card.title)\n→ \(picked.id). \(picked.label)"
-        if let cleanNote { text += "\n메모: " + cleanNote }
-        if case .created(let message) = chat.postOwner(text: String(text.prefix(FloatMobileChat.maxText)), replyTo: nil, clientID: nil),
-           let messageID = message["id"] as? String {
-            return .answered(messageID)
+        return chat.withLock {
+            guard let card = cards(file: file).first(where: { $0.id == id }), card.answer == nil else { return .notFound }
+            guard let picked = card.options.first(where: { $0.id == option }) else { return .invalid }
+            var line: [String: Any] = ["answer": id, "option": option, "ts": FloatMobileProtocol.timestamp(chat.now()), "by": "mobile"]
+            if let cleanNote { line["note"] = cleanNote }
+            var text = "[결정 \(id)] \(card.title)\n→ \(picked.id). \(picked.label)"
+            if let cleanNote { text += "\n메모: " + cleanNote }
+            if case .created(let message) = chat.postOwnerLocked(text: String(text.prefix(FloatMobileChat.maxText)), replyTo: nil, clientID: nil),
+               let messageID = message["id"] as? String {
+                guard FloatMobileChat.appendLine(line, to: file) else { return .failed }
+                return .answered(messageID)
+            }
+            return .failed
         }
-        return .failed
     }
 }
 

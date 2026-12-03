@@ -71,6 +71,9 @@ struct PairingView: View {
                 let signatures = try RemoteClient.finishSignatures(progress)
                 while !Task.isCancelled {
                     if case .paired(let mac) = try await RemoteClient.pairFinish(progress, signatures: signatures) {
+                        try Task.checkCancellation()
+                        guard let prefix = keys.storagePrefix else { throw RemoteKeyError.missing }
+                        try RemoteKeyStore.activate(prefix: prefix, mac: mac)
                         model.paired(mac)
                         dismiss()
                         return

@@ -62,7 +62,12 @@ final class AppModel: ObservableObject {
     static let cardLines = 12
 
     init(arguments: UserDefaults = .standard) {
+        #if DEBUG
         fakeData = arguments.bool(forKey: "FakeData") || ProcessInfo.processInfo.arguments.contains("-fake")
+        #else
+        // Release builds ignore both -fake and the FakeData preference.
+        fakeData = false
+        #endif
         links = fakeData ? OwnerLinkStore(memory: FakeData.links) : OwnerLinkStore()
         if let mode = arguments.string(forKey: "ChatMode").flatMap(ChatMode.init) { chatMode = mode }
         if fakeData {
@@ -227,9 +232,12 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Public log metadata contains only the numeric error code.
+    static func connectionFailureCode(_ error: Error) -> Int { (error as NSError).code }
+
     /// Never deletes anything: an unknown or expired device only asks the user to pair again.
     func connectFailed(_ error: Error) {
-        Self.logger.error("connect failed: \(String(describing: error), privacy: .public)")
+        Self.logger.error("connect failed: code=\(Self.connectionFailureCode(error), privacy: .public) detail=\(String(describing: error), privacy: .private)")
         if case RemoteClientError.server(_, let code) = error, ["unknown_device", "device_expired"].contains(code) {
             link = .needsRepair(code == "device_expired" ? "이 폰의 연결이 만료됐대. 다시 연결해야 해" : "맥이 이 폰을 모른대. 다시 연결해야 해")
         } else {
@@ -256,7 +264,6 @@ final class AppModel: ObservableObject {
     }
 
     func paired(_ mac: PairedMac) {
-        try? mac.save()
         if self.mac != mac {
             settings = nil
             settingsProblem = nil

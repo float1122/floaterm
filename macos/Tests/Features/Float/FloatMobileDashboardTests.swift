@@ -9,6 +9,7 @@ final class FloatMobileDashboardTests: XCTestCase {
         let root = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
             .appendingPathComponent("FloatDashboardTests/\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         var env = MobileHarness.make().server.env
         env.dashboardDirectory = root
         env.dashboardTimeout = timeout
@@ -27,6 +28,63 @@ final class FloatMobileDashboardTests: XCTestCase {
         """
         {"key":"\(key)","title":"Example","rows":[{"label":"items","today":12,"yesterday":null,"d7":70,"total":900}],"now":3,"note":null}
         """
+    }
+
+    func testUnsafeFolderAndWritableEntriesAreNotDiscovered() throws {
+        let (env, directory) = try fixture()
+        let unsafe = try script(directory, "unsafe", "exit 1")
+        try FileManager.default.setAttributes([.posixPermissions: 0o722], ofItemAtPath: unsafe.path)
+        let safe = try script(directory, "safe", "exit 1")
+        XCTAssertEqual(Set(FloatMobileDashboard().collectors(in: directory).keys), ["safe"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        let dashboard = FloatMobileDashboard()
+        XCTAssertTrue(dashboard.collectors(in: directory).isEmpty)
+        let cards = try XCTUnwrap(dashboard.answer(key: nil, environment: env).body["cards"] as? [[String: Any]])
+        XCTAssertEqual(cards.compactMap { $0["key"] as? String }, FloatMobileDashboard.builtIns)
+        XCTAssertEqual(dashboard.answer(key: "safe", environment: env).status, 404)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: safe.path))
+    }
+
+    func testSafeExternalSymlinkRunsAndUnsafeTargetIsIgnored() throws {
+        let (env, directory) = try fixture()
+        let (_, targets) = try fixture()
+        let target = try script(targets, "source", "echo '\(output("linked"))'")
+        try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("linked"), withDestinationURL: target)
+        XCTAssertEqual(FloatMobileDashboard().answer(key: "linked", environment: env).body["title"] as? String, "Example")
+        try FileManager.default.setAttributes([.posixPermissions: 0o720], ofItemAtPath: target.path)
+        XCTAssertTrue(FloatMobileDashboard().collectors(in: directory).isEmpty)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: target.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targets.path)
+        XCTAssertTrue(FloatMobileDashboard().collectors(in: directory).isEmpty)
+    }
+
+    func testPermissionsAreRecheckedImmediatelyBeforeSpawn() throws {
+        var (env, directory) = try fixture()
+        let target = try script(directory, "example", "echo ran > unexpected-run\necho '\(output())'")
+        // Discovery precedes the first clock read in card(); change permissions in that gap.
+        env.now = {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o722], ofItemAtPath: target.path)
+            return Date()
+        }
+        XCTAssertEqual(FloatMobileDashboard().answer(key: "example", environment: env).body["error"] as? String, "collector_failed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("unexpected-run").path))
+    }
+
+    func testBuiltInLabelsAndResetNotesAreRedacted() throws {
+        var (env, _) = try fixture()
+        env.scrub = { $0.replacingOccurrences(of: "private-label", with: "[REDACTED]") }
+        env.dashboardAccounts = { [["name": "owner@example.invalid", "resetsAt": "2026-01-31T12:00:00Z"], ["name": "private-label"]] }
+        env.dashboardHosts = { [["name": "user@host"], ["name": "private-label"]] }
+        let dashboard = FloatMobileDashboard()
+        for (key, generic) in [("accounts", "Account 1"), ("hosts", "Host 1")] {
+            let card = dashboard.answer(key: key, environment: env).body
+            let rows = try XCTUnwrap(card["rows"] as? [[String: Any]])
+            XCTAssertEqual(rows.first?["label"] as? String, generic)
+            XCTAssertEqual(rows[1]["label"] as? String, FloatMobileText.redact("private-label", scrub: env.scrub).text)
+            let text = String(describing: card)
+            XCTAssertFalse(text.contains("@"))
+            XCTAssertFalse(text.contains("private-label"))
+        }
     }
 
     func testListingAndSingleCardCacheUntilTenMinutes() throws {

@@ -1094,3 +1094,32 @@ private let bIP = "100.64.0.2"
         #expect(eventsA.last("peer_blocked")?["direction"] as? String == "in")
     }
 }
+
+struct FloatPeerBindInterfaceTests {
+    @Test func liveLocalAddressUsesOnlyInterfacesAndIgnoresNonUtunCGNAT() throws {
+        // Guard the main-thread live entry point against reintroducing a blocking status process.
+        let url = try FloatTestSource.url("macos/Sources/Features/Float/FloatPeerNet.swift")
+        let source = try String(contentsOf: url, encoding: .utf8)
+        let start = try #require(source.range(of: "static func localAddress() -> String? {"))
+        let end = try #require(source.range(of: "\n    }", range: start.upperBound..<source.endIndex))
+        let body = source[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(body == "localAddress(interfaces: interfaceAddresses(), status: nil)")
+        // This is the same status-free selector used by the live entry point.
+        let interfaces = [(name: "en0", address: "100.64.0.1"), (name: "bridge0", address: "100.65.0.2"),
+                          (name: "utun3", address: "100.64.0.3")]
+        #expect(FloatPeerTailnet.localAddress(interfaces: interfaces, status: nil) == "100.64.0.3")
+        #expect(FloatPeerTailnet.localAddress(interfaces: Array(interfaces.prefix(2)), status: nil) == nil)
+    }
+
+    @Test func localAddressIgnoresNonTunnelCGNATAndMatchesTailscaleSelf() {
+        let interfaces = [(name: "en0", address: "100.64.0.1"), (name: "utun3", address: "100.64.0.2"),
+                          (name: "utun7", address: "100.64.0.3")]
+        #expect(FloatPeerTailnet.localAddress(interfaces: interfaces, status: nil) == "100.64.0.2")
+        #expect(FloatPeerTailnet.localAddress(interfaces: [("en0", "100.64.0.1")], status: nil) == nil)
+        let status = Data(#"{"Self":{"TailscaleIPs":["100.64.0.3","fd7a:115c:a1e0::1"]}}"#.utf8)
+        #expect(FloatPeerTailnet.localAddress(interfaces: interfaces, status: status) == "100.64.0.3")
+        #expect(FloatPeerTailnet.localAddress(interfaces: [("en0", "100.64.0.3")], status: status) == nil)
+        #expect(FloatPeerTailnet.localAddress(interfaces: [("utun1", "100.64.0.9")], status: status) == nil)
+        #expect(FloatPeerTailnet.localAddress(interfaces: interfaces, status: Data("{}".utf8)) == nil)
+    }
+}
