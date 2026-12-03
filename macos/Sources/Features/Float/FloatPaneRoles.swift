@@ -206,6 +206,7 @@ final class FloatPaneRoleRenamer {
             guard store.role(of: paneID) == role, let start = starts[paneID],
                   FloatPaneRoleRules.needsRename(role: role, claudeStart: start, renamedStart: store.renamed[paneID.uppercased()]),
                   let surface = FloatControllerTools.surface(paneID) else { continue }
+            guard FloatClientAdapters.readinessRefusal(for: surface.floatLaunch?.client) == nil else { continue }
             let started = Date(timeIntervalSince1970: TimeInterval(start) / 1_000_000)
             // `/rename` is a local command (no model turn), so subagents or background shells do not hold it back;
             // only an idle prompt written by this very Claude does.

@@ -56,6 +56,10 @@ enum FloatPreNotice {
     static func deliver(paneID: String, kind: Kind, key: String, text: String, now: Date = Date(),
                         usageDirectory: URL = FloatPaths.usageDirectory, typeIfIdle: Bool = true,
                         yieldToUnseen: Bool = false) -> Bool {
+        if let reason = FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
+            logger.notice("notice refused pane=\(paneID, privacy: .public) reason=\(reason, privacy: .public)")
+            return false
+        }
         let base = usageDirectory.appendingPathComponent("\(paneID).notice")
         let keysURL = base.appendingPathExtension("keys")
         let keys = ((try? String(contentsOf: keysURL, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)

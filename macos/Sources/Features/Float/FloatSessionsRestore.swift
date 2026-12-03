@@ -23,6 +23,9 @@ enum FloatSessionRestorePlanner {
                      running: Set<String>, profileExists: (String?) -> Bool) -> [Outcome] {
         candidates(layouts: layouts, presets: presets).map { candidate in
             let sessionID = candidate.sessionID
+            if let reason = FloatClientAdapters.readinessRefusal(for: candidate.launch.client) {
+                return .refused(sessionID: sessionID, reason: reason)
+            }
             if running.contains(sessionID) { return .skipRunning(sessionID: sessionID) }
             if !profileExists(candidate.launch.profileID) {
                 return .refused(sessionID: sessionID, reason: "계정을 찾을 수 없어 (profileID: \(candidate.launch.profileID ?? "designated"))")
@@ -45,6 +48,13 @@ enum FloatSessionRestorePlanner {
                   seen.insert(sessionID).inserted else { continue }
             let launch = FloatLaunch(presetName: preset.name, command: preset.command,
                                      profileID: preset.profileID, homeProfileID: preset.profileID)
+            if FloatClientAdapters.readinessRefusal(for: preset.client) != nil {
+                var gatedLaunch = launch
+                gatedLaunch.client = preset.client
+                result.append(Candidate(sessionID: sessionID, launch: gatedLaunch, folder: preset.resolvedFolder))
+                // The planner emits the existing failed row with this reason before opening anything.
+                continue
+            }
             result.append(Candidate(sessionID: sessionID, launch: launch, folder: preset.resolvedFolder))
         }
         return result

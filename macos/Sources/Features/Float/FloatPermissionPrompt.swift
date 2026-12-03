@@ -160,6 +160,7 @@ final class FloatPermissionWatch {
     private static func screen(paneID: String) -> String? {
         guard let uuid = UUID(uuidString: paneID),
               let surface = (NSApp.delegate as? AppDelegate)?.findSurface(forUUID: uuid) else { return nil }
+        guard FloatClientAdapters.readinessRefusal(for: surface.floatLaunch?.client) == nil else { return nil }
         return surface.floatVisibleText
     }
 
@@ -181,6 +182,7 @@ final class FloatPermissionWatch {
         let monitor = FloatUsageMonitor.shared
         for (pane, _) in FloatControllerTools.allPanes() {
             let paneID = pane.id.uuidString
+            guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { continue }
             if let phase = monitor.states[paneID]?.phase, phase == .running || phase == .question { continue }
             guard let dialog = FloatTrustDialog.parse(pane.floatVisibleText) else {
                 trustHandled[paneID] = nil
@@ -201,6 +203,7 @@ final class FloatPermissionWatch {
             }
             FloatAccountSwitcher.pressDigit(dialog.yesOption, to: pane)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return }
                 // A menu that only moved to the row takes Enter to confirm.
                 if FloatTrustDialog.parse(pane.floatVisibleText) == dialog { FloatAccountSwitcher.pressEnter(to: pane) }
             }

@@ -79,6 +79,9 @@ enum FloatAccountSwitcher {
     static func switchPane(_ pane: Ghostty.SurfaceView, to profile: FloatProfile, interactive: Bool = false,
                            reason: FloatSwitchReason = .manual, tokenFallback: Bool = false,
                            onSilentFailure: ((String) -> Void)? = nil) -> FloatSwitchOutcome {
+        if !interactive, let reason = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+            return .refused(reason)
+        }
         let monitor = FloatUsageMonitor.shared
         let paneID = pane.id.uuidString
         guard switchGuard.begin(paneID) else {
@@ -152,6 +155,10 @@ enum FloatAccountSwitcher {
                 FloatAutoResume.shared.noteSwitchFailure(paneID: paneID)
                 return reportFailure(pane, interactive: interactive)
             }
+            if !interactive, let refusal = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+                onSilentFailure?(refusal)
+                return
+            }
             // Text is typed only when the process table shows no Claude and the shell is at its prompt.
             if let refusal = typeRefusal(paneID: paneID) {
                 logger.notice("switch failed: pane not idle pane=\(paneID, privacy: .public) reason=\(refusal, privacy: .public)")
@@ -188,10 +195,19 @@ enum FloatAccountSwitcher {
         DispatchQueue.global(qos: .utility).async {
             let targets = FloatClaudeProcesses.targets(paneID: paneID)
             DispatchQueue.main.async {
+                if !interactive, let refusal = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+                    finish(paneID)
+                    onSilentFailure?(refusal)
+                    return
+                }
                 switch FloatSwitchExitStart.decide(targetCount: targets.count, hookSaysRunning: claudeMayBeRunning) {
                 case .typeNow:
                     complete(true)
                 case .ctrlCFallback:
+                    if !interactive {
+                        sendAutomatedCtrlC(model, paneID: paneID, complete: complete)
+                        return
+                    }
                     sendCtrlC(model, paneID: paneID, complete: complete)
                 case .signalTargets:
                     // Known PIDs: SIGINT, then SIGTERM, judged by the process being gone.
@@ -221,6 +237,7 @@ enum FloatAccountSwitcher {
             DispatchQueue.global(qos: .utility).async {
                 let running = !FloatClaudeProcesses.targets(paneID: paneID).isEmpty
                 DispatchQueue.main.async {
+                    guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return }
                     guard !running, typeRefusal(paneID: paneID) == nil else { return }
                     FloatEvents.record("switch_resume_failed", paneID: paneID, profile: profile,
                                        fields: ["from": from, "to": profile.id, "retry": retried ? "none" : "fresh"])
@@ -245,6 +262,26 @@ enum FloatAccountSwitcher {
         logger.notice("no claude pid for pane=\(paneID, privacy: .public); falling back to Ctrl-C")
         for i in 0..<3 {
             DispatchQueue.main.asyncAfter(deadline: .now() + ctrlCGap * Double(i)) {
+                press(model, key: .c, mods: [.ctrl])
+            }
+        }
+        FloatExitRunner.run(
+            targets: [],
+            settle: fallbackSettle,
+            initialSent: [.interrupt: Date()],
+            canTerminate: false,
+            alive: { claudeStillRunning(paneID: paneID) }
+        ) { outcome in
+            DispatchQueue.main.async { complete(outcome == .exited) }
+        }
+    }
+
+    /// Automatic fallback rechecks the launch contract before every delayed key.
+    private static func sendAutomatedCtrlC(_ model: Ghostty.Surface, paneID: String, complete: @escaping (Bool) -> Void) {
+        logger.notice("no claude pid for pane=\(paneID, privacy: .public); falling back to Ctrl-C")
+        for i in 0..<3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + ctrlCGap * Double(i)) {
+                guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return }
                 press(model, key: .c, mods: [.ctrl])
             }
         }

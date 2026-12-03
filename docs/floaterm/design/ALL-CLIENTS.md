@@ -304,3 +304,122 @@ Lookup uses the CODEX_HOME actually passed to the child, or `~/.codex`, under `s
 The call is `feed-transcript --final --client codex --key pane:peer:<job UUID> --speaker peer <path>`, always without owner authority. The existing bundle-key format keeps scope `peer` (external/unknown counterpart), separate from the controller pane; the version-scoped parser assigns exec prompts to `controller` and final replies to `peer`, never owner. CLI defaults and the Claude path remain unchanged. Enablement, lookup and feeding are injectable for temporary-home tests.
 
 Interactive Codex panes, automatic scanning of other rollouts, Gemini memory, hooks/context injection and tokens remain not done/UNVERIFIED. Swift changes have synthetic XCTest coverage but XCTest execution is pending the user's run.
+
+## Step 10 automation gate audit
+
+Step 10 status (supersedes the planned wording in row 10): refusal gates implemented
+for schedule registration, resume/auto-resume, restore-all, automated account
+switch/retry, switch-resume, compact/rename, restart notice reservations,
+permission/folder-trust adapters and answers, delayed keys and mobile commands.
+Every gate uses the app-owned launch client and existing
+`FloatClientAdapters.readinessRefusal(for:)` (`readiness_unavailable`).
+Legacy nil and explicit Claude retain their existing branches. Permission adapters
+for non-Claude remain unavailable (human approval directly in the pane only).
+Cross-account switching and quotas for non-Claude are **not done**. No new approvals,
+hooks, settings, UI, or exec-job changes are included.
+
+`F/` below means `macos/Sources/Features/Float/`. “To open” entries are future
+verification candidates, not authorization to implement them in this step.
+Role reservations without a current pane remain data-only; every later delivery
+re-resolves the role and checks the actual pane before consuming the slot.
+
+| Automation entry point | Audit result | Evidence (file:line) | To open for Codex/Gemini |
+|---|---|---|---|
+| MCP dispatch (including browser/controller tools) | Already gated | `F/Browser/FloatBrowserControl.swift:29` | — |
+| Controller send / idle nudges / panes_list state | Already gated | `F/FloatController.swift:755`; `F/FloatController.swift:366` | — |
+| Close, including force; automatic close | Already gated | `F/FloatPaneClose.swift:66`; `F/FloatPaneAutoClose.swift:132` | — |
+| Unattended update, including forced/quiet/scheduled apply | Already gated | `F/FloatUpdater.swift:130` | — |
+| schedule_add: caller, explicit pane and current role holder; refusal precedes store.add/event | Gated now | `F/FloatSchedule.swift:219` | Verified readiness and role-to-pane launch binding at registration and delivery. |
+| Scheduled send and delivery-slot reservation | Already gated | `F/FloatSchedule.swift:314` | —; the slot is updated only after the live gate. |
+| pane_resume; fresh recheck before trust writes/typing | Gated now | `F/FloatController.swift:603`; `F/FloatController.swift:643` | Verified exact session ownership, client resume command and fresh shell/readiness evidence. |
+| Auto-resume watchdog (before retry-book changes) | Gated now | `F/FloatAutoResume.swift:189` | Verified client exit/failure lifecycle and exact resume binding. |
+| sessions_restore_all: persisted layout and preset client; failed row before profile/open | Gated now | `F/FloatSessionsRestore.swift:26`; `F/FloatSessionsRestore.swift:51` | Verified namespaced session identity and exact resume binding; never adopt Claude status. |
+| Automated account switch / cloud-token relaunch; before guard/book/profile/trust/signal effects | Gated now | `F/FloatAccountSwitcher.swift:82`; `F/FloatCloudLoginRelaunch.swift:210` | Verified client-specific account/profile isolation, session binding and quota semantics. |
+| Cloud login/token-move reservations, decision and retry book | Gated now | `F/FloatCloudLoginRelaunch.swift:94`; `F/FloatCloudLoginRelaunch.swift:160`; `F/FloatCloudLoginRelaunch.swift:221` | Verified client credential/profile isolation and exact restart/session/readiness contract. |
+| Switch exit callback, launch completion, fresh retry and delayed Ctrl-C | Gated now | `F/FloatAccountSwitcher.swift:158`; `F/FloatAccountSwitcher.swift:240`; `F/FloatAccountSwitcher.swift:280` | Verified client process ownership, restart protocol and fresh readiness at each callback. |
+| Switch-resume line reservation, arm, notice typing and delayed/retried Enter | Gated now | `F/FloatSwitchResume.swift:150`; `F/FloatSwitchResume.swift:199`; `F/FloatSwitchResume.swift:228` | Verified prompt-submit/lifecycle events, readiness and exact resumed-session binding. |
+| Update-resume nudge | Already gated | `F/FloatUpdateResume.swift:161` | — |
+| Pre-restart notices, including hook-only notice-file reservations | Gated now | `F/FloatPreNotice.swift:59` | Verified per-client notice transport/lifecycle and readiness; no Claude hook fallback. |
+| Auto-compact eligibility/live recheck and final typer | Gated now | `F/FloatAutoCompact.swift:165`; `F/FloatAutoCompact.swift:328` | Verified context measurement, compact command, lifecycle/readiness and submit confirmation. |
+| Automatic /rename after launch | Gated now | `F/FloatPaneRoles.swift:209` | Verified client rename command and fresh idle/readiness evidence. |
+| Permission adapter: non-Claude screen is unavailable; no prompt event from Claude parser | Gated now | `F/FloatPermissionPrompt.swift:163` | Verified versioned exact prompt/approval event schema and client keystroke semantics; separate permission review. |
+| pane_answer_prompt, owner request flow and delayed Enter | Gated now | `F/FloatPromptAnswer.swift:560`; `F/FloatPromptAnswer.swift:675`; `F/FloatPromptAnswer.swift:576` | Verified exact prompt/approval schema, stale-hash binding and owner-only denials; no new auto-approvals. |
+| Folder-trust automatic digit and delayed Enter | Gated now | `F/FloatPermissionPrompt.swift:181`; `F/FloatPermissionPrompt.swift:185` | Verified exact folder-trust schema, canonical folder ownership and client approval semantics; separate permission review. |
+| Mobile/remote text; mobile idempotency reservation released on refusal | Already gated | `F/FloatMobileCommands.swift:213`; `F/FloatMobileCommands.swift:120` | — |
+| Mobile prompt answer and account switch | Gated now | `F/FloatMobileCommands.swift:230` | Verified prompt schema for answers; verified account isolation/session/readiness for switching. |
+| Mobile resume | Gated now (shared resume gate) | `F/FloatMobileCommands.swift:254` | Verified exact session binding and lifecycle/readiness, same as pane_resume. |
+| Cloud connect /login typing | Already gated | `F/FloatCloudConnect.swift:89`; the existing live nudge gate runs before the human menu flow types /login. | — |
+| To-do task delivery / dream idle work | Already gated | `F/FloatTodoDelivery.swift:130`; `F/FloatDreamTrigger.swift:280` | — |
+| peer_send / inbound peer requests | Not applicable: no pane typing | `F/FloatPeerService.swift:832`; peer requests become untrusted to-dos excluded from FloatTodoDelivery. | — |
+| remote_send | Not applicable: transport writes remote inbox.jsonl, not pane input | `F/FloatRemoteTools.swift:118`; `F/FloatRemoteRelay.swift:32`; any downstream local to-do delivery uses its live gate. | — |
+| list_refresh / list refresh timer | Not applicable: refreshes data/isolated collector process, no pane input | `F/FloatLists.swift:342`; `F/FloatLists.swift:592` | — |
+| choice_suggest / assistant flows | Not applicable to pane typing: isolated inference / browser guard | `F/FloatChoiceTools.swift:352`; `F/FloatAssistant.swift:20`; browser dispatch retains the MCP refusal. | — |
+| FloatAutoSwitch.closeSpentPanes / automatic quota switching | Not applicable: no such symbol or entry point in this worktree | Repository-wide Swift grep found no FloatAutoSwitch or closeSpentPanes. Existing automatic close and switch paths are covered above. | — |
+| Human menu/account switch, direct terminal input, preset/new-pane launch and saved layout initial launch | Not applicable: explicit human/startup launch paths retained | `F/FloatMenu.swift:293`; `F/FloatLayoutRestorer.swift:117`; step 7 fresh non-Claude restoration remains unchanged; no automated resume binding is inferred. | — |
+| client_exec_* jobs | Not applicable: separate managed job identity | FloatClientJobs.swift is unchanged; no exec approvals, argv or permission policies changed. | — |
+
+### Step 10 validation limits
+
+`FloatClientAutomationGateTests` adds executable synthetic launch fixtures for
+own-pane/explicit-pane/role schedule registration and layout/preset restore-all.
+They assert refusal before schedule persistence/profile access/open planning and
+retain nil/Claude cases. Paired `testCodex*Boundary` / `testClaude*Boundary` cases
+check the source boundaries for every other new gate with the same launch fixtures;
+these are structural contracts, **not live no-keystroke integration tests**.
+Existing Claude tests and golden fixtures are unchanged. The source mirror helper
+is used for boundary checks; no real credentials or launched client are required.
+
+Maintainer validation (2026-12-03): the full macOS XCTest suite built and ran; 1934 passed, 3 failed (6 skipped)
+under full-suite load (two timing-sensitive existing tests and one step 9b timing fixture). Rerun in isolation,
+FloatClientJobsTests, FloatClientAutomationGateTests and FloatCollectorRunnerTests passed (97/97), and
+FloatRemoteHostsTests passed; the step 9b fixture was made deterministic.
+UNVERIFIED: live refusal/no-side-effect behavior with a real Codex/Gemini pane and Claude runtime equivalence
+(including delayed callbacks). The requested per-path runtime no-side-effect XCTest coverage remains incomplete
+for the source-boundary-only paths; this is not a release-gate pass.
+
+### Step 10 new XCTest names
+
+Behavior fixtures (refusal/persistence/profile/open planning):
+
+- `testCodexScheduleOwnPaneRefusesWithoutReservation`
+- `testClaudeScheduleOwnPaneIsUnchanged`
+- `testCodexScheduleExplicitPaneRefusesWithoutReservation`
+- `testClaudeScheduleExplicitPaneIsUnchanged`
+- `testCodexScheduleRoleRefusesWithoutReservation`
+- `testClaudeScheduleRoleIsUnchanged`
+- `testCodexRestoreLayoutRefusesBeforeProfileOrOpen`
+- `testClaudeRestoreLayoutIsUnchanged`
+- `testCodexRestorePresetRefusesBeforeProfileOrOpen`
+- `testClaudeRestorePresetIsUnchanged`
+
+Structural contracts (Codex refusal policy + guard before effect; nil/Claude pass-through policy):
+
+- `testCodexResumeBoundary` / `testClaudeResumeBoundary`
+- `testCodexResumeRecheckBoundary` / `testClaudeResumeRecheckBoundary`
+- `testCodexAutoResumeBoundary` / `testClaudeAutoResumeBoundary`
+- `testCodexAccountSwitchBoundary` / `testClaudeAccountSwitchBoundary`
+- `testCodexAccountSwitchCompletionBoundary` / `testClaudeAccountSwitchCompletionBoundary`
+- `testCodexAccountSwitchExitBoundary` / `testClaudeAccountSwitchExitBoundary`
+- `testCodexAccountSwitchRetryBoundary` / `testClaudeAccountSwitchRetryBoundary`
+- `testCodexAccountSwitchDelayedInterruptBoundary` / `testClaudeAccountSwitchDelayedInterruptBoundary`
+- `testCodexCompactBoundary` / `testClaudeCompactBoundary`
+- `testCodexCompactTypingBoundary` / `testClaudeCompactTypingBoundary`
+- `testCodexRenameBoundary` / `testClaudeRenameBoundary`
+- `testCodexPermissionAdapterBoundary` / `testClaudePermissionAdapterBoundary`
+- `testCodexPromptAnswerBoundary` / `testClaudePromptAnswerBoundary`
+- `testCodexPromptDelayedEnterBoundary` / `testClaudePromptDelayedEnterBoundary`
+- `testCodexPromptAskOwnerBoundary` / `testClaudePromptAskOwnerBoundary`
+- `testCodexFolderTrustBoundary` / `testClaudeFolderTrustBoundary`
+- `testCodexFolderTrustDelayedEnterBoundary` / `testClaudeFolderTrustDelayedEnterBoundary`
+- `testCodexSwitchResumeTypingBoundary` / `testClaudeSwitchResumeTypingBoundary`
+- `testCodexSwitchResumeReservationBoundary` / `testClaudeSwitchResumeReservationBoundary`
+- `testCodexCloudLoginReservationBoundary` / `testClaudeCloudLoginReservationBoundary`
+- `testCodexCloudTokenReservationBoundary` / `testClaudeCloudTokenReservationBoundary`
+- `testCodexCloudRelaunchDecisionBoundary` / `testClaudeCloudRelaunchDecisionBoundary`
+- `testCodexCloudRelaunchRetryBoundary` / `testClaudeCloudRelaunchRetryBoundary`
+- `testCodexSwitchResumeArmBoundary` / `testClaudeSwitchResumeArmBoundary`
+- `testCodexSwitchResumeDelayedEnterBoundary` / `testClaudeSwitchResumeDelayedEnterBoundary`
+- `testCodexSwitchResumeNoticeBoundary` / `testClaudeSwitchResumeNoticeBoundary`
+- `testCodexRestartNoticeBoundary` / `testClaudeRestartNoticeBoundary`
+- `testCodexMobilePromptBoundary` / `testClaudeMobilePromptBoundary`
+- `testCodexMobileAccountSwitchBoundary` / `testClaudeMobileAccountSwitchBoundary`

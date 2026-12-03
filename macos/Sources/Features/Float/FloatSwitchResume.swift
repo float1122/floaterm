@@ -147,6 +147,7 @@ final class FloatSwitchResume {
     /// Types a line, then presses Enter in a later tick once the hook shows the input is ready.
     /// Retries Enter until a UserPromptSubmit confirms the submit; gives up after `maxEnterPresses`.
     func typeLine(_ text: String, paneID: String, pane: Ghostty.SurfaceView, now: Date = Date()) {
+        guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return }
         FloatAccountSwitcher.typeText(text, to: pane)
         submits[paneID] = FloatResumeSubmit(typedAt: now, presses: 0, lastPressAt: nil)
         startTimer()
@@ -157,6 +158,7 @@ final class FloatSwitchResume {
     private var lines: [String: String] = [:]
 
     func setLine(_ text: String, for paneID: String) {
+        guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return }
         lines[paneID] = text
     }
 
@@ -165,6 +167,7 @@ final class FloatSwitchResume {
     }
 
     func arm(paneID: String, reason: FloatSwitchReason, now: Date = Date()) {
+        guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return }
         watches[paneID] = FloatSwitchResumeWatch(startedAt: now, reason: reason,
                                                  resumes: FloatSwitchResumeRules.resumes(after: reason))
         submits[paneID] = nil
@@ -201,6 +204,7 @@ final class FloatSwitchResume {
             submits[paneID] = nil
             return
         }
+        guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return }
         let state = FloatUsageMonitor.shared.states[paneID]
         switch FloatSwitchResumeRules.nextSubmit(submit, state: state, screen: pane.floatVisibleText, now: now) {
         case .wait:
@@ -231,6 +235,7 @@ final class FloatSwitchResume {
             watches[paneID] = nil
             return
         }
+        guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return }
         let action = FloatSwitchResumeRules.next(watch, screen: pane.floatVisibleText,
                                                  state: FloatUsageMonitor.shared.states[paneID], now: now)
         switch action {

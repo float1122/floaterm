@@ -227,6 +227,9 @@ enum FloatMobileLiveCommands {
     static func answerPrompt(paneID: String, hash: String, choice: Int) -> FloatMobileCommandOutcome {
         onMain {
             guard FloatControllerTools.surface(paneID) != nil else { return .notFound }
+            if let reason = FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
+                return .refused(reason)
+            }
             guard !FloatController.isController(paneID) else { return .forbidden("컨트롤러 패널의 권한 창은 폰에서 답하지 않아") }
             guard let state = FloatUsageMonitor.shared.states[paneID], FloatPermissionWatch.isPermissionWait(state) else {
                 return .conflict("그 패널은 지금 권한 확인을 기다리는 상태가 아니야")
@@ -264,6 +267,9 @@ enum FloatMobileLiveCommands {
     static func switchAccount(paneID: String, profileID: String) -> FloatMobileCommandOutcome {
         onMain {
             guard let pane = FloatControllerTools.surface(paneID) else { return .notFound }
+            if let reason = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+                return .refused(reason)
+            }
             guard let profile = FloatProfileStore.shared.exactProfile(id: profileID) else { return .invalid("그런 계정이 없어") }
             switch FloatAccountSwitcher.switchPane(pane, to: profile, reason: .manual) {
             case .accepted: return .ok

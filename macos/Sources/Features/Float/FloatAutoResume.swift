@@ -186,6 +186,7 @@ final class FloatAutoResume {
     }
 
     func observe(paneID: String, claudeAlive: Bool, now: Date = Date()) {
+        guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return }
         let cause = book.state(paneID).cause
         let step = book.observe(paneID, claudeAlive: claudeAlive,
                                 switchInFlight: FloatAccountSwitcher.isSwitchInFlight(paneID), now: now)

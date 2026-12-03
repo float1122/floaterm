@@ -600,6 +600,9 @@ enum FloatControllerTools {
         guard let pane = surface(paneID) else {
             return completion(.refused("패널을 찾을 수 없어 (pane 확인)"))
         }
+        if let reason = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+            return completion(.refused(reason))
+        }
         guard let root = FloatPaneRoots.shared.root(for: paneID) else {
             return completion(.refused("패널 셸을 확인 못 해서 안 보냈어"))
         }
@@ -639,6 +642,9 @@ enum FloatControllerTools {
     /// Main thread. Re-judges everything from live state right before typing.
     private static func typeResume(paneID: String, pane: Ghostty.SurfaceView, root: FloatPaneRoot, sessionID: String,
                                    finish: @escaping (FloatResumeOutcome) -> Void) {
+        if let reason = FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) {
+            return finish(.refused(reason))
+        }
         let fresh = resumeRequest(paneID: paneID, root: root, pane: pane)
         let facts = resumeFacts(fresh)
         let recheck = FloatPaneResume.check(facts)

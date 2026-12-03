@@ -557,6 +557,9 @@ enum FloatPromptAnswer {
 
     /// Presses `choice` on the pane's dialog named `hash`. Returns the tool text.
     static func answer(paneID: String, choice: Int, hash: String, by: Answerer) -> Result<String, FloatBrowserControl.ControlError> {
+        if let reason = FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
+            return .failure(.init(message: reason))
+        }
         let current = FloatPermissionWatch.current(paneID: paneID)
         if let refusal = refusal(current: current, hash: hash, choice: choice, by: by,
                                  toolInput: pendingToolInput(paneID: paneID), toolFilePath: pendingToolFilePath(paneID: paneID),
@@ -570,6 +573,7 @@ enum FloatPromptAnswer {
         // A real key press picks the option; if the menu only moved to it, Enter confirms.
         FloatAccountSwitcher.pressDigit(choice, to: pane)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return }
             if FloatPermissionWatch.current(paneID: paneID)?.hash == hash { FloatAccountSwitcher.pressEnter(to: pane) }
         }
         record(paneID: paneID, prompt: prompt, choice: choice, by: by, outcome: "pressed")
@@ -669,6 +673,9 @@ enum FloatPromptAnswer {
     /// Asks the owner about the pane's dialog (in-app sheet, plus the owner bot when connected); the
     /// answer is pressed when it comes, after the hash is checked again.
     static func askOwner(paneID: String, hash: String, note: String?, completion: @escaping FloatBrowserControl.Completion) {
+        if let reason = FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
+            return completion(.failure(.init(message: reason)))
+        }
         guard let prompt = FloatPermissionWatch.current(paneID: paneID), prompt.hash == hash else {
             return completion(.failure(.init(message: "그 창이 지금 없거나 바뀌었어 (hash 확인)")))
         }

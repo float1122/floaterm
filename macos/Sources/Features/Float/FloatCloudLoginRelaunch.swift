@@ -91,6 +91,7 @@ final class FloatCloudLoginRelaunch {
         guard !FloatClaudeTokenPreference.shared.isPreferred(profile.id) else { return }
         for entry in FloatControllerTools.allPanes() {
             let launch = entry.pane.floatLaunch
+            guard FloatClientAdapters.readinessRefusal(for: launch?.client) == nil else { continue }
             guard FloatCloudLoginRelaunchRules.selectsForLogin(launch),
                   FloatProfileStore.shared.profile(id: launch?.profileID).id == profile.id else { continue }
             pending[entry.pane.id.uuidString] = Pending(profile: profile, direction: .toLogin)
@@ -104,6 +105,7 @@ final class FloatCloudLoginRelaunch {
     /// /login (all but `except`, the pane whose own fallback is already under way) onto the token.
     func startTokenMove(for profile: FloatProfile, except: String, now: Date = Date()) {
         for entry in FloatControllerTools.allPanes() {
+            guard FloatClientAdapters.readinessRefusal(for: entry.pane.floatLaunch?.client) == nil else { continue }
             let paneID = entry.pane.id.uuidString
             guard paneID != except, entry.pane.floatLaunch?.carriesToken != true,
                   accountProfileID(paneID: paneID, launch: entry.pane.floatLaunch) == profile.id else { continue }
@@ -156,6 +158,7 @@ final class FloatCloudLoginRelaunch {
     }
 
     private func decision(paneID: String, entry: Pending, now: Date) -> FloatCloudLoginRelaunchRules.Action {
+        guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return .drop }
         let monitor = FloatUsageMonitor.shared
         let profile = entry.profile
         // Without a live status and a session ID there is no session to resume, so nothing is restarted.
@@ -216,6 +219,7 @@ final class FloatCloudLoginRelaunch {
 
     /// Keeps the pane pending for a later tick, up to `maxAttempts`. Silent: no popup, no switch_failed.
     private func refused(paneID: String, entry: Pending, reason: String, now: Date) {
+        guard FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) == nil else { return }
         let attempts = (refusals[paneID] ?? 0) + 1
         Self.logger.notice("cloud login relaunch refused pane=\(paneID, privacy: .public) attempt=\(attempts) reason=\(reason, privacy: .public)")
         if FloatCloudLoginRelaunchRules.giveUp(attempts: attempts) {

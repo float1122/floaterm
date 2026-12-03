@@ -193,6 +193,8 @@ enum FloatScheduleTools {
                     completion: @escaping FloatBrowserControl.Completion) {
         completion(execute(tool: tool, callerPaneID: callerPaneID, args: args,
                            isController: FloatController.isController(callerPaneID),
+                           clientOf: { FloatControllerTools.surface($0)?.floatLaunch?.client },
+                           paneIDs: { FloatControllerTools.allPanes().map { $0.pane.id.uuidString } },
                            store: .shared, roleOf: { FloatPaneRoleStore.shared.role(of: $0) },
                            paneExists: { FloatControllerTools.surface($0) != nil }).map { .init(text: $0) })
     }
@@ -211,8 +213,24 @@ enum FloatScheduleTools {
     }
 
     static func execute(tool: String, callerPaneID: String, args: [String: Any], isController: Bool,
+                        clientOf: (String) -> FloatClient? = { _ in nil }, paneIDs: () -> [String] = { [] },
                         store: FloatScheduleStore, roleOf: (String) -> String?, paneExists: (String) -> Bool,
                         now: Date = Date()) -> Result<String, FloatBrowserControl.ControlError> {
+        if tool == "schedule_add" {
+            let target = (args["target"] as? String)?.trimmingCharacters(in: .whitespaces)
+            let paneID: String?
+            if let target, !target.isEmpty {
+                paneID = UUID(uuidString: target) != nil ? target : FloatSchedule.paneID(
+                    for: FloatSchedule.roleTarget(target),
+                    paneIDs: paneIDs(), roleOf: roleOf)
+            } else {
+                paneID = callerPaneID
+            }
+            if let reason = FloatClientAdapters.readinessRefusal(for: clientOf(callerPaneID))
+                ?? paneID.flatMap({ FloatClientAdapters.readinessRefusal(for: clientOf($0)) }) {
+                return .failure(.init(message: reason))
+            }
+        }
         switch tool {
         case "schedule_add":
             var target = ownTarget(callerPaneID: callerPaneID, roleOf: roleOf)

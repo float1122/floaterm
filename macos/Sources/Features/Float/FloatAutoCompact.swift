@@ -162,6 +162,7 @@ struct FloatPaneTyper: FloatAutoCompactTyper {
         guard FloatNudgeGate.validate(text) == nil,
               let pane = UUID(uuidString: paneID).flatMap({ (NSApp.delegate as? AppDelegate)?.findSurface(forUUID: $0) }),
               pane.surfaceModel != nil else { return false }
+        guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return false }
         FloatAccountSwitcher.sendLine(text, to: pane)
         return true
     }
@@ -325,6 +326,9 @@ final class FloatAutoCompact {
     /// The same live gate pane_send_text applies: Claude running, state written after it started,
     /// no subagents, no background shells.
     private static func liveGateRefusal(_ paneID: String) -> String? {
+        if let reason = FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
+            return reason
+        }
         let monitor = FloatUsageMonitor.shared
         let claudeStart = FloatPaneRoots.shared.root(for: paneID).flatMap { root in
             FloatPeerAuth.liveClaudeStartMicros(paneID: paneID, root: root,
