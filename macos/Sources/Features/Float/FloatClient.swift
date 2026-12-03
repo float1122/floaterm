@@ -58,6 +58,18 @@ enum FloatClientAdapters {
         client != nil && client?.effectiveClient != .claude
     }
 
+    /// No verified interactive lifecycle contract exists for non-Claude clients yet.
+    static func readinessRefusal(for client: FloatClient?) -> String? {
+        isNonClaude(client) ? "readiness_unavailable" : nil
+    }
+
+    /// Help documents --no-daemon, but does not establish MCP ancestry or launch identity.
+    static func mcpRefusal(for client: FloatClient?) -> String? {
+        isNonClaude(client)
+            ? "client_auth_unavailable: MCP launch identity and direct ancestry are unverified; shared daemon topology is refused"
+            : nil
+    }
+
     static func isolatedEnvironment(_ environment: [String: String]) -> [String: String] {
         environment.filter { !$0.key.hasPrefix("CLAUDE_") && $0.key != "ANTHROPIC_API_KEY" }
     }

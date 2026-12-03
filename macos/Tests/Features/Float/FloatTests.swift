@@ -2792,6 +2792,23 @@ struct FloatPeerAuthTests {
         FloatPeerAuth.verdict(peerPID: peer, claimedPaneID: pane, root: root, trusted: trusted, in: candidates ?? table())
     }
 
+    @Test func unverifiedCodexAndNodeChainsNeverAuthorize() {
+        // Even a plausible direct chain is insufficient without a pinned launch identity.
+        for executable in ["/opt/codex/bin/codex", "/usr/local/bin/node", "/tmp/codex"] {
+            let tree = [
+                proc(10, parent: 1, pane: "PANE-X"),
+                proc(20, parent: 10, exec: executable, argv: ["codex", "--no-daemon"], pane: "PANE-X"),
+                helper(30, parent: 20, pane: "PANE-X"),
+            ]
+            #expect(verdict(30, "PANE-X", in: tree) == .noPaneClaude)
+            #expect(verdict(30, "PANE-Y", in: tree) == .paneMismatch)
+            #expect(verdict(30, "PANE-X", root: FloatPaneRoot(pid: 10, startTime: 999), in: tree) == .notInPaneTree)
+            var daemon = tree
+            daemon[1] = proc(20, parent: 1, exec: executable, argv: ["codex"], pane: "PANE-X")
+            #expect(verdict(30, "PANE-X", in: daemon) == .notInPaneTree)
+        }
+    }
+
     @Test func helperUnderItsPaneClaudeAndShellIsAllowed() {
         #expect(verdict(30, "PANE-X") == .allowed)
     }

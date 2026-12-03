@@ -25,6 +25,10 @@ enum FloatBrowserControl {
     private static let maxElements = 300
 
     static func run(tool: String, paneID: String, args: [String: Any], peer: FloatPeerAuth.Verdict, completion rawCompletion: @escaping Completion) {
+        // Consult app-owned launch metadata, never the caller's environment or argv.
+        if let reason = FloatClientAdapters.mcpRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
+            return rawCompletion(.failure(.init(message: reason)))
+        }
         // Every pane-scoped call must come from that pane's own Claude tree (defense in depth for browser_*).
         guard peer == .allowed else {
             return denied(tool: tool, paneID: paneID, peer: peer, completion: rawCompletion)

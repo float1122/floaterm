@@ -162,7 +162,7 @@ Each step is a separate reviewable change; no step requires completing later ada
 | 4 | Implemented: bounded controller-only Codex exec jobs without pane MCP; macOS XCTest run pending. Local help: codex-cli 0.173.0; event schema UNVERIFIED, decoded defensively | Fake executable/event fixtures: stdin, output cap, split/malformed JSONL, stderr, nonzero exit, deadline/cancel, concurrency and no duplicate retries; caller authorization and cwd validation |
 | 4b | Step 4c: browse-only `--approve-for-me` routes approvals through automatic review with explicit `-s workspace-write`; code argv unchanged. Safety preamble also forbids entering card numbers. Snapshot `approvals` retains bounded, redacted verbatim JSONL events, newest kept; `approval_count` counts detected events; code jobs return empty/zero. Defensive nested type/decision detection on stdout and stderr; complete lines only, at most 256 records within the output byte cap. Existing overlong-line omission applies before detection (omitted lines cannot be counted); refusals retain `blocked` / `approval_required` and the human-pane alternative. No bypass flags or config overrides | LOCAL: maintainer verified Codex CLI 0.173.0 `exec --help`; fake-executable tests added. UNVERIFIED: exact approval event names/schema, actual browser round trip and runtime preamble compliance; macOS tests await maintainer execution. This supersedes the step-4b no-auto-review decision below |
 | 5 | Versioned Codex registration/profile adapter in temporary CODEX_HOME | Merge/idempotence/rollback preserving unrelated TOML, profile/account distinction, no credential copying; verify helper env inheritance and daemon/direct modes in disposable smoke test |
-| 6 | Authenticated interactive Codex MCP and lifecycle | Extend process-table/peer tests: spoofed env/argv, unrelated node, wrong pane, reused PID, daemon topology refusal; fake lifecycle freshness/readiness and background-work tests; browser/todo/notes smoke |
+| 6 | Refusal-only implemented: app-owned non-Claude launch metadata denies MCP; Codex state is `readiness_unavailable`; send, close (including force), auto-close and unattended update gates stay closed. LOCAL: interactive help documents `--no-daemon`. UNVERIFIED: launched executable/package identity, MCP ancestry, lifecycle events, runtime transport and macOS tests | Extend process-table/peer tests: spoofed env/argv, unrelated node, wrong pane, reused PID, daemon topology refusal; fake lifecycle freshness/readiness and background-work tests; browser/todo/notes smoke |
 | 7 | Controller interactive send + exact Codex resume | FloatPaneEvidenceTests, FloatSessionDuplicateTests and FloatPaneOpenTests extended across clients; stale state, shell target, active turn, wrong namespace, duplicate session, confirmed-process outcomes; preserve Claude refusals |
 | 8 | Gemini launch validation + exec + MCP/profile adapter | First record version/help and verify isolation; then analogous fake exec, JSON merge/rollback, ancestry and environment tests; unsupported capabilities remain disabled |
 | 9 | Optional context/transcript adapters, one client/version at a time | Memory clean/live tests for user/tool/final events, controller versus owner provenance, redaction, partial writes, compaction and dedup; hook install/uninstall preserves foreign settings and instructions |
@@ -181,3 +181,35 @@ Read-only commands, without network calls or edits to user configuration:
 - `codex mcp --help`, `codex mcp add --help`, `codex plugin --help`, `codex debug --help`, and `codex app-server --help`: inspected local management/config help; none documents a per-tool/per-server approval setting that enables browser calls in exec. The installed package README provides no such configuration documentation. This does **not** prove that no scoped setting exists; it remains UNVERIFIED, so no speculative `-c` keys are used.
 
 The previously observed refusal, `MCP tool call requires approval, but approval policy is never`, was not re-probed against a live model or MCP server in this offline change. Fake executables reproduce that message in JSONL and stderr. Safety preambles are instructions, not a permission enforcement boundary: payment, purchase, messages/mail, posting, sign-up and deletion must stop for human approval. No probe job kind is exposed.
+
+### Step 6 offline authentication investigation (2026-12-03)
+
+Read-only `codex --help`, `codex exec --help`, and `codex mcp --help`
+were inspected. Interactive help documents `--no-daemon` as running without the
+shared background server even if it is already running, and `--remote` as
+connecting to an app server. Exec help documents `--remote`; exec and MCP help
+do not list `--no-daemon`. These help outputs do not prove that an MCP server is
+a direct descendant of the pane's Codex process, nor identify the native binary
+behind a launcher. No interactive sessions, network requests, or real configuration
+reads/edits were performed. PATH-alias warnings were ignored.
+
+The existing kernel peer PID, peer pane environment, recorded shell PID/start-time,
+bounded ancestry walk and trusted Claude executable checks remain unchanged.
+Non-Claude app-owned launch metadata now explicitly refuses MCP even if a trusted
+Claude is nested below that launch. No trust is granted to a Codex basename, argv,
+Node runtime, environment, or a shared daemon. Synthetic process fixtures cover
+plausible direct Codex chains (refused), forged argv/environment, unrelated Node,
+wrong pane, shell PID reuse and daemon ancestry breaks. Claude fixtures are retained.
+
+No verified interactive turn/idle signal was found in these help outputs. The
+capability gate reports `readiness_unavailable` and blocks controller send, close,
+auto-close and unattended updates for explicit non-Claude panes, including forced
+close/update. Human-confirmed updates retain their existing path. Claude and
+legacy nil-client gates retain their existing decisions.
+
+**UNVERIFIED:** full target compilation, XCTest execution, actual MCP process
+topology, per-launch binary/script identity, authenticated browser/todo/notes
+round trip and lifecycle freshness/background-work integration. This is a secure
+refusal fallback, not enabled interactive Codex MCP. Maintainer validation:
+`float/xctest.sh -only-testing:GhosttyTests/FloatClientTests` and the existing
+process-table/peer suites in `FloatTests.swift`. No xcodebuild was run.

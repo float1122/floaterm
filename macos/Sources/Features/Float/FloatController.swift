@@ -363,7 +363,8 @@ enum FloatControllerTools {
                 "profileName": profile.name,
                 "email": store.accounts[profile.id]?.email ?? NSNull(),
                 "quota": quota.map { FloatEvents.quotaFields($0, now: now) as Any } ?? NSNull(),
-                "state": monitor.states[id]?.phase.rawValue ?? "unknown",
+                "state": FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client)
+                    ?? monitor.states[id]?.phase.rawValue ?? "unknown",
                 "subagents": subagents,
                 "busy": subagents > 0 || FloatBackgroundWork.paneHasBackgroundShells(paneID: id),
                 "authFailing": health.isFailing(profileID: profile.id),
@@ -746,6 +747,9 @@ enum FloatControllerTools {
     /// The live gate every nudge passes (pane_send_text and the update resume nudge). Main thread only.
     /// nil when the pane may take input right now; otherwise the reason in Korean.
     static func liveNudgeRefusal(paneID: String) -> String? {
+        if let reason = FloatClientAdapters.readinessRefusal(for: surface(paneID)?.floatLaunch?.client) {
+            return reason
+        }
         // Live checks, not the cached state alone: the Claude process must exist right now.
         // Claude must be a real, pane-rooted process right now (not inferred from env or a stale file).
         let claudeStart = FloatPaneRoots.shared.root(for: paneID).flatMap { root in

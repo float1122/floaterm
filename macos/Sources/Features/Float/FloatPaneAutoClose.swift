@@ -129,6 +129,7 @@ final class FloatPaneAutoCloser {
             return scanned
         }
         for (pane, _) in panes {
+            guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { continue }
             let id = pane.id.uuidString
             let status = monitor.byPane[id]
             let state = monitor.states[id]

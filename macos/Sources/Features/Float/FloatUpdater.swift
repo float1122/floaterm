@@ -128,6 +128,10 @@ final class FloatUpdater: ObservableObject {
     /// Controller path (app_apply_update): restarts into the staged build with no dialog.
     /// Main thread only. The caller gets its answer before the app quits.
     func applyStagedUnattended() -> FloatUnattendedApply {
+        // Covers direct, scheduled, forced and quiet controller update paths.
+        guard !FloatControllerTools.allPanes().contains(where: {
+            FloatClientAdapters.readinessRefusal(for: $0.pane.floatLaunch?.client) != nil
+        }) else { return .failed("readiness_unavailable") }
         // Quit confirmation is skipped while applying, so a second request just reports it.
         guard !isApplying else { return .applying }
         check()

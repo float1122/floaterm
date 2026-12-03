@@ -9,6 +9,15 @@ private struct FloatClientTestVault: FloatTokenVault {
 }
 
 final class FloatClientTests: XCTestCase {
+    func testUnverifiedClientAuthenticationAndReadinessStayClosed() {
+        XCTAssertEqual(FloatClientAdapters.readinessRefusal(for: .codex), "readiness_unavailable")
+        XCTAssertNotNil(FloatClientAdapters.mcpRefusal(for: .codex))
+        XCTAssertNil(FloatClientAdapters.readinessRefusal(for: .claude))
+        XCTAssertNil(FloatClientAdapters.readinessRefusal(for: nil))
+        XCTAssertNil(FloatClientAdapters.mcpRefusal(for: .claude))
+        XCTAssertNil(FloatClientAdapters.mcpRefusal(for: nil))
+    }
+
     private func encoded<T: Encodable>(_ value: T) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]

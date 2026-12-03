@@ -63,6 +63,11 @@ enum FloatPaneCloseTools {
         let paneID = rawID.trimmingCharacters(in: .whitespaces).uppercased()
         let force = (args["force"] as? Bool) ?? false
         let surface = FloatControllerTools.surface(paneID)
+        if let reason = FloatClientAdapters.readinessRefusal(for: surface?.floatLaunch?.client) {
+            return .success(.init(text: FloatControllerTools.json([
+                "status": "refused", "reason": reason, "paneID": paneID, "forceable": false,
+            ])))
+        }
         let facts = self.facts(paneID: paneID, exists: surface != nil, now: now)
         let monitor = FloatUsageMonitor.shared
         let sessionID = monitor.byPane[paneID]?.sessionID
