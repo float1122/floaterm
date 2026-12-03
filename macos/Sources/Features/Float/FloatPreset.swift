@@ -10,6 +10,9 @@ struct FloatPreset: Codable, Identifiable, Equatable, Hashable {
     /// Claude login to use (nil = default ~/.claude login).
     var profileID: String?
 
+    /// Absent on legacy presets; never inferred from command text.
+    var client: FloatClient? = nil
+
     /// The folder with `~` expanded. Empty means the home directory.
     var resolvedFolder: String {
         let trimmed = folder.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,6 +36,8 @@ struct FloatLaunch: Codable, Equatable {
     /// The claude line carried the stored token for any reason, a token fallback or a pane_resume line included.
     /// nil on older saves (and launches that did not record it). Read through `carriesToken`.
     var tokenCarried: Bool? = nil
+
+    var client: FloatClient? = nil
 
     /// Whether this pane's Claude runs on the stored token, so a 401 there is the token's, not /login's.
     /// The explicit record wins; older launches fall back to the injected flag.

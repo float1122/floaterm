@@ -28,11 +28,12 @@ enum FloatPresetLauncher {
         -> (config: Ghostty.SurfaceConfiguration, tokenInjected: Bool) {
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = preset.resolvedFolder
+        guard let adapter = FloatClientAdapters.launch(for: preset.client) else { return (config, false) }
         let profile = profileStore.profile(id: preset.profileID)
         let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile, store: tokenStore, hasLogin: hasLogin)
-        config.initialInput = initialInput(for: preset.command, profile: profile, designated: profileStore.designated,
+        config.initialInput = adapter.initialInput(command: preset.command, profile: profile, designated: profileStore.designated,
                                            tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
-        applyProfile(preset.profileID, store: profileStore, to: &config)
+        adapter.applyProfile(preset.profileID, store: profileStore, to: &config)
         trustFolder(command: preset.command, folder: config.workingDirectory, profile: profile)
         return (config, typesToken(command: preset.command, tokenFile: tokenFile))
     }
@@ -49,12 +50,13 @@ enum FloatPresetLauncher {
         -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch) {
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = workingDirectory
+        guard let adapter = FloatClientAdapters.launch(for: launch.client) else { return (config, launch) }
         let store = FloatProfileStore.shared
         let profile = store.profile(id: launch.profileID)
         let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile)
-        config.initialInput = initialInput(for: launch.command, profile: profile, designated: store.designated,
+        config.initialInput = adapter.initialInput(command: launch.command, profile: profile, designated: store.designated,
                                            tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
-        applyProfile(launch.profileID, to: &config)
+        adapter.applyProfile(launch.profileID, store: store, to: &config)
         trustFolder(command: launch.command, folder: workingDirectory, profile: profile)
         var restored = launch
         restored.tokenInjected = typesToken(command: launch.command, tokenFile: tokenFile)
@@ -137,6 +139,7 @@ enum FloatPresetLauncher {
     /// - Returns: the surface the preset started in, or nil when none could be created.
     @discardableResult
     static func launch(_ preset: FloatPreset, target: Target, at pane: Ghostty.SurfaceView? = nil) -> Ghostty.SurfaceView? {
+        guard FloatClientAdapters.launch(for: preset.client) != nil else { return nil }
         guard let appDelegate = NSApp.delegate as? AppDelegate else { return nil }
         let ghostty = appDelegate.ghostty
         let built = configuration(for: preset)
@@ -147,7 +150,8 @@ enum FloatPresetLauncher {
             profileID: preset.profileID,
             homeProfileID: FloatProfileStore.shared.profile(id: preset.profileID).id,
             tokenInjected: built.tokenInjected,
-            tokenCarried: built.tokenInjected)
+            tokenCarried: built.tokenInjected,
+            client: preset.client)
         let keyController = pane?.window?.windowController as? BaseTerminalController
             ?? NSApp.keyWindow?.windowController as? BaseTerminalController
             ?? NSApp.mainWindow?.windowController as? BaseTerminalController
