@@ -63,6 +63,13 @@ enum FloatShell {
         }
     }
 
+    /// Resolve client launchers like Claude, then let the pane's login shell use command -v.
+    static func clientDirectory(_ executable: String) -> String? {
+        let directories = [NSHomeDirectory() + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+            + (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
+        return directories.first { FileManager.default.isExecutableFile(atPath: $0 + "/" + executable) }
+    }
+
     private static func lookupWithLoginShell() -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")

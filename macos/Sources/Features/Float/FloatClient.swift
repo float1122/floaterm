@@ -51,28 +51,117 @@ struct FloatClientCapability: Equatable {
     var version: String?
 }
 
-/// Only Claude is implemented in this increment. Nil is the unmodified legacy path,
+/// Nil is the unmodified legacy path,
 /// including human-created arbitrary commands; it is not command auto-detection.
 enum FloatClientAdapters {
+    static func isNonClaude(_ client: FloatClient?) -> Bool {
+        client != nil && client?.effectiveClient != .claude
+    }
+
+    static func isolatedEnvironment(_ environment: [String: String]) -> [String: String] {
+        environment.filter { !$0.key.hasPrefix("CLAUDE_") && $0.key != "ANTHROPIC_API_KEY" }
+    }
+
+    /// Surface boundary policy; the core consumes this marker after merging inherited env.
+    static func surfaceEnvironment(_ environment: [String: String], client: FloatClient?) -> [String: String] {
+        var result = environment
+        if isNonClaude(client) {
+            result = isolatedEnvironment(result)
+            result["FLOATTERM_ISOLATE_CLAUDE"] = "1"
+        } else {
+            FloatPresetLauncher.addDesignatedLogin(to: &result)
+        }
+        return result
+    }
+
     enum LaunchAdapter {
         case claude
+        case codex
+        case gemini
+        case custom
 
         func initialInput(command: String, profile: FloatProfile, designated: FloatProfile,
                           tokenFile: URL?, autoMemoryOff: Bool) -> String? {
-            FloatPresetLauncher.initialInput(for: command, profile: profile, designated: designated,
-                                             tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
+            if case .claude = self {
+                return FloatPresetLauncher.initialInput(for: command, profile: profile, designated: designated,
+                                                        tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
+            }
+            return nonClaudeInput(command: command)
+        }
+
+        /// Typed argv are quoted once; custom shell programs retain their exact bytes.
+        func nonClaudeInput(command: String, client: FloatClient? = nil) -> String {
+            let cleanup = "unset $(/usr/bin/env | /usr/bin/sed -n 's/^\\(CLAUDE_[A-Za-z0-9_]*\\)=.*/\\1/p') ANTHROPIC_API_KEY; "
+            if case .unknown = client, FloatClaudeCommand.isClaude(command.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return cleanup + "printf '%s\\n' '알 수 없는 클라이언트: Claude 실행 차단'\n"
+            }
+            let program: String
+            switch self {
+            case .codex: program = "codex"
+            // UNVERIFIED: Gemini CLI launch/options require installed-version validation.
+            case .gemini: program = "gemini"
+            default: return cleanup + command + "\n"
+            }
+            let directory = FloatShell.clientDirectory(program)
+            let executable = directory.map { $0 + "/" + program } ?? program
+            guard let arguments = try? Self.arguments(command: command, program: program) else {
+                return cleanup + "printf '%s\\n' '명령 오류: 따옴표 또는 이스케이프 확인 필요'\n"
+            }
+            let line = Self.render(executable: executable, arguments: arguments)
+            let error = FloatClaudeBridge.shellQuoted("실행 파일 없음: " + program)
+            return cleanup + "if command -v " + FloatClaudeBridge.shellQuoted(executable)
+                + " >/dev/null 2>&1; then " + line + "; else printf '%s\\n' " + error + "; fi\n"
+        }
+
+        static func render(executable: String, arguments: [String]) -> String {
+            ([executable] + arguments).map(FloatClaudeBridge.shellQuoted).joined(separator: " ")
+        }
+
+        /// Parse shell words without evaluating substitutions, globbing, or operators.
+        enum ArgumentError: Error { case incompleteWord }
+
+        static func arguments(command: String, program: String) throws -> [String] {
+            var words: [String] = []
+            var word = ""
+            var quote: Character?
+            var escaped = false
+            var started = false
+            for char in command {
+                if escaped {
+                    if quote == "\"", char != "$", char != "`", char != "\"", char != "\\", char != "\n" {
+                        word.append("\\")
+                    }
+                    if char != "\n" { word.append(char) }
+                    escaped = false; started = true; continue
+                }
+                if char == "\\", quote != "'" { escaped = true; started = true; continue }
+                if let active = quote {
+                    if char == active { quote = nil } else { word.append(char) }
+                    started = true
+                } else if char == "'" || char == "\"" {
+                    quote = char; started = true
+                } else if char.isWhitespace {
+                    if started { words.append(word); word = ""; started = false }
+                } else { word.append(char); started = true }
+            }
+            guard quote == nil, !escaped else { throw ArgumentError.incompleteWord }
+            if started { words.append(word) }
+            if words.first == program { words.removeFirst() }
+            return words
         }
 
         func applyProfile(_ profileID: String?, store: FloatProfileStore,
                           to config: inout Ghostty.SurfaceConfiguration) {
-            FloatPresetLauncher.applyProfile(profileID, store: store, to: &config)
+            if case .claude = self { FloatPresetLauncher.applyProfile(profileID, store: store, to: &config) }
         }
     }
 
     static func launch(for client: FloatClient?) -> LaunchAdapter? {
         switch client?.effectiveClient {
         case nil, .claude: return .claude
-        default: return nil
+        case .codex: return .codex
+        case .gemini: return .gemini
+        default: return .custom
         }
     }
 

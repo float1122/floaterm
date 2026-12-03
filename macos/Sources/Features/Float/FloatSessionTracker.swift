@@ -150,6 +150,7 @@ final class FloatSessionTracker {
 
     /// Pure rule, unit-tested: what a pane should re-run on restore.
     static func launch(current: FloatLaunch?, sessionID: String?, ended: Bool, profile: FloatProfile) -> FloatLaunch? {
+        if FloatClientAdapters.isNonClaude(current?.client) { return current }
         // Always explicit: a built-in login is "default", never nil (nil follows the designated login).
         let profileID = profile.id
         if ended {

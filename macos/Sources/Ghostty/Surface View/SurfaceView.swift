@@ -593,6 +593,8 @@ extension Ghostty {
         /// Extra input to send as stdin
         var initialInput: String?
 
+        var client: FloatClient?
+
         /// Wait after the command
         var waitAfterCommand: Bool = false
 
@@ -658,7 +660,7 @@ extension Ghostty {
                         var environmentVariables = environmentVariables
                         environmentVariables["FLOATTERM_PANE_ID"] = view.id.uuidString
                         // FloatTerm: plain panes run on the designated Claude login.
-                        FloatPresetLauncher.addDesignatedLogin(to: &environmentVariables)
+                        environmentVariables = FloatClientAdapters.surfaceEnvironment(environmentVariables, client: client)
 
                         // Convert dictionary to arrays for easier processing
                         let keys = Array(environmentVariables.keys)

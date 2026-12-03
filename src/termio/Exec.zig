@@ -821,6 +821,8 @@ const Subprocess = struct {
             );
         }
 
+        isolateClaudeEnvironment(&env);
+
         // Build our args list
         const args: []const [:0]const u8 = execCommand(
             alloc,
@@ -2302,4 +2304,38 @@ test "execCommand windows: direct command is passed through unchanged" {
     try testing.expectEqual(2, result.len);
     try testing.expectEqualStrings("C:\\tools\\foo.exe", result[0]);
     try testing.expectEqualStrings("arg with spaces", result[1]);
+}
+
+/// Applied after inherited environment and surface/config overrides have merged.
+fn isolateClaudeEnvironment(env: *EnvMap) void {
+    const isolate = env.get("FLOATTERM_ISOLATE_CLAUDE") orelse return;
+    if (std.mem.eql(u8, isolate, "1")) {
+        while (true) {
+            var it = env.iterator();
+            const key = while (it.next()) |entry| {
+                if (std.mem.startsWith(u8, entry.key_ptr.*, "CLAUDE_") or
+                    std.mem.eql(u8, entry.key_ptr.*, "ANTHROPIC_API_KEY"))
+                    break entry.key_ptr.*;
+            } else break;
+            _ = env.swapRemove(key);
+        }
+    }
+    _ = env.swapRemove("FLOATTERM_ISOLATE_CLAUDE");
+}
+
+test "explicit client strips inherited and overridden Claude environment" {
+    var env = EnvMap.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("CLAUDE_CONFIG_DIR", "fixture");
+    try env.put("CLAUDE_CODE_OAUTH_TOKEN", "fixture");
+    try env.put("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+    try env.put("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "20");
+    try env.put("ANTHROPIC_API_KEY", "fixture");
+    try env.put("KEEP", "value");
+    isolateClaudeEnvironment(&env);
+    try std.testing.expectEqualStrings("fixture", env.get("CLAUDE_CONFIG_DIR").?);
+    try env.put("FLOATTERM_ISOLATE_CLAUDE", "1");
+    isolateClaudeEnvironment(&env);
+    try std.testing.expectEqual(@as(usize, 1), env.count());
+    try std.testing.expectEqualStrings("value", env.get("KEEP").?);
 }

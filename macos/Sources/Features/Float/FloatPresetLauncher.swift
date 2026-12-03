@@ -29,6 +29,11 @@ enum FloatPresetLauncher {
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = preset.resolvedFolder
         guard let adapter = FloatClientAdapters.launch(for: preset.client) else { return (config, false) }
+        if FloatClientAdapters.isNonClaude(preset.client) {
+            config.client = preset.client
+            config.initialInput = adapter.nonClaudeInput(command: preset.command, client: preset.client)
+            return (config, false)
+        }
         let profile = profileStore.profile(id: preset.profileID)
         let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile, store: tokenStore, hasLogin: hasLogin)
         config.initialInput = adapter.initialInput(command: preset.command, profile: profile, designated: profileStore.designated,
@@ -51,6 +56,14 @@ enum FloatPresetLauncher {
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = workingDirectory
         guard let adapter = FloatClientAdapters.launch(for: launch.client) else { return (config, launch) }
+        if FloatClientAdapters.isNonClaude(launch.client) {
+            config.client = launch.client
+            config.initialInput = adapter.nonClaudeInput(command: launch.command, client: launch.client)
+            var restored = launch
+            restored.tokenInjected = false
+            restored.tokenCarried = false
+            return (config, restored)
+        }
         let store = FloatProfileStore.shared
         let profile = store.profile(id: launch.profileID)
         let tokenFile = FloatClaudeLoginPolicy.launchTokenFile(for: profile)
@@ -148,7 +161,7 @@ enum FloatPresetLauncher {
             presetName: preset.name,
             command: preset.command,
             profileID: preset.profileID,
-            homeProfileID: FloatProfileStore.shared.profile(id: preset.profileID).id,
+            homeProfileID: FloatClientAdapters.isNonClaude(preset.client) ? nil : FloatProfileStore.shared.profile(id: preset.profileID).id,
             tokenInjected: built.tokenInjected,
             tokenCarried: built.tokenInjected,
             client: preset.client)

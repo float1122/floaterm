@@ -100,9 +100,15 @@ private struct FloatPresetEditor: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
             }
+            Picker("클라이언트", selection: clientSelection) {
+                Text("Claude Code").tag(FloatClient.claude)
+                Text("Codex").tag(FloatClient.codex)
+                Text("Gemini").tag(FloatClient.gemini)
+                Text("Custom").tag(FloatClient.custom)
+            }
             fieldBlock("명령") {
                 // Grows with its content (no inner scrolling) so every line shows.
-                TextField("", text: $draft.command, prompt: Text("claude --resume 세션ID"), axis: .vertical)
+                TextField("", text: $draft.command, prompt: Text(isClaude ? "claude --resume 세션ID" : "실행 명령"), axis: .vertical)
                     .labelsHidden()
                     .lineLimit(1...8)
                     .fixedSize(horizontal: false, vertical: true)
@@ -120,12 +126,18 @@ private struct FloatPresetEditor: View {
                     Button("선택…", action: chooseFolder)
                 }
             }
-            FloatCommandBuilder(command: $draft.command)
-            Picker("Claude 계정", selection: $draft.profileID) {
-                Text("기본 계정 (설정 기준)").tag(String?.none)
-                ForEach(profiles.all) { profile in
-                    Text(accountLabel(profile)).tag(Optional(profile.id))
+            if isClaude {
+                FloatCommandBuilder(command: $draft.command)
+                Picker("Claude 계정", selection: $draft.profileID) {
+                    Text("기본 계정 (설정 기준)").tag(String?.none)
+                    ForEach(profiles.all) { profile in
+                        Text(accountLabel(profile)).tag(Optional(profile.id))
+                    }
                 }
+            } else {
+                Text("메모리 주입·자동 재개·권한 자동 응답은 Claude만 지원")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if !folderExists {
                 Label("폴더가 없어서 홈에서 열려", systemImage: "exclamationmark.triangle")
@@ -147,6 +159,20 @@ private struct FloatPresetEditor: View {
         }
         .formStyle(.grouped)
         .onChange(of: draft) { store.update($0) }
+    }
+
+    private var isClaude: Bool { !FloatClientAdapters.isNonClaude(draft.client) }
+
+    private var clientSelection: Binding<FloatClient> {
+        Binding(get: { draft.client?.effectiveClient ?? .claude }, set: { client in
+            draft.client = client
+            switch client {
+            case .claude: draft.command = "claude"
+            case .codex: draft.command = "codex"
+            case .gemini: draft.command = "gemini"
+            default: draft.command = ""
+            }
+        })
     }
 
     /// Label above a full-width field, so the field reads as editable.

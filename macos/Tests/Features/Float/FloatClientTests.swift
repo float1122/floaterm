@@ -43,7 +43,7 @@ final class FloatClientTests: XCTestCase {
         let launch = try JSONDecoder().decode(FloatLaunch.self, from: bytes)
         XCTAssertEqual(launch.client, .unknown("future-v2"))
         XCTAssertEqual(launch.client?.effectiveClient, .custom)
-        XCTAssertNil(FloatClientAdapters.launch(for: launch.client))
+        XCTAssertNotNil(FloatClientAdapters.launch(for: launch.client))
         XCTAssertEqual(try encoded(launch), bytes)
         let presetBytes = Data(#"{"client":"future-v2","command":"future","folder":"","id":"11111111-1111-1111-1111-111111111111","name":"new"}"#.utf8)
         let preset = try JSONDecoder().decode(FloatPreset.self, from: presetBytes)
@@ -51,14 +51,61 @@ final class FloatClientTests: XCTestCase {
         XCTAssertEqual(try encoded(preset), presetBytes)
     }
 
-    func testCapabilitiesDoNotAdvertiseUnimplementedLaunches() {
-        for client in [FloatClient.codex, .gemini, .custom, .unknown("future")] {
-            XCTAssertNil(FloatClientAdapters.launch(for: client))
-            XCTAssertEqual(FloatClientAdapters.launchCapability(for: client).availability,
-                           .unavailable(reason: "Launch adapter not implemented"))
+    func testLaunchCapabilities() {
+        for client: FloatClient? in [nil, .claude, .codex, .gemini, .custom, .unknown("future")] {
+            XCTAssertEqual(FloatClientAdapters.launchCapability(for: client).availability, .supported)
         }
-        XCTAssertEqual(FloatClientAdapters.launchCapability(for: nil).availability, .supported)
-        XCTAssertEqual(FloatClientAdapters.launchCapability(for: .claude).availability, .supported)
+    }
+
+    func testTypedArgumentsAreQuotedWithoutShellEvaluation() throws {
+        let args = try FloatClientAdapters.LaunchAdapter.arguments(
+            command: #"codex --model 'a b' "say 'hi'" '' '$(touch nope)'"#, program: "codex")
+        XCTAssertEqual(args, ["--model", "a b", "say 'hi'", "", "$(touch nope)"])
+        XCTAssertEqual(FloatClientAdapters.LaunchAdapter.render(executable: "/a b/codex", arguments: args),
+                       (["/a b/codex"] + args).map(FloatClaudeBridge.shellQuoted).joined(separator: " "))
+    }
+
+    func testMalformedWordsFailClearly() throws {
+        XCTAssertThrowsError(try FloatClientAdapters.LaunchAdapter.arguments(command: "codex 'unfinished", program: "codex"))
+        XCTAssertEqual(try FloatClientAdapters.LaunchAdapter.arguments(command: #"codex "C:\work""#, program: "codex"),
+                       [#"C:\work"#])
+        XCTAssertTrue(FloatClientAdapters.LaunchAdapter.codex.nonClaudeInput(command: "codex 'unfinished")
+            .contains("명령 오류"))
+    }
+
+    func testLaunchChecksExecutableAndCustomPreservesCommand() {
+        for adapter in [FloatClientAdapters.LaunchAdapter.codex, .gemini] {
+            let input = adapter.nonClaudeInput(command: "")
+            XCTAssertTrue(input.contains("command -v"))
+            XCTAssertTrue(input.contains("실행 파일 없음"))
+        }
+        let command = "  printf '%s' 'a b'; echo done  "
+        XCTAssertTrue(FloatClientAdapters.LaunchAdapter.custom.nonClaudeInput(command: command).hasSuffix(command + "\n"))
+    }
+
+    func testNonClaudeEnvironmentIsolation() {
+        let inherited = ["CLAUDE_CONFIG_DIR": "private", "CLAUDE_CODE_OAUTH_TOKEN": "secret",
+                         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "20",
+                         "CLAUDE_FUTURE": "secret", "ANTHROPIC_API_KEY": "secret", "KEEP": "yes"]
+        for client in [FloatClient.codex, .gemini, .custom, .unknown("future")] {
+            XCTAssertTrue(FloatClientAdapters.isNonClaude(client))
+            XCTAssertEqual(FloatClientAdapters.isolatedEnvironment(inherited), ["KEEP": "yes"])
+            XCTAssertEqual(FloatClientAdapters.surfaceEnvironment(inherited, client: client),
+                           ["KEEP": "yes", "FLOATTERM_ISOLATE_CLAUDE": "1"])
+        }
+    }
+
+    func testPersistedClientControlsRestoreAndSnapshot() throws {
+        for client in [FloatClient.codex, .gemini, .custom, .unknown("future")] {
+            let launch = FloatLaunch(presetName: "fixture", command: "echo 'a b'", client: client)
+            let saved = try JSONDecoder().decode(FloatLaunch.self, from: encoded(launch))
+            let restored = FloatPresetLauncher.restoration(of: saved, workingDirectory: "/tmp", autoMemoryOff: true)
+            XCTAssertEqual(restored.config.client, client)
+            XCTAssertFalse(restored.config.initialInput?.contains("CLAUDE_CODE_OAUTH_TOKEN=") ?? true)
+            XCTAssertEqual(restored.launch.client, client)
+            XCTAssertEqual(FloatSessionTracker.launch(current: saved, sessionID: "stale-claude", ended: true,
+                                                       profile: .default), saved)
+        }
     }
 
     func testGoldenLegacyAndClaudeCommandRendering() throws {
@@ -90,9 +137,9 @@ final class FloatClientTests: XCTestCase {
         let launch = FloatLaunch(presetName: "future", command: "claude --resume session",
                                  profileID: "work", client: .unknown("future"))
         let restored = FloatPresetLauncher.restoration(of: launch, workingDirectory: "/tmp", autoMemoryOff: true)
-        XCTAssertNil(restored.config.initialInput)
+        XCTAssertFalse(restored.config.initialInput?.contains("claude --resume session") ?? true)
         XCTAssertTrue(restored.config.environmentVariables.isEmpty)
-        XCTAssertEqual(restored.launch, launch)
+        XCTAssertEqual(restored.launch.client, launch.client)
     }
 
     func testGoldenProfileEnvironmentWithoutAccountOrKeychainAccess() {
