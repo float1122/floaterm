@@ -127,6 +127,7 @@ struct FloatMobileEnvironment {
     var listens = true
 
     static var live: FloatMobileEnvironment {
+        FloatPeerTailnet.selfIPCache.start()
         var env = FloatMobileEnvironment(
             devicesFile: FloatMobilePaths.devicesFile,
             macKey: { FloatMobileMacKey.loadOrCreate() },
@@ -642,7 +643,7 @@ final class FloatMobileServer {
     }
 
     private func denied(_ error: FloatMobileError, route: String, device: String? = nil) -> FloatMobileResponse {
-        var fields: [String: Any] = ["code": error.rawValue, "route": route]
+        var fields: [String: Any] = ["code": error.rawValue, "reason": error.rawValue, "route": route]
         if let device { fields["by"] = "mobile:" + device.prefix(8) }
         env.record("mobile_denied", fields)
         return .error(error)
@@ -949,7 +950,10 @@ final class FloatMobileServer {
             return nil
         }
         if let gate {
-            if gate == .rateLimited { return .response(.error(.rateLimited, extra: ["retryAfter": 60])) }
+            if gate == .rateLimited {
+                env.record("mobile_denied", ["route": routeName, "reason": "rate_limited"])
+                return .response(.error(.rateLimited, extra: ["retryAfter": 60]))
+            }
             return .response(denied(gate, route: routeName, device: deviceID))
         }
         // From here on, answers are sealed for this session.
@@ -959,7 +963,7 @@ final class FloatMobileServer {
         guard let route else { return sealed(404, FloatMobileError.notFound.body) }
         // 8: grade.
         if route.grade == .write, keyClass != "b" {
-            env.record("mobile_denied", ["code": FloatMobileError.biometricRequired.rawValue, "route": route.name, "by": "mobile:" + device.id8])
+            env.record("mobile_denied", ["code": FloatMobileError.biometricRequired.rawValue, "reason": "biometric_required", "route": route.name, "by": "mobile:" + device.id8])
             return sealed(403, FloatMobileError.biometricRequired.body)
         }
         // 9: body.
@@ -968,11 +972,15 @@ final class FloatMobileServer {
             guard let opened = FloatMobileProtocol.open(request.body, key: session.keys.c2m, direction: .c2m, channel: .http,
                                                         session: sessionID, seq: seq),
                   let object = (try? JSONSerialization.jsonObject(with: opened)) as? [String: Any] else {
+                if route.grade == .write { env.record("mobile_denied", ["route": route.name, "reason": "bad_seal"]) }
                 return sealed(400, FloatMobileError.badSeal.body)
             }
             payload = object
         }
-        guard route.implemented else { return sealed(501, FloatMobileError.notImplemented.body) }
+        guard route.implemented else {
+            if route.grade == .write { env.record("mobile_denied", ["route": route.name, "reason": "not_implemented"]) }
+            return sealed(501, FloatMobileError.notImplemented.body)
+        }
         switch route.name {
         case "ws":
             guard FloatMobileWebSocket.isUpgrade(request), let wsKey = request.header("sec-websocket-key") else {
@@ -1034,13 +1042,32 @@ final class FloatMobileServer {
         }
     }
 
+    /// Leave room for the sealed envelope below the phone's 256 KiB transport cap.
+    static func cappedChatPage(messages: [[String: Any]], cursor: UInt64) -> [String: Any] {
+        var rows = messages
+        var body: [String: Any] = ["cursor": String(cursor), "messages": rows]
+        while ((try? JSONSerialization.data(withJSONObject: body).count) ?? Int.max) > 200 * 1024 {
+            guard !rows.isEmpty else { break }
+            rows.removeFirst()
+            body = ["cursor": String(cursor), "messages": rows, "truncated": true]
+        }
+        return body
+    }
+
     // MARK: Chat, asks, decisions, avatar (stage 3)
 
     /// §10.8 and §10.10. Owner text only gets here after every signature check passed with the bio key.
     func chatAnswer(_ name: String, path: String, query: [String: String], payload: [String: Any], by: String)
         -> (status: Int, body: [String: Any]) {
+        var denialReason = "bad_request"
+        var accepted = false
+        defer {
+            if !accepted && ["chat_messages", "chat_ack", "decisions_answer"].contains(name) {
+                env.record("mobile_denied", ["route": name, "reason": denialReason])
+            }
+        }
         let bad = (400, FloatMobileError.badRequest.body)
-        guard let chat = env.chat else { return (503, FloatMobileError.unavailable.body) }
+        guard let chat = env.chat else { denialReason = "unavailable"; return (503, FloatMobileError.unavailable.body) }
         switch name {
         case "chat":
             guard let cursorValue = Self.decimal(query["cursor"], maxDigits: 19), let limitValue = Self.decimal(query["limit"], maxDigits: 3)
@@ -1048,7 +1075,7 @@ final class FloatMobileServer {
             let limit = limitValue.map { Int($0) } ?? 50
             guard (1...FloatMobileChat.maxPage).contains(limit) else { return bad }
             let page = chat.page(cursor: cursorValue, limit: limit)
-            return (200, ["cursor": String(page.cursor), "messages": page.messages])
+            return (200, Self.cappedChatPage(messages: page.messages, cursor: page.cursor))
         case "chat_search":
             guard let q = query["q"], (1...100).contains(q.count), let limitValue = Self.decimal(query["limit"], maxDigits: 2) else { return bad }
             let limit = limitValue.map { Int($0) } ?? 20
@@ -1062,18 +1089,23 @@ final class FloatMobileServer {
             else { return bad }
             switch chat.postOwner(text: text, replyTo: payload["replyTo"] as? String, clientID: payload["clientID"] as? String) {
             case .created(let message):
+                accepted = true
                 env.record("mobile_chat_message", ["by": by, "length": text.count])
                 return (201, ["message": message])
             case .existing(let message):
+                accepted = true
                 return (200, ["message": message, "duplicate": true])
             case .invalid:
                 return bad
             case .failed:
+                denialReason = "internal_error"
                 return (500, FloatMobileError.internalError.body)
             }
         case "chat_ack":
             guard payload.count == 1, let upTo = payload["upTo"] as? String else { return bad }
-            return chat.ack(upTo: upTo) ? (200, [:]) : (404, FloatMobileError.notFound.body)
+            accepted = chat.ack(upTo: upTo)
+            denialReason = "not_found"
+            return accepted ? (200, [:]) : (404, FloatMobileError.notFound.body)
         case "decisions":
             let status = query["status"] ?? "open"
             guard status == "open" || status == "all" else { return bad }
@@ -1085,11 +1117,12 @@ final class FloatMobileServer {
             let note = payload["note"] as? String
             switch FloatMobileDecisions.answer(id: id, option: option, note: note, file: chat.config.decisions, chat: chat) {
             case .answered:
+                accepted = true
                 env.record("mobile_decision_answered", ["by": by, "noteLength": note?.count ?? 0])
                 return (200, ["answered": true])
-            case .notFound: return (404, FloatMobileError.notFound.body)
+            case .notFound: denialReason = "not_found"; return (404, FloatMobileError.notFound.body)
             case .invalid: return bad
-            case .failed: return (500, FloatMobileError.internalError.body)
+            case .failed: denialReason = "internal_error"; return (500, FloatMobileError.internalError.body)
             }
         default:
             return (501, FloatMobileError.notImplemented.body)
@@ -1098,18 +1131,25 @@ final class FloatMobileServer {
 
     /// `POST /v1/asks/{id}/answer`. The code goes to the waiting question only; the record keeps its length.
     func askAnswer(id: String, payload: [String: Any], by: String) -> (status: Int, body: [String: Any]) {
+        var denied: String? = "bad_request"
+        defer {
+            if let denied { env.record("mobile_denied", ["route": "asks_answer", "reason": denied]) }
+        }
         guard (2...12).contains(id.count), id.hasPrefix("k"), id.dropFirst().allSatisfy({ ("0"..."9").contains($0) }),
               let reply = FloatMobileAsks.Reply.parse(payload) else { return (400, FloatMobileError.badRequest.body) }
         switch env.asks.answer(id, reply, now: env.now()) {
         case .delivered(let kind):
+            denied = nil
             var fields = reply.recordFields
             fields["by"] = by
             fields["kind"] = kind.rawValue
             env.record("mobile_ask_answered", fields)
             return (200, ["delivered": true])
-        case .notFound: return (404, FloatMobileError.notFound.body)
+        case .notFound: denied = "not_found"; return (404, FloatMobileError.notFound.body)
         case .invalid: return (400, FloatMobileError.badRequest.body)
-        case .forbidden(let reason): return Self.refusal(.forbidden, reason: reason)
+        case .forbidden(let reason):
+            denied = "phone_refusal"
+            return Self.refusal(.forbidden, reason: reason)
         }
     }
 
@@ -1381,7 +1421,7 @@ final class FloatMobileServer {
         var out: [Data] = []
         func push(_ result: WSResult) { if case .reply(let data) = result { out.append(data) } }
 
-        if let revision = settings.revision() {
+        if let revision = settings.revision(now: now) {
             let send = locked { () -> Bool in
                 guard session.settingsRevision != revision else { return false }
                 session.settingsRevision = revision

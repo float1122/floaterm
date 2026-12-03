@@ -1103,7 +1103,7 @@ struct FloatPeerBindInterfaceTests {
         let start = try #require(source.range(of: "static func localAddress() -> String? {"))
         let end = try #require(source.range(of: "\n    }", range: start.upperBound..<source.endIndex))
         let body = source[start.upperBound..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        #expect(body == "localAddress(interfaces: interfaceAddresses(), status: nil)")
+        #expect(body == "localAddress(cache: selfIPCache, interfaces: interfaceAddresses)")
         // This is the same status-free selector used by the live entry point.
         let interfaces = [(name: "en0", address: "100.64.0.1"), (name: "bridge0", address: "100.65.0.2"),
                           (name: "utun3", address: "100.64.0.3")]
@@ -1121,5 +1121,38 @@ struct FloatPeerBindInterfaceTests {
         #expect(FloatPeerTailnet.localAddress(interfaces: [("en0", "100.64.0.3")], status: status) == nil)
         #expect(FloatPeerTailnet.localAddress(interfaces: [("utun1", "100.64.0.9")], status: status) == nil)
         #expect(FloatPeerTailnet.localAddress(interfaces: interfaces, status: Data("{}".utf8)) == nil)
+    }
+}
+
+
+extension FloatPeerBindInterfaceTests {
+    @Test func selfIPCacheRefreshesOffMainAndBindNeverCallsRunner() async {
+        var calls = 0
+        var stamp = Date(timeIntervalSince1970: 100)
+        let runner = FakeRemoteRunner { _ in
+            calls += 1
+            return .init(status: 0, stdout: Data(#"{"Self":{"TailscaleIPs":["100.64.0.3"]}}"#.utf8), stderr: Data())
+        }
+        let cache = FloatPeerTailnet.SelfIPCache(now: { stamp }, status: {
+            #expect(!Thread.isMainThread)
+            return FloatRemoteHosts.tailscaleStatus(runner: runner, candidates: ["/fixture/tailscale"], exists: { _ in true })
+        })
+        let interfaces = [(name: "utun1", address: "100.64.0.2"), (name: "utun2", address: "100.64.0.3")]
+        #expect(FloatPeerTailnet.localAddress(cache: cache, interfaces: { interfaces }) == "100.64.0.2")
+        #expect(calls == 0)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { cache.refresh(); continuation.resume() }
+        }
+        runner.answer = { _ in
+            Issue.record("localAddress must never run a process")
+            return .init(status: 1, stdout: Data(), stderr: Data())
+        }
+        #expect(FloatPeerTailnet.localAddress(cache: cache, interfaces: { interfaces }) == "100.64.0.3")
+        #expect(FloatPeerTailnet.localAddress(cache: cache, interfaces: { [interfaces[0]] }) == nil)
+        stamp = stamp.addingTimeInterval(59)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async { cache.refresh(); continuation.resume() }
+        }
+        #expect(calls == 1)
     }
 }

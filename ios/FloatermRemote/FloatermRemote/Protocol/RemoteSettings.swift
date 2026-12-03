@@ -90,7 +90,7 @@ extension RemoteClient {
     }
 
     func patchSettings(revision: Int, changes: [String: RemoteSettingValue]) async throws -> Int {
-        let response = try await request("PATCH", "/v1/settings", json: ["changes": changes.mapValues(\.json)], write: true, ifMatch: revision)
+        let response = try await request("PATCH", "/v1/settings", json: ["ifMatch": revision, "changes": changes.mapValues(\.json)], write: true, ifMatch: revision)
         guard let next = RemoteSetting.integer(response["revision"]), next > revision else { throw RemoteClientError.malformed }
         return next
     }

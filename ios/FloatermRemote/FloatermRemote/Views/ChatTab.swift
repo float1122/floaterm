@@ -298,11 +298,13 @@ struct Composer: View {
                     Button { self.replyTo = nil } label: { Image(systemName: "xmark.circle.fill") }
                 }
             }
+            if !dictation.supportsOnDevice { Text(Dictation.unsupportedNote).font(.caption).foregroundStyle(.secondary) }
             if let problem = dictation.problem { Text(problem).font(.caption).foregroundStyle(.orange) }
             HStack(alignment: .bottom, spacing: 8) {
                 Button { dictation.toggle() } label: {
                     Image(systemName: dictation.listening ? "stop.circle.fill" : "mic.fill").font(.title3)
                 }
+                .disabled(!dictation.supportsOnDevice)
                 .accessibilityLabel(dictation.listening ? "받아쓰기 멈춤" : "받아쓰기")
                 TextField("컨트롤러에게", text: $draft, axis: .vertical)
                     .lineLimit(1...5)

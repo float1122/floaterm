@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Where the phone chat keeps its files (`~/.config/floaterm/mobile-chat.json`, all keys optional):
@@ -53,6 +54,14 @@ final class FloatMobileChat {
     let now: () -> Date
     let random: () -> String
     private let lock = NSLock()
+    private let readLock = NSLock()
+    private var cachedMessages: [Message] = []
+    private var readOffset: UInt64 = 0
+    private var pendingBytes = Data()
+    private var observedSize: UInt64 = 0
+    private var fileIdentity: UInt64?
+    private(set) var fullReads = 0
+    private(set) var tailReads = 0
 
     init(config: FloatMobileChatConfig, now: @escaping () -> Date = { Date() },
          random: @escaping () -> String = { String(format: "%04x", UInt16.random(in: 0...UInt16.max)) }) {
@@ -106,8 +115,43 @@ final class FloatMobileChat {
 
     /// Every message in the chat log, oldest first. Lines that do not parse are skipped.
     func messages() -> [Message] {
-        guard let data = try? Data(contentsOf: config.chat) else { return [] }
-        return Self.parse(data)
+        readLock.lock()
+        defer { readLock.unlock() }
+        guard let handle = try? FileHandle(forReadingFrom: config.chat) else {
+            cachedMessages = []; readOffset = 0; fileIdentity = nil
+            pendingBytes = Data(); observedSize = 0
+            return []
+        }
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0, info.st_size >= 0 else { return [] }
+        let size = UInt64(info.st_size)
+        let identity = UInt64(info.st_ino)
+        let shrank = size < observedSize
+        observedSize = size
+        if fileIdentity != identity || shrank {
+            cachedMessages = []; readOffset = 0; pendingBytes = Data()
+            fileIdentity = identity
+            fullReads += 1
+        }
+        guard size > readOffset else { return cachedMessages }
+        do {
+            try handle.seek(toOffset: readOffset)
+            let data = try handle.read(upToCount: Int(min(size - readOffset, UInt64(Int.max)))) ?? Data()
+            if readOffset > 0 { tailReads += 1 }
+            readOffset += UInt64(data.count)
+            pendingBytes.append(data)
+            guard let last = pendingBytes.lastIndex(of: 0x0A) else { return cachedMessages }
+            let offset = readOffset - UInt64(pendingBytes.count)
+            let complete = Data(pendingBytes[...last])
+            cachedMessages += Self.parse(complete).map { message in
+                var message = message
+                message.end += offset
+                return message
+            }
+            pendingBytes = Data(pendingBytes.dropFirst(complete.count))
+            return cachedMessages
+        } catch { return [] }
     }
 
     static func parse(_ data: Data) -> [Message] {

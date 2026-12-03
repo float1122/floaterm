@@ -36,6 +36,7 @@ final class AppModel: ObservableObject {
     @Published var avatars: [RemoteAvatar] = []
     /// The controller role's practice stage and newest records (read only).
     @Published var practice: RemotePractice?
+    @Published var collectorsDisabled: String?
     @Published var dashboardCards: [RemoteDashboardCard] = []
     @Published var dashboardProblem: String?
     @Published var dashboardLoading = false
@@ -102,7 +103,8 @@ final class AppModel: ObservableObject {
         do {
             let cards = try await client.dashboard()
             guard self.client === client, !locked else { return }
-            dashboardCards = cards
+            dashboardCards = cards.cards
+            collectorsDisabled = cards.collectorsDisabled
             dashboardProblem = nil
         } catch {
             guard self.client === client else { return }
@@ -256,6 +258,7 @@ final class AppModel: ObservableObject {
         forgetStored()
         mac = nil
         panes = []
+        collectorsDisabled = nil
         dashboardCards = []
         dashboardProblem = nil
         settings = nil

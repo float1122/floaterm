@@ -74,8 +74,17 @@ struct RemoteDashboardCard: Identifiable, Equatable {
     }
 }
 
+struct RemoteDashboard {
+    let cards: [RemoteDashboardCard]
+    let collectorsDisabled: String?
+
+    static func disabledReason(_ object: [String: Any]) -> String? {
+        object["collectorsDisabled"] as? String == "folder_not_private" ? "folder_not_private" : nil
+    }
+}
+
 extension RemoteClient {
-    func dashboard() async throws -> [RemoteDashboardCard] {
+    func dashboard() async throws -> RemoteDashboard {
         let list = try await request("GET", "/v1/dashboard")
         guard let items = list["cards"] as? [[String: Any]] else { throw RemoteClientError.malformed }
         var cards: [RemoteDashboardCard] = []
@@ -90,6 +99,6 @@ extension RemoteClient {
             cards.append(card)
         }
         guard Set(cards.map(\.key)).count == cards.count else { throw RemoteClientError.malformed }
-        return cards
+        return RemoteDashboard(cards: cards, collectorsDisabled: RemoteDashboard.disabledReason(list))
     }
 }

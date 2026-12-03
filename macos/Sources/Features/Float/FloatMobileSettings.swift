@@ -71,6 +71,8 @@ final class FloatMobileSettings {
     private var groups: [FloatMobileSettingsGroup] = []
     private var observers: [NSObjectProtocol] = []
     private var applying = false
+    private var revisionCheckedAt: Date?
+    private var cachedRevision: Int?
 
     init(file: URL, groups: [FloatMobileSettingsGroup], onMain: Bool = false, scrub: @escaping (String) -> String = { $0 }) {
         self.file = file
@@ -132,6 +134,7 @@ final class FloatMobileSettings {
     private func persist(_ next: State) throws {
         try FloatPeerFiles.writePrivate(try JSONEncoder().encode(next), to: file)
         state = next
+        cachedRevision = next.revision
     }
 
     private func fingerprint(_ rows: [[String: Any]]) throws -> String {
@@ -170,17 +173,24 @@ final class FloatMobileSettings {
     }
 
     /// Also called without any subscriptions: settings_changed is an unsolicited WS message.
-    func revision() -> Int? {
-        guard synchronized({ !groups.isEmpty }) else { return nil }
-        let answer = get()
-        return answer.status == 200 ? answer.body["revision"] as? Int : nil
+    func revision(now: Date = Date()) -> Int? {
+        synchronized {
+            guard !groups.isEmpty else { return nil }
+            if let checked = revisionCheckedAt, now.timeIntervalSince(checked) < 1 { return cachedRevision }
+            revisionCheckedAt = now
+            let answer = get()
+            cachedRevision = answer.status == 200 ? answer.body["revision"] as? Int : nil
+            return cachedRevision
+        }
     }
 
     func patch(ifMatch: String?, payload: [String: Any]) -> (status: Int, body: [String: Any]) {
         synchronized {
             let bad = (400, FloatMobileError.badRequest.body)
-            guard let ifMatch, let expected = Int(ifMatch), expected >= 0, String(expected) == ifMatch,
-                  Set(payload.keys) == ["changes"], let changes = payload["changes"] as? [String: Any],
+            guard let number = payload["ifMatch"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let expected = Int(number.stringValue), expected >= 0,
+                  ifMatch == nil || ifMatch == String(expected),
+                  Set(payload.keys) == ["ifMatch", "changes"], let changes = payload["changes"] as? [String: Any],
                   (1...32).contains(changes.count) else { return bad }
             do {
                 let latest = try refresh()

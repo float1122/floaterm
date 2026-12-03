@@ -86,6 +86,10 @@ extension FloatMobileServer {
     /// passed with the bio key. The body is checked here; the Mac's own gate (FloatNudgeGate, the prompt
     /// hash, the resume and switch guards) decides the rest. Every command that reaches this records one event.
     func commandAnswer(_ name: String, paneID: String, payload: [String: Any], device: String) -> (status: Int, body: [String: Any]) {
+        var recorded = false
+        defer {
+            if !recorded { env.record("mobile_denied", ["route": name, "reason": "bad_request"]) }
+        }
         let by = "mobile:" + device.prefix(8)
         let bad = (400, FloatMobileError.badRequest.body)
         guard FloatMobileText.isValidPaneID(paneID) else { return bad }
@@ -97,6 +101,7 @@ extension FloatMobileServer {
             var fields: [String: Any] = ["by": by, "pane": paneID, "length": text.count]
             if let problem = FloatNudgeGate.validate(text) {
                 fields["result"] = "bad_request"
+                recorded = true
                 env.record("mobile_send", fields)
                 return Self.refusal(.badRequest, reason: problem)
             }
@@ -106,11 +111,13 @@ extension FloatMobileServer {
                 case .reserved: break
                 case .sent:
                     fields["result"] = "duplicate"
+                    recorded = true
                     env.record("mobile_send", fields)
                     return (200, ["sent": true, "duplicate": true])
                 case .inFlight:
                     let outcome = FloatMobileCommandOutcome.refused("같은 요청을 아직 보내는 중이야. 잠시 뒤 다시 확인해 줘")
                     fields["result"] = outcome.result
+                    recorded = true
                     env.record("mobile_send", fields)
                     return Self.answer(outcome, ok: [:])
                 }
@@ -120,6 +127,7 @@ extension FloatMobileServer {
                 if outcome == .ok { sentBook.confirm(key, now: env.now()) } else { sentBook.release(key) }
             }
             fields["result"] = outcome.result
+            recorded = true
             env.record("mobile_send", fields)
             return Self.answer(outcome, ok: ["sent": true])
         case "pane_prompt-answer":
@@ -130,11 +138,17 @@ extension FloatMobileServer {
             let outcome: FloatMobileCommandOutcome = env.isController(paneID)
                 ? .forbidden("컨트롤러 패널의 권한 창은 폰에서 답하지 않아")
                 : env.answerPrompt(paneID, hash, choice)
+            if case .forbidden = outcome {
+                recorded = true
+                env.record("mobile_denied", ["route": name, "reason": "phone_refusal", "paneID": paneID])
+            }
+            recorded = true
             env.record("mobile_prompt_answer", ["by": by, "pane": paneID, "choice": choice, "result": outcome.result])
             return Self.answer(outcome, ok: ["answered": true])
         case "pane_resume":
             guard payload.isEmpty else { return bad }
             let outcome = env.resume(paneID)
+            recorded = true
             env.record("mobile_resume", ["by": by, "pane": paneID, "result": outcome.result])
             return Self.answer(outcome, ok: ["resumed": true])
         case "pane_switch-account":
@@ -146,6 +160,7 @@ extension FloatMobileServer {
             if env.profiles().contains(where: { $0["profileID"] as? String == profileID }) {
                 fields["profileID"] = profileID
             }
+            recorded = true
             env.record("mobile_switch_account", fields)
             return Self.answer(outcome, ok: ["profileID": profileID])
         default:

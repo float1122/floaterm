@@ -55,7 +55,7 @@ final class FloatMobileSettingsTests: XCTestCase {
     func testPatchUsesSameSaveAndReloadPathAndPersistsRevision() throws {
         let f = Fixture()
         let old = try f.revision()
-        let response = f.settings.patch(ifMatch: String(old), payload: ["changes": ["scrollbackLines": 20000, "showPaneHeader": false,
+        let response = f.settings.patch(ifMatch: String(old), payload: ["ifMatch": old, "changes": ["scrollbackLines": 20000, "showPaneHeader": false,
                                                                                   "fontFamily": "Menlo", "fontSize": "18"]])
         XCTAssertEqual(response.status, 200)
         XCTAssertEqual(f.store.settings.scrollbackLines, 20000)
@@ -92,13 +92,13 @@ final class FloatMobileSettingsTests: XCTestCase {
             Dictionary(uniqueKeysWithValues: (0..<33).map { ("unknown\($0)", $0 as Any) }), [:],
         ]
         for changes in invalid {
-            XCTAssertEqual(f.settings.patch(ifMatch: String(revision), payload: ["changes": changes]).status, 400)
+            XCTAssertEqual(f.settings.patch(ifMatch: String(revision), payload: ["ifMatch": revision, "changes": changes]).status, 400)
             XCTAssertEqual(f.store.settings, original)
             XCTAssertEqual(f.reloads, 0)
             XCTAssertEqual(try f.revision(), revision)
         }
-        for header in [nil, "", "\"1\"", "01", "-1", "1.0"] as [String?] {
-            XCTAssertEqual(f.settings.patch(ifMatch: header, payload: ["changes": ["showPaneHeader": false]]).status, 400)
+        for header in ["", "\"1\"", "01", "-1", "1.0"] as [String?] {
+            XCTAssertEqual(f.settings.patch(ifMatch: header, payload: ["ifMatch": revision, "changes": ["showPaneHeader": false]]).status, 400)
         }
     }
 
@@ -108,7 +108,7 @@ final class FloatMobileSettingsTests: XCTestCase {
         var macChange = f.store.settings
         macChange.scrollbackLines = 30000
         try f.store.save(macChange)
-        let result = f.settings.patch(ifMatch: String(old), payload: ["changes": ["scrollbackLines": 20000]])
+        let result = f.settings.patch(ifMatch: String(old), payload: ["ifMatch": old, "changes": ["scrollbackLines": 20000]])
         XCTAssertEqual(result.status, 409)
         let latest = try XCTUnwrap(result.body["latest"] as? [String: Any])
         XCTAssertEqual(latest["revision"] as? Int, old + 1)
@@ -127,7 +127,8 @@ final class FloatMobileSettingsTests: XCTestCase {
 
     func testDefaultFontAndEmptyFontRoundTripWithoutChangingDefaults() throws {
         let f = Fixture()
-        let result = f.settings.patch(ifMatch: String(try f.revision()), payload: ["changes": ["fontSize": "default", "fontFamily": "",
+        let old = try f.revision()
+        let result = f.settings.patch(ifMatch: String(old), payload: ["ifMatch": old, "changes": ["fontSize": "default", "fontFamily": "",
                                                                                            "hangulFontFamily": "", "autoCompactExclude": "controller, worker"]])
         XCTAssertEqual(result.status, 200)
         XCTAssertNil(f.store.settings.fontSize)
@@ -159,10 +160,10 @@ final class FloatMobileSettingsTests: XCTestCase {
             return .init(commit: { extra = flag }, rollback: { extra = previous })
         }))
         let old = try f.revision()
-        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["changes": ["showPaneHeader": false, "extra.flag": false]]).status, 400)
+        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["ifMatch": old, "changes": ["showPaneHeader": false, "extra.flag": false]]).status, 400)
         XCTAssertTrue(f.store.settings.showPaneHeader)
         XCTAssertEqual(f.reloads, 0)
-        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["changes": ["showPaneHeader": false, "extra.flag": true]]).status, 200)
+        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["ifMatch": old, "changes": ["showPaneHeader": false, "extra.flag": true]]).status, 200)
         XCTAssertTrue(extra)
         XCTAssertFalse(f.store.settings.showPaneHeader)
     }
@@ -174,7 +175,7 @@ final class FloatMobileSettingsTests: XCTestCase {
             [.init(key: "fail.flag", type: .bool, value: false, writable: true)]
         }, prepare: { _ in .init(commit: { throw Failed.write }, rollback: {}) }))
         let old = try f.revision()
-        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["changes": ["showPaneHeader": false, "fail.flag": true]]).status, 500)
+        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["ifMatch": old, "changes": ["showPaneHeader": false, "fail.flag": true]]).status, 500)
         XCTAssertTrue(f.store.settings.showPaneHeader)
         XCTAssertEqual(try f.revision(), old)
     }
@@ -187,7 +188,7 @@ final class FloatMobileSettingsTests: XCTestCase {
         try corrupt.write(to: file)
         let settings = FloatMobileSettings(file: file, groups: f.groups)
         XCTAssertEqual(settings.get().status, 500)
-        XCTAssertEqual(settings.patch(ifMatch: "0", payload: ["changes": ["showPaneHeader": false]]).status, 500)
+        XCTAssertEqual(settings.patch(ifMatch: "0", payload: ["ifMatch": 0, "changes": ["showPaneHeader": false]]).status, 500)
         XCTAssertEqual(f.reloads, 0)
         XCTAssertEqual(try Data(contentsOf: file), corrupt)
     }
@@ -206,7 +207,7 @@ final class FloatMobileSettingsTests: XCTestCase {
         XCTAssertEqual(get.status, 200)
         let body = try XCTUnwrap(phone.open(get, seq: phone.seq))
         let old = try XCTUnwrap(body["revision"] as? Int)
-        let changes: [String: Any] = ["changes": ["fontFamily": "Menlo"]]
+        let changes: [String: Any] = ["ifMatch": old, "changes": ["fontFamily": "Menlo"]]
         let headers = ["if-match": String(old)]
         let refused = h.server.handle(phone.request("PATCH", "/v1/settings", json: changes, now: h.clock.now, extraHeaders: headers), remoteIP: phone.ip).response
         XCTAssertEqual(refused.status, 403)
@@ -228,4 +229,57 @@ final class FloatMobileSettingsTests: XCTestCase {
         XCTAssertEqual(macPushed.first?["revision"] as? Int, old + 2)
         XCTAssertTrue(h.server.wsTick(session).isEmpty)
     }
+    func testSealedBodyRevisionRequiredHeaderMustMatchAndStaleConflicts() throws {
+        let f = Fixture()
+        let old = try f.revision()
+        let payload: [String: Any] = ["ifMatch": old, "changes": ["showPaneHeader": false]]
+        XCTAssertEqual(f.settings.patch(ifMatch: String(old + 1), payload: payload).status, 400)
+        XCTAssertEqual(f.settings.patch(ifMatch: String(old), payload: ["changes": ["showPaneHeader": false]]).status, 400)
+        XCTAssertEqual(f.reloads, 0)
+        XCTAssertEqual(f.settings.patch(ifMatch: nil, payload: payload).status, 200)
+        XCTAssertEqual(f.settings.patch(ifMatch: nil, payload: payload).status, 409)
+        XCTAssertEqual(f.reloads, 1)
+    }
+
+    func testTwoSocketsShareAtMostOneSettingsSnapshotPerSecond() throws {
+        var snapshots = 0
+        let group = FloatMobileSettingsGroup(id: "counter", title: "Counter", snapshot: {
+            snapshots += 1
+            return [.init(key: "counter", type: .int, value: 1)]
+        })
+        let h = MobileHarness.make(configure: { $0.settingsGroups = { [group] } })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        let first = try XCTUnwrap(mobileWSSession(h, phone))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        let second = try XCTUnwrap(mobileWSSession(h, phone))
+        let before = snapshots
+        for _ in 0..<4 { _ = h.server.wsTick(first); _ = h.server.wsTick(second) }
+        XCTAssertEqual(snapshots - before, 1)
+        h.clock.now = h.clock.now.addingTimeInterval(1)
+        _ = h.server.wsTick(first); _ = h.server.wsTick(second)
+        XCTAssertEqual(snapshots - before, 2)
+    }
+
+    func testSignedSettingsHeaderTamperingCannotReplaceBodyRevision() throws {
+        let f = Fixture()
+        let h = MobileHarness.make(configure: { $0.settingsGroups = { f.groups } })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        let response = h.server.handle(phone.request("GET", "/v1/settings", now: h.clock.now), remoteIP: phone.ip).response
+        let old = try XCTUnwrap(phone.open(response, seq: phone.seq)?["revision"] as? Int)
+        let body: [String: Any] = ["ifMatch": old, "changes": ["showPaneHeader": false]]
+        let mismatch = h.server.handle(phone.request("PATCH", "/v1/settings", json: body, key: "b", now: h.clock.now,
+            extraHeaders: ["if-match": String(old + 1)]), remoteIP: phone.ip).response
+        XCTAssertEqual(mismatch.status, 400)
+        XCTAssertEqual(f.reloads, 0)
+        let accepted = h.server.handle(phone.request("PATCH", "/v1/settings", json: body, key: "b", now: h.clock.now), remoteIP: phone.ip).response
+        XCTAssertEqual(accepted.status, 200)
+        let stale = h.server.handle(phone.request("PATCH", "/v1/settings", json: body, key: "b", now: h.clock.now), remoteIP: phone.ip).response
+        XCTAssertEqual(stale.status, 409)
+        XCTAssertEqual(f.reloads, 1)
+    }
+
 }

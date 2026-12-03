@@ -39,7 +39,12 @@ final class FloatMobileDashboardTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
         let dashboard = FloatMobileDashboard()
         XCTAssertTrue(dashboard.collectors(in: directory).isEmpty)
-        let cards = try XCTUnwrap(dashboard.answer(key: nil, environment: env).body["cards"] as? [[String: Any]])
+        let response = dashboard.answer(key: nil, environment: env)
+        XCTAssertEqual(response.body["collectorsDisabled"] as? String, "folder_not_private")
+        let cards = try XCTUnwrap(response.body["cards"] as? [[String: Any]])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        XCTAssertNil(dashboard.answer(key: nil, environment: env).body["collectorsDisabled"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
         XCTAssertEqual(cards.compactMap { $0["key"] as? String }, FloatMobileDashboard.builtIns)
         XCTAssertEqual(dashboard.answer(key: "safe", environment: env).status, 404)
         XCTAssertTrue(FileManager.default.fileExists(atPath: safe.path))
@@ -258,4 +263,22 @@ final class FloatMobileDashboardTests: XCTestCase {
             XCTAssertNotEqual(h.server.handle(bare, remoteIP: phone.ip).response.status, 200)
         }
     }
+    func testFolderPrivacyWarningOccursOnlyOnStateTransitions() throws {
+        let (_, directory) = try fixture()
+        let dashboard = FloatMobileDashboard()
+        var reasons: [String] = []
+        dashboard.reportDisabled = { reasons.append($0) }
+        _ = dashboard.collectors(in: directory)
+        XCTAssertTrue(reasons.isEmpty)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        _ = dashboard.collectors(in: directory)
+        _ = dashboard.collectors(in: directory)
+        XCTAssertEqual(reasons, ["folder_not_private"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        _ = dashboard.collectors(in: directory)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        _ = dashboard.collectors(in: directory)
+        XCTAssertEqual(reasons, ["folder_not_private", "folder_not_private"])
+    }
+
 }

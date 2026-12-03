@@ -9,6 +9,9 @@ struct DashboardTab: View {
             List {
                 LinksSection(store: model.links)
                 Section("카드") {
+                    if model.collectorsDisabled == "folder_not_private" {
+                        Text("수집기 폴더 권한을 700으로 해 줘").font(.caption).foregroundStyle(.secondary)
+                    }
                     if let problem = model.dashboardProblem {
                         Text(problem).foregroundStyle(.secondary)
                     }

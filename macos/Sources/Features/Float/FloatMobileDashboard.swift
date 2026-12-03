@@ -1,9 +1,28 @@
 import CoreFoundation
 import Foundation
+import OSLog
 
 /// Read-only dashboard cards. Collector execution never holds the server/session lock.
 final class FloatMobileDashboard {
     private let condition = NSCondition()
+    private var folderStates: [URL: Bool] = [:]
+    private static let logger = Logger(subsystem: "do.float.term", category: "mobile-dashboard")
+
+    var reportDisabled: (String) -> Void = { reason in
+        FloatMobileDashboard.logger.warning("collectors disabled: \(reason, privacy: .public)")
+    }
+
+    private func folderPrivate(_ directory: URL) -> Bool {
+        let safe = FloatCollectorRunner.folderIsPrivate(directory)
+        condition.lock()
+        let changed = folderStates[directory] != safe
+        folderStates[directory] = safe
+        condition.unlock()
+        if changed && !safe {
+            reportDisabled("folder_not_private")
+        }
+        return safe
+    }
     private var running: Set<String> = []
     private var cache: [String: (date: Date, card: [String: Any])] = [:]
     static let outputCap = 256 * 1024
@@ -18,7 +37,7 @@ final class FloatMobileDashboard {
 
     /// Direct entries of a private folder only, under the practice/list runner's safety rules.
     func collectors(in directory: URL) -> [String: URL] {
-        guard FloatCollectorRunner.folderIsPrivate(directory) else { return [:] }
+        guard folderPrivate(directory) else { return [:] }
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         var entries: [String: URL] = [:]
         for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -53,7 +72,8 @@ final class FloatMobileDashboard {
         }
         group.wait()
         let cards = (Self.builtIns + entries.keys.sorted()).compactMap { summaries.get($0) }
-        let body: [String: Any] = ["cards": cards]
+        var body: [String: Any] = ["cards": cards]
+        if !folderPrivate(env.dashboardDirectory) { body["collectorsDisabled"] = "folder_not_private" }
         guard let bytes = try? JSONSerialization.data(withJSONObject: body), bytes.count < Self.outputCap - 1024 else {
             return (413, FloatMobileError.tooLarge.body)
         }

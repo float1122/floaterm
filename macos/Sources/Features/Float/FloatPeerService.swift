@@ -115,7 +115,8 @@ struct FloatPeerEnvironment {
     var listens = true
 
     static var live: FloatPeerEnvironment {
-        FloatPeerEnvironment(
+        FloatPeerTailnet.selfIPCache.start()
+        return FloatPeerEnvironment(
             pinsFile: FloatPeerPaths.pinsFile,
             ledgerFile: FloatPeerPaths.stateDirectory.appendingPathComponent("ledger.json"),
             identity: { FloatPeerIdentity.loadOrCreate() },

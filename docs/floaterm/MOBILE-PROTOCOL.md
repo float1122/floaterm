@@ -6,7 +6,10 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 - No accounts and no server of ours: the Mac shows a QR code once, the phone registers itself with
   keys kept on the phone, and every later request is signed by that phone.
 - The Mac only listens on its **tailnet address** (Tailscale, `100.64.0.0/10`) on a `utun*` interface.
-  Live bind selection reads only local interfaces; it never runs the Tailscale CLI or waits for status.
+  Live bind selection reads local interfaces and a cached Tailscale Self IPv4; it never runs a process
+  or waits for status. A utility-queue timer refreshes Self IPv4 at most once per 60 seconds with a
+  5-second CLI timeout. With a cached Self IP, only its matching utun address may bind (otherwise nil);
+  before the first successful refresh, selection falls back to the first utun 100.64/10 address.
   Nothing is open to the internet or the LAN.
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
@@ -490,6 +493,10 @@ as is. Reasons are fixed Mac texts; they never echo the request.
 
 ### 10.5 `POST /v1/panes/{id}/prompt-answer` — S4
 
+Mobile choices accept only trimmed, case-insensitive plain `Yes` / `Yes, proceed` or explicit
+No / deny / cancel / Esc choices (including the standard Claude No-and-tell-Claude label); any other
+label requires the Mac. The phone never approves a cut dialog. Mac/owner choices are unchanged.
+
 ```json
 {"hash":"<prompt hash from the event or the pane row>","choice":1}
 ```
@@ -531,6 +538,12 @@ An unknown pane is `404 not_found` for all four commands.
 returns the first result instead of a duplicate.
 
 ### 10.8 Chat with the controller — S3
+
+Chat subscriptions retain parsed messages and read only appended bytes, resetting their file offset on
+shrink or rotation. `GET /v1/chat` drops oldest messages until the JSON body is at most 200 KiB and sets
+`"truncated":true` when trimmed; its cursor still names the page end.
+Dictation requires on-device recognition; unsupported devices disable the microphone and show
+「이 기기는 기기 안 받아쓰기를 지원 안 해」. Audio never falls back to server recognition.
 
 **Files on the Mac.** `~/.config/floaterm/mobile-chat.json` (optional, all keys optional) names three files;
 a value may start with `~/`, relative paths and `..` are refused and the default is kept:
@@ -834,6 +847,9 @@ other endpoints keep their existing timeout.
 
 **Collectors.** Only executables directly inside `~/.config/floaterm/dashboard.d/` are discovered.
 The directory must be owner-owned, not a symlink, and mode 700; otherwise only built-ins are listed.
+In that case the list response includes `"collectorsDisabled":"folder_not_private"` (absent when private).
+The Mac logs that fixed reason once on entering the disabled state, without logging the path. The phone
+shows 「수집기 폴더 권한을 700으로 해 줘」 above the built-in cards.
 Entries use the practice/list runner's existing safety checks: owner-owned regular executable files,
 no group/other write bits. Symlinks inside `dashboard.d` remain supported, including links to another
 folder, when the resolved target passes those file checks and its parent is owner-owned, non-symlink,
@@ -923,11 +939,14 @@ the existing GitHub-connection marker file (checked by existence only). `ownerBo
 existing built-in bot's connected state. No credential store is queried by these providers. No emails,
 tokens, keys, paths, account identities or host names are sent. Claude permission/approval settings are absent.
 
-`PATCH /v1/settings` requires a decimal `If-Match: <revision>` header and exactly
-`{"changes":{"scrollbackLines":20000}}` (1…32 distinct keys). Every key must exist, be writable, and match
+`PATCH /v1/settings` requires exactly
+`{"ifMatch":12,"changes":{"scrollbackLines":20000}}` (1…32 distinct change keys).
+`ifMatch` is a nonnegative JSON integer inside the sealed, signed body. An optional decimal
+`If-Match: <revision>` header is accepted only if it equals the body revision; a mismatch is 400.
+Header-only requests are rejected. Every key must exist, be writable, and match
 its type, range, options and provider validation. All providers prepare their changes before any apply;
 an invalid/read-only/unknown key rejects the entire batch with the existing `400 bad_request` body.
-Missing/malformed If-Match is also 400. A stale revision returns HTTP 409 with
+Missing/malformed body `ifMatch` or a malformed header is also 400. A stale revision returns HTTP 409 with
 `{"error":{"code":"conflict","message":"changed meanwhile"},"latest":{…full GET body…}}`, without applying
 anything. Success is `200 {"revision":13}`. A successful PATCH advances the revision once, even for a no-op
 batch. Store or revision-file failures return 500; already committed providers are rolled back.
@@ -935,7 +954,7 @@ batch. Store or revision-file failures return 500; already committed providers a
 The counter and snapshot hash persist privately in `mobile-settings.json` next to `mobile-devices.json`
 (file 600, directory 700); no setting values are stored there. Unchanged snapshots keep their revision,
 including after a restart. Mac terminal saves signal through `FloatSettingsStore.didSave`. Sources without
-a signal (assistant file and status sources) are compared on GET and each WebSocket tick. A difference
+a signal (assistant file and status sources) are compared on GET and at most once per second across all WebSocket sessions. A difference
 advances the counter once. Every session receives unsolicited `settings_changed` with the current revision
 on its first tick and whenever that revision changes, even without topic subscriptions; the phone fetches
 the schema again. Disconnected phones fetch the current schema on opening Settings.
@@ -981,7 +1000,7 @@ what happens next is local configuration on the Mac, not part of this protocol.
 All as `mobile_*` in the Mac's event feed, by `mobile:<id8>`, with sizes only (never bodies, codes,
 keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_locked`,
 `mobile_invite_discarded`, `mobile_pair_failed`, `mobile_paired`, `mobile_revoked`, `mobile_session`,
-`mobile_denied` (code, route), `mobile_ws_open`, `mobile_ws_close`, and one event per write:
+`mobile_denied` (route, fixed reason code, optional paneID; authentication refusals also keep code/by), `mobile_ws_open`, `mobile_ws_close`, and one event per write:
 
 | Event | Fields | Status |
 |---|---|---|
@@ -993,6 +1012,10 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 | `mobile_resume` | `by`, `pane`, `result`. | S4 |
 | `mobile_switch_account` | `by`, `pane`, `result`; `profileID` only when it is a validated existing profile. | S4 |
 | `mobile_settings_patch` | `by`, HTTP `result`; successful PATCHes also carry sorted changed `keys`. One event per PATCH reaching the settings handler, no values (including string values). | S6 |
+
+Phone ask-card and prompt refusals record exactly one `mobile_denied` event containing only route,
+a fixed reason code and optional paneID, never labels, answer text or values. Other refused mobile
+writes that have no existing write audit also record `mobile_denied`.
 
 Reading the chat, asks, decisions or the avatar records nothing. Chat text lives only in the inbox and chat log
 files of §10.8. A code or CAPTCHA answer from the phone is not written to the inbox, the chat log, the event

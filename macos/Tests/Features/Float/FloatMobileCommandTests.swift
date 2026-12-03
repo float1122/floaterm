@@ -308,3 +308,29 @@ struct FloatMobileCommandTests {
         #expect(profiles.map { $0["profileID"] as? String } == ["p1", "p2"])
     }
 }
+
+
+extension FloatMobileCommandTests {
+    @Test func refusedPromptRecordsOneDenialWithoutAnswerValues() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        h.commands.outcome = .forbidden("private-label-do-not-record")
+        let result = Self.post(h, phone, "/v1/panes/P2/prompt-answer", ["hash": "ab12", "choice": 2])
+        #expect(result.status == 403)
+        let denied = h.events.all().filter { $0.0 == "mobile_denied" }
+        #expect(denied.count == 1)
+        let fields = try #require(denied.first?.1)
+        #expect(Set(fields.keys) == ["route", "reason", "paneID"])
+        #expect(fields["paneID"] as? String == "P2")
+        #expect(fields["reason"] as? String == "phone_refusal")
+        #expect(!String(describing: fields).contains("private-label"))
+    }
+
+    @Test func malformedWriteRecordsDenialWithoutPayload() {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let result = Self.post(h, phone, "/v1/panes/P2/send", ["unexpected": "private-answer-value"])
+        #expect(result.status == 400)
+        let denied = h.events.all().filter { $0.0 == "mobile_denied" }
+        #expect(denied.count == 1)
+        #expect(!String(describing: denied).contains("private-answer-value"))
+    }
+}

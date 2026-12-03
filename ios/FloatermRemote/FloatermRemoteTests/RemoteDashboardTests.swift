@@ -1,4 +1,5 @@
 import XCTest
+import Speech
 @testable import FloatermRemote
 
 final class RemoteDashboardTests: XCTestCase {
@@ -67,4 +68,20 @@ final class RemoteDashboardTests: XCTestCase {
         XCTAssertNotNil(model.dashboardCards.first?.rows.first)
         XCTAssertTrue(model.dashboardCards.contains { $0.error == "timeout" })
     }
+    func testCollectorsDisabledDecodesOnlyFixedReason() {
+        XCTAssertEqual(RemoteDashboard.disabledReason(["collectorsDisabled": "folder_not_private"]), "folder_not_private")
+        XCTAssertNil(RemoteDashboard.disabledReason([:]))
+        XCTAssertNil(RemoteDashboard.disabledReason(["collectorsDisabled": "untrusted text"]))
+    }
+
+    @MainActor func testDictationRequestRequiresOnDeviceRecognition() {
+        let dictation = Dictation(deviceSupport: { false })
+        XCTAssertFalse(dictation.supportsOnDevice)
+        dictation.start()
+        XCTAssertEqual(dictation.problem, Dictation.unsupportedNote)
+        XCTAssertFalse(dictation.listening)
+        XCTAssertTrue(Dictation.onDeviceRequest().requiresOnDeviceRecognition)
+        XCTAssertEqual(Dictation.unsupportedNote, "이 기기는 기기 안 받아쓰기를 지원 안 해")
+    }
+
 }

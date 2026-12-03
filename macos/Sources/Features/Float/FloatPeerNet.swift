@@ -23,9 +23,67 @@ enum FloatPeerTailnet {
             && lower.range(of: #"^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$"#, options: .regularExpression) != nil
     }
 
+    static let selfIPCache = SelfIPCache()
+
+    /// Background-only refresh; the bind selector only reads the locked cached value.
+    final class SelfIPCache {
+        private let lock = NSLock()
+        private let queue = DispatchQueue(label: "do.float.term.tailnet.self", qos: .utility)
+        private var timer: DispatchSourceTimer?
+        private var cached: Data?
+        private var checkedAt: Date?
+        private let status: () -> Data?
+        private let now: () -> Date
+
+        init(now: @escaping () -> Date = Date.init,
+             status: @escaping () -> Data? = { FloatRemoteHosts.tailscaleStatus(runner: FloatProcessRunner()) }) {
+            self.now = now
+            self.status = status
+        }
+
+        var value: Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cached
+        }
+
+        func start() {
+            lock.lock()
+            defer { lock.unlock() }
+            guard timer == nil else { return }
+            let source = DispatchSource.makeTimerSource(queue: queue)
+            source.schedule(deadline: .now(), repeating: 60)
+            source.setEventHandler { [weak self] in self?.refresh() }
+            timer = source
+            source.resume()
+        }
+
+        /// Callable by tests with an injected status source, never by localAddress().
+        func refresh() {
+            precondition(!Thread.isMainThread)
+            lock.lock()
+            let stamp = now()
+            guard checkedAt.map({ stamp.timeIntervalSince($0) >= 60 }) ?? true else { lock.unlock(); return }
+            checkedAt = stamp
+            lock.unlock()
+            guard let data = status(),
+                  let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let me = root["Self"] as? [String: Any],
+                  let ips = me["TailscaleIPs"] as? [String], ips.contains(where: FloatPeerTailnet.isTailnetIPv4) else { return }
+            lock.lock()
+            // Cache only Self IPv4 facts, not peer metadata from status.
+            cached = try? JSONSerialization.data(withJSONObject: ["Self": ["TailscaleIPs": ips.filter(FloatPeerTailnet.isTailnetIPv4)]])
+            lock.unlock()
+        }
+    }
+
     /// This machine's tailnet IPv4 address, or nil when Tailscale is down.
     static func localAddress() -> String? {
-        localAddress(interfaces: interfaceAddresses(), status: nil)
+        localAddress(cache: selfIPCache, interfaces: interfaceAddresses)
+    }
+
+    static func localAddress(cache: SelfIPCache, interfaces: () -> [(name: String, address: String)]) -> String? {
+        localAddress(interfaces: interfaces(), status: cache.value)
     }
 
     /// Injectable facts: only a tunnel address matching Tailscale's Self IPv4 may bind.

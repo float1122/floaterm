@@ -464,3 +464,66 @@ struct FloatMobileAvatarEndpointTests {
         #expect(FloatMobileChatTests.get(h, phone, "/v1/avatar?gen=x").status == 400)
     }
 }
+
+
+extension FloatMobileChatTests {
+    @Test func chatReadsOnlyAppendTailAndResetsAfterTruncateOrRotation() throws {
+        let h = MobileHarness.make()
+        let chat = try #require(h.server.env.chat)
+        #expect(chat.postController(text: "first", replyTo: nil) != nil)
+        #expect(chat.messages().map(\.text) == ["first"])
+        #expect(chat.fullReads == 1)
+        #expect(chat.postController(text: "second", replyTo: nil) != nil)
+        #expect(chat.messages().map(\.text) == ["first", "second"])
+        #expect(chat.fullReads == 1)
+        #expect(chat.tailReads >= 1)
+        let handle = try FileHandle(forWritingTo: h.chatConfig.chat)
+        try handle.truncate(atOffset: 0)
+        try handle.close()
+        #expect(chat.messages().isEmpty)
+        #expect(chat.fullReads == 2)
+        #expect(chat.postController(text: "new", replyTo: nil) != nil)
+        #expect(chat.messages().map(\.text) == ["new"])
+        try Data((#"{"id":"c9","from":"controller","ts":"2026-01-01T00:00:00Z","text":"rotated"}"# + "\n").utf8)
+            .write(to: h.chatConfig.chat, options: .atomic)
+        #expect(chat.messages().map(\.text) == ["rotated"])
+        #expect(chat.fullReads == 3)
+    }
+
+    @Test func chatHTTPPageDropsOldestToStayBelowTransportCap() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let chat = try #require(h.server.env.chat)
+        for _ in 0..<80 { #expect(chat.postController(text: String(repeating: "한", count: 4000), replyTo: nil) != nil) }
+        let response = h.server.handle(phone.request("GET", "/v1/chat?limit=200", now: h.clock.now), remoteIP: phone.ip).response
+        #expect(response.status == 200)
+        #expect(response.body.count < 256 * 1024)
+        let body = try #require(phone.open(response, seq: phone.seq))
+        #expect(try JSONSerialization.data(withJSONObject: body).count <= 200 * 1024)
+        #expect(body["truncated"] as? Bool == true)
+        let rows = try #require(body["messages"] as? [[String: Any]])
+        #expect(rows.count < 80)
+        #expect(rows.last?["id"] as? String == chat.messages().last?.id)
+    }
+}
+
+
+extension FloatMobileChatTests {
+    @Test func chatRetainsPartialLineWithoutRereadingIt() throws {
+        let h = MobileHarness.make()
+        let chat = try #require(h.server.env.chat)
+        try FileManager.default.createDirectory(at: h.chatConfig.chat.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let prefix = #"{"id":"c1","from":"controller","ts":"2026-01-01T00:00:00Z","text":"partial"}"#
+        try Data(prefix.utf8).write(to: h.chatConfig.chat)
+        #expect(chat.messages().isEmpty)
+        #expect(chat.messages().isEmpty)
+        #expect(chat.tailReads == 0)
+        let handle = try FileHandle(forWritingTo: h.chatConfig.chat)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("\n".utf8))
+        try handle.close()
+        #expect(chat.messages().map(\.text) == ["partial"])
+        #expect(chat.fullReads == 1)
+        #expect(chat.tailReads == 1)
+        #expect(chat.messages().last?.end == UInt64(prefix.utf8.count + 1))
+    }
+}

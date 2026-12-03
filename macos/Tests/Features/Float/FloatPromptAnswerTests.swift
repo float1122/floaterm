@@ -38,6 +38,10 @@ struct FloatPromptAnswerTests {
             let choice = current.complete ? 1 : 0
             let refusal = h.server.askAnswer(id: id, payload: ["choice": choice], by: "mobile:test")
             #expect(refusal.status == 403)
+            let denied = h.events.all().filter { $0.0 == "mobile_denied" }
+            #expect(denied.count == (current.complete ? 1 : 2))
+            #expect(denied.allSatisfy { Set($0.1.keys) == ["route", "reason"] })
+            #expect(!String(describing: denied).contains("don't ask"))
             #expect((refusal.body["error"] as? [String: Any])?["code"] as? String == "forbidden")
             #expect(refusal.body["reason"] as? String == FloatPromptAnswer.phoneRefusal(current: current, hash: current.hash, choice: choice + 1))
             #expect(delivered.isEmpty)
@@ -277,5 +281,24 @@ struct FloatPromptAnswerTests {
         #expect(!text.contains("abcdefghijklmnopqrstuv"))
         #expect(text.contains("1. Yes\n2. Yes, and don't ask again for this command\n3. No"))
         #expect(text.contains("컨트롤러 메모: 배포 전 확인"))
+    }
+}
+
+
+extension FloatPromptAnswerTests {
+    @Test func phoneAllowsOnlyPlainApprovalOrExplicitDenial() {
+        let base = prompt("npm test")
+        for label in ["Yes, and don't ask again", "auto-accept", "bypass", "trust", "Yes, trust this folder",
+                      "Yes, auto-accept", "Yes, bypass", "Allow", "No, auto-accept"] {
+            let current = FloatPermissionPrompt(title: base.title, detail: base.detail, question: base.question,
+                options: [.init(number: 1, label: label)], hash: base.hash, policyText: base.policyText)
+            #expect(FloatPromptAnswer.phoneRefusal(current: current, hash: current.hash, choice: 1) != nil)
+            #expect(FloatPromptAnswer.refusal(current: current, hash: current.hash, choice: 1, by: .owner) == nil)
+        }
+        for label in ["Yes", " YES, PROCEED ", "No", "deny", "cancel", "Esc", "escape"] {
+            let current = FloatPermissionPrompt(title: base.title, detail: base.detail, question: base.question,
+                options: [.init(number: 1, label: label)], hash: base.hash, policyText: base.policyText)
+            #expect(FloatPromptAnswer.phoneRefusal(current: current, hash: current.hash, choice: 1) == nil)
+        }
     }
 }
