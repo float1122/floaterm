@@ -150,9 +150,9 @@ let tools: [[String: Any]] = [
         "cursor": ["type": "integer", "description": "next from the previous response (0 at first)"],
         "limit": ["type": "integer", "description": "Max lines (default 100, max 500)"],
      ])],
-    ["name": "client_exec_start", "description": "[controller only] Start a fresh managed Codex exec job, without pane MCP. Returns job_id; results are agent output. No automatic retries. Approval/interaction refusals are blocked. Default deadline 300 seconds, maximum 1800.",
+    ["name": "client_exec_start", "description": "[controller only] Start a fresh managed Codex or Gemini (agy, code only) exec job, without pane MCP. Returns job_id; results are agent output. No automatic retries. Approval/interaction refusals are blocked. Default deadline 300 seconds, maximum 1800.",
      "inputSchema": schema([
-        "client": ["type": "string", "enum": ["codex"]],
+        "client": ["type": "string", "enum": ["codex", "gemini"]],
         "kind": ["type": "string", "enum": ["code", "browse"], "default": "code",
                  "description": "Browse uses --approve-for-me (workspace-write sandbox, implied) and safety instructions including no card-number entry; approval refusals include an interactive alternative."],
         "cwd": ["type": "string", "description": "Existing absolute working directory. Required for code; browse defaults to a dedicated Floaterm folder"],

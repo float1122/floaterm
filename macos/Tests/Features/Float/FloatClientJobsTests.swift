@@ -217,6 +217,7 @@ final class FloatClientJobsTests: XCTestCase {
                                             range: start.upperBound..<source.endIndex))
         let schema = String(source[start.lowerBound..<end.lowerBound])
         XCTAssertTrue(schema.contains(#""kind": ["type": "string", "enum": ["code", "browse"], "default": "code""#))
+        XCTAssertTrue(schema.contains(#""client": ["type": "string", "enum": ["codex", "gemini"]]"#))
         XCTAssertTrue(schema.contains(#"required: ["client", "prompt"]"#))
     }
 
@@ -278,7 +279,7 @@ final class FloatClientJobsTests: XCTestCase {
         for path in ["relative", "", "/nonexistent-fixture-directory"] {
             XCTAssertThrowsError(try jobs.start(client: "codex", cwd: path, prompt: "task"))
         }
-        XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: cwd, prompt: "task"))
+        XCTAssertThrowsError(try jobs.start(client: "unsupported", cwd: cwd, prompt: "task"))
         for timeout in [0.0, -1, .infinity, .nan, 1801] {
             XCTAssertThrowsError(try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: timeout))
         }
@@ -349,6 +350,88 @@ final class FloatClientJobsTests: XCTestCase {
                                                     args: ["client": "codex", "prompt": "task", "cwd": 3], jobs: jobs) {
             XCTFail("non-string cwd must be refused")
         }
+    }
+
+    func testGeminiArgumentsEmptyStdinEnvironmentAndJSON() throws {
+        let script = try fixture(#"""
+        [ "$#" -eq 7 ] || exit 21
+        [ "$1" = -p ] && [ "$2" = 'literal $(exit 99)' ] || exit 22
+        [ "$3" = --output-format ] && [ "$4" = json ] || exit 23
+        [ "$5" = --mode ] && [ "$6" = accept-edits ] && [ "$7" = --sandbox ] || exit 24
+        [ -z "$(/bin/cat)" ] || exit 25
+        [ -z "$SERVICE_KEY" ] && [ -z "$service_token" ] && [ -z "$MY_SECRET" ] || exit 26
+        [ -z "$PASSWORD" ] && [ -z "$FLOATTERM_PANE_ID" ] && [ -z "$CLAUDE_TEST" ] || exit 27
+        # /var is a symlink to /private/var: compare resolved paths.
+        [ "$KEEP_TEST" = kept ] && [ "$(pwd -P)" = "$(cd "$EXPECTED_CWD" && pwd -P)" ] || exit 28
+        printf '%s\n' '{' '  "result": "done",' '  "is_error": false,' '  "permission_denials": []' '}'
+        """#)
+        let jobs = FloatClientJobs(environment: ["SERVICE_KEY": "secret", "service_token": "secret",
+                                                 "MY_SECRET": "secret", "PASSWORD": "secret",
+                                                 "FLOATTERM_PANE_ID": "fake", "CLAUDE_TEST": "secret",
+                                                 "KEEP_TEST": "kept",
+                                                 "EXPECTED_CWD": URL(fileURLWithPath: cwd).standardizedFileURL.path],
+                                   executable: { nil }, geminiExecutable: { script })
+        let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "literal $(exit 99)").id)
+        XCTAssertEqual(result.state, .succeeded, "exit \(String(describing: result.exitStatus)) \(result.message)")
+        XCTAssertEqual(result.finalMessage, "done")
+        XCTAssertEqual(result.malformedEvents, 0)
+        XCTAssertEqual(result.approvalCount, 0)
+    }
+
+    func testGeminiUnterminatedJSONRefusalAndOverlongDiagnostic() throws {
+        let script = try fixture(#"""
+        /bin/cat >/dev/null
+        printf '%s' '{"error":{"message":"permission denied: shell"}}'
+        """#)
+        let jobs = FloatClientJobs(geminiExecutable: { script })
+        let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(result.state, .blocked)
+        XCTAssertEqual(result.message, "permission denied: shell")
+        let long = try fixture(#"""
+        /bin/cat >/dev/null
+        printf 'permission denied: ' >&2
+        i=0
+        while [ "$i" -lt 1000 ]; do printf x >&2; i=$((i+1)); done
+        """#)
+        let bounded = FloatClientJobs(outputCap: 256, geminiExecutable: { long })
+        XCTAssertEqual(try wait(bounded, bounded.start(client: "gemini", cwd: cwd, prompt: "task").id).state, .blocked)
+    }
+
+    func testGeminiMalformedRefusalAndValidation() throws {
+        for message in ["Shell tool call denied: permission denied", "Permission required: allow shell?",
+                        "Tool not allowed in print mode"] {
+            let payload = try JSONSerialization.data(withJSONObject: ["error": ["message": message]])
+            let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' 'broken' '\(String(decoding: payload, as: UTF8.self))'")
+            let jobs = FloatClientJobs(executable: { nil }, geminiExecutable: { script })
+            let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
+            XCTAssertEqual(result.state, .blocked)
+            XCTAssertEqual(result.message, message)
+            XCTAssertEqual(result.malformedEvents, 1)
+        }
+        let jobs = FloatClientJobs(geminiExecutable: { nil })
+        XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: nil, prompt: "task"))
+        XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: cwd, prompt: "task", kind: "browse"))
+        let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.message, "Antigravity executable (agy) not found")
+    }
+
+    func testGeminiVerifiedStatusShapeAndPromptLimit() throws {
+        // Shape observed from a real agy 1.5.23 print-mode run.
+        let ok = try fixture(#"""
+        printf '%s' '{"conversation_id":"c","status":"SUCCESS","response":"done\n","num_turns":1}'
+        """#)
+        let jobs = FloatClientJobs(geminiExecutable: { ok })
+        let success = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
+        XCTAssertEqual(success.state, .succeeded)
+        XCTAssertEqual(success.finalMessage, "done\n")
+        let bad = try fixture(#"""
+        printf '%s' '{"conversation_id":"c","status":"FAILED","response":""}'
+        """#)
+        let failing = FloatClientJobs(geminiExecutable: { bad })
+        XCTAssertEqual(try wait(failing, failing.start(client: "gemini", cwd: cwd, prompt: "task").id).state, .failed)
+        let huge = String(repeating: "a", count: FloatClientJobs.geminiPromptLimit + 1)
+        XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: cwd, prompt: huge))
     }
 
     func testControllerOnlyDispatch() {

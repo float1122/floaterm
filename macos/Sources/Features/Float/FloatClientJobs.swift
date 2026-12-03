@@ -7,6 +7,7 @@ final class FloatClientJobs: @unchecked Sendable {
     static let shared = FloatClientJobs()
     static let names: Set<String> = ["client_exec_start", "client_exec_status", "client_exec_cancel"]
     static let defaultTimeout: TimeInterval = 300
+    static let geminiPromptLimit = 131_072
     static let maximumTimeout: TimeInterval = 1800
 
     static let browsePreamble = """
@@ -81,6 +82,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var blockedMessage: String?
         var eventFailure: String?
         var approvalBytes = 0
+        var geminiJSON = Data()
+        var geminiOverflow = false
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String) {
             result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
             result.kind = kind
@@ -97,6 +100,7 @@ final class FloatClientJobs: @unchecked Sendable {
     private let cap: Int
     private let grace: TimeInterval
     private let executable: @Sendable () -> URL?
+    private let geminiExecutable: @Sendable () -> URL?
     private let launcher: @Sendable (Process) throws -> Void
     private let environment: [String: String]
     private let browseDirectory: @Sendable () throws -> String
@@ -127,12 +131,16 @@ final class FloatClientJobs: @unchecked Sendable {
          executable: @escaping @Sendable () -> URL? = {
              FloatShell.clientDirectory("codex").map { URL(fileURLWithPath: $0).appendingPathComponent("codex") }
          }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
-         browseDirectory: @escaping @Sendable () throws -> String = { try FloatClientJobs.defaultBrowseDirectory() }) {
+         browseDirectory: @escaping @Sendable () throws -> String = { try FloatClientJobs.defaultBrowseDirectory() },
+         geminiExecutable: @escaping @Sendable () -> URL? = {
+             FloatShell.clientDirectory("agy").map { URL(fileURLWithPath: $0).appendingPathComponent("agy") }
+         }) {
         limit = max(1, concurrency)
         cap = max(256, outputCap)
         self.grace = max(0.01, grace)
         self.environment = environment
         self.executable = executable
+        self.geminiExecutable = geminiExecutable
         self.launcher = launcher
         self.browseDirectory = browseDirectory
     }
@@ -147,7 +155,14 @@ final class FloatClientJobs: @unchecked Sendable {
         guard kind == "code" || kind == "browse" else {
             throw InputError.invalid("kind must be code or browse")
         }
-        guard client == "codex" else { throw InputError.invalid("Unsupported client: \(client)") }
+        guard client == "codex" || client == "gemini" else { throw InputError.invalid("Unsupported client: \(client)") }
+        guard client != "gemini" || kind == "code" else {
+            throw InputError.invalid("Gemini supports code jobs only")
+        }
+        // The Gemini prompt travels as one argv element; stay well under ARG_MAX.
+        guard client != "gemini" || prompt.utf8.count <= Self.geminiPromptLimit else {
+            throw InputError.invalid("Gemini prompt must be at most \(Self.geminiPromptLimit) UTF-8 bytes")
+        }
         // Code jobs work in the caller's checkout; browse jobs default to their own folder.
         guard let cwd = try requested ?? (kind == "browse" ? browseDirectory() : nil) else {
             throw InputError.invalid("cwd is required for code jobs")
@@ -227,24 +242,37 @@ final class FloatClientJobs: @unchecked Sendable {
         guard let job = jobs[id], job.result.state == .running else {
             active -= 1; scheduleLocked(); lock.unlock(); return
         }
-        guard let path = executable(), path.path.hasPrefix("/"),
+        let isGemini = job.result.client == "gemini"
+        guard let path = (isGemini ? geminiExecutable() : executable()), path.path.hasPrefix("/"),
               FileManager.default.isExecutableFile(atPath: path.path) else {
-            job.result.message = "Codex executable not found"
+            job.result.message = isGemini ? "Antigravity executable (agy) not found" : "Codex executable not found"
             finishLocked(job, status: nil); lock.unlock(); return
         }
         process.executableURL = path
         process.arguments = job.result.kind == "browse" ? Self.browseArguments(cwd: job.result.cwd)
             : ["exec", "--json", "-C", job.result.cwd, "-s", "workspace-write", "-"]
+        if isGemini {
+            // Verified with agy 1.5.23: `plan` only drafts a plan and waits for approval, while
+            // `accept-edits` with --sandbox edits files and completes in print mode.
+            // Text stdin is not documented; keep the prompt as one argv element.
+            process.arguments = ["-p", String(decoding: job.prompt, as: UTF8.self),
+                                 "--output-format", "json", "--mode", "accept-edits", "--sandbox"]
+        }
         process.currentDirectoryURL = URL(fileURLWithPath: job.result.cwd)
         var env = FloatClientAdapters.isolatedEnvironment(environment)
         // Exec children have no authority to impersonate a pane MCP helper.
         for key in env.keys.filter({ $0.hasPrefix("FLOATTERM_") }) { env.removeValue(forKey: key) }
+        if isGemini {
+            for key in env.keys.filter({ key in
+                ["KEY", "TOKEN", "SECRET", "PASSWORD"].contains(where: key.uppercased().contains)
+            }) { env.removeValue(forKey: key) }
+        }
         process.environment = env
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let prompt = job.prompt
+        let prompt = isGemini ? Data() : job.prompt
         job.prompt = Data()
         do { try launcher(process) } catch {
             job.result.message = bounded(error.localizedDescription)
@@ -304,6 +332,9 @@ final class FloatClientJobs: @unchecked Sendable {
         process.waitUntilExit()
         readers.wait()
         lock.lock()
+        if isGemini {
+            parseGeminiDocument(job)
+        }
         if !job.pending.isEmpty, !job.discardingLine { collectLine(job.pending, job: job, isError: false) }
         if !job.errorPending.isEmpty, !job.discardingErrorLine {
             collectLine(job.errorPending, job: job, isError: true)
@@ -347,6 +378,10 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     private func consume(_ data: Data, job: Job, isError: Bool) {
+        if job.result.client == "gemini", !isError {
+            if !job.geminiOverflow, job.geminiJSON.count + data.count <= cap { job.geminiJSON.append(data) }
+            else { job.geminiOverflow = true }
+        }
         if isError {
             job.stderrBytes = min(cap + 1, job.stderrBytes + data.count)
             job.result.stderrTruncated = job.result.stderrTruncated || job.stderrBytes > cap
@@ -366,8 +401,13 @@ final class FloatClientJobs: @unchecked Sendable {
                 if pending.count < cap { pending.append(byte) }
                 else {
                     // Never expose a fragment whose secret prefix may have been dropped.
-                    if isError, refusalMessage(String(decoding: pending, as: UTF8.self)) != nil {
-                        job.blockedMessage = "Approval/interaction refusal in overlong stderr line (message truncated)"
+                    if (isError || job.result.client == "gemini"),
+                       (job.result.client == "gemini"
+                        ? geminiRefusal(String(decoding: pending, as: UTF8.self))
+                        : refusalMessage(String(decoding: pending, as: UTF8.self))) != nil {
+                        job.blockedMessage = job.result.client == "gemini"
+                            ? "Approval/interaction refusal in overlong line (message truncated)"
+                            : "Approval/interaction refusal in overlong stderr line (message truncated)"
                     }
                     pending.removeAll(keepingCapacity: true)
                     discarding = true
@@ -386,7 +426,12 @@ final class FloatClientJobs: @unchecked Sendable {
         recordApproval(data, job: job)
         if isError {
             if let refusal = refusalMessage(text) { job.blockedMessage = bounded(refusal) }
-        } else { parse(data, job: job) }
+        } else if job.result.client != "gemini" { parse(data, job: job) }
+        if job.result.client == "gemini",
+           (try? JSONSerialization.jsonObject(with: data)) == nil,
+           let refusal = geminiRefusal(text) {
+            job.blockedMessage = bounded(refusal)
+        }
         appendSafe(text, job: job, isError: isError)
     }
 
@@ -449,6 +494,48 @@ final class FloatClientJobs: @unchecked Sendable {
         job.approvalBytes += line.utf8.count
         while job.approvalBytes > cap || job.result.approvals.count > 256 {
             job.approvalBytes -= job.result.approvals.removeFirst().utf8.count
+        }
+    }
+
+    private func geminiRefusal(_ text: String) -> String? {
+        if let refusal = refusalMessage(text) { return refusal }
+        let lower = text.lowercased()
+        let markers = ["permission denied", "permission required", "permission request", "permission prompt",
+                       "tool denied", "tool call denied", "shell denied", "not allowed", "do you want to allow", "permission_denied"]
+        return markers.contains(where: lower.contains) ? text : nil
+    }
+
+    private func parseGeminiDocument(_ job: Job) {
+        if !job.geminiOverflow,
+           (try? JSONSerialization.jsonObject(with: job.geminiJSON)) is [String: Any] {
+            parseGemini(job.geminiJSON, job: job)
+        } else {
+            for line in job.geminiJSON.split(separator: 10) { parseGemini(Data(line), job: job) }
+            if job.geminiOverflow { job.result.malformedEvents += 1 }
+        }
+        job.geminiJSON = Data()
+    }
+
+    // Candidate JSON fields only: installed help documents formats, not the result schema.
+    private func parseGemini(_ data: Data, job: Job) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            job.result.malformedEvents += 1; return
+        }
+        let message = object["message"] as? String ?? (object["error"] as? [String: Any])?["message"] as? String
+            ?? object["error"] as? String
+        if let text = object["result"] as? String ?? object["response"] as? String {
+            job.result.finalMessage = bounded(text)
+        }
+        if let message, let refusal = geminiRefusal(message) { job.blockedMessage = bounded(refusal) }
+        if let denials = object["permission_denials"] as? [Any], !denials.isEmpty {
+            job.blockedMessage = bounded(message ?? String(decoding: data, as: UTF8.self))
+        }
+        // Verified shape (agy 1.5.23 json): {"status":"SUCCESS","response":...}.
+        if let status = object["status"] as? String, status != "SUCCESS", job.blockedMessage == nil {
+            job.eventFailure = bounded(message ?? "Antigravity status: \(status)")
+        }
+        if object["is_error"] as? Bool == true || object["error"] != nil {
+            job.eventFailure = bounded(message ?? "Antigravity reported an error")
         }
     }
 

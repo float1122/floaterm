@@ -164,7 +164,7 @@ Each step is a separate reviewable change; no step requires completing later ada
 | 5 | Versioned Codex registration/profile adapter in temporary CODEX_HOME | Merge/idempotence/rollback preserving unrelated TOML, profile/account distinction, no credential copying; verify helper env inheritance and daemon/direct modes in disposable smoke test |
 | 6 | Refusal-only implemented: app-owned non-Claude launch metadata denies MCP; Codex state is `readiness_unavailable`; send, close (including force), auto-close and unattended update gates stay closed. LOCAL: interactive help documents `--no-daemon`. UNVERIFIED: launched executable/package identity, MCP ancestry, lifecycle events, runtime transport and macOS tests | Extend process-table/peer tests: spoofed env/argv, unrelated node, wrong pane, reused PID, daemon topology refusal; fake lifecycle freshness/readiness and background-work tests; browser/todo/notes smoke |
 | 7 | UNVERIFIED: exact Codex pane/session binding. Restore retains the existing fresh `codex` launch; no resume metadata or behavior added. Controller send stays refused with `readiness_unavailable` (step 6 unchanged) | Added FloatClientTests regression for a saved Codex layout without a session ID: exact fresh launch line, layout round-trip, stale Claude status ignored and refusal gates retained. Existing legacy layout, FloatResumePlanTests and FloatPaneOpenTests remain unchanged; XCTest execution pending |
-| 8 | Gemini launch validation + exec + MCP/profile adapter | First record version/help and verify isolation; then analogous fake exec, JSON merge/rollback, ancestry and environment tests; unsupported capabilities remain disabled |
+| 8 | Gemini (`agy`) code exec implemented; local help verified at 1.5.23; Gemini CLI (`gemini`) remains UNVERIFIED and unsupported for jobs | Fake-executable tests added for argv, empty stdin, secret environment isolation, JSON, malformed output and refusals. Runtime JSON schema, authentication, approval semantics, MCP/profile isolation and ancestry remain UNVERIFIED; no live jobs run. |
 | 9 | Optional context/transcript adapters, one client/version at a time | Memory clean/live tests for user/tool/final events, controller versus owner provenance, redaction, partial writes, compaction and dedup; hook install/uninstall preserves foreign settings and instructions |
 | 10 | Remaining automation and optional permission adapters | Schedule/restart/close/mobile/list tests for unknown readiness; per-client exact permission fixtures, stale hash and owner-only denials. Cross-account switching/quotas only as separately verified work |
 
@@ -247,3 +247,37 @@ round trip and lifecycle freshness/background-work integration. This is a secure
 refusal fallback, not enabled interactive Codex MCP. Maintainer validation:
 `float/xctest.sh -only-testing:GhosttyTests/FloatClientTests` and the existing
 process-table/peer suites in `FloatTests.swift`. No xcodebuild was run.
+
+### Step 8 local help evidence (2026-12-03)
+
+Only version/help commands were run. `agy --version` returned `1.5.23`.
+`agy --help` and each of `agy --help -p`, `agy --help --output-format`,
+`agy --help --mode`, `agy --help --sandbox` returned the same global help (exit 0).
+`agy help -p`, `agy help --output-format`, `agy help --mode`, and `agy help --sandbox`
+reported `Error: unknown subcommand: <flag>`; no flag-specific help exists through that route.
+Exact relevant global help lines:
+
+```text
+-p                              Short alias for --print
+--print                         Run a single prompt non-interactively and print the response
+--output-format                 Output format for print mode (text, json, stream-json) (default text)
+--mode                          Set the agent execution mode for this session (accept-edits, auto, plan)
+--sandbox                       Run in a sandbox with terminal restrictions enabled
+--input-format                  Input format for print mode (text, stream-json). stream-json reads one NDJSON message per line from stdin and runs a turn for each; it requires --output-format stream-json (default text)
+```
+
+Jobs resolve **only `agy`**, with typed argv `-p <single prompt argument>
+--output-format json --mode accept-edits --sandbox`; stdin is closed without a prompt
+(prompt capped at 128 KiB to stay under ARG_MAX).
+Help explicitly confirms stdin only for stream-json, whose input envelope is UNVERIFIED.
+Verified live (agy 1.5.23, harmless prompts in a scratch folder): `--mode plan` only
+drafts a plan and asks for approval, so it never completes a job; `accept-edits` with
+`--sandbox` edited a file and completed. No automatic approval flags are used. Verified
+JSON shape: `{"conversation_id", "status": "SUCCESS", "response", "duration_seconds",
+"num_turns", "usage"}`; a status other than `SUCCESS` fails the job. `error.message`,
+`is_error` and `permission_denials` remain defensive candidate fields (not observed). Pretty JSON documents and
+line-delimited fallback are bounded; malformed lines are counted. Approval/tool denial
+messages become blocked without retry (subject to the existing output redaction/cap).
+No interactive sessions, network jobs, configuration or credential reads were performed.
+`gemini` is not installed per the supplied local facts and remains UNVERIFIED; there is
+no job fallback to that binary. Existing Codex argv, stdin and environment policy remain unchanged.
