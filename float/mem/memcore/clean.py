@@ -253,3 +253,60 @@ def parse_screen(text: str, assistant_role: str = "controller", leading_speaker:
             speaker, body = classify_user_text(body, None, user_role)
         events.append(Event(0.0, speaker, body, "terminal"))
     return events
+
+
+def codex_transcript_events(entries, assistant_role, roles=None) -> List[Event]:
+    """Parse only the verified 0.173 exec rollout contract; prompts are automation."""
+    entries = [e for e in entries if isinstance(e, dict)]
+    meta = next((e.get("payload") for e in entries if e.get("type") == "session_meta"), None)
+    if not isinstance(meta, dict) or not (
+            isinstance(meta.get("cli_version"), str) and meta["cli_version"].startswith("0.173.")
+            and meta.get("source") == "exec" and meta.get("thread_source") == "user"):
+        return []
+    events = []
+    final_seen = False
+    reply = None
+
+    def close_turn():
+        if reply is not None:
+            events.append(reply)
+
+    for e in entries:
+        p = e.get("payload")
+        if not isinstance(p, dict):
+            continue
+        is_message = e.get("type") == "response_item" and p.get("type") == "message"
+        if is_message and p.get("role") == "user":
+            close_turn()
+            reply = None
+            final_seen = False
+            content = p.get("content")
+            texts = []
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict) or b.get("type") not in ("input_text", "output_text"):
+                    continue
+                raw = b.get("text")
+                if not isinstance(raw, str) or raw.strip().startswith((
+                        "# AGENTS.md instructions", "<environment_context>")):
+                    continue
+                body = strip_wrappers(raw)
+                if body:
+                    texts.append(body)
+            if texts:
+                events.append(Event(_ts(e), "controller", "\n\n".join(texts), "transcript",
+                                    p.get("id") if isinstance(p.get("id"), str) else ""))
+        elif is_message and p.get("role") == "assistant" and p.get("phase") == "final_answer":
+            final_seen = True
+            content = p.get("content")
+            text = "\n\n".join(b["text"] for b in content if isinstance(b, dict)
+                                and b.get("type") == "output_text" and isinstance(b.get("text"), str)
+                                ) if isinstance(content, list) else ""
+            reply = Event(_ts(e), assistant_role, text, "transcript",
+                          p.get("id") if isinstance(p.get("id"), str) else "") if text.strip() else None
+        elif e.get("type") == "event_msg" and p.get("type") == "task_complete" and not final_seen:
+            text = p.get("last_agent_message")
+            if isinstance(text, str) and text.strip():
+                reply = Event(_ts(e), assistant_role, text, "transcript",
+                              p.get("id") if isinstance(p.get("id"), str) else "")
+    close_turn()
+    return events

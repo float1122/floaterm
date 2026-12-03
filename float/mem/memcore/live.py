@@ -89,11 +89,15 @@ def _complete_prefix(lines: List[str]) -> int:
 
 
 def feed_transcript(conn, key: str, path: str, assistant_role: str, final: bool = False,
-                    user_role: str = "owner") -> int:
+                    user_role: str = "owner", client: str = "claude") -> int:
     """Queue owner text + final replies for turns completed since the last offset.
 
     final=True (session ended) also flushes the trailing turn.
     """
+    if client == "codex":
+        return _feed_codex_transcript(conn, key, path, assistant_role, final)
+    if client != "claude":
+        raise ValueError("Unknown transcript client: %s" % client)
     state_key = "transcript:%s" % os.path.realpath(path)
     row = conn.execute("SELECT value FROM ingest_state WHERE key=?", (state_key,)).fetchone()
     offset = int(row[0]) if row else 0
@@ -118,4 +122,84 @@ def feed_transcript(conn, key: str, path: str, assistant_role: str, final: bool 
             feed(conn, key, ev.speaker, ev.text, ev.ts or None, "transcript", ev.ref, commit=False)
         conn.execute("INSERT OR REPLACE INTO ingest_state (key, value) VALUES (?, ?)",
                      (state_key, str(offset + consumed)))
+    return len(events)
+
+
+def _codex_complete_prefix(entries) -> int:
+    """Hold every trailing turn until a verified final marker arrives."""
+    complete = 0
+    finished = False
+    for i, e in enumerate(entries):
+        if not isinstance(e, dict) or not isinstance(e.get("payload"), dict):
+            continue
+        p = e["payload"]
+        if e.get("type") == "response_item" and p.get("type") == "message":
+            if p.get("role") == "user":
+                finished = False
+            elif p.get("role") == "assistant" and p.get("phase") == "final_answer":
+                finished = True
+        elif e.get("type") == "event_msg" and p.get("type") == "task_complete":
+            finished = isinstance(p.get("last_agent_message"), str) and bool(p["last_agent_message"].strip()) or finished
+        if finished:
+            complete = i + 1
+    return complete
+
+
+def _feed_codex_transcript(conn, key, path, assistant_role, final):
+    from .clean import codex_transcript_events
+
+    state_key = "transcript:%s" % os.path.realpath(path)
+    row = conn.execute("SELECT value FROM ingest_state WHERE key=?", (state_key,)).fetchone()
+    offset = int(row[0]) if row else 0
+    with open(path, "rb") as f:
+        data = f.read()
+    if offset > len(data):
+        offset = 0
+    # Keep byte offsets exact even for malformed UTF-8 and incomplete writes.
+    prefix = data[:offset].splitlines(keepends=True)
+    chunk = data[offset:]
+    lines = chunk[:chunk.rfind(b"\n") + 1].splitlines(keepends=True)
+
+    def decode(line):
+        try:
+            return json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    previous = [decode(line) for line in prefix]
+    entries = [decode(line) for line in lines]
+    meta = next((e for e in previous + entries if isinstance(e, dict)
+                 and e.get("type") == "session_meta"), None)
+    keep = len(lines) if final else _codex_complete_prefix(entries)
+    # A final reply may have been consumed before its task_complete mirror arrived.
+    seen_final = False
+    for e in previous:
+        if not isinstance(e, dict) or not isinstance(e.get("payload"), dict):
+            continue
+        p = e["payload"]
+        if e.get("type") == "response_item" and p.get("type") == "message":
+            if p.get("role") == "user":
+                seen_final = False
+            elif p.get("role") == "assistant" and p.get("phase") == "final_answer":
+                seen_final = True
+        elif e.get("type") == "event_msg" and p.get("type") == "task_complete":
+            seen_final = True
+    fresh = []
+    for e in entries[:keep]:
+        p = e.get("payload") if isinstance(e, dict) else None
+        if isinstance(p, dict):
+            is_message = e.get("type") == "response_item" and p.get("type") == "message"
+            if is_message and p.get("role") == "user":
+                seen_final = False
+            if seen_final and (
+                    (is_message and p.get("role") == "assistant" and p.get("phase") == "final_answer")
+                    or (e.get("type") == "event_msg" and p.get("type") == "task_complete")):
+                continue
+        fresh.append(e)
+    events = codex_transcript_events([meta] + fresh, assistant_role)
+    with conn:
+        for ev in events:
+            feed(conn, key, ev.speaker, ev.text, ev.ts or None, ev.channel, ev.ref, commit=False)
+        conn.execute("INSERT OR REPLACE INTO ingest_state (key, value) VALUES (?, ?)",
+                     (state_key, str(offset + sum(map(len, lines[:keep])))))
     return len(events)
