@@ -217,7 +217,7 @@ final class FloatClientJobsTests: XCTestCase {
                                             range: start.upperBound..<source.endIndex))
         let schema = String(source[start.lowerBound..<end.lowerBound])
         XCTAssertTrue(schema.contains(#""kind": ["type": "string", "enum": ["code", "browse"], "default": "code""#))
-        XCTAssertTrue(schema.contains(#"required: ["client", "cwd", "prompt"]"#))
+        XCTAssertTrue(schema.contains(#"required: ["client", "prompt"]"#))
     }
 
     func testBoundsMalformedAndNonzero() throws {
@@ -324,6 +324,31 @@ final class FloatClientJobsTests: XCTestCase {
         let failure = try wait(failing, failing.start(client: "codex", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(failure.state, .failed)
         XCTAssertEqual(failure.message, "Synthetic launch failure")
+    }
+
+    func testBrowseDefaultsToDedicatedFolderAndCodeRequiresCwd() throws {
+        // A plain name: redaction masks UUID-like path parts in job output.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("browse-default-test", isDirectory: true)
+        try? FileManager.default.removeItem(at: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("codex-browse", isDirectory: true)
+        let prepared = try FloatClientJobs.prepareBrowseDirectory(at: folder)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(".git").path))
+        XCTAssertEqual(try FloatClientJobs.prepareBrowseDirectory(at: folder), prepared)
+
+        let script = try fixture(#"""
+        /bin/cat >/dev/null
+        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$5\"}}"
+        """#)
+        let jobs = FloatClientJobs(executable: { script }, browseDirectory: { prepared })
+        let browse = try wait(jobs, jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse").id)
+        XCTAssertEqual(browse.cwd, prepared)
+        XCTAssertEqual(browse.finalMessage, prepared)
+        XCTAssertThrowsError(try jobs.start(client: "codex", cwd: nil, prompt: "task"))
+        if case .success = FloatClientExecTools.run(tool: "client_exec_start",
+                                                    args: ["client": "codex", "prompt": "task", "cwd": 3], jobs: jobs) {
+            XCTFail("non-string cwd must be refused")
+        }
     }
 
     func testControllerOnlyDispatch() {

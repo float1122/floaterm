@@ -99,18 +99,42 @@ final class FloatClientJobs: @unchecked Sendable {
     private let executable: @Sendable () -> URL?
     private let launcher: @Sendable (Process) throws -> Void
     private let environment: [String: String]
+    private let browseDirectory: @Sendable () throws -> String
+
+    /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
+    /// repository, and browse work needs no code checkout. Never skips that check.
+    static func prepareBrowseDirectory(at url: URL) throws -> String {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let path = url.standardizedFileURL.path
+        guard !FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) else { return path }
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["init", "-q", "-b", "main", path]
+        git.standardOutput = FileHandle.nullDevice
+        git.standardError = FileHandle.nullDevice
+        try git.run()
+        git.waitUntilExit()
+        guard git.terminationStatus == 0 else { throw InputError.invalid("Could not prepare the browse folder") }
+        return path
+    }
+
+    static func defaultBrowseDirectory() throws -> String {
+        try prepareBrowseDirectory(at: FloatPaths.supportDirectory.appendingPathComponent("codex-browse", isDirectory: true))
+    }
 
     init(concurrency: Int = 2, outputCap: Int = 262_144, grace: TimeInterval = 1,
          environment: [String: String] = ProcessInfo.processInfo.environment,
          executable: @escaping @Sendable () -> URL? = {
              FloatShell.clientDirectory("codex").map { URL(fileURLWithPath: $0).appendingPathComponent("codex") }
-         }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() }) {
+         }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
+         browseDirectory: @escaping @Sendable () throws -> String = { try FloatClientJobs.defaultBrowseDirectory() }) {
         limit = max(1, concurrency)
         cap = max(256, outputCap)
         self.grace = max(0.01, grace)
         self.environment = environment
         self.executable = executable
         self.launcher = launcher
+        self.browseDirectory = browseDirectory
     }
 
     enum InputError: LocalizedError {
@@ -118,12 +142,16 @@ final class FloatClientJobs: @unchecked Sendable {
         var errorDescription: String? { if case .invalid(let message) = self { return message }; return nil }
     }
 
-    func start(client: String, cwd: String, prompt: String, timeout: TimeInterval? = nil,
+    func start(client: String, cwd requested: String?, prompt: String, timeout: TimeInterval? = nil,
                kind: String = "code") throws -> Snapshot {
         guard kind == "code" || kind == "browse" else {
             throw InputError.invalid("kind must be code or browse")
         }
         guard client == "codex" else { throw InputError.invalid("Unsupported client: \(client)") }
+        // Code jobs work in the caller's checkout; browse jobs default to their own folder.
+        guard let cwd = try requested ?? (kind == "browse" ? browseDirectory() : nil) else {
+            throw InputError.invalid("cwd is required for code jobs")
+        }
         var directory: ObjCBool = false
         guard cwd.hasPrefix("/"), !cwd.contains("\0"),
               FileManager.default.fileExists(atPath: cwd, isDirectory: &directory), directory.boolValue else {
@@ -455,10 +483,13 @@ enum FloatClientExecTools {
         do {
             let snapshot: FloatClientJobs.Snapshot
             if tool == "client_exec_start" {
-                guard let client = args["client"] as? String, let cwd = args["cwd"] as? String,
-                      let prompt = args["prompt"] as? String else {
-                    throw FloatClientJobs.InputError.invalid("client, cwd and prompt are required")
+                guard let client = args["client"] as? String, let prompt = args["prompt"] as? String else {
+                    throw FloatClientJobs.InputError.invalid("client and prompt are required")
                 }
+                if let value = args["cwd"], !(value is String) {
+                    throw FloatClientJobs.InputError.invalid("cwd must be a string")
+                }
+                let cwd = args["cwd"] as? String
                 if let value = args["timeout_seconds"],
                    !(value is NSNumber) || CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
                     throw FloatClientJobs.InputError.invalid("timeout_seconds must be a number")
