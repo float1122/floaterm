@@ -153,7 +153,8 @@ struct FloatSessionTuningSection: View {
         var config = FloatMemoryConfig.load()
         config.recallK = recallK
         message = "저장 중…"
-        FloatMemoryCLI.run(config.arguments) { code, _ in
+        // recall_k is an owner key: mem config takes it only with FloatTerm's owner token.
+        FloatMemoryCLI.run(config.arguments, ownerToken: true) { code, _ in
             DispatchQueue.main.async {
                 recallK = FloatMemoryConfig.load().recallK
                 message = code == 0 ? "참조 개수 \(recallK)개로 저장했어." : "저장 실패 (mem \(code))"

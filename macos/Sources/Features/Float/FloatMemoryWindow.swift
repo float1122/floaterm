@@ -151,7 +151,8 @@ final class FloatMemoryModel: ObservableObject {
 
     /// Owner settings: how many memories a session gets, and the bundle window.
     func saveConfig() {
-        FloatMemoryCLI.run(config.arguments) { [weak self] code, _ in
+        // recall_k and bundle_window_sec are owner keys: mem config takes them only with the owner token.
+        FloatMemoryCLI.run(config.arguments, ownerToken: true) { [weak self] code, _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.config = FloatMemoryConfig.load()

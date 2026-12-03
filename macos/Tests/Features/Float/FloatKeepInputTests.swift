@@ -142,6 +142,17 @@ struct FloatMemoryEditKeepTests {
         FloatMemoryModel.submitEdit(row, text: " 옛 기억 ") { result = $0 }
         #expect(result == .unchanged)
     }
+
+    @Test func savingSettingsSendsTheOwnerToken() {
+        let saved = FloatMemoryCLI.runner
+        defer { FloatMemoryCLI.runner = saved }
+        var calls: [([String], Bool)] = []
+        FloatMemoryCLI.runner = { args, _, ownerToken, _ in calls.append((args, ownerToken)) }
+        FloatMemoryModel().saveConfig()
+        #expect(calls.count == 1)
+        #expect(calls.first?.0.first == "config")
+        #expect(calls.first?.1 == true)   // recall_k / bundle_window_sec are owner keys
+    }
 }
 
 /// Secret fields keep the value until it is saved or verified; nothing secret reaches a log.
