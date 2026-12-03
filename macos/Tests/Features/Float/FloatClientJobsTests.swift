@@ -72,12 +72,12 @@ final class FloatClientJobsTests: XCTestCase {
 
     func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
         XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
-                       ["exec", "--json", "--approve-for-me", "-C", cwd, "-s", "workspace-write", "-"])
+                       ["exec", "--json", "--approve-for-me", "-C", cwd, "-"])
         let script = try fixture(#"""
-        [ "$#" -eq 8 ] || exit 21
+        [ "$#" -eq 6 ] || exit 21
         [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = --approve-for-me ] && [ "$4" = -C ] || exit 22
         [ "$5" = "$EXPECTED_CWD" ] || exit 23
-        [ "$6" = -s ] && [ "$7" = workspace-write ] && [ "$8" = - ] || exit 24
+        [ "$6" = - ] || exit 24
         text=$(/bin/cat)
         [ "$text" = "$EXPECTED_PROMPT" ] || exit 25
         printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"browsed"}}'
@@ -142,6 +142,29 @@ final class FloatClientJobsTests: XCTestCase {
         let arguments = FloatClientJobs.browseArguments(cwd: cwd)
         XCTAssertFalse(arguments.contains("--dangerously-bypass-approvals-and-sandbox"))
         XCTAssertFalse(arguments.contains("danger-full-access"))
+        // The CLI rejects --approve-for-me together with --sandbox.
+        XCTAssertFalse(arguments.contains("-s"))
+        XCTAssertFalse(arguments.contains("--sandbox"))
+    }
+
+    func testBrowseRecordsAutoApprovedActionsWithoutResults() throws {
+        // Shape observed from a real auto-reviewed browse run: tool calls appear only as items.
+        let script = try fixture(#"""
+        /bin/cat >/dev/null
+        printf '%s\n' '{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"playwright","tool":"browser_navigate","arguments":{"url":"https://example.com"},"result":null,"status":"in_progress"}}'
+        printf '%s\n' '{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"playwright","tool":"browser_navigate","arguments":{"url":"https://example.com"},"result":{"content":[{"type":"text","text":"PAGE-BODY"}]},"status":"completed"}}'
+        printf '%s\n' '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"done"}}'
+        """#)
+        for kind in ["browse", "code"] {
+            let jobs = FloatClientJobs(executable: { script })
+            let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind).id)
+            guard kind == "browse" else { XCTAssertEqual(result.approvals, []); continue }
+            XCTAssertEqual(result.approvalCount, 1)
+            let line = try XCTUnwrap(result.approvals.first)
+            XCTAssertTrue(line.contains("browser_navigate"))
+            XCTAssertTrue(line.contains("https://example.com"))
+            XCTAssertFalse(line.contains("PAGE-BODY"))
+        }
     }
 
     func testBrowseRefusalIncludesExactMessageAndAlternative() throws {

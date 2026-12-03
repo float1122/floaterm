@@ -15,10 +15,16 @@ final class FloatClientJobs: @unchecked Sendable {
 
     """
 
-    /// Automatic review is browse-only; the workspace-write sandbox remains explicit.
+    /// Automatic review is browse-only. Verified with codex-cli 0.173.0: `--approve-for-me`
+    /// cannot be combined with `--sandbox` and always uses the workspace-write sandbox.
     static func browseArguments(cwd: String) -> [String] {
-        ["exec", "--json", "--approve-for-me", "-C", cwd, "-s", "workspace-write", "-"]
+        ["exec", "--json", "--approve-for-me", "-C", cwd, "-"]
     }
+
+    /// Item types that are actions Codex performed (and, under automatic review, approved).
+    /// Verified with codex-cli 0.173.0: auto-reviewed tool calls emit no separate approval
+    /// event, only `item.completed` items such as `mcp_tool_call`.
+    static let actionItemTypes: Set<String> = ["mcp_tool_call", "command_execution", "file_change", "web_search"]
 
     enum State: String { case queued, running, succeeded, failed, blocked, cancelled, timed_out }
 
@@ -388,11 +394,27 @@ final class FloatClientJobs: @unchecked Sendable {
         return false
     }
 
+    /// The action itself, verbatim, without its (possibly page-sized) result payload.
+    private func actionRecord(_ object: Any) -> String? {
+        guard let event = object as? [String: Any], event["type"] as? String == "item.completed",
+              let item = event["item"] as? [String: Any], let type = item["type"] as? String,
+              Self.actionItemTypes.contains(type) else { return nil }
+        var action = item
+        action.removeValue(forKey: "result")
+        action.removeValue(forKey: "aggregated_output")
+        let row: [String: Any] = ["type": "item.completed", "item": action]
+        guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys, .withoutEscapingSlashes]) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private func recordApproval(_ data: Data, job: Job) {
-        guard job.result.kind == "browse",
-              let object = try? JSONSerialization.jsonObject(with: data), isApprovalEvent(object) else { return }
+        guard job.result.kind == "browse", let object = try? JSONSerialization.jsonObject(with: data) else { return }
+        let raw: String
+        if isApprovalEvent(object) { raw = String(decoding: data, as: UTF8.self) }
+        else if let action = actionRecord(object) { raw = action }
+        else { return }
         job.result.approvalCount += 1
-        let line = FloatRedact.redact(String(decoding: data, as: UTF8.self))
+        let line = FloatRedact.redact(raw)
         // Keep complete redacted lines, newest first in retention priority, in arrival order.
         guard line.utf8.count <= cap else { return }
         job.result.approvals.append(line)
