@@ -3,6 +3,9 @@ import SwiftUI
 /// 화면으로 보기: every pane's terminal text, the controller included. Read-only.
 struct ScreensView: View {
     @EnvironmentObject private var model: AppModel
+    /// Screenshots only (`-OpenPane <id>` with fake data): the pane pushed once at launch.
+    @State private var launchPane: String?
+    private static var launchPaneShown = false
 
     var body: some View {
         Group {
@@ -33,6 +36,12 @@ struct ScreensView: View {
             }
         }
         .navigationDestination(for: String.self) { id in PaneDetailView(paneID: id) }
+        .navigationDestination(item: $launchPane) { id in PaneDetailView(paneID: id) }
+        .onAppear {
+            guard model.fakeData, !Self.launchPaneShown, let id = UserDefaults.standard.string(forKey: "OpenPane") else { return }
+            Self.launchPaneShown = true
+            launchPane = id
+        }
     }
 
     /// The controller first, then by name.
