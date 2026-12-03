@@ -8,6 +8,24 @@ Support Claude Code, OpenAI Codex CLI, Google Gemini CLI, and a human-configured
 
 Evidence: repository source and local `codex-cli 0.173.0` help (`--help`, `exec --help`, `resume --help`, `mcp add --help`). Gemini is not installed. No account files, credentials, or private transcripts were read. **UNVERIFIED** means a candidate mechanism requiring confirmation against the installed version before implementation; it is not a supported contract. CLI help is not proof of working authentication, event semantics, or end-to-end MCP transport.
 
+## Principle: add, never remove
+
+The existing Claude Code path stays exactly as it is and stays the default. Other clients (Codex, Gemini, custom) are added on top, like a robot that shows more functions the further you open it. No step may change, disable or remove existing Claude behavior; legacy presets and layouts keep their exact bytes.
+
+## Verified local facts (2026-12-03)
+
+Checked on a development Mac with `codex-cli 0.173.0` and the Antigravity CLI (`agy` 1.5.23). Only what was observed is listed.
+
+| Item | Observed |
+|---|---|
+| Codex feature flags (`codex features list`) | `browser_use`, `browser_use_external`, `browser_use_full_cdp_access`, `computer_use`, `apps`, `image_generation`, `in_app_browser` are stable and enabled |
+| Codex bundled plugins (`codex plugin list`) | `browser`, `chrome`, `computer-use`, `unified-computer-use`, `codex-app-tools` installed and enabled |
+| Codex session messaging | `codex queue --thread <id> --message <text>` exists (queues a message for an existing session) |
+| `codex exec -s read-only` tool surface | Exposed a computer-use REPL tool, user-configured MCP browser tools, shell exec and web search. The bundled browser plugin was not exposed as its own tool in exec |
+| MCP browser call from `codex exec` | Refused: "MCP tool call requires approval, but approval policy is never". Which approval setting allows a scoped MCP/browser call without a bypass flag is UNVERIFIED |
+| Gemini CLI (`gemini`) | Not installed |
+| Antigravity CLI (`agy`) | Installed. Has `-p/--print`, `--output-format text|json|stream-json`, `--input-format stream-json`, `--mode accept-edits|auto|plan`, `--sandbox`, `--conversation <id>` resume, `--settings <json>` per session. Headless print mode denies shell tool calls unless allowed |
+
 ## Existing Claude assumptions
 
 References are repository-relative `file:line` anchors. `F/` below means `macos/Sources/Features/Float/`; `M/` means `float/mem/memcore/`. These are integration points, including indirect consumers, rather than a list of every occurrence of the word Claude.
@@ -140,7 +158,9 @@ Each step is a separate reviewable change; no step requires completing later ada
 | 1 | Optional client discriminator and capabilities, no behavior changes | New FloatClientTests: old preset/layout decoding, exact legacy round-trip commands, unknown client preservation; existing FloatLayoutTests |
 | 2 | Adapter dispatch with Claude delegating to existing functions | Golden launch/environment bytes across default/designated/token/resume cases; FloatTests, FloatPaneOpenTests, FloatResumePlanTests; confirm legacy arbitrary presets unchanged |
 | 3 | Explicit Codex/Gemini/custom launch configuration; preset/default-client and onboarding UI | Arg quoting, missing executable, inherited-env isolation, per-pane persistence; UI render, onboarding without Claude, and layout restore checks; Gemini options remain disabled until help verified |
+| 3b | Gemini adapter via the installed Antigravity CLI (`agy`): interactive pane launch, and `agy -p --output-format json` headless jobs. Gemini CLI (`gemini`) stays UNVERIFIED until installed | Help/version recorded first; argv quoting; no Claude env; headless result decoding from fake fixtures; shell tool denial reported as blocked, never bypassed (no `--dangerously-skip-permissions`) |
 | 4 | Codex exec jobs without pane MCP | Fake executable/event fixtures: stdin, output cap, split/malformed JSONL, stderr, nonzero exit, deadline/cancel, concurrency and no duplicate retries; caller authorization and cwd validation |
+| 4b | Left arm: the controller hands web/app work to Codex (ChatGPT) on top of the step-4 job tool. Job kinds `code` (default) and `browse`. `browse` runs only when a verified, scoped approval setting lets Codex use its browser/computer-use tools without bypass flags; otherwise the job returns `blocked: approval_required` with the exact Codex message. Interactive alternative: open a Codex pane and send the task, so a human approves Codex's browser prompts there | Probe job that records the available tool list; fake fixtures for approval refusal, success and timeout; controller-only authorization; results stored as agent output, never as owner input; payment/send/post actions inside browse jobs stay human-approved |
 | 5 | Versioned Codex registration/profile adapter in temporary CODEX_HOME | Merge/idempotence/rollback preserving unrelated TOML, profile/account distinction, no credential copying; verify helper env inheritance and daemon/direct modes in disposable smoke test |
 | 6 | Authenticated interactive Codex MCP and lifecycle | Extend process-table/peer tests: spoofed env/argv, unrelated node, wrong pane, reused PID, daemon topology refusal; fake lifecycle freshness/readiness and background-work tests; browser/todo/notes smoke |
 | 7 | Controller interactive send + exact Codex resume | FloatPaneEvidenceTests, FloatSessionDuplicateTests and FloatPaneOpenTests extended across clients; stale state, shell target, active turn, wrong namespace, duplicate session, confirmed-process outcomes; preserve Claude refusals |
