@@ -64,7 +64,7 @@ Reply with only one JSON: {"drop":[{"id":번호,"reason":"짧게"}],"merge":[{"i
 """
 
 TOPIC_PROMPT = """Below are memory fragments where keyword 「%s」 appears (date order, #번호 날짜 scope 출처: 내용).
-Tidy them into one topic memory. Only one JSON: {"premise":"지금 유효한 결론 1~2줄","premise_src":[근거 #번호],"covered":[이 주제 얘기만 있는 조각 #번호],"timeline":[{"what":"원문 표현을 그대로 짧게 옮긴 것","src":[#번호]}]}
+Tidy them into one topic memory, text in 한국어. Only one JSON: {"premise":"지금 유효한 결론 1~2줄","premise_src":[근거 #번호],"covered":[이 주제 얘기만 있는 조각 #번호],"timeline":[{"what":"원문 표현을 그대로 짧게 옮긴 것","src":[#번호]}]}
 - Extract only. Numbers·names·commits·「」 quotes in what·premise: only those actually written in that src fragment. No new numbers by calculation·estimate·interpretation.
 - No date or who (auto-attached from fragment numbers).
 - Use 「」 only when copying 原文 verbatim. Paraphrased → no 「」. No English words absent from 原文 (OFF etc.) either.

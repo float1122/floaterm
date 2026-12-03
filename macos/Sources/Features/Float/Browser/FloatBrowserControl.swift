@@ -84,7 +84,7 @@ enum FloatBrowserControl {
             // Never take keyboard focus: the user may be typing in the terminal.
             FloatFocusKeeper.keep(paneID: paneID) { model.show(loadingHomeIfEmpty: url == nil, focusAddress: false) }
             if let url { model.load(url) }
-            let reminder = tool == "browser_open" ? "\n다 쓰면 browser_close 를 불러." : ""
+            let reminder = tool == "browser_open" ? "\nDone with the browser → call browser_close." : ""
             waitForLoad(model, timeout: timeout(args)) { completion(.success(.init(text: state(model) + reminder))) }
 
         case "browser_state":
