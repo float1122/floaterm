@@ -10,7 +10,7 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
 Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
-in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands), **S5** = implemented in stage 5 (dashboard). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
+in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands), **S5** = implemented in stage 5 (dashboard), **S6** = implemented in stage 6 (settings). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
 until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
@@ -252,7 +252,7 @@ Responses to a request that passed check 3 are sealed with km2c (§5.3, m2c HTTP
 `Content-Type: application/octet-stream` and `X-FT-Seq: <seq>`. The plaintext is JSON.
 Errors before that point (and all pairing/session errors) are plain `application/json`.
 
-## 7. WebSocket — S1 (hello, ping), S2 (events, pane, panes), S3 (chat, asks)
+## 7. WebSocket — S1 (hello, ping), S2 (events, pane, panes), S3 (chat, asks), S6 (settings_changed)
 
 Open: `GET /v1/ws` with the §6 headers (empty body) and the usual RFC 6455 upgrade headers
 (`Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version: 13`).
@@ -280,7 +280,7 @@ Plaintext messages (JSON, field `t` = type):
 | `{"t":"sub","topic":"chat","cursor":"…"}` | `{"t":"chat","cursor":"…","message":{…}}` (message object of §10.8) | S3 |
 | `{"t":"sub","topic":"asks"}` | `{"t":"asks","asks":[…],"decisions":[…]}` (the full open lists of §10.9 and §10.10) at once, then again whenever either changes | S3 |
 | `{"t":"unsub","topic":"events\|pane\|panes\|chat\|asks"}` | — | S2 (S3 for chat, asks) |
-| — | `{"t":"settings_changed","revision":12}` | Later |
+| — | `{"t":"settings_changed","revision":12}` | S6 |
 | — | `{"t":"error","code":"…","message":"…"}` | S1 |
 
 Subscription rules:
@@ -395,7 +395,7 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/avatar` | read | S3 |
 | `GET /v1/practice` | read | S3b |
 | `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | S5 |
-| `GET /v1/settings`, `PATCH /v1/settings` | read / write | Later (stage 6) |
+| `GET /v1/settings`, `PATCH /v1/settings` | read / write | S6 |
 | `GET /v1/devices`, `DELETE /v1/devices/{id}` | read / write | Later |
 | `POST /v1/push/register` | write | Later |
 
@@ -860,19 +860,73 @@ chmod +x ~/.config/floaterm/dashboard.d/example.sh
 Or symlink the executable example using an absolute source path. Keep the filename `example.sh`
 so its key matches the JSON. This example contains only invented labels and fake values.
 
-### 10.12 Settings — Later
+### 10.12 Settings — S6
 
 `GET /v1/settings`:
 
 ```json
 {"schemaVersion":1,"revision":12,"groups":[{"id":"terminal","title":"Terminal","items":[
-  {"key":"scrollback","type":"int","value":10000,"range":[1000,100000],"writable":true},
-  {"key":"accountsSignedIn","type":"int","value":3,"writable":false}]}]}
+  {"key":"scrollbackLines","type":"int","value":10000,"range":[0,1000000],"writable":true},
+  {"key":"fontSize","type":"enum","value":"default","options":["default","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30","31","32","33","34","35","36"],"writable":true}]},
+  {"id":"status","title":"맥 상태","items":[{"key":"accountsSignedIn","type":"int","value":3,"writable":false}]}]}
 ```
 
-`type`: `bool`, `int`, `string`, `enum` (with `options`). `PATCH /v1/settings` (write) with header
-`If-Match: <revision>` and `{"changes":{"scrollback":20000}}` → `200 {"revision":13}` or
-`409 conflict {"latest":{…same as GET…}}`. Changes made on the Mac push `settings_changed` over the WebSocket.
+Both routes use §6 signing and sealing. GET is **read** grade; PATCH is **write** grade and requires the
+bio key (`X-FT-Key: b`), just like pane commands. A sign-key PATCH is refused before providers are read.
+
+`type`: `bool`, `int`, `string`, `enum` (string value with string `options`). `range`, when present, is
+an inclusive `[minimum,maximum]`. Values have exactly the declared type (JSON booleans are not integers).
+Unknown future item types are ignored by the phone. Public groups and stable keys:
+
+| Group | Keys | Writable |
+|---|---|---|
+| `terminal` | `scrollbackLines` (0…1000000), `scrollbackMegabytes` (0…1000), `showPaneHeader`, `fontSize`, `fontFamily`, `hangulFontFamily`, `autoCompact`, `autoCompactThreshold` (50…95), `autoCompactExclude` | Yes, through `FloatSettingsStore.save`, including the Mac UI's config reload |
+| `assistant` | `assistant.login`, `assistant.signup`, `assistant.purchase`, `assistant.send`, `assistant.post`, `assistant.organize`, `assistant.call`, `assistant.delete` | No; the public build only has a reader. Options: `ask`, `auto`, `off` |
+| `status` | `accountsSignedIn`, `cloudRegistered`, `ownerBotRegistered`, `peersCount`, `hostsCount`, `presetsCount` | No |
+
+`fontSize` uses `"default"` for the existing unset/Ghostty default, or `"8"`…`"36"`. Empty `fontFamily`
+restores the existing default; empty `hangulFontFamily` disables the existing map. `autoCompactExclude` uses
+the Mac UI's comma-separated representation and parsing. No setting defaults or meanings change.
+Font names use the Mac config's existing validation; strings are at most 4000 characters without control
+characters. String snapshots are scrubbed through the secret registry and FloatRedact; text containing
+path separators or `@` is masked entirely. Masked text is never automatically written back by the phone.
+Revision hashes cover the original snapshot so changes to masked text still advance the revision.
+
+Status contains **only** aggregate integers and booleans. `cloudRegistered` means at least one profile has
+the existing GitHub-connection marker file (checked by existence only). `ownerBotRegistered` reflects the
+existing built-in bot's connected state. No credential store is queried by these providers. No emails,
+tokens, keys, paths, account identities or host names are sent. Claude permission/approval settings are absent.
+
+`PATCH /v1/settings` requires a decimal `If-Match: <revision>` header and exactly
+`{"changes":{"scrollbackLines":20000}}` (1…32 distinct keys). Every key must exist, be writable, and match
+its type, range, options and provider validation. All providers prepare their changes before any apply;
+an invalid/read-only/unknown key rejects the entire batch with the existing `400 bad_request` body.
+Missing/malformed If-Match is also 400. A stale revision returns HTTP 409 with
+`{"error":{"code":"conflict","message":"changed meanwhile"},"latest":{…full GET body…}}`, without applying
+anything. Success is `200 {"revision":13}`. A successful PATCH advances the revision once, even for a no-op
+batch. Store or revision-file failures return 500; already committed providers are rolled back.
+
+The counter and snapshot hash persist privately in `mobile-settings.json` next to `mobile-devices.json`
+(file 600, directory 700); no setting values are stored there. Unchanged snapshots keep their revision,
+including after a restart. Mac terminal saves signal through `FloatSettingsStore.didSave`. Sources without
+a signal (assistant file and status sources) are compared on GET and each WebSocket tick. A difference
+advances the counter once. Every session receives unsolicited `settings_changed` with the current revision
+on its first tick and whenever that revision changes, even without topic subscriptions; the phone fetches
+the schema again. Disconnected phones fetch the current schema on opening Settings.
+An existing unreadable or corrupt revision file fails closed with 500 rather than resetting the counter.
+
+The phone batches edits into one frozen confirmation sheet and only then signs the PATCH with the bio key
+(Face ID). On 409 it replaces its displayed settings with `latest`, clears the refused edits, and shows
+「맥에서 바뀌었어, 다시 확인해 줘」. It does not automatically retry against the new revision. Phone-only
+connection and profile sections remain local. `-fake` and the existing `-FakeData YES` use made-up schema data.
+
+**Providers.** `FloatMobileSettingsGroup` supplies an ID, title, items snapshot, pure prepare/validation
+closure returning commit/rollback closures, and optional existing save notifications. Live operations are
+serialized on the main thread with Mac UI saves. Other builds may register extra groups through
+`FloatMobileEnvironment.settingsGroups` (or the registry's `register`) without changing server routes.
+Providers must use their existing save paths, leave their store unchanged on a failed commit, restore the
+captured state on rollback, and only expose allowlisted non-secret values. Auto-switch/auto-control groups
+are not part of this public build, and no stand-ins are created.
 
 ### 10.13 Devices — Later
 
@@ -911,6 +965,7 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 | `mobile_prompt_answer` | `by`, `pane`, `choice`, `result` (`ok`, `conflict`, `forbidden`, `not_found`, …). | S4 |
 | `mobile_resume` | `by`, `pane`, `result`. | S4 |
 | `mobile_switch_account` | `by`, `pane`, `profileID`, `result`. | S4 |
+| `mobile_settings_patch` | `by`, HTTP `result`; successful PATCHes also carry sorted changed `keys`. One event per PATCH reaching the settings handler, no values (including string values). | S6 |
 
 Reading the chat, asks, decisions or the avatar records nothing. Chat text lives only in the inbox and chat log
 files of §10.8. A code or CAPTCHA answer from the phone is not written to the inbox, the chat log, the event

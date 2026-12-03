@@ -164,6 +164,7 @@ struct FloatSettings: Equatable {
 
 /// Reads/writes `float.conf` and publishes the current settings.
 final class FloatSettingsStore: ObservableObject {
+    static let didSave = Notification.Name("FloatSettingsStore.didSave")
     static let shared = FloatSettingsStore(fileURL: FloatPaths.configFile)
 
     private static let logger = Logger(subsystem: "do.float.term", category: "settings")
@@ -171,9 +172,11 @@ final class FloatSettingsStore: ObservableObject {
     @Published private(set) var settings: FloatSettings
 
     let fileURL: URL
+    private let reload: () -> Void
 
-    init(fileURL: URL) {
+    init(fileURL: URL, reload: @escaping () -> Void = { (NSApp.delegate as? AppDelegate)?.ghostty.reloadConfig() }) {
         self.fileURL = fileURL
+        self.reload = reload
         if let text = try? String(contentsOf: fileURL, encoding: .utf8) {
             self.settings = FloatSettings.parse(text)
         } else {
@@ -192,7 +195,8 @@ final class FloatSettingsStore: ObservableObject {
     func save(_ next: FloatSettings) throws {
         try write(next)
         settings = next
-        (NSApp.delegate as? AppDelegate)?.ghostty.reloadConfig()
+        reload()
+        NotificationCenter.default.post(name: Self.didSave, object: self)
     }
 
     private func write(_ value: FloatSettings) throws {

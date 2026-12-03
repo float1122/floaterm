@@ -6,6 +6,7 @@ enum RemoteClientError: Error, Equatable {
     case server(status: Int, code: String)
     /// A pane command the Mac refused, with its reason to show as is (busy pane, changed prompt, §10.4–10.6).
     case refused(status: Int, code: String, reason: String)
+    case settingsConflict(RemoteSettings)
     /// Someone other than the Mac in the QR code answered (bad HMAC, fingerprint or confirm tag).
     case wrongMac
     case malformed
@@ -159,7 +160,8 @@ final class RemoteClient {
     }
 
     /// Builds one signed request (and seals its body). `write` = the bio key (Face ID).
-    func buildRequest(method: String, target: String, json: [String: Any]?, write: Bool) throws -> (bytes: Data, seq: UInt64, session: Session) {
+    func buildRequest(method: String, target: String, json: [String: Any]?, write: Bool,
+                      ifMatch: Int? = nil) throws -> (bytes: Data, seq: UInt64, session: Session) {
         let (current, seq) = try nextSeq()
         var body = Data()
         if let json {
@@ -171,24 +173,26 @@ final class RemoteClient {
         let headers = try RemoteProtocol.signedHeaders(device: mac.device, session: current.id, method: method, target: target, body: body,
                                                        ts: RemoteProtocol.timestamp(now()), nonce: RemoteProtocol.hex(RemoteProtocol.random(16)),
                                                        seq: seq, keyClass: write ? "b" : "n", sign: signer.sign)
-        let bytes = RemoteHTTPResponse.requestBytes(method: method, target: target, host: mac.host, port: mac.port, headers: headers,
+        let conditional = ifMatch.map { [("If-Match", String($0))] } ?? []
+        let bytes = RemoteHTTPResponse.requestBytes(method: method, target: target, host: mac.host, port: mac.port, headers: headers + conditional,
                                                     body: body, sealed: true)
         return (bytes, seq, current)
     }
 
     /// Sends a signed request and opens the sealed answer. Opens a new session once if the old one is gone.
-    func request(_ method: String, _ target: String, json: [String: Any]? = nil, write: Bool = false) async throws -> [String: Any] {
+    func request(_ method: String, _ target: String, json: [String: Any]? = nil, write: Bool = false,
+                 ifMatch: Int? = nil) async throws -> [String: Any] {
         if session == nil { try await openSession() }
         do {
-            return try await sendOnce(method, target, json: json, write: write)
+            return try await sendOnce(method, target, json: json, write: write, ifMatch: ifMatch)
         } catch RemoteClientError.server(401, let code) where code == "session_expired" || code == "session_unknown" {
             try await openSession()
-            return try await sendOnce(method, target, json: json, write: write)
+            return try await sendOnce(method, target, json: json, write: write, ifMatch: ifMatch)
         }
     }
 
-    private func sendOnce(_ method: String, _ target: String, json: [String: Any]?, write: Bool) async throws -> [String: Any] {
-        let built = try buildRequest(method: method, target: target, json: json, write: write)
+    private func sendOnce(_ method: String, _ target: String, json: [String: Any]?, write: Bool, ifMatch: Int?) async throws -> [String: Any] {
+        let built = try buildRequest(method: method, target: target, json: json, write: write, ifMatch: ifMatch)
         let response = try await transport(mac.host, mac.port, built.bytes)
         return try Self.openResponse(response, session: built.session, seq: built.seq)
     }
@@ -208,6 +212,11 @@ final class RemoteClient {
             object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] ?? [:]
         }
         guard (200..<300).contains(response.status) else {
+            if response.status == 409, errorCode(object) == "conflict",
+               response.header("content-type") == "application/octet-stream",
+               let latest = object["latest"] as? [String: Any], let settings = RemoteSettings(latest) {
+                throw RemoteClientError.settingsConflict(settings)
+            }
             if let reason = object["reason"] as? String, !reason.isEmpty {
                 throw RemoteClientError.refused(status: response.status, code: errorCode(object), reason: String(reason.prefix(500)))
             }

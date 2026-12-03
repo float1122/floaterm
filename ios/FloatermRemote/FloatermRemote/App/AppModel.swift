@@ -39,6 +39,10 @@ final class AppModel: ObservableObject {
     @Published var dashboardCards: [RemoteDashboardCard] = []
     @Published var dashboardProblem: String?
     @Published var dashboardLoading = false
+    @Published var settings: RemoteSettings?
+    @Published var settingsProblem: String?
+    @Published var settingsLoading = false
+    private var settingsRefreshAgain = false
     @Published var queue = ChatQueue.load()
     @Published var chatProblem: String?
     /// The owner's own service and admin links (phone only).
@@ -58,7 +62,7 @@ final class AppModel: ObservableObject {
     static let cardLines = 12
 
     init(arguments: UserDefaults = .standard) {
-        fakeData = arguments.bool(forKey: "FakeData")
+        fakeData = arguments.bool(forKey: "FakeData") || ProcessInfo.processInfo.arguments.contains("-fake")
         links = fakeData ? OwnerLinkStore(memory: FakeData.links) : OwnerLinkStore()
         if let mode = arguments.string(forKey: "ChatMode").flatMap(ChatMode.init) { chatMode = mode }
         if fakeData {
@@ -73,6 +77,7 @@ final class AppModel: ObservableObject {
             avatar = FakeData.avatars.first
             practice = FakeData.practice
             dashboardCards = FakeData.dashboard
+            settings = FakeData.settings
             queue = ChatQueue()
             if let pane = arguments.string(forKey: "OpenPane") {
                 openPane = pane
@@ -98,6 +103,67 @@ final class AppModel: ObservableObject {
             guard self.client === client else { return }
             dashboardProblem = Self.describe(error)
         }
+    }
+
+    func loadSettings() async {
+        if fakeData { if settings == nil { settings = FakeData.settings }; return }
+        guard let client, !locked else { return }
+        guard !settingsLoading else { settingsRefreshAgain = true; return }
+        settingsLoading = true
+        defer {
+            settingsLoading = false
+            if settingsRefreshAgain {
+                settingsRefreshAgain = false
+                Task { await self.loadSettings() }
+            }
+        }
+        do {
+            let latest = try await client.settings()
+            guard self.client === client, !locked else { return }
+            if settings == nil || latest.revision >= (settings?.revision ?? 0) { settings = latest }
+        } catch {
+            guard self.client === client else { return }
+            settingsProblem = Self.describe(error)
+        }
+    }
+
+    /// Conflict snapshots are already authenticated and decoded by RemoteClient.
+    func settingsConflicted(_ latest: RemoteSettings) {
+        if settings == nil || latest.revision >= (settings?.revision ?? 0) { settings = latest }
+        settingsProblem = RemoteSettings.conflictMessage
+    }
+
+    func saveSettings(revision: Int, changes: [String: RemoteSettingValue], target: PairedMac? = nil) async -> String? {
+        guard target == nil || target == mac else { return "맥 연결이 바뀌었어, 다시 확인해 줘" }
+        guard !changes.isEmpty, changes.count <= 32, !locked else { return "설정 변경을 다시 확인해 줘" }
+        if fakeData {
+            guard var next = settings, next.revision == revision else {
+                settingsProblem = RemoteSettings.conflictMessage
+                return RemoteSettings.conflictMessage
+            }
+            for group in next.groups.indices {
+                for item in next.groups[group].items.indices {
+                    let setting = next.groups[group].items[item]
+                    if setting.writable, let value = changes[setting.key] { next.groups[group].items[item].value = value }
+                }
+            }
+            next.revision += 1
+            settings = next
+            settingsProblem = nil
+            return nil
+        }
+        guard let client, link == .connected else { return "맥에 연결돼 있지 않아" }
+        do {
+            _ = try await client.patchSettings(revision: revision, changes: changes)
+            guard self.client === client, !locked else { return "연결이 바뀌었어, 다시 확인해 줘" }
+            settingsProblem = nil
+            await loadSettings()
+            return nil
+        } catch RemoteClientError.settingsConflict(let latest) {
+            guard self.client === client, !locked else { return "연결이 바뀌었어, 다시 확인해 줘" }
+            settingsConflicted(latest)
+            return RemoteSettings.conflictMessage
+        } catch { return Self.describeCommand(error) }
     }
 
     // MARK: Lock (Face ID or passcode each time the app opens, §2)
@@ -184,11 +250,17 @@ final class AppModel: ObservableObject {
         panes = []
         dashboardCards = []
         dashboardProblem = nil
+        settings = nil
+        settingsProblem = nil
         link = .unpaired
     }
 
     func paired(_ mac: PairedMac) {
         try? mac.save()
+        if self.mac != mac {
+            settings = nil
+            settingsProblem = nil
+        }
         self.mac = mac
         locked = false
         connect()
@@ -244,6 +316,10 @@ final class AppModel: ObservableObject {
         case "asks":
             asks = (message["asks"] as? [[String: Any]] ?? []).compactMap(RemoteAsk.init)
             decisions = (message["decisions"] as? [[String: Any]] ?? []).compactMap(RemoteDecision.init)
+        case "settings_changed":
+            if let revision = RemoteSetting.integer(message["revision"]), revision > (settings?.revision ?? -1) {
+                Task { await self.loadSettings() }
+            }
         default:
             break
         }

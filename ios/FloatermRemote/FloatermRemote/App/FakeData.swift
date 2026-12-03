@@ -2,6 +2,33 @@ import Foundation
 
 /// Made-up panes for previews and screenshots (`-FakeData YES`). No network, no keys.
 enum FakeData {
+    static let settings = RemoteSettings([
+        "schemaVersion": 1, "revision": 1, "groups": [
+            ["id": "terminal", "title": "터미널", "items": [
+                ["key": "scrollbackLines", "type": "int", "value": 10000, "range": [0, 1000000], "writable": true],
+                ["key": "scrollbackMegabytes", "type": "int", "value": 20, "range": [0, 1000], "writable": true],
+                ["key": "showPaneHeader", "type": "bool", "value": true, "writable": true],
+                ["key": "fontSize", "type": "enum", "value": "default", "options": ["default"] + (8...36).map(String.init), "writable": true],
+                ["key": "fontFamily", "type": "string", "value": "", "writable": true],
+                ["key": "hangulFontFamily", "type": "string", "value": "Apple SD Gothic Neo", "writable": true],
+                ["key": "autoCompact", "type": "bool", "value": true, "writable": true],
+                ["key": "autoCompactThreshold", "type": "int", "value": 80, "range": [50, 95], "writable": true],
+                ["key": "autoCompactExclude", "type": "string", "value": "controller", "writable": true],
+            ]],
+            ["id": "assistant", "title": "비서 모드", "items": ["login", "signup", "purchase", "send", "post", "organize", "call", "delete"].map {
+                ["key": "assistant." + $0, "type": "enum", "value": ["login", "organize"].contains($0) ? "auto" : "ask",
+                 "options": ["ask", "auto", "off"], "writable": false] as [String: Any]
+            }],
+            ["id": "status", "title": "맥 상태", "items": [
+                ["key": "accountsSignedIn", "type": "int", "value": 3, "writable": false],
+                ["key": "cloudRegistered", "type": "bool", "value": true, "writable": false],
+                ["key": "ownerBotRegistered", "type": "bool", "value": false, "writable": false],
+                ["key": "peersCount", "type": "int", "value": 2, "writable": false],
+                ["key": "hostsCount", "type": "int", "value": 1, "writable": false],
+                ["key": "presetsCount", "type": "int", "value": 4, "writable": false],
+            ]],
+        ],
+    ])!
     static let mac = PairedMac(host: "mac.example-tailnet.ts.net", port: 47_822, name: "Work Mac", device: "0123456789abcdef",
                                macKx: "", expiresAt: "2027-03-01T00:00:00Z")
 

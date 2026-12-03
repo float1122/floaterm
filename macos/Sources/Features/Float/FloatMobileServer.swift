@@ -120,6 +120,9 @@ struct FloatMobileEnvironment {
     var dashboardTodos: () -> [[String: Any]] = { [] }
     var dashboardHosts: () -> [[String: Any]] = { [] }
     var dashboardPeerCount: () -> Int = { 0 }
+    /// Composed by each build. Unit tests default to no providers and never open user settings.
+    var settingsGroups: () -> [FloatMobileSettingsGroup] = { [] }
+    var settingsOnMain = false
     /// False in unit tests: no socket is opened.
     var listens = true
 
@@ -172,6 +175,8 @@ struct FloatMobileEnvironment {
         }
         env.prompt = { FloatMobileLiveCommands.prompt(paneID: $0) }
         env.profiles = { FloatMobileLiveCommands.profiles() }
+        env.settingsGroups = { FloatMobileSettingsGroup.publicGroups() }
+        env.settingsOnMain = true
         env.eventsEnd = {
             let attributes = try? FileManager.default.attributesOfItem(atPath: FloatEventLog.shared.file.path)
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
@@ -239,6 +244,7 @@ final class FloatMobileSession {
     var usedSeqs: Set<UInt64> = []
     var wsSeq: UInt64 = 0
     var subscriptions = FloatMobileSubscriptions()
+    var settingsRevision: Int?
     weak var socket: FloatMobileConnection?
 
     init(id: String, device: String, keys: FloatMobileProtocol.SessionKeys, now: Date) {
@@ -341,10 +347,15 @@ final class FloatMobileServer {
     /// clientIDs of sends that went through (a retry never types twice).
     let sentBook = FloatMobileSentBook()
     let dashboard = FloatMobileDashboard()
+    let settings: FloatMobileSettings
 
     init(environment: FloatMobileEnvironment) {
         env = environment
         file = FloatMobileDeviceFile.load(environment.devicesFile)
+        let groups = environment.settingsOnMain && !Thread.isMainThread
+            ? DispatchQueue.main.sync { environment.settingsGroups() } : environment.settingsGroups()
+        settings = FloatMobileSettings(file: environment.devicesFile.deletingLastPathComponent().appendingPathComponent("mobile-settings.json"),
+                                       groups: groups, onMain: environment.settingsOnMain, scrub: environment.scrub)
     }
 
     private func locked<T>(_ body: () -> T) -> T {
@@ -880,8 +891,8 @@ final class FloatMobileServer {
         case ("GET", 1, "avatar"): return ("avatar", .read, true)
         case ("GET", 1, "practice"): return ("practice", .read, true)
         case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, true)
-        case ("GET", 1, "settings"): return ("settings", .read, false)
-        case ("PATCH", 1, "settings"): return ("settings_patch", .write, false)
+        case ("GET", 1, "settings"): return ("settings", .read, true)
+        case ("PATCH", 1, "settings"): return ("settings_patch", .write, true)
         case ("GET", 1, "devices"): return ("devices", .read, false)
         case ("DELETE", 2, "devices"): return ("device_delete", .write, false)
         case ("POST", 2, "push") where rest[1] == "register": return ("push_register", .write, false)
@@ -1003,6 +1014,17 @@ final class FloatMobileServer {
         case "dashboard":
             let key = request.path.split(separator: "/").dropFirst(2).first.map(String.init)
             let answer = dashboard.answer(key: key, environment: env)
+            return sealed(answer.status, answer.body)
+        case "settings":
+            let answer = settings.get()
+            return sealed(answer.status, answer.body)
+        case "settings_patch":
+            let answer = settings.patch(ifMatch: request.header("if-match"), payload: payload)
+            let keys = (payload["changes"] as? [String: Any]).map { Array($0.keys).sorted() } ?? []
+            // Invalid request keys are untrusted too. Record only keys present in the public schema on success.
+            var fields: [String: Any] = ["by": "mobile:" + device.id8, "result": answer.status]
+            if answer.status == 200 { fields["keys"] = keys }
+            env.record("mobile_settings_patch", fields)
             return sealed(answer.status, answer.body)
         case "practice":
             let answer = practiceAnswer(query: request.query)
@@ -1355,9 +1377,18 @@ final class FloatMobileServer {
     func wsTick(_ session: FloatMobileSession) -> [Data] {
         let now = env.now()
         let subs = locked { session.subscriptions }
-        guard !subs.isEmpty else { return [] }
         var out: [Data] = []
         func push(_ result: WSResult) { if case .reply(let data) = result { out.append(data) } }
+
+        if let revision = settings.revision() {
+            let send = locked { () -> Bool in
+                guard session.settingsRevision != revision else { return false }
+                session.settingsRevision = revision
+                return true
+            }
+            if send { push(wsFrame(["t": "settings_changed", "revision": revision], session: session)) }
+        }
+        guard !subs.isEmpty else { return out }
 
         if let pane = subs.pane, now.timeIntervalSince(pane.checkedAt ?? .distantPast) >= FloatMobileSubscriptions.paneEvery {
             locked { session.subscriptions.pane?.checkedAt = now }
