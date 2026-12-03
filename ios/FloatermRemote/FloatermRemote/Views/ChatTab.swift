@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
 
 /// 대화 tab: the first screen. Top switch 「대화하기 | 화면으로 보기」.
 struct ChatTab: View {
@@ -103,10 +105,10 @@ struct ConversationView: View {
                                 }
                         }
                         ForEach(model.queue.due(now: Date())) { item in
-                            QueuedRow(text: item.text, note: "보내는 중").listRowSeparator(.hidden)
+                            QueuedRow(text: item.attachment.map { $0.name + " · " + $0.sizeLabel + "\n" } .map { $0 + item.text } ?? item.text, note: "보내는 중").listRowSeparator(.hidden)
                         }
                         ForEach(model.queue.stale(now: Date())) { item in
-                            QueuedRow(text: item.text, note: "하루 넘게 못 보냈어").listRowSeparator(.hidden)
+                            QueuedRow(text: item.attachment.map { $0.name + " · " + $0.sizeLabel + "\n" } .map { $0 + item.text } ?? item.text, note: "하루 넘게 못 보냈어").listRowSeparator(.hidden)
                                 .swipeActions {
                                     Button("다시 보내기") { model.resend(item.clientID) }.tint(.blue)
                                     Button("버리기", role: .destructive) { model.drop(item.clientID) }
@@ -143,6 +145,13 @@ struct ConversationView: View {
                 replyTo = nil
             }
         }
+        .task {
+            while !Task.isCancelled {
+                model.queue.expireFiles(now: Date())
+                if !model.fakeData { model.queue.save() }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
         .onChange(of: dictation.text) { _, text in if !text.isEmpty { draft = text } }
     }
     private func scrollNotification(_ proxy: ScrollViewProxy) -> Bool {
@@ -175,6 +184,10 @@ struct MessageRow: View {
                 Spacer(minLength: 48)
             }
             VStack(alignment: message.isController ? .leading : .trailing, spacing: 2) {
+                if let attachment = message.attachment {
+                    Label(attachment.name + " · " + attachment.sizeLabel, systemImage: attachment.icon)
+                        .font(.subheadline).padding(10).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
                 Text(message.text)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -309,9 +322,27 @@ struct Composer: View {
     @Binding var replyTo: RemoteChatMessage?
     @ObservedObject var dictation: Dictation
     let send: () -> Void
+    @EnvironmentObject private var model: AppModel
+    @State private var photo: PhotosPickerItem?
+    @State private var showDocuments = false
+    @State private var pending: Data?
+    @State private var pendingName = ""
+    @State private var pendingType = ""
+    @State private var attachmentProblem: String?
 
     var body: some View {
         VStack(spacing: 4) {
+            if let pending {
+                HStack {
+                    if pendingType.hasPrefix("image/"), let image = UIImage(data: pending) {
+                        Image(uiImage: image).resizable().scaledToFit().frame(width: 60, height: 60)
+                    }
+                    Label(pendingName, systemImage: pendingType.hasPrefix("image/") ? "photo" : "doc").lineLimit(1)
+                    Spacer()
+                    Button("취소") { self.pending = nil }
+                }
+            }
+            if let attachmentProblem { Text(attachmentProblem).font(.caption).foregroundStyle(.orange) }
             if let replyTo {
                 HStack {
                     Text("답장: " + replyTo.text).lineLimit(1).font(.caption).foregroundStyle(.secondary)
@@ -322,6 +353,10 @@ struct Composer: View {
             if !dictation.supportsOnDevice { Text(Dictation.unsupportedNote).font(.caption).foregroundStyle(.secondary) }
             if let problem = dictation.problem { Text(problem).font(.caption).foregroundStyle(.orange) }
             HStack(alignment: .bottom, spacing: 8) {
+                PhotosPicker(selection: $photo, matching: .images, preferredItemEncoding: .current) {
+                    Image(systemName: "photo.badge.plus")
+                }.accessibilityLabel("사진 첨부")
+                Button { showDocuments = true } label: { Image(systemName: "paperclip") }.accessibilityLabel("파일 첨부")
                 Button { dictation.toggle() } label: {
                     Image(systemName: dictation.listening ? "stop.circle.fill" : "mic.fill").font(.title3)
                 }
@@ -332,16 +367,49 @@ struct Composer: View {
                     .textFieldStyle(.roundedBorder)
                 Button {
                     dictation.stop()
-                    send()
+                    if let pending {
+                        if model.sendFile(name: pendingName, type: pendingType, data: pending, caption: draft) {
+                            self.pending = nil; draft = ""; replyTo = nil
+                        }
+                    } else { send() }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                 }
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(pending == nil && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel("보내기")
             }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
         .background(.bar)
+        .fileImporter(isPresented: $showDocuments, allowedContentTypes: [.pdf, .plainText]) { result in
+            do {
+                let url = try result.get()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard RemoteAttachment.accepts(size: size) else { attachmentProblem = "파일은 50 MiB까지 보낼 수 있어"; return }
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let bytes = try handle.read(upToCount: RemoteAttachment.maxSize + 1) ?? Data()
+                select(bytes, name: url.lastPathComponent, type: url.pathExtension.lowercased() == "pdf" ? "application/pdf" : "text/plain")
+            } catch { attachmentProblem = "파일을 열지 못했어" }
+        }
+        .onChange(of: photo) { _, item in
+            Task {
+                do {
+                    guard let item, let bytes = try await item.loadTransferable(type: Data.self) else { return }
+                    let supported = item.supportedContentTypes
+                    let type = supported.first { ["image/jpeg", "image/png", "image/heic", "image/gif", "image/webp"].contains($0.preferredMIMEType ?? "") }
+                    guard let type, let mime = type.preferredMIMEType else { attachmentProblem = "지원하지 않는 사진 형식이야"; return }
+                    select(bytes, name: "photo." + (type.preferredFilenameExtension ?? "heic"), type: mime)
+                } catch { attachmentProblem = "사진을 열지 못했어" }
+            }
+        }
+    }
+
+    private func select(_ bytes: Data, name: String, type: String) {
+        guard RemoteAttachment.accepts(size: bytes.count) else { attachmentProblem = "파일은 50 MiB까지 보낼 수 있어"; return }
+        pending = bytes; pendingName = name; pendingType = type; attachmentProblem = nil
     }
 }

@@ -110,3 +110,58 @@ final class AppModelChatTests: XCTestCase {
         XCTAssertTrue(model.messages.filter { !$0.isController }.allSatisfy { $0.state == "read" })
     }
 }
+
+final class RemoteAttachmentTests: XCTestCase {
+    func testLimitsAndBubbleModel() throws {
+        XCTAssertTrue(RemoteAttachment.accepts(size: 50 * 1024 * 1024))
+        XCTAssertFalse(RemoteAttachment.accepts(size: 50 * 1024 * 1024 + 1))
+        XCTAssertFalse(RemoteAttachment.accepts(size: -1))
+        let message = try XCTUnwrap(RemoteChatMessage(["id": "a1", "from": "owner", "text": "", "attachment": ["name": "photo.heic", "type": "image/heic", "size": 12]]))
+        XCTAssertEqual(message.attachment?.icon, "photo")
+        XCTAssertEqual(message.attachment?.name, "photo.heic")
+        XCTAssertFalse(message.attachment?.sizeLabel.isEmpty ?? true)
+        XCTAssertEqual(RemoteHTTP.responseTimeout(for: Data("POST /v1/chat/files HTTP/1.1\r\n".utf8)), 130)
+        XCTAssertEqual(RemoteHTTP.responseTimeout(for: Data("POST /v1/chat/messages HTTP/1.1\r\n".utf8)), 15)
+    }
+
+    func testAttachmentQueuePersistenceSuccessAndExpiry() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("attachment-\(UUID().uuidString)/queue.json")
+        let now = Date()
+        var queue = ChatQueue()
+        XCTAssertTrue(queue.addFile(name: "x.txt", type: "text/plain", data: Data("hello".utf8), text: "caption", now: now, clientID: "file-0001"))
+        queue.save(to: url)
+        var loaded = ChatQueue.load(from: url, now: now)
+        XCTAssertEqual(loaded, queue)
+        XCTAssertEqual(loaded.items.first?.fileData, Data("hello".utf8))
+        loaded.sent("file-0001")
+        loaded.save(to: url)
+        XCTAssertTrue(ChatQueue.load(from: url, now: now).items.isEmpty)
+        queue.save(to: url)
+        XCTAssertTrue(ChatQueue.load(from: url, now: now.addingTimeInterval(ChatQueue.staleAfter)).items.isEmpty)
+        XCTAssertTrue(ChatQueue.load(from: url, now: now).items.isEmpty)
+    }
+
+    func testTotalQueueBudget() {
+        var queue = ChatQueue()
+        let data = Data(repeating: 120, count: RemoteAttachment.maxSize)
+        let now = Date()
+        for _ in 0..<4 { XCTAssertTrue(queue.addFile(name: "x.txt", type: "text/plain", data: data, text: "", now: now)) }
+        XCTAssertFalse(queue.addFile(name: "x.txt", type: "text/plain", data: Data([120]), text: "", now: now))
+        queue.expireFiles(now: now.addingTimeInterval(ChatQueue.staleAfter))
+        XCTAssertTrue(queue.items.isEmpty)
+    }
+}
+
+extension RemoteAttachmentTests {
+    func testFileRequestContainsOnlyProtocolKeysAndUnchangedHEICBytes() throws {
+        var queue = ChatQueue()
+        let original = Data([0, 0, 0, 24]) + Data("ftypheic".utf8)
+        XCTAssertTrue(queue.addFile(name: "photo.heic", type: "image/heic", data: original, text: "", now: Date(), clientID: "request-0001"))
+        let body = try XCTUnwrap(queue.items.first).filePayload()
+        XCTAssertEqual(Set(body.keys), ["name", "type", "data", "text", "clientID"])
+        XCTAssertEqual(body["type"] as? String, "image/heic")
+        XCTAssertEqual(Data(base64Encoded: try XCTUnwrap(body["data"] as? String)), original)
+        XCTAssertNil(body["replyTo"])
+        XCTAssertNil(body["file"])
+    }
+}

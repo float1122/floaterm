@@ -59,7 +59,19 @@ extension AppModel {
         Task { await flushQueue() }
     }
 
+    func sendFile(name: String, type: String, data: Data, caption: String) -> Bool {
+        guard RemoteAttachment.accepts(size: data.count) else { chatProblem = "파일은 50 MiB까지 보낼 수 있어"; return false }
+        guard queue.addFile(name: name, type: type, data: data, text: caption, now: Date()) else {
+            chatProblem = "대기 파일은 200 MiB까지야. 글은 4000자까지 써 줘"; return false
+        }
+        if !fakeData { queue.save() }
+        Task { await flushQueue() }
+        return true
+    }
+
     func flushQueue() async {
+        queue.expireFiles(now: Date())
+        if !fakeData { queue.save() }
         guard !fakeData, !sending, let client, link == .connected else { return }
         sending = true
         defer { sending = false }

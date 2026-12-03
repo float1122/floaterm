@@ -353,6 +353,7 @@ final class FloatMobileServer {
     private var rejected: [String: Date] = [:]
     private var sessions: [String: FloatMobileSession] = [:]
     private var sessionCounter: UInt64 = 0
+    private var largeUploadInFlight = false
     private var books: [String: FloatMobileDeviceBook] = [:]
     private var lastSeen: [String: Date] = [:]
     private var connections: [ObjectIdentifier: FloatMobileConnection] = [:]
@@ -916,7 +917,7 @@ final class FloatMobileServer {
         case ("GET", 2, "chat") where rest[1] == "search": return ("chat_search", .read, true)
         // An owner message reaches the controller's inbox: only with the biometric key.
         case ("POST", 2, "chat") where rest[1] == "messages": return ("chat_messages", .write, true)
-        case ("POST", 2, "chat") where rest[1] == "files": return ("chat_files", .write, false)
+        case ("POST", 2, "chat") where rest[1] == "files": return ("chat_files", .write, true)
         case ("POST", 2, "chat") where rest[1] == "ack": return ("chat_ack", .chat, true)
         case ("GET", 1, "asks"), ("GET", 1, "decisions"): return (rest[0], .read, true)
         case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
@@ -1040,7 +1041,7 @@ final class FloatMobileServer {
         case "events":
             let answer = eventsAnswer(query: request.query)
             return sealed(answer.status, answer.body)
-        case "chat", "chat_search", "chat_messages", "chat_ack", "decisions", "decisions_answer":
+        case "chat", "chat_search", "chat_files", "chat_messages", "chat_ack", "decisions", "decisions_answer":
             let answer = chatAnswer(route.name, path: request.path, query: request.query, payload: payload, by: "mobile:" + device.id8)
             return sealed(answer.status, answer.body)
         case "asks":
@@ -1152,6 +1153,23 @@ final class FloatMobileServer {
             if let before = query["before"], !FloatMobileChat.isValidID(before) { return bad }
             let found = chat.search(q, before: query["before"], limit: limit)
             return (200, ["messages": found.messages, "more": found.more])
+        case "chat_files":
+            guard Set(payload.keys).isSubset(of: ["name", "type", "data", "text", "clientID"]),
+                  let display = payload["name"] as? String, let type = payload["type"] as? String,
+                  let encoded = payload["data"] as? String, let clientID = payload["clientID"] as? String,
+                  payload["text"] == nil || payload["text"] is String else { return bad }
+            switch chat.postFile(name: display, type: type, encoded: encoded, text: payload["text"] as? String ?? "", clientID: clientID,
+                                 scrub: env.scrub, orphan: { self.env.record("mobile_chat_file_orphan", ["count": 1]) }) {
+            case .created(let message):
+                accepted = true
+                let attachment = message["attachment"] as? [String: Any] ?? [:]
+                env.record("mobile_chat_file", ["by": by, "type": type, "size": attachment["size"] ?? 0])
+                return (201, ["message": message])
+            case .existing(let message): accepted = true; return (200, ["message": message, "duplicate": true])
+            case .invalid: return bad
+            case .failed:
+                return (500, FloatMobileError.internalError.body)
+            }
         case "chat_messages":
             guard Set(payload.keys).isSubset(of: ["text", "replyTo", "clientID"]), let text = payload["text"] as? String,
                   payload["replyTo"] == nil || payload["replyTo"] is String, payload["clientID"] == nil || payload["clientID"] is String
@@ -1592,6 +1610,23 @@ final class FloatMobileServer {
         }
     }
 
+    /// Resource admission only; handle still performs every signature, grade and replay check.
+    func beginLargeUpload(_ head: FloatMobileRequest) -> Result<Bool, FloatMobileError> {
+        let now = env.now()
+        return locked {
+            guard let deviceID = head.header("x-ft-device"), let device = deviceLocked(deviceID),
+                  !device.isExpired(now: now), let sessionID = head.header("x-ft-session"), !sessionID.isEmpty,
+                  let session = sessions[sessionID], session.device == deviceID, session.isAlive(now: now) else {
+                return .success(false)
+            }
+            guard !largeUploadInFlight else { return .failure(.rateLimited) }
+            largeUploadInFlight = true
+            return .success(true)
+        }
+    }
+
+    func endLargeUpload() { locked { largeUploadInFlight = false } }
+
     func wsClosed(_ session: FloatMobileSession, connection: FloatMobileConnection) {
         locked { if session.socket === connection { session.socket = nil } }
         env.record("mobile_ws_close", ["by": "mobile:" + session.device.prefix(8)])
@@ -1691,7 +1726,7 @@ final class FloatMobileListener {
             close(client)
         }
         let request: FloatMobileRequest
-        switch readRequest(client, deadline: Date().addingTimeInterval(readDeadline)) {
+        switch readRequest(client, deadline: Date().addingTimeInterval(readDeadline), server: server) {
         case .success(let parsed): request = parsed
         case .failure(let error):
             if error != .unavailable { connection.write(FloatMobileResponse.error(error).serialized()) }
@@ -1708,23 +1743,44 @@ final class FloatMobileListener {
     }
 
     /// Reads one request within the deadline; `.unavailable` means the peer went away (nothing to answer).
-    static func readRequest(_ fd: Int32, deadline: Date) -> Result<FloatMobileRequest, FloatMobileError> {
+    static func readRequest(_ fd: Int32, deadline: Date, server: FloatMobileServer? = nil) -> Result<FloatMobileRequest, FloatMobileError> {
+        var effectiveDeadline = deadline
+        var largeWindow = false
+        defer { if largeWindow { server?.endLargeUpload() } }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
+        var headRead = false
         var limit = FloatMobileProtocol.maxHeaderBytes + 1
         while true {
-            if let parsed = FloatMobileRequest.parse(data) { return parsed }
-            if case .done(_, let headerLength, let contentLength) = FloatMobileRequest.parseHead(data) {
-                limit = headerLength + contentLength
+            if !headRead {
+                switch FloatMobileRequest.parseHead(data) {
+                case .needMore: break
+                case .invalid(let error): return .failure(error)
+                case .done(let head, let headerLength, let contentLength):
+                    if head.method == "POST", head.target == "/v1/chat/files" {
+                        switch server?.beginLargeUpload(head) ?? .success(false) {
+                        case .failure(let error): return .failure(error)
+                        case .success(let granted): largeWindow = granted
+                        }
+                        if largeWindow { effectiveDeadline = deadline.addingTimeInterval(110) }
+                    }
+                    let bodyCap = largeWindow ? FloatMobileChat.maxFileBody : FloatMobileProtocol.maxBodyBytes
+                    guard contentLength <= bodyCap else { return .failure(.tooLarge) }
+                    limit = headerLength + contentLength
+                    headRead = true
+                }
+            }
+            if headRead, data.count == limit {
+                return FloatMobileRequest.parse(data) ?? .failure(.badRequest)
             }
             guard data.count < limit else { return .failure(.tooLarge) }
-            let wait = FloatPeerListener.remaining(deadline)
+            let wait = FloatPeerListener.remaining(effectiveDeadline)
             guard wait > 0 else { return .failure(data.isEmpty ? .unavailable : .badRequest) }
             var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let ready = poll(&poller, 1, wait)
             if ready < 0, errno == EINTR { continue }
             guard ready > 0 else { return .failure(data.isEmpty ? .unavailable : .badRequest) }
-            let count = read(fd, &buffer, min(buffer.count, limit - data.count))
+            let count = read(fd, &buffer, min(headRead ? buffer.count : 1, limit - data.count))
             if count < 0, errno == EAGAIN || errno == EINTR { continue }
             guard count > 0 else { return .failure(.unavailable) }
             data.append(contentsOf: buffer[0..<count])

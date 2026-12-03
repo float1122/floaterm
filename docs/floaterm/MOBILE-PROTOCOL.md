@@ -359,7 +359,7 @@ Body: `{"error":{"code":"<code>","message":"<short human text>"}}`. Messages nev
 | Connections | 8 at once, 2 per source address; extra connections are closed before a byte is read |
 | Request read | whole request (line, headers, body) within 10 s |
 | Header block | 8 KiB |
-| Body | 64 KiB (except `POST /v1/chat/files`: 50 MiB, later stage) |
+| Body | 64 KiB; only exact `POST /v1/chat/files`: 69,970,604 bytes sealed (base64 + 64 KiB metadata/tag budget), decoded file ≤ 50 MiB |
 | Requests | 120 per minute per device |
 | Sessions | 4 live per device; 30 new sessions per hour per device |
 | Pairing | 10-minute one-time code; 5 wrong codes per address → 1 h lock; 20 wrong in total → invite discarded; 10 attempts per address per hour |
@@ -399,7 +399,7 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/chat`, `GET /v1/chat/search` | read | S3 |
 | `POST /v1/chat/messages` | write | S3 |
 | `POST /v1/chat/ack` | chat | S3 |
-| `POST /v1/chat/files` | write | Later |
+| `POST /v1/chat/files` | write | S10 |
 | `GET /v1/asks`, `POST /v1/asks/{id}/answer` | read / write | S3 |
 | `GET /v1/decisions`, `POST /v1/decisions/{id}/answer` | read / write | S3 |
 | `GET /v1/avatar` | read | S3 |
@@ -618,9 +618,25 @@ Endpoints:
 - `POST /v1/chat/ack` (chat grade) → `{"upTo":"c1736931605000a1b2"}` → `200 {}`; an id not in the chat log →
   `404 not_found`. The ack only moves forward. A local program that also sends the reply on another channel can
   read the ack file to see whether the phone has shown it.
-- `POST /v1/chat/files` — Later (answers `501 not_implemented`). Planned body:
+- `POST /v1/chat/files` — **S10 implemented**, write, biometric key. Sealed body (only these keys):
   `{"name":"photo.jpg","type":"image/jpeg","data":"<b64>","text":"optional caption","clientID":"<id>"}`,
-  file at most 50 MiB, type from an allow-list (images, PDF, plain text). The Mac picks the stored file name.
+  `name`, `type`, `data` and `clientID` are required; caption `text` is optional (empty allowed, ≤ 4000 characters).
+  Decoded file ≤ 50 MiB. Allowed types: image/jpeg, image/png, image/heic, image/gif, image/webp,
+  application/pdf, text/plain. Magic bytes must match the declaration; plain text must be UTF-8 without NUL.
+  The exact route alone allows a sealed body up to 69,970,604 bytes and a 120-second whole-request read
+  window; all other routes retain 64 KiB and 10 seconds. Content-Length is checked before reading the body.
+  All §6 checks precede decryption. Responses and 7-day clientID deduplication match chat/messages.
+
+  Storage is `<inbox folder>/files/a<n>-<random hex>.<sniffed extension>`. The folder must be owner-owned
+  mode 700 and cannot be a symlink; path components are opened without following symlinks. Files are mode
+  600, created with O_CREAT|O_EXCL|O_NOFOLLOW, written and fsynced. The supplied name never enters a path:
+  only its redacted display form (controls and `/` removed, trimmed, ≤ 120 characters) is retained.
+  Inbox lines additionally contain `file` (absolute stored path), `file_name`, `file_type`, `file_size`;
+  `text` is the caption. Chat log and phone messages contain `attachment: {name,type,size}` with no path
+  (phone messages without a file contain `attachment:null`). There is no download route.
+  The file is written first, then inbox, then chat log. Failed publication rolls back appended log bytes;
+  files are retained as orphans, with only a count recorded in `mobile_chat_file_orphan`.
+  Success records only `mobile_chat_file {by,type,size}`. Names, captions, paths and contents never enter events.
 
 **Owner text reaches the inbox only after every §6 check passed with the bio key.** A bad signature, the sign
 key used for this write, a replayed nonce or `seq`, an expired or revoked device all fail before the body is
@@ -630,7 +646,12 @@ opened, and the inbox is not touched.
 stored with complete file protection (encrypted while the phone is locked) and sends them in order when it
 reconnects. Each item carries a `clientID` (UUID made once, when the owner presses send). The Mac drops a
 repeated `clientID` (above), so a resend never makes a second copy. Queued items older than 24 hours are not sent
-on their own: the phone shows them for the owner to resend (same `clientID`) or drop.
+on their own: the phone shows text messages for the owner to resend (same `clientID`) or drop.
+S10 attachments use the same ordered queue and biometric send, retain original image bytes (including HEIC),
+with a total decoded attachment budget of 200 MiB. The queue file uses complete file protection. Attachment
+bytes are removed from the queue after success or 24-hour expiry (at load, send and while the chat is visible);
+expired attachments cannot be resent. Other files are never deleted. PhotosPicker and the PDF/plain-text
+picker show a preview with optional caption; files over 50 MiB show 「파일은 50 MiB까지 보낼 수 있어」.
 
 ### 10.9 Owner-action requests ("asks") — S3
 

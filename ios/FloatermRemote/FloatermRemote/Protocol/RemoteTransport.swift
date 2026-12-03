@@ -68,6 +68,7 @@ enum RemoteHTTP {
     static func responseTimeout(for request: Data) -> TimeInterval {
         let line = String(decoding: request.prefix(1024), as: UTF8.self).components(separatedBy: "\r\n")[0]
         let parts = line.split(separator: " ")
+        if parts.count == 3, parts[0] == "POST", parts[1] == "/v1/chat/files" { return 130 }
         guard parts.count == 3, parts[0] == "GET" else { return timeout }
         let path = parts[1].split(separator: "?", maxSplits: 1).first ?? ""
         return path == "/v1/dashboard" || path.hasPrefix("/v1/dashboard/") ? dashboardTimeout : timeout

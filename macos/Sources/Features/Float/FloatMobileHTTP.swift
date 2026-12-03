@@ -73,7 +73,8 @@ struct FloatMobileRequest: Equatable {
             guard !raw.isEmpty, raw.count <= 10, raw.allSatisfy(\.isASCIIDigitLike), let value = Int(raw) else { return .invalid(.badRequest) }
             contentLength = value
         }
-        guard contentLength <= bodyLimit else { return .invalid(.tooLarge) }
+        let routeLimit = method == "POST" && target == "/v1/chat/files" ? max(bodyLimit, FloatMobileChat.maxFileBody) : bodyLimit
+        guard contentLength <= routeLimit else { return .invalid(.tooLarge) }
         return .done(request: FloatMobileRequest(method: method, target: target, headers: headers, body: Data()),
                      headerLength: headerLength, contentLength: contentLength)
     }

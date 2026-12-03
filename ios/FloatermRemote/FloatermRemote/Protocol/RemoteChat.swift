@@ -3,6 +3,23 @@ import Foundation
 // Stage 3 models and calls: chat (§10.8), owner-hand request cards (§10.9), decision cards (§10.10) and the
 // controller avatar (§10.10a).
 
+struct RemoteAttachment: Codable, Equatable {
+    static let maxSize = 50 * 1024 * 1024
+    static let bodyCap = ((maxSize + 2) / 3) * 4 + 64 * 1024
+    let name: String
+    let type: String
+    let size: Int
+    var icon: String { type.hasPrefix("image/") ? "photo" : "doc" }
+    var sizeLabel: String { ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file) }
+    static func accepts(size: Int) -> Bool { (0...maxSize).contains(size) }
+    init(name: String, type: String, size: Int) { self.name = name; self.type = type; self.size = size }
+    init?(_ object: [String: Any]) {
+        guard let name = object["name"] as? String, let type = object["type"] as? String,
+              let size = object["size"] as? Int, Self.accepts(size: size) else { return nil }
+        self.init(name: name, type: type, size: size)
+    }
+}
+
 struct RemoteChatMessage: Identifiable, Equatable {
     let id: String
     var from: String
@@ -11,6 +28,8 @@ struct RemoteChatMessage: Identifiable, Equatable {
     var replyTo: String?
     var state: String
     var clientID: String?
+
+    var attachment: RemoteAttachment? = nil
 
     var isController: Bool { from == "controller" }
 
@@ -29,6 +48,7 @@ struct RemoteChatMessage: Identifiable, Equatable {
               let text = object["text"] as? String else { return nil }
         self.init(id: id, from: from, ts: object["ts"] as? String ?? "", text: text, replyTo: object["replyTo"] as? String,
                   state: object["state"] as? String ?? "sent", clientID: object["clientID"] as? String)
+        attachment = (object["attachment"] as? [String: Any]).flatMap(RemoteAttachment.init)
     }
 }
 
@@ -141,7 +161,16 @@ extension RemoteClient {
     func sendChat(_ item: ChatQueue.Item) async throws -> RemoteChatMessage {
         var body: [String: Any] = ["text": item.text, "clientID": item.clientID]
         if let replyTo = item.replyTo { body["replyTo"] = replyTo }
-        let object = try await request("POST", "/v1/chat/messages", json: body, write: true)
+        let target: String
+        if let attachment = item.attachment, let data = item.fileData {
+            guard RemoteAttachment.accepts(size: data.count), data.count == attachment.size else { throw RemoteClientError.malformed }
+            body = try item.filePayload()
+            target = "/v1/chat/files"
+        } else {
+            guard item.attachment == nil else { throw RemoteClientError.malformed }
+            target = "/v1/chat/messages"
+        }
+        let object = try await request("POST", target, json: body, write: true)
         guard let message = (object["message"] as? [String: Any]).flatMap(RemoteChatMessage.init) else { throw RemoteClientError.malformed }
         return message
     }
@@ -188,6 +217,16 @@ struct ChatQueue: Equatable {
         let text: String
         let replyTo: String?
         let createdAt: Date
+        var attachment: RemoteAttachment? = nil
+        var fileData: Data? = nil
+
+        func filePayload() throws -> [String: Any] {
+            guard let attachment, let fileData, RemoteAttachment.accepts(size: fileData.count),
+                  fileData.count == attachment.size else { throw RemoteClientError.malformed }
+            return ["name": attachment.name, "type": attachment.type, "data": fileData.base64EncodedString(),
+                    "text": text, "clientID": clientID]
+        }
+
     }
 
     private(set) var items: [Item] = []
@@ -196,6 +235,22 @@ struct ChatQueue: Equatable {
         let item = Item(clientID: clientID, text: text, replyTo: replyTo, createdAt: now)
         items.append(item)
         return item
+    }
+
+    static let maxQueuedBytes = 200 * 1024 * 1024
+
+    mutating func addFile(name: String, type: String, data: Data, text: String, now: Date,
+                          clientID: String = UUID().uuidString) -> Bool {
+        expireFiles(now: now)
+        guard RemoteAttachment.accepts(size: data.count), text.count <= 4000,
+              items.reduce(0, { $0 + ($1.fileData?.count ?? 0) }) + data.count <= Self.maxQueuedBytes else { return false }
+        items.append(Item(clientID: clientID, text: text, replyTo: nil, createdAt: now,
+                          attachment: RemoteAttachment(name: name, type: type, size: data.count), fileData: data))
+        return true
+    }
+
+    mutating func expireFiles(now: Date) {
+        items.removeAll { $0.attachment != nil && now.timeIntervalSince($0.createdAt) >= Self.staleAfter }
     }
 
     /// What may go out now, oldest first (never the stale ones).
@@ -208,16 +263,19 @@ struct ChatQueue: Equatable {
 
     /// The owner chose to resend a stale item: it gets a fresh time (same clientID, so no duplicate).
     mutating func renew(_ clientID: String, now: Date) {
-        items = items.map { $0.clientID == clientID ? Item(clientID: $0.clientID, text: $0.text, replyTo: $0.replyTo, createdAt: now) : $0 }
+        items = items.map { $0.clientID == clientID ? Item(clientID: $0.clientID, text: $0.text, replyTo: $0.replyTo, createdAt: now, attachment: $0.attachment, fileData: $0.fileData) : $0 }
     }
 
     static var file: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("chat-queue.json")
     }
 
-    static func load(from url: URL = file) -> ChatQueue {
+    static func load(from url: URL = file, now: Date = Date()) -> ChatQueue {
         guard let data = try? Data(contentsOf: url), let items = try? JSONDecoder().decode([Item].self, from: data) else { return ChatQueue() }
-        return ChatQueue(items: items)
+        var queue = ChatQueue(items: items)
+        queue.expireFiles(now: now)
+        queue.save(to: url)
+        return queue
     }
 
     func save(to url: URL = file) {

@@ -527,3 +527,253 @@ extension FloatMobileChatTests {
         #expect(chat.messages().last?.end == UInt64(prefix.utf8.count + 1))
     }
 }
+
+struct FloatMobileAttachmentTests {
+    static let fixtures: [(String, Data)] = [
+        ("image/jpeg", Data([255, 216, 255, 224])),
+        ("image/png", Data([137, 80, 78, 71, 13, 10, 26, 10])),
+        ("image/heic", Data([0, 0, 0, 24]) + Data("ftypheic".utf8)),
+        ("image/gif", Data("GIF89a".utf8)),
+        ("image/webp", Data("RIFF".utf8) + Data([0, 0, 0, 0]) + Data("WEBP".utf8)),
+        ("application/pdf", Data("%PDF-1.7".utf8)),
+        ("text/plain", Data("hello 한글".utf8))
+    ]
+
+    @Test func allTypesShapesPermissionsDedupeAndPrivateEvents() throws {
+        for (type, bytes) in Self.fixtures {
+            let (h, phone) = FloatMobileRequestTests.ready()
+            let payload: [String: Any] = ["name": "private-name", "type": type, "data": bytes.base64EncodedString(),
+                                          "text": "private-caption", "clientID": "attachment-0001"]
+            let first = FloatMobileChatTests.post(h, phone, "/v1/chat/files", payload)
+            #expect(first.status == 201)
+            let line = try #require(h.inboxLines().last)
+            let path = try #require(line["file"] as? String)
+            #expect(path.hasPrefix(h.chatConfig.inbox.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent("files").path + "/a"))
+            #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == bytes)
+            #expect(line["file_type"] as? String == type)
+            #expect(line["file_size"] as? Int == bytes.count)
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+            let message = try #require(first.body?["message"] as? [String: Any])
+            #expect((message["attachment"] as? [String: Any])?["size"] as? Int == bytes.count)
+            #expect(message["file"] == nil)
+            let inbox = h.inboxBytes, chat = h.chatBytes
+            #expect(FloatMobileChatTests.post(h, phone, "/v1/chat/files", payload).status == 200)
+            #expect(h.inboxBytes == inbox && h.chatBytes == chat)
+            let events = h.events.all().filter { $0.0 == "mobile_chat_file" }
+            #expect(events.count == 1)
+            for (_, fields) in events {
+                #expect(Set(fields.keys) == ["by", "type", "size"])
+                let description = String(describing: fields)
+                #expect(!description.contains("private-name") && !description.contains("private-caption") && !description.contains(path))
+            }
+        }
+    }
+
+    @Test func invalidPayloadsAndReadKeyWriteNothing() {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let base: [String: Any] = ["name": "x", "type": "image/png", "data": Data([137, 80, 78, 71, 13, 10, 26, 10]).base64EncodedString(), "clientID": "attachment-0002"]
+        for (key, value) in [("type", "application/octet-stream"), ("type", "image/jpeg"), ("data", "!invalid"), ("unknown", "x")] {
+            var body = base; body[key] = value
+            #expect(FloatMobileChatTests.post(h, phone, "/v1/chat/files", body).status == 400)
+        }
+        #expect(FloatMobileChatTests.post(h, phone, "/v1/chat/files", base, key: "n").status == 403)
+        #expect(h.inboxBytes == nil && h.chatBytes == nil)
+    }
+
+    @Test func hostileNamesStayInsideFilesAndExistingFilesSurvive() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        for (index, name) in ["../x", "/etc/x", "a/b", "nul\0name", String(repeating: "x", count: 1000)].enumerated() {
+            let response = FloatMobileChatTests.post(h, phone, "/v1/chat/files", ["name": name, "type": "text/plain", "data": "eA==", "clientID": "hostile-name-\(index)"])
+            #expect(response.status == 201)
+            let line = try #require(h.inboxLines().last)
+            let path = try #require(line["file"] as? String)
+            #expect(URL(fileURLWithPath: path).deletingLastPathComponent() == h.chatConfig.inbox.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent("files"))
+            #expect(!(line["file_name"] as? String ?? "").contains("/"))
+            #expect((line["file_name"] as? String ?? "").count <= 120)
+        }
+        #expect(h.inboxLines().count == 5)
+    }
+
+    @Test func symlinkFolderIsRefused() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let parent = h.chatConfig.inbox.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let outside = h.dir.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: parent.appendingPathComponent("files"), withDestinationURL: outside)
+        #expect(FloatMobileChatTests.post(h, phone, "/v1/chat/files", ["name": "x", "type": "text/plain", "data": "eA==", "clientID": "symlink-0001"]).status == 500)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
+        #expect(h.inboxBytes == nil && h.chatBytes == nil)
+    }
+
+    @Test func routeSpecificContentLengthAndDecodedLimit() {
+        func head(_ target: String, _ size: Int) -> FloatMobileRequest.Head {
+            FloatMobileRequest.parseHead(Data("POST \(target) HTTP/1.1\r\nContent-Length: \(size)\r\n\r\n".utf8))
+        }
+        #expect(head("/v1/chat/files", FloatMobileChat.maxFileBody + 1) == .invalid(.tooLarge))
+        #expect(head("/v1/chat/messages", 65537) == .invalid(.tooLarge))
+        #expect(head("/v1/chat/files?x=1", 65537) == .invalid(.tooLarge))
+        #expect(FloatMobileListener.readDeadline == 10)
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let oversized = Data(repeating: 120, count: FloatMobileChat.maxFileSize + 1)
+        #expect(FloatMobileChatTests.post(h, phone, "/v1/chat/files", ["name": "x", "type": "text/plain", "data": oversized.base64EncodedString(), "clientID": "oversize-0001"]).status == 400)
+        #expect(h.inboxBytes == nil && h.chatBytes == nil)
+    }
+}
+
+extension FloatMobileAttachmentTests {
+    @Test func exclusiveCreateAndLogFailurePreserveExistingBytes() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("file-exclusive-\(UUID().uuidString)")
+        let files = root.appendingPathComponent("files")
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stored = files.appendingPathComponent("a1-deadbeef.txt")
+        try Data("original".utf8).write(to: stored)
+        let config = FloatMobileChatConfig(inbox: root.appendingPathComponent("inbox"), chat: root.appendingPathComponent("chat"), decisions: root.appendingPathComponent("decisions"))
+        let chat = FloatMobileChat(config: config)
+        let result = chat.postFile(name: "ignored", type: "text/plain", encoded: "eA==", text: "", clientID: "exclusive-0001", scrub: { $0 }, fileRandom: { "deadbeef" })
+        if case .failed = result {} else { Issue.record("Existing file must refuse creation") }
+        #expect(try Data(contentsOf: stored) == Data("original".utf8))
+        #expect(!FileManager.default.fileExists(atPath: config.inbox.path))
+        try FileManager.default.createDirectory(at: config.chat, withIntermediateDirectories: false)
+        let failure = chat.postFile(name: "ignored", type: "text/plain", encoded: "eA==", text: "", clientID: "failure-0001", scrub: { $0 })
+        if case .failed = failure {} else { Issue.record("Invalid log destination must fail") }
+        #expect((try? Data(contentsOf: config.inbox).count) ?? 0 == 0)
+    }
+}
+
+extension FloatMobileAttachmentTests {
+    @Test func overCapHeaderReturnsWithoutWaitingForBody() throws {
+        var sockets: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+        defer { close(sockets[0]); close(sockets[1]) }
+        let header = Data("POST /v1/chat/files HTTP/1.1\r\nContent-Length: \(FloatMobileChat.maxFileBody + 1)\r\n\r\n".utf8)
+        _ = header.withUnsafeBytes { write(sockets[0], $0.baseAddress, $0.count) }
+        let start = Date()
+        let result = FloatMobileListener.readRequest(sockets[1], deadline: start.addingTimeInterval(2))
+        if case .failure(.tooLarge) = result {} else { Issue.record("Must reject header without a body") }
+        #expect(Date().timeIntervalSince(start) < 1)
+    }
+}
+
+struct FloatMobileUploadAdmissionTests {
+    private func head(_ phone: FakePhone, session: String? = nil) -> FloatMobileRequest {
+        FloatMobileRequest(method: "POST", target: "/v1/chat/files",
+                           headers: ["x-ft-device": phone.device, "x-ft-session": session ?? phone.session ?? ""], body: Data())
+    }
+
+    private func read(_ server: FloatMobileServer, headers: [String: String], size: Int,
+                      sendBody: Bool = false) throws -> Result<FloatMobileRequest, FloatMobileError> {
+        var sockets: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw CocoaError(.fileReadUnknown) }
+        defer { close(sockets[0]); close(sockets[1]) }
+        var text = "POST /v1/chat/files HTTP/1.1\r\nContent-Length: \(size)\r\n"
+        for (key, value) in headers { text += "\(key): \(value)\r\n" }
+        text += "\r\n"
+        var bytes = Data(text.utf8)
+        if sendBody { bytes.append(Data(repeating: 120, count: size)) }
+        let payload = bytes
+        let writer = sockets[0]
+        var on: Int32 = 1
+        setsockopt(writer, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        let finished = DispatchGroup()
+        finished.enter()
+        DispatchQueue.global().async {
+            defer { shutdown(writer, SHUT_WR); finished.leave() }
+            payload.withUnsafeBytes { buffer in
+                var offset = 0
+                while offset < buffer.count {
+                    let count = write(writer, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                    if count < 0, errno == EINTR { continue }
+                    guard count > 0 else { return }
+                    offset += count
+                }
+            }
+        }
+        let result = FloatMobileListener.readRequest(sockets[1], deadline: Date().addingTimeInterval(2), server: server)
+        shutdown(sockets[1], SHUT_RDWR)
+        finished.wait()
+        return result
+    }
+
+    @Test func unknownMissingAndWrongSessionKeepSmallLimit() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        for headers in [[:], ["x-ft-device": phone.device],
+                        ["x-ft-device": "0000000000000000", "x-ft-session": phone.session ?? ""],
+                        ["x-ft-device": phone.device, "x-ft-session": "unknown"]] {
+            let result = try read(h.server, headers: headers, size: 65537)
+            if case .failure(.tooLarge) = result {} else { Issue.record("Unknown admission must reject the header alone") }
+        }
+    }
+
+    @Test func validSessionAllowsLargeBodyAndReleasesAfterSuccess() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let request = head(phone)
+        let result = try read(h.server, headers: request.headers, size: 65537, sendBody: true)
+        if case .success(let parsed) = result { #expect(parsed.body.count == 65537) }
+        else { Issue.record("Live device and session must admit a large body") }
+        if case .success(true) = h.server.beginLargeUpload(request) {} else { Issue.record("Success must release upload slot") }
+        h.server.endLargeUpload()
+    }
+
+    @Test func secondUploadRefusedAndFailureReleasesSlot() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        let request = head(phone)
+        if case .success(true) = h.server.beginLargeUpload(request) {} else { Issue.record("First reservation must succeed") }
+        let second = try read(h.server, headers: request.headers, size: 65537)
+        if case .failure(.rateLimited) = second {} else { Issue.record("Concurrent reservation must be refused before body read") }
+        h.server.endLargeUpload()
+        let incomplete = try read(h.server, headers: request.headers, size: 65537)
+        if case .failure(.unavailable) = incomplete {} else { Issue.record("Missing body must fail") }
+        if case .success(true) = h.server.beginLargeUpload(request) {} else { Issue.record("Failure must release upload slot") }
+        h.server.endLargeUpload()
+    }
+
+    @Test func expiredSessionCannotReserve() throws {
+        let (h, phone) = FloatMobileRequestTests.ready()
+        h.clock.now = h.clock.now.addingTimeInterval(8 * 24 * 3600)
+        let result = try read(h.server, headers: head(phone).headers, size: 65537)
+        if case .failure(.tooLarge) = result {} else { Issue.record("Expired admission must retain the normal cap") }
+    }
+}
+
+
+extension FloatMobileAttachmentTests {
+    @Test func symlinkedInboxAncestorWorksButFilesSymlinkStillFails() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("attachment-ancestor-\(UUID().uuidString)")
+        let actual = root.appendingPathComponent("actual")
+        let alias = root.appendingPathComponent("alias")
+        try FileManager.default.createDirectory(at: actual, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: actual)
+        let parent = alias.appendingPathComponent("inbox-parent")
+        let config = FloatMobileChatConfig(inbox: parent.appendingPathComponent("inbox.jsonl"),
+                                          chat: root.appendingPathComponent("chat.jsonl"),
+                                          decisions: root.appendingPathComponent("decisions.jsonl"))
+        let chat = FloatMobileChat(config: config)
+        let result = chat.postFile(name: "x.txt", type: "text/plain", encoded: "eA==", text: "", clientID: "ancestor-0001", scrub: { $0 })
+        if case .created = result {} else { Issue.record("Symlinked configured ancestor must be accepted") }
+        let bytes = try Data(contentsOf: config.inbox)
+        let line = try #require(bytes.split(separator: 10).first)
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any])
+        let path = try #require(object["file"] as? String)
+        #expect(URL(fileURLWithPath: path).deletingLastPathComponent() == actual.appendingPathComponent("inbox-parent/files"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == Data("x".utf8))
+
+        let blockedParent = alias.appendingPathComponent("blocked")
+        let outside = root.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: blockedParent, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: blockedParent.appendingPathComponent("files"), withDestinationURL: outside)
+        let blockedConfig = FloatMobileChatConfig(inbox: blockedParent.appendingPathComponent("inbox.jsonl"),
+                                                  chat: root.appendingPathComponent("blocked-chat.jsonl"), decisions: config.decisions)
+        let blocked = FloatMobileChat(config: blockedConfig).postFile(name: "x.txt", type: "text/plain", encoded: "eA==", text: "",
+                                                                     clientID: "ancestor-0002", scrub: { $0 })
+        if case .failed = blocked {} else { Issue.record("The files component must still reject symlinks") }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: blockedConfig.inbox.path))
+        #expect(!FileManager.default.fileExists(atPath: blockedConfig.chat.path))
+    }
+}

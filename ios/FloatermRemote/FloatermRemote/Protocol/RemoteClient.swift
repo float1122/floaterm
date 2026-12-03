@@ -169,6 +169,8 @@ final class RemoteClient {
                                                    channel: .http, session: current.id, seq: seq) else { throw RemoteClientError.malformed }
             body = sealed
         }
+        let cap = method == "POST" && target == "/v1/chat/files" ? RemoteAttachment.bodyCap : 64 * 1024
+        guard body.count <= cap else { throw RemoteClientError.malformed }
         let signer = write ? keys.bio : keys.sign
         let headers = try RemoteProtocol.signedHeaders(device: mac.device, session: current.id, method: method, target: target, body: body,
                                                        ts: RemoteProtocol.timestamp(now()), nonce: RemoteProtocol.hex(RemoteProtocol.random(16)),

@@ -44,6 +44,9 @@ struct FloatMobileChatConfig: Equatable {
 /// validates the content, appends one line to the inbox the controller reads and one to the chat log.
 /// Thread-safe within the process; other programs only append (one write per line).
 final class FloatMobileChat {
+    static let maxFileSize = 50 * 1024 * 1024
+    // Base64 plus bounded JSON metadata and the 16-byte seal tag.
+    static let maxFileBody = ((maxFileSize + 2) / 3) * 4 + 64 * 1024
     static let maxText = 4000
     static let maxReplyQuote = 300
     static let dedupeWindow: TimeInterval = 7 * 24 * 3600
@@ -79,14 +82,155 @@ final class FloatMobileChat {
         var clientID: String?
         var source: String?
         /// Byte offset just after this line (the chat cursor).
+        var attachment: Attachment? = nil
         var end: UInt64
 
         func json(state: String) -> [String: Any] {
             var out: [String: Any] = ["id": id, "from": from, "ts": ts, "text": text, "state": state]
             out["replyTo"] = replyTo ?? NSNull()
+            if let attachment { out["attachment"] = attachment.json } else { out["attachment"] = NSNull() }
             if let clientID { out["clientID"] = clientID }
             return out
         }
+    }
+
+    struct Attachment: Equatable {
+        let name: String
+        let type: String
+        let size: Int
+        var json: [String: Any] { ["name": name, "type": type, "size": size] }
+        init(name: String, type: String, size: Int) { self.name = name; self.type = type; self.size = size }
+        init?(_ object: [String: Any]) {
+            guard let name = object["name"] as? String, let type = object["type"] as? String,
+                  let size = object["size"] as? Int, (0...FloatMobileChat.maxFileSize).contains(size) else { return nil }
+            self.init(name: name, type: type, size: size)
+        }
+    }
+
+    static func sniff(_ data: Data) -> (type: String, ext: String)? {
+        let bytes = [UInt8](data.prefix(32))
+        if bytes.starts(with: [0xff, 0xd8, 0xff]) { return ("image/jpeg", "jpg") }
+        if bytes.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) { return ("image/png", "png") }
+        if data.starts(with: Data("GIF87a".utf8)) || data.starts(with: Data("GIF89a".utf8)) { return ("image/gif", "gif") }
+        if bytes.count >= 12, String(bytes: bytes[0..<4], encoding: .ascii) == "RIFF",
+           String(bytes: bytes[8..<12], encoding: .ascii) == "WEBP" { return ("image/webp", "webp") }
+        if bytes.count >= 12, String(bytes: bytes[4..<8], encoding: .ascii) == "ftyp" {
+            let length = bytes.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+            let brands = ["heic", "heix", "hevc", "hevx"]
+            if brands.contains(String(bytes: bytes[8..<12], encoding: .ascii) ?? "") { return ("image/heic", "heic") }
+            if length >= 20, length <= data.count, length <= 4096 {
+                for offset in stride(from: 16, to: length - 3, by: 4) {
+                    if brands.contains(String(decoding: data[offset..<offset + 4], as: UTF8.self)) { return ("image/heic", "heic") }
+                }
+            }
+        }
+        if data.starts(with: Data("%PDF-".utf8)) { return ("application/pdf", "pdf") }
+        if !data.contains(0), String(data: data, encoding: .utf8) != nil { return ("text/plain", "txt") }
+        return nil
+    }
+
+    func postFile(name: String, type: String, encoded: String, text: String, clientID: String,
+                  scrub: (String) -> String, orphan: () -> Void = {},
+                  fileRandom: () -> String = { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }) -> PostResult {
+        guard Self.isValidClientID(clientID), text.count <= Self.maxText,
+              encoded.utf8.count <= ((Self.maxFileSize + 2) / 3) * 4 else { return .invalid }
+        lock.lock()
+        defer { lock.unlock() }
+        let list = messages()
+        if let index = list.lastIndex(where: { $0.from == "owner" && $0.clientID == clientID }),
+           let date = Self.date(list[index].ts), now().timeIntervalSince(date) <= Self.dedupeWindow {
+            return .existing(list[index].json(state: Self.states(list)[index]))
+        }
+        guard let data = Data(base64Encoded: encoded), data.count <= Self.maxFileSize,
+              let sniffed = Self.sniff(data), sniffed.type == type else { return .invalid }
+        let cleanName = String(String.UnicodeScalarView(name.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && $0 != "/"
+        })).trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = String(FloatMobileText.redact(String(cleanName.prefix(120)), scrub: scrub).text.prefix(120))
+        let caption = text.isEmpty ? "" : (Self.cleanText(text) ?? "")
+        let id = "a\(nextOwnerNumber(list) + 1)"
+        let configuredParent = config.inbox.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: configuredParent, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch { return .failed }
+        let parent = configuredParent.resolvingSymlinksInPath()
+        let parentFD = Self.openDirectory(parent.path)
+        guard parentFD >= 0 else { return .failed }
+        defer { close(parentFD) }
+        if mkdirat(parentFD, "files", 0o700) != 0, errno != EEXIST { return .failed }
+        let folderFD = openat(parentFD, "files", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard folderFD >= 0 else { return .failed }
+        defer { close(folderFD) }
+        var info = stat()
+        guard fstat(folderFD, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o700 else { return .failed }
+        let suffix = fileRandom()
+        guard !suffix.isEmpty, suffix.count <= 64, suffix.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else { return .failed }
+        let stored = id + "-" + suffix + "." + sniffed.ext
+        let fd = openat(folderFD, stored, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return .failed }
+        var published = false
+        defer { close(fd); if !published { orphan() } }
+        guard fchmod(fd, 0o600) == 0 else { return .failed }
+        let written = data.withUnsafeBytes { bytes -> Bool in
+            var offset = 0
+            while offset < bytes.count {
+                let count = write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { return false }
+                offset += count
+            }
+            return true
+        }
+        guard written, fsync(fd) == 0, fsync(folderFD) == 0 else { return .failed }
+        let attachment = Attachment(name: display, type: type, size: data.count)
+        let stamp = now()
+        let inbox: [String: Any] = ["ts": Self.inboxTimestamp(stamp), "message_id": id, "source": "app", "text": caption,
+                                   "file": parent.appendingPathComponent("files").appendingPathComponent(stored).path,
+                                   "file_name": display, "file_type": type, "file_size": data.count]
+        let record: [String: Any] = ["id": id, "from": "owner", "ts": FloatMobileProtocol.timestamp(stamp), "text": caption,
+                                    "source": "app", "clientID": clientID, "attachment": attachment.json]
+        guard Self.appendFileLines(inbox: inbox, record: record, config: config) else { return .failed }
+        published = true
+        return .created(Message(id: id, from: "owner", ts: FloatMobileProtocol.timestamp(stamp), text: caption,
+                                clientID: clientID, source: "app", attachment: attachment, end: 0).json(state: "delivered"))
+    }
+
+    /// The owner-configured parent may have symlinked ancestors; files itself is opened separately without following links.
+    private static func openDirectory(_ path: String) -> Int32 {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return -1 }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid() else { close(fd); return -1 }
+        return fd
+    }
+
+    /// Both destinations are opened before publishing either line. Roll back only appended bytes on failure.
+    private static func appendFileLines(inbox: [String: Any], record: [String: Any], config: FloatMobileChatConfig) -> Bool {
+        let urls = [config.inbox, config.chat]
+        var fds: [Int32] = []
+        var sizes: [off_t] = []
+        defer { for fd in fds { flock(fd, LOCK_UN); close(fd) } }
+        for url in urls {
+            do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                         attributes: [.posixPermissions: 0o700]) } catch { return false }
+            let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { return false }
+            fds.append(fd)
+            var info = stat()
+            guard flock(fd, LOCK_EX) == 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+            sizes.append(info.st_size)
+        }
+        for (index, object) in [inbox, record].enumerated() {
+            guard var bytes = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else { return false }
+            bytes.append(10)
+            let count = bytes.withUnsafeBytes { write(fds[index], $0.baseAddress, $0.count) }
+            if count != bytes.count || fsync(fds[index]) != 0 {
+                for rollback in fds.indices { _ = ftruncate(fds[rollback], sizes[rollback]); _ = fsync(fds[rollback]) }
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: Validation
@@ -170,6 +314,7 @@ final class FloatMobileChat {
                 out.append(Message(id: id, from: from, ts: ts, text: text,
                                    replyTo: (object["replyTo"] as? String).flatMap { isValidID($0) ? $0 : nil },
                                    clientID: object["clientID"] as? String, source: object["source"] as? String,
+                                   attachment: (object["attachment"] as? [String: Any]).flatMap(Attachment.init),
                                    end: UInt64(data.distance(from: data.startIndex, to: end))))
             }
             start = end
