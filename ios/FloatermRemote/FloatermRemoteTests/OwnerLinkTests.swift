@@ -42,6 +42,35 @@ final class OwnerLinkTests: XCTestCase {
     }
 
     @MainActor
+    func testLinksLoadedFromStorageAreCheckedAgainAndBadOnesDropped() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "owner-links-\(UUID().uuidString)"))
+        let good = OwnerLink(name: "Admin", url: try XCTUnwrap(URL(string: "https://example.com/admin")))
+        let tailnet = OwnerLink(name: "Local", url: try XCTUnwrap(URL(string: "http://100.64.0.10:3000")))
+        let stored = [
+            good,
+            OwnerLink(name: "Script", url: try XCTUnwrap(URL(string: "javascript:alert(1)"))),
+            OwnerLink(name: "File", url: try XCTUnwrap(URL(string: "file:///etc/hosts"))),
+            OwnerLink(name: "App", url: try XCTUnwrap(URL(string: "floaterm://pair?p=x"))),
+            OwnerLink(name: "Data", url: try XCTUnwrap(URL(string: "data:text/html,hi"))),
+            OwnerLink(name: "Mail", url: try XCTUnwrap(URL(string: "mailto:a@example.com"))),
+            OwnerLink(name: "Plain", url: try XCTUnwrap(URL(string: "http://example.com"))),
+            OwnerLink(name: "Creds", url: try XCTUnwrap(URL(string: "https://user:secret@example.com"))),
+            OwnerLink(name: "  ", url: try XCTUnwrap(URL(string: "https://example.com"))),
+            OwnerLink(id: good.id, name: "Same id", url: try XCTUnwrap(URL(string: "https://example.com/other"))),
+            tailnet,
+        ]
+        defaults.set(try JSONEncoder().encode(stored), forKey: OwnerLinkStore.key)
+        let store = OwnerLinkStore(defaults: defaults)
+        XCTAssertEqual(store.links, [good, tailnet])
+        XCTAssertTrue(store.links.allSatisfy { OwnerLinks.isOpenable($0.url) })
+        // Too many stored links are cut to the limit.
+        let many = (0..<(OwnerLinks.maxLinks + 5)).map { OwnerLink(name: "L\($0)", url: URL(string: "https://example.com/\($0)")!) }
+        XCTAssertEqual(OwnerLinks.revalidated(many).count, OwnerLinks.maxLinks)
+        XCTAssertFalse(OwnerLinks.isOpenable(try XCTUnwrap(URL(string: "javascript:alert(1)"))))
+        XCTAssertTrue(OwnerLinks.isOpenable(try XCTUnwrap(URL(string: "HTTPS://example.com"))))
+    }
+
+    @MainActor
     func testStoreAddsEditsDeletesAndPersists() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "owner-links-\(UUID().uuidString)"))
         let store = OwnerLinkStore(defaults: defaults)

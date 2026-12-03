@@ -14,7 +14,7 @@ struct LinksSection: View {
                 Text("자주 여는 서비스나 어드민 주소를 넣어 두면 눌러서 바로 열려").foregroundStyle(.secondary)
             }
             ForEach(store.links) { link in
-                Button { opened = link } label: {
+                Button { if OwnerLinks.isOpenable(link.url) { opened = link } } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "safari").foregroundStyle(.tint)
                         VStack(alignment: .leading, spacing: 2) {
@@ -43,7 +43,14 @@ struct LinksSection: View {
             }
         }
         .sheet(item: $editing) { draft in LinkEditor(store: store, draft: draft) }
-        .fullScreenCover(item: $opened) { link in SafariView(url: link.url).ignoresSafeArea() }
+        .fullScreenCover(item: $opened) { link in
+            if OwnerLinks.isOpenable(link.url) {
+                SafariView(url: link.url).ignoresSafeArea()
+            } else {
+                // Never reached with the store's links (checked on load and save); kept so a bad URL cannot crash.
+                Button("이 주소는 열 수 없어. 닫기") { opened = nil }
+            }
+        }
     }
 }
 

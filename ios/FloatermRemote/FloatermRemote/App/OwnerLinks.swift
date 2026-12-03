@@ -56,6 +56,25 @@ enum OwnerLinks {
         return .success((trimmedName, url))
     }
 
+    /// Links read back from storage, each checked again with `validate` (storage can be edited or come from an
+    /// older build): a link that would not be accepted now is dropped, so the in-app browser only ever gets an
+    /// http(s) address. The scheme is checked before `validate`, which would read a bare value as https.
+    static func revalidated(_ links: [OwnerLink]) -> [OwnerLink] {
+        var seen = Set<UUID>()
+        return links.compactMap { link -> OwnerLink? in
+            guard isOpenable(link.url), seen.insert(link.id).inserted,
+                  case .success(let clean) = validate(name: link.name, address: link.url.absoluteString) else { return nil }
+            return OwnerLink(id: link.id, name: clean.name, url: clean.url)
+        }
+        .prefix(maxLinks).map { $0 }
+    }
+
+    /// Only http(s) reaches SFSafariViewController (it raises on any other scheme).
+    static func isOpenable(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "https" || scheme == "http"
+    }
+
     /// localhost, loopback, a tailnet CGNAT address (100.64.0.0/10) or a MagicDNS name.
     static func isPrivateHost(_ host: String) -> Bool {
         if host == "localhost" || host == "::1" || host == "[::1]" { return true }
@@ -79,7 +98,8 @@ final class OwnerLinkStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        links = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([OwnerLink].self, from: $0) } ?? []
+        let stored = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([OwnerLink].self, from: $0) } ?? []
+        links = OwnerLinks.revalidated(stored)
     }
 
     /// Memory only (fake data for screenshots): nothing is written.
