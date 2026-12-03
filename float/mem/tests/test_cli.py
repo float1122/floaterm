@@ -169,3 +169,71 @@ def test_config_money_dream_keys_still_need_owner_token(tmp_path, capsys, monkey
             run(capsys, "--db", db, "config", flag, value)
     cfg = json.loads(run(capsys, "--db", db, "config"))
     assert (cfg["dream_api"], cfg["dream_daily_cents"], cfg["dream_scope_daily_cents"]) == (0, 50, 10)
+
+
+def test_feed_transcript_codex_controller_and_peer(tmp_path, capsys, monkeypatch):
+    from memcore import store
+    monkeypatch.delenv("FLOATTERM_PANE_ID", raising=False)
+    owner_token(tmp_path, monkeypatch)  # Even possession of the token cannot promote exec prompts.
+    db = str(tmp_path / "m.db")
+    path = tmp_path / "rollout.jsonl"
+    entries = [
+        {"type": "session_meta", "payload": {"cli_version": "0.173.0", "source": "exec", "thread_source": "user"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "Synthetic prompt"}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final_answer",
+         "content": [{"type": "output_text", "text": "Synthetic reply"}]}},
+    ]
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+    out = json.loads(run(capsys, "--db", db, "feed-transcript", "--final", "--client", "codex",
+                         "--key", "pane:peer:job-1", "--speaker", "peer", str(path)))
+    assert out == {"events": 2, "assistant": "peer", "user": "controller"}
+    conn = store.connect(db)
+    try:
+        rows = conn.execute("SELECT speaker, text FROM pending_events ORDER BY id").fetchall()
+        assert [tuple(r) for r in rows] == [("controller", "Synthetic prompt"), ("peer", "Synthetic reply")]
+    finally:
+        conn.close()
+
+
+def test_feed_transcript_default_matches_explicit_claude(tmp_path, capsys, monkeypatch):
+    from memcore import store
+    monkeypatch.delenv("FLOATTERM_PANE_ID", raising=False)
+    monkeypatch.delenv("MEM_OWNER_TOKEN", raising=False)
+    path = tmp_path / "claude.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in [
+        {"type": "user", "message": {"content": "Legacy prompt"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Legacy reply"}]}},
+    ]), encoding="utf-8")
+    results = []
+    for name, flags in [("default", []), ("explicit", ["--client", "claude"])]:
+        db = str(tmp_path / (name + ".db"))
+        out = run(capsys, "--db", db, "feed-transcript", "--final", "--key", "pane:peer:job-1",
+                  "--speaker", "peer", *flags, str(path))
+        conn = store.connect(db)
+        try:
+            rows = [tuple(r) for r in conn.execute("SELECT speaker, text FROM pending_events ORDER BY id")]
+        finally:
+            conn.close()
+        results.append((out, rows))
+    assert results[0] == results[1]
+    assert json.loads(results[0][0]) == {"events": 2, "assistant": "peer", "user": "peer"}
+    assert results[0][1] == [("peer", "Legacy prompt"), ("peer", "Legacy reply")]
+
+
+def test_feed_transcript_rejects_unknown_client_and_owner_keys(tmp_path, capsys, monkeypatch):
+    import pytest
+    monkeypatch.delenv("FLOATTERM_PANE_ID", raising=False)
+    db = str(tmp_path / "m.db")
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        main(["--db", db, "feed-transcript", "--client", "unknown", "--key", "pane:peer:job-1",
+              "--speaker", "peer", str(path)])
+    assert error.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+    for client in ["claude", "codex"]:
+        for key in ["tg", "owner", "owner:job-1"]:
+            with pytest.raises(SystemExit, match="owner keys are not for transcripts"):
+                main(["--db", db, "feed-transcript", "--client", client, "--key", key,
+                      "--speaker", "peer", str(path)])

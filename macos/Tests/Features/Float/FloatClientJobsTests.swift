@@ -445,3 +445,189 @@ final class FloatClientJobsTests: XCTestCase {
         }
     }
 }
+
+
+private final class FloatJobMemoryRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [([String], Bool)] = []
+    let called: XCTestExpectation
+    init(_ called: XCTestExpectation) { self.called = called }
+    func feed(_ args: [String], _ ownerToken: Bool) {
+        lock.lock(); calls.append((args, ownerToken)); lock.unlock()
+        called.fulfill()
+    }
+    var values: [([String], Bool)] { lock.lock(); defer { lock.unlock() }; return calls }
+}
+
+extension FloatClientJobsTests {
+    private var memoryThread: String { "12345678-abcd-1234-abcd-123456789abc" }
+
+    private func memoryHome() throws -> URL {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        return home
+    }
+
+    private func memoryDay(_ home: URL, date: Date = Date()) -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy/MM/dd"
+        return home.appendingPathComponent("sessions/" + formatter.string(from: date), isDirectory: true)
+    }
+
+    @discardableResult private func memoryRollout(_ home: URL, prefix: String = "fixture", date: Date = Date()) throws -> URL {
+        let day = memoryDay(home, date: date)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        let file = day.appendingPathComponent("rollout-" + prefix + "-" + memoryThread + ".jsonl")
+        try Data("synthetic rollout".utf8).write(to: file)
+        return file
+    }
+
+    private func threadScript(tail: String = "") throws -> URL {
+        try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"" + memoryThread + "\"}'\n" + tail)
+    }
+
+    func testCodexThreadStatusAndMemoryOnceForCodeAndBrowse() throws {
+        for kind in ["code", "browse"] {
+            let home = try memoryHome()
+            let rollout = try memoryRollout(home)
+            let event = expectation(description: "memory feed " + kind)
+            event.assertForOverFulfill = true
+            let recorder = FloatJobMemoryRecorder(event)
+            let script = try threadScript(tail: "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"abcdefab\"}'")
+            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+                                       memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
+            let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind).id)
+            XCTAssertEqual(result.threadID, memoryThread)
+            let status = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
+            XCTAssertEqual(status["thread_id"] as? String, memoryThread)
+            wait(for: [event], timeout: 2)
+            _ = jobs.cancel(result.id)
+            _ = jobs.status(result.id)
+            Thread.sleep(forTimeInterval: 0.05)
+            let calls = recorder.values
+            XCTAssertEqual(calls.count, 1)
+            XCTAssertFalse(try XCTUnwrap(calls.first).1)
+            XCTAssertEqual(calls.first?.0, ["feed-transcript", "--final", "--client", "codex", "--key",
+                                           "pane:peer:" + result.id, "--speaker", "peer",
+                                           rollout.resolvingSymlinksInPath().path])
+        }
+    }
+
+    func testMalformedAbsentAndGeminiThreadsNeverFeed() throws {
+        for body in ["", "{\"type\":\"thread.started\"}",
+                     "{\"type\":\"thread.started\",\"thread_id\":17}",
+                     "{\"type\":\"thread.started\",\"thread_id\":\"invalid/path\"}",
+                     "{\"type\":\"thread.started\",\"thread_id\":\"abcdefab\\n\"}",
+                     "{\"type\":\"thread.started\",\"thread_id\":\"abc\"}"] {
+            let home = try memoryHome()
+            try memoryRollout(home)
+            let event = expectation(description: "no malformed thread feed")
+            event.isInverted = true
+            let recorder = FloatJobMemoryRecorder(event)
+            let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '" + body + "'")
+            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+                                       memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
+            let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+            XCTAssertNil(result.threadID)
+            let status = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
+            XCTAssertNil(status["thread_id"])
+            wait(for: [event], timeout: 0.1)
+        }
+        let home = try memoryHome()
+        try memoryRollout(home)
+        let event = expectation(description: "Gemini never feeds")
+        event.isInverted = true
+        let recorder = FloatJobMemoryRecorder(event)
+        let script = try threadScript()
+        let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], geminiExecutable: { script },
+                                   memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
+        let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
+        XCTAssertNil(result.threadID)
+        wait(for: [event], timeout: 0.1)
+    }
+
+    func testCodexMissingAmbiguousSymlinkEscapingAndDisabledMemorySkip() throws {
+        for scenario in ["missing", "ambiguous", "symlink", "escape", "disabled"] {
+            let home = try memoryHome()
+            if scenario == "ambiguous" {
+                try memoryRollout(home)
+                try memoryRollout(home, prefix: "second")
+            } else if scenario == "symlink" {
+                try FileManager.default.createDirectory(at: memoryDay(home), withIntermediateDirectories: true)
+                let link = memoryDay(home).appendingPathComponent("rollout-link-" + memoryThread + ".jsonl")
+                // The only suffix match is a symlink; its target name is deliberately unrelated.
+                let other = memoryDay(home).appendingPathComponent("unrelated.jsonl")
+                try Data("synthetic rollout".utf8).write(to: other)
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: other)
+            } else if scenario == "escape" {
+                let outside = try memoryHome()
+                try memoryRollout(outside)
+                let day = memoryDay(home)
+                try FileManager.default.createDirectory(at: day.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(at: day, withDestinationURL: memoryDay(outside))
+            } else if scenario == "disabled" {
+                try memoryRollout(home)
+            }
+            let event = expectation(description: "skip " + scenario)
+            event.isInverted = true
+            let recorder = FloatJobMemoryRecorder(event)
+            let script = try threadScript()
+            let enabled = scenario != "disabled"
+            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+                                       memoryEnabled: { enabled }, memoryFeed: { recorder.feed($0, $1) })
+            let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+            XCTAssertEqual(result.threadID, memoryThread)
+            wait(for: [event], timeout: 0.2)
+            XCTAssertEqual(recorder.values.count, 0)
+        }
+    }
+
+    func testCodexCancelledTimedOutAndFailedThreadsStillFeedOnce() throws {
+        for state in [FloatClientJobs.State.cancelled, .timed_out, .failed] {
+            let home = try memoryHome()
+            try memoryRollout(home)
+            let event = expectation(description: "feed " + state.rawValue)
+            event.assertForOverFulfill = true
+            let recorder = FloatJobMemoryRecorder(event)
+            let script = try threadScript(tail: state == .failed ? "exit 7" : "exec /bin/sleep 3")
+            let jobs = FloatClientJobs(grace: 0.02, environment: ["CODEX_HOME": home.path], executable: { script },
+                                       memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
+            let job = try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: state == .timed_out ? 0.3 : 3)
+            if state == .cancelled {
+                let deadline = Date().addingTimeInterval(2)
+                while jobs.status(job.id)?.threadID == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+                XCTAssertEqual(jobs.status(job.id)?.threadID, memoryThread)
+                _ = jobs.cancel(job.id)
+            }
+            XCTAssertEqual(try wait(jobs, job.id).state, state)
+            wait(for: [event], timeout: 2)
+            _ = jobs.cancel(job.id)
+            Thread.sleep(forTimeInterval: 0.05)
+            XCTAssertEqual(recorder.values.count, 1)
+            XCTAssertFalse(try XCTUnwrap(recorder.values.first).1)
+        }
+    }
+
+    func testCodexRolloutLocalDatesAndExactSuffix() throws {
+        let home = try memoryHome()
+        let start = Date()
+        let previous = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -1, to: start))
+        let end = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 1, to: start))
+        var job = FloatClientJobs.Snapshot(id: "test", client: "codex", cwd: cwd)
+        job.threadID = memoryThread
+        job.startedAt = start
+        job.endedAt = end
+        let root = home.appendingPathComponent("sessions")
+        let file = try memoryRollout(home, date: previous)
+        XCTAssertEqual(FloatClientJobs.rollout(for: job, sessionsRoot: root), file.resolvingSymlinksInPath())
+        try memoryRollout(home, date: end)
+        XCTAssertNil(FloatClientJobs.rollout(for: job, sessionsRoot: root))
+        let unrelatedHome = try memoryHome()
+        let day = memoryDay(unrelatedHome)
+        try FileManager.default.createDirectory(at: day, withIntermediateDirectories: true)
+        try Data("synthetic rollout".utf8).write(to: day.appendingPathComponent("rollout-fixture-" + memoryThread + ".jsonl.extra"))
+        try Data("synthetic rollout".utf8).write(to: day.appendingPathComponent("rollout-" + memoryThread + ".jsonl"))
+        XCTAssertNil(FloatClientJobs.rollout(for: job, sessionsRoot: unrelatedHome.appendingPathComponent("sessions")))
+    }
+}

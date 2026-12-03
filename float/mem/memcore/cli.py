@@ -513,6 +513,10 @@ def cmd_feed_transcript(args, conn, roles):
     if args.key == "tg" or args.key.startswith("owner"):
         raise SystemExit("mem: owner keys are not for transcripts")
     assistant, user = _transcript_roles(roles, caller, args.speaker)
+    if args.client == "codex":
+        n = live.feed_transcript(conn, args.key, args.file, assistant, final=args.final, client="codex")
+        _out(json.dumps({"events": n, "assistant": assistant, "user": "controller"}))
+        return
     n = live.feed_transcript(conn, args.key, args.file, assistant, final=args.final, user_role=user)
     _out(json.dumps({"events": n, "assistant": assistant, "user": user}))
 
@@ -759,6 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
     ft.add_argument("--key", required=True)
     ft.add_argument("--speaker", required=True, help="role of the session")
     ft.add_argument("--final", action="store_true", help="turn is finished (Stop hook): include the last turn")
+    ft.add_argument("--client", choices=("claude", "codex"), default="claude")
     ft.add_argument("file")
 
     nt = sub.add_parser("note", help="session notes (task/carry): set|delete read JSON from stdin")

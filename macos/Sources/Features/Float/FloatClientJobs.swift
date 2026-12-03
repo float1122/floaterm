@@ -47,6 +47,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var approvals: [String] = []
         var approvalCount = 0
         var malformedEvents = 0
+        var threadID: String?
         var exitStatus: Int32?
 
         var json: String {
@@ -60,6 +61,7 @@ final class FloatClientJobs: @unchecked Sendable {
                 "approvals": approvals, "approval_count": approvalCount,
                 "provenance": "agent_output"
             ]
+            if let threadID { row["thread_id"] = threadID }
             if let alternative { row["alternative"] = alternative }
             guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return "{}" }
             return String(decoding: data, as: UTF8.self)
@@ -84,6 +86,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var approvalBytes = 0
         var geminiJSON = Data()
         var geminiOverflow = false
+        var sessionsRoot: URL?
+        var memoryScheduled = false
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String) {
             result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
             result.kind = kind
@@ -103,6 +107,9 @@ final class FloatClientJobs: @unchecked Sendable {
     private let geminiExecutable: @Sendable () -> URL?
     private let launcher: @Sendable (Process) throws -> Void
     private let environment: [String: String]
+    private let memoryEnabled: @Sendable () -> Bool
+    private let memoryRollout: @Sendable (Snapshot, URL) -> URL?
+    private let memoryFeed: @Sendable ([String], Bool) -> Void
     private let browseDirectory: @Sendable () throws -> String
 
     /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
@@ -134,7 +141,16 @@ final class FloatClientJobs: @unchecked Sendable {
          browseDirectory: @escaping @Sendable () throws -> String = { try FloatClientJobs.defaultBrowseDirectory() },
          geminiExecutable: @escaping @Sendable () -> URL? = {
              FloatShell.clientDirectory("agy").map { URL(fileURLWithPath: $0).appendingPathComponent("agy") }
+         }, memoryEnabled: @escaping @Sendable () -> Bool = {
+             FloatMemory.isEnabled && FloatMemory.cliURL != nil
+         }, memoryFeed: @escaping @Sendable ([String], Bool) -> Void = { args, ownerToken in
+             FloatMemoryCLI.run(args, ownerToken: ownerToken)
+         }, memoryRollout: @escaping @Sendable (Snapshot, URL) -> URL? = { job, root in
+             FloatClientJobs.rollout(for: job, sessionsRoot: root)
          }) {
+        self.memoryRollout = memoryRollout
+        self.memoryEnabled = memoryEnabled
+        self.memoryFeed = memoryFeed
         limit = max(1, concurrency)
         cap = max(256, outputCap)
         self.grace = max(0.01, grace)
@@ -268,6 +284,10 @@ final class FloatClientJobs: @unchecked Sendable {
             }) { env.removeValue(forKey: key) }
         }
         process.environment = env
+        if !isGemini {
+            job.sessionsRoot = URL(fileURLWithPath: env["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex",
+                                   relativeTo: process.currentDirectoryURL).appendingPathComponent("sessions", isDirectory: true)
+        }
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
@@ -366,8 +386,52 @@ final class FloatClientJobs: @unchecked Sendable {
             }
             job.result.endedAt = Date()
         }
+        scheduleMemoryLocked(job)
         active -= 1
         scheduleLocked()
+    }
+
+    /// Called only after the child exits and both output pipes have been drained.
+    private func scheduleMemoryLocked(_ job: Job) {
+        guard job.result.client == "codex", !job.memoryScheduled,
+              job.result.threadID != nil, let root = job.sessionsRoot else { return }
+        job.memoryScheduled = true
+        let snapshot = job.result
+        DispatchQueue.global(qos: .utility).async { [self] in
+            guard memoryEnabled(), let path = memoryRollout(snapshot, root) else { return }
+            memoryFeed(["feed-transcript", "--final", "--client", "codex", "--key",
+                        FloatMemoryText.bundleKey(role: "peer", paneID: snapshot.id), "--speaker", "peer", path.path], false)
+        }
+    }
+
+    /// Only this job's exact thread suffix, in its bounded local-date folders.
+    static func rollout(for job: Snapshot, sessionsRoot: URL, calendar: Calendar = .current) -> URL? {
+        guard let threadID = job.threadID, let start = job.startedAt, let end = job.endedAt,
+              let previous = calendar.date(byAdding: .day, value: -1, to: start) else { return nil }
+        let root = sessionsRoot.resolvingSymlinksInPath().standardizedFileURL
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy/MM/dd"
+        let days = Set([start, end, previous].map { formatter.string(from: $0) })
+        var matches: [URL] = []
+        for day in days {
+            let folder = sessionsRoot.appendingPathComponent(day, isDirectory: true)
+            guard folder.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root.path + "/"),
+                  let files = try? FileManager.default.contentsOfDirectory(at: folder,
+                      includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { continue }
+            for file in files {
+                let name = file.lastPathComponent
+                guard name.hasPrefix("rollout-"), name.dropFirst("rollout-".count).hasSuffix("-" + threadID + ".jsonl"),
+                      let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                      values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                let resolved = file.resolvingSymlinksInPath().standardizedFileURL
+                guard resolved.path.hasPrefix(root.path + "/") else { continue }
+                matches.append(resolved)
+            }
+        }
+        return matches.count == 1 ? matches.first : nil
     }
 
     private func bounded(_ text: String, limit: Int? = nil) -> String {
@@ -542,6 +606,11 @@ final class FloatClientJobs: @unchecked Sendable {
     private func parse(_ data: Data, job: Job) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = object["type"] as? String else { job.result.malformedEvents += 1; return }
+        if job.result.client == "codex", job.result.threadID == nil, type == "thread.started",
+           let threadID = object["thread_id"] as? String,
+           threadID.range(of: "[0-9a-fA-F-]{8,64}", options: .regularExpression) == threadID.startIndex..<threadID.endIndex {
+            job.result.threadID = threadID
+        }
         if type == "item.completed", let item = object["item"] as? [String: Any],
            item["type"] as? String == "agent_message", let text = item["text"] as? String {
             job.result.finalMessage = bounded(text)
