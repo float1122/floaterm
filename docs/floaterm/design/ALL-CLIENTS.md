@@ -1,0 +1,151 @@
+# All AI coding clients in Floaterm
+
+Status: design only, 2026-12-03. No source changes, builds, network requests, or live configuration edits.
+
+## Scope and evidence
+
+Support Claude Code, OpenAI Codex CLI, Google Gemini CLI, and a human-configured arbitrary command per pane. A controller should delegate work across clients without losing existing Claude behavior.
+
+Evidence: repository source and local `codex-cli 0.173.0` help (`--help`, `exec --help`, `resume --help`, `mcp add --help`). Gemini is not installed. No account files, credentials, or private transcripts were read. **UNVERIFIED** means a candidate mechanism requiring confirmation against the installed version before implementation; it is not a supported contract. CLI help is not proof of working authentication, event semantics, or end-to-end MCP transport.
+
+## Existing Claude assumptions
+
+References are repository-relative `file:line` anchors. `F/` below means `macos/Sources/Features/Float/`; `M/` means `float/mem/memcore/`. These are integration points, including indirect consumers, rather than a list of every occurrence of the word Claude.
+
+| Area | Source anchors | Current assumption / effect |
+|---|---|---|
+| Launch and persistence | `F/FloatPreset.swift:5`, `:23`; `F/FloatPresetLauncher.swift:23`, `:44`, `:128`, `:142` | Preset stores command/folder/Claude profile; launch metadata has Claude token flags. Initial input executes in a surviving login shell. Restore reruns that command. |
+| Controller pane creation | `F/FloatPaneOpen.swift:7`, `:150`, `:168`, `:223` | Default `claude`; MCP command validator only accepts Claude and selected flags. Session adoption rewrites the preset to Claude resume. |
+| Command builder and UI | `F/FloatClaudeFlags.swift:35`, `:87`; `F/FloatPresetManagerView.swift:66`, `:105`, `:187` | Claude flags, models, session syntax, placeholders, and new-preset default. |
+| Onboarding | `F/FloatOnboarding.swift:16`, `:56`, `:92`, `:328`, `:507` | Installer, availability/login gate, bridge/MCP setup and first controller/login panes assume Claude. New clients need their own onboarding without requiring Claude. |
+| Executable discovery | `F/FloatShell.swift:16`, `:24`, `:69` | Searches Claude installation paths and `command -v claude`. |
+| Profile isolation | `F/FloatProfiles.swift:8`, `:24`, `:59`, `:67`, `:168`, `:202` | Per-login Claude directory; credential exclusions; shared symlinks including settings and CLAUDE.md, projects/history used across accounts. |
+| Environment and trust | `F/FloatPresetLauncher.swift:66`, `:80`, `:92`, `:105`, `:128`; `F/FloatAccountSwitcher.swift:391`; `F/FloatTrustCarryOver.swift:30`, `:119` | CLAUDE_CONFIG_DIR, OAuth token policy, Claude auto-memory environment, trust carry-over; designated login applied even to plain surfaces. |
+| Credentials and login | `F/FloatClaudeLogin.swift:37`, `:46`, `:62`; `F/FloatClaudeTokenStore.swift:84`, `:161`; `F/FloatManualLogin.swift:51`; `F/FloatAccountSwitcher.swift:287`, `:334` | Claude credential store/keychain format, auth login/setup-token/logout/status, token-file injection. Must remain client-specific. |
+| Account switching | `F/FloatAccountSwitcher.swift:111`, `:144`, `:245`, `:396`; `F/FloatSessionTracker.swift:50`, `:152`; `F/FloatPresetProfileSync.swift:1` | Stop Claude, resume same session with another Claude config directory; status bridge determines observed account. |
+| Hooks / status | `F/FloatClaudeBridge.swift:20`, `:38`, `:79`, `:97`, `:243`, `:273`, `:353`; `F/FloatUsage.swift:26`, `:33`, `:83` | settings.json statusLine and hooks record session, tool, subagent, running/question/done/off states. UserPromptSubmit output becomes context; hook JSON and status schema are Claude-specific. |
+| Memory injection and collection | `F/FloatMemory.swift:258`, `:397`, `:777`, `:789`, `:805`, `:841`, `:851` | Claude transcript path allowlist; auto-memory prefix; SessionStart prints notes/recall, UserPromptSubmit injects topic recall, Stop records transcript path. |
+| Memory transcript parsing | `M/ingest.py:177`, `:404`, `:437`; `M/clean.py:146`, `:193`; `M/live.py:91`; `M/bundle.py:19`; `M/backfill.py:32`, `:140`; `M/cli.py:441`, `:510`; `M/owner_tag.py:14` | Claude project roots/history JSONL; Claude user/assistant content, tool results, sidechain/meta filtering and automated-message provenance; screen fallback also Claude-shaped. |
+| Usage / limits | `F/FloatTokenBurn.swift:5`, `:66`, `:131`; `F/FloatUsage.swift:52`, `:131`; `F/FloatLimits.swift:14`; `F/FloatSessionTuning.swift:6` | Claude transcript usage and cache pricing weighting, config-dir keyed quota, Claude auto-compact setting. |
+| MCP registration | `F/Browser/FloatMCPRegistration.swift:28`, `:44`, `:55`, `:120`, `:134` | Reads Claude .claude.json mcpServers; runs `claude mcp add/remove --scope user` per profile with rollback. |
+| MCP helper identity | `float/mcp/main.swift:7`, `:346`, `:390`, `:399`; `F/Browser/FloatControlServer.swift:155`; `F/FloatProcessTable.swift:193`, `:214`, `:270`, `:281` | Helper takes FLOATTERM_PANE_ID; socket authorization requires kernel peer ancestry through a trusted Claude executable under recorded pane shell. Environment alone is never authorization. |
+| Process liveness / busy | `F/FloatProcessTable.swift:62`, `:98`, `:242`; `F/FloatClaudeWatch.swift:39`, `:145`, `:197`; `F/FloatController.swift:745`; `F/FloatSubagents.swift:69`, `:93` | Claude executable/argv matching; root/start-time identity; Claude exit events and stale-state checks; hooks provide semantic busy state. |
+| Permission detection | `F/FloatPermissionPrompt.swift:30`, `:48`; `F/FloatPromptAnswer.swift:94`, `:521`, `:559` | English Claude question + numbered choices parsed from visible terminal; exact hash, completeness and owner-only rules gate answers. Keystroke choice semantics are client-specific. |
+| Resume / duplicate protection | `F/FloatClaudeFlags.swift:93`, `:119`; `F/FloatResumePlan.swift:33`, `:53`, `:84`; `F/FloatLayoutSnapshot.swift:48`, `:194`; `F/FloatSessionDuplicate.swift:147`; `F/FloatSessionsRestore.swift:1`; `F/FloatAutoResume.swift:158` | `claude --resume` / --continue; UUID/project JSONL lookup, cwd repair, same-session duplication checks, automatic crash restore. |
+| Controller text and resume | `F/FloatController.swift:64`, `:329`, `:595`, `:636`, `:719`, `:745`, `:765` | Send requires live trusted Claude, fresh idle/done state, no subagents/background work; bracketed paste plus one Enter. Resume checks shell readiness and confirms Claude PID. |
+| Other automation consumers | `F/FloatSchedule.swift:296`; `F/FloatPreNotice.swift:70`; `F/FloatPaneClose.swift:38`; `F/FloatPaneAutoClose.swift:59`; `F/FloatUpdater.swift:115` | Scheduling, restart notices, close/update decisions and restore messaging rely on existing Claude readiness/session behavior; unknown clients must not appear safely idle. |
+| Saved-session / assistant defaults | `F/FloatSessionPreset.swift:36`; `F/FloatPeerPresets.swift:34`; `F/Browser/FloatAssistantTools.swift:269`; `F/FloatMenu.swift:59` | Saved session, assistant and peer presets construct Claude commands and Claude-oriented prompts. |
+| Skills | `F/FloatLegalMCP.swift:277`, `:350`, `:370`, `:415` | Installs legal-review SKILL.md into shared Claude skills and profile skills folders; this does not establish another client's skill discovery. |
+| Compact / resume notices | `F/FloatAutoCompact.swift:219`, `:329`; `F/FloatSwitchResume.swift:7`, `:24`; `F/FloatUpdateResume.swift:31`, `:152` | Context-triggered compact uses Claude readiness; account-switch text mentions SendMessage; restart notices detect Claude resume commands and session state. |
+| Claude-only adjacent features | `F/FloatCloudConnect.swift:22`; `F/Browser/FloatPaneLogin.swift:27`, `:464`; `F/Browser/FloatLoginBrowser.swift:7`; `F/FloatChoiceTools.swift:358`, `:612`; `M/dream.py:23`; `F/FloatDreamAgent.swift:38`, `:68`, `:108` | Claude cloud/OAuth/browser account integration and internal model services. Dream agent installation and hook guards also use Claude agent directories/version semantics. Keep these separate from pane-client choice; changing a pane must not silently change an internal inference backend. |
+| Public tool descriptions / consumers | `float/mcp/main.swift:126`, `:142`, `:148`, `:158`, `:223`, `:247`, `:251`; `F/FloatMobileServer.swift:1188`; `F/FloatLists.swift:565` | Claude-specific schemas/descriptions and `claude_running` output are compatibility contracts, including mobile/list consumers. |
+
+Key finding: arbitrary commands already launch through human-created presets, but they do not receive a trustworthy multi-client session, state, resume, or controller contract. MCP is protocol-neutral; its registration and socket authentication currently are not.
+
+## Equivalent mechanisms and confidence
+
+`LOCAL` = observed help/source; `REQ` = explicit input from this task, not independently verified. Other cells deliberately retain uncertainty.
+
+| Mechanism | Codex CLI | Gemini CLI | Custom CLI |
+|---|---|---|---|
+| Interactive launch | LOCAL: `codex [PROMPT]`, `-C <dir>` | UNVERIFIED: `gemini [prompt]`; interactive prompt flag varies by version | User-owned command; no assumed flags |
+| Config / profile | LOCAL: default ~/.codex/config.toml; help names CODEX_HOME and current `-p` layered config files. CODEX_HOME auth isolation is indicated by exec help. Full directory/session isolation and daemon interaction UNVERIFIED. Config profile is not an account. | UNVERIFIED: ~/.gemini/settings.json; GEMINI_CLI_HOME relocation candidate, full auth/session isolation unproven | None by default; explicit environment only |
+| MCP registration | REQ: `[mcp_servers.floatterm-browser]` in config.toml; LOCAL: `codex mcp add floatterm-browser -- <helper>` and --env. Inherited pane env and daemon spawning behavior UNVERIFIED | REQ: settings.json `mcpServers`; UNVERIFIED: ~/.gemini versus workspace .gemini scope, CLI registration syntax and env inheritance | None unless client supports MCP; manual adapter |
+| Instructions | REQ: AGENTS.md; UNVERIFIED: global placement, hierarchy and overrides for target version | REQ: GEMINI.md; UNVERIFIED: hierarchy, configured filenames and inclusion rules | None; optional explicit initial prompt |
+| Hooks / prompt injection | LOCAL help exposes enabled hooks and persisted hook trust. Event names, config schema, additional-context support and compact/resume coverage UNVERIFIED; do not assume no hooks or copy Claude hooks. Initial prompt via argv/stdin is LOCAL | UNVERIFIED: hooks (e.g. SessionStart/BeforeAgent/AfterAgent), settings schema, context output and version support. Initial `-p` task candidate | No universal equivalent; initial task only when command supports it |
+| Interactive resume | LOCAL: `codex resume <session-id> [PROMPT]`, --last. Use exact IDs, never --last for automation | UNVERIFIED: `gemini --resume <session-id>` / `-r`; ID discovery and cwd scope need verification | None unless explicitly configured |
+| Non-interactive | LOCAL: `codex exec`, stdin prompt, --json JSONL, -o final-message file; exec resume subcommand. Event schema and approval failures need fixtures | UNVERIFIED: `gemini -p <prompt>`; JSON/stream-json flags and schema version-dependent | None unless a separate explicit exec specification exists |
+| Approvals | LOCAL: --ask-for-approval on-request/never and sandbox modes; exact TUI dialogue/keys UNVERIFIED. Exec has no proven interactive approval channel | UNVERIFIED: default confirmation / approval-mode options and exact TUI keys | Human terminal interaction only |
+| Transcripts | UNVERIFIED: legacy ~/.codex/sessions/... rollout JSONL; local help explicitly mentions migration to paginated thread history, so JSONL cannot be the universal contract | UNVERIFIED: ~/.gemini/tmp/<project>/chats/session-*.json; schema/location/retention need version fixtures | None |
+| Skills / account switch | UNVERIFIED skill discovery paths. No verified cross-account resume contract; no Claude token/keychain reuse | UNVERIFIED skill discovery and cross-account resume. No Claude credential reuse | None |
+
+Validation later: inspect sanitized installed documentation/help and a disposable CLI home; record version and fixture formats. No generated config should be installed until its parser and merge behavior are verified. No network verification was performed in this design run.
+
+## Design
+
+### Choice of approach
+
+1. Rename Claude strings globally: small initial diff but invalid hook, credential, transcript and permission semantics; reject.
+2. Add a small client discriminator and capability adapters around the existing Claude path: recommended, incremental and preserves behavior.
+3. Replace all interaction with provider RPC/SDK daemons: richer structured events, but a much larger compatibility and lifecycle change. Keep as a later transport adapter, not a prerequisite.
+
+### Model and boundaries
+
+Propose a Codable `FloatClient` discriminator: `claude`, `codex`, `gemini`, `custom`. Keep custom command/executable/arguments in launch configuration, not in an enum raw value. Add optional `client` to FloatPreset and FloatLaunch. Missing fields use the **legacy launch path unchanged**, which means Claude integrations plus existing arbitrary-command presets; do not reparse or rewrite old commands. Explicit new client values opt into adapters. Unknown future values must preserve the command and degrade to custom, never silently execute Claude.
+
+A small adapter registry offers independent capabilities, not one large mandatory protocol:
+
+| Adapter | Responsibility |
+|---|---|
+| Launch | Executable resolution, typed argv/environment, allowed controller flags; legacy Claude command renderer remains intact |
+| Profile | Client-scoped profile ID/config root; credentials and config merge rules; no universal credential format |
+| MCP | Registration format/merge/rollback, version support, child environment and peer identity |
+| Lifecycle | Process identity + session ID + fresh activity/readiness evidence, with provenance/version |
+| Session | Exact-ID resume and discovery; identity `(client, profile namespace, sessionID)` |
+| Context | Instructions, optional hooks and initial context; capability for each event rather than a hooks boolean |
+| Transcript | Parse versioned source into normalized owner/agent/tool/final events with provenance |
+| Permission | Parse verified dialogue, immutable fingerprint and exact response keys; absent adapter means human-only |
+| Exec | Non-interactive argv/stdin, event decoder, cancellation/deadline and bounded output |
+
+Represent unsupported capabilities explicitly with reason/version. Liveness is not readiness. Missing, stale, or unrecognized state is `unknown`, not idle. New status records include client, PID/start time, session namespace, source and timestamp; retain existing Claude records/consumers until migrated. Keep legacy `claude_running` meaningful only for Claude; add `client`, `client_running`, and capabilities without renaming old fields/events. Emit a new generic exit event for new clients; do not duplicate Claude exit automation.
+
+### Feature levels (proposed initial release)
+
+Full = implemented and verified; degraded = usable with stated limits; unavailable = intentionally disabled until adapter verification. This is a target matrix, not a claim of current support.
+
+| Feature | Claude | Codex | Gemini | Custom |
+|---|---|---|---|---|
+| Interactive pane / preset / layout | Full, legacy | Full after launch tests | Full after installed-help check | Full, human command |
+| Profile selection | Full | Degraded: verified CODEX_HOME only; config presets separate | Degraded: default profile until isolation verified | Explicit env only |
+| Browser/todos/notes MCP | Full | Full only after registration + authenticated ancestry tests | Full only after registration + authenticated ancestry tests | Unavailable by default |
+| Cross-client controller role | Full | Same MCP role authorization after verified binding | Same after verified binding | Unavailable by default |
+| Controller task/result | Full | Degraded: exec jobs first; interactive send only with fresh readiness | Degraded: exec after verification; same readiness gate | Human input only |
+| Hooks / compact recall / topic recall | Full | Unavailable until event adapter verified; explicit notes/MCP degraded fallback | Same | Unavailable |
+| Memory ingestion / tokens / context | Full | Unavailable until versioned parser; exec final output can be recorded as agent result | Same | Unavailable |
+| Exact resume / auto-resume | Full | Degraded: exact known ID; auto-resume disabled initially | Unavailable until verified | Unavailable; optionally relaunch command, labeled fresh |
+| Automated permission answers / trust carry | Full, unchanged | Unavailable initially; human approvals | Unavailable initially; human approvals | Unavailable |
+| Account switching / quota / cloud | Full | Unavailable initially; choose profile for a new session | Unavailable initially | Unavailable |
+| Skill installation | Full | Unavailable until discovery verified; explicit instructions fallback | Same | Unavailable |
+
+Capability failures must be shown in settings/tool responses. Notes/todos remain Floaterm data; automatic injection is a separate capability. Do not manufacture token counts, account quotas, busy state, or human provenance from generic terminal output.
+
+### Selection and migration
+
+Preset editor: `Client [Claude Code | Codex | Gemini | Custom]`, client-specific executable/options, folder, client-scoped profile, and a short capability summary. New-pane UI uses the same choices. Onboarding selects a client before executable/login checks; selecting Codex, Gemini or custom must not require installing Claude or activate Claude hooks. App setting `Default client` defaults to Claude; it affects new panes only. A pane shows its active client in its top bar. Changing the default never relaunches existing panes; switching an active pane's client creates a new session after an explicit user action. Restore uses persisted client, never today's default.
+
+Legacy Claude presets and saved layouts retain exact command bytes, profile resolution, token logic, trust policy, hooks, registration and events. No initial bulk migration; no hooks/config rewrites merely because a client is available. Explicit non-Claude launches must not receive Claude token, config-dir, auto-memory or compact variables. Audit inherited environment at the surface creation boundary as well as command rendering. Never symlink another client's auth/history into Claude profiles or share new clients' credential directories automatically.
+
+Instructions are not interchangeable: do not overwrite repository AGENTS.md/GEMINI.md/CLAUDE.md. Offer opt-in generated Floaterm instructions only through verified supported inclusion/overlay mechanisms; otherwise provide a visible initial task/context. Existing shared instructions and hooks remain untouched.
+
+### Controller delegation
+
+**Interactive route:** controller (of any authenticated supported client) uses `pane_open(client: codex, ...)`, receives pane ID/client/capabilities, then `pane_send_text`. Reuse existing text/control-character limits, bracketed paste and single Enter, but dispatch readiness/liveness to the selected adapter. The send gate requires the correct pane-rooted process generation and fresh verified input-ready state, plus no permission prompt, running turn or background work. Until such evidence exists, refuse with `readiness_unavailable`; terminal silence and a visible prompt alone are insufficient. A later verified native queue/RPC transport may provide this evidence. Local Codex help lists queue/app-server, but their contract is UNVERIFIED here.
+
+Results: explicit MCP todo/note updates work after authentication; structured lifecycle events may signal turn completion. Do not promise that screen scraping yields the final answer. Text handoffs are recorded as controller/peer input, never as owner-typed instructions. Existing owner-only approval policy applies across clients.
+
+**Headless route (first reliable Codex delegation):** add controller-only `client_exec_start/status/cancel` tools, returning an opaque job ID, independent of an interactive pane session. Start a managed `Process` with argv such as `codex exec --json -C <cwd> -`, prompt on stdin; collect bounded stdout JSONL, separate stderr, exit status and final message. Configure the supported sandbox policy explicitly; never add bypass/trust/automatic approval flags to make a job succeed. Approval-required or unsupported interactions become a reported job failure/blocked result. No shell interpolation of tasks. Executable, cwd and profile must be selected/validated, not arbitrary controller-provided shell text.
+
+A job stores client/version/cwd/profile/session ID if verified, timestamps and redacted bounded result. Limit concurrency/output/time, terminate only its own managed process tree, handle cancellation and malformed events, and never silently retry a possibly mutating task. Reusing an interactive session requires exact verified session ownership and exclusive access; default to a fresh exec job. No assumption that exec is the same conversation as the pane. Exec children need a separate scoped job identity if MCP is enabled: do not fake a pane ID or relax pane socket authorization. First version can omit pane MCP in exec jobs and return output to the controller.
+
+### Authentication and process topology
+
+Extend trusted client identity per explicit launch, preserving kernel peer PID, shell PID/start-time and ancestry checks. Never trust executable basename, argv or FLOATTERM_PANE_ID alone. Node-based launchers require verified script/package identity in addition to a runtime binary; trusting all `node` processes grants unrelated programs control. Codex may use a shared daemon that breaks shell ancestry; Gemini topology is unverified. Establish a tested direct child mode where available (Codex help offers --no-daemon), or design a scoped authenticated broker later. Until then MCP must refuse, rather than weaken authorization. Custom commands receive no controller authority by default.
+
+## Incremental implementation plan
+
+Each step is a separate reviewable change; no step requires completing later adapters. All tests use synthetic/sanitized fixtures and temporary roots. Future macOS tests run through `float/xctest.sh -only-testing:GhosttyTests/<Suite>`; no tests or builds were run for this document.
+
+| Step | Small deliverable | Independent acceptance / tests to add |
+|---|---|---|
+| 1 | Optional client discriminator and capabilities, no behavior changes | New FloatClientTests: old preset/layout decoding, exact legacy round-trip commands, unknown client preservation; existing FloatLayoutTests |
+| 2 | Adapter dispatch with Claude delegating to existing functions | Golden launch/environment bytes across default/designated/token/resume cases; FloatTests, FloatPaneOpenTests, FloatResumePlanTests; confirm legacy arbitrary presets unchanged |
+| 3 | Explicit Codex/Gemini/custom launch configuration; preset/default-client and onboarding UI | Arg quoting, missing executable, inherited-env isolation, per-pane persistence; UI render, onboarding without Claude, and layout restore checks; Gemini options remain disabled until help verified |
+| 4 | Codex exec jobs without pane MCP | Fake executable/event fixtures: stdin, output cap, split/malformed JSONL, stderr, nonzero exit, deadline/cancel, concurrency and no duplicate retries; caller authorization and cwd validation |
+| 5 | Versioned Codex registration/profile adapter in temporary CODEX_HOME | Merge/idempotence/rollback preserving unrelated TOML, profile/account distinction, no credential copying; verify helper env inheritance and daemon/direct modes in disposable smoke test |
+| 6 | Authenticated interactive Codex MCP and lifecycle | Extend process-table/peer tests: spoofed env/argv, unrelated node, wrong pane, reused PID, daemon topology refusal; fake lifecycle freshness/readiness and background-work tests; browser/todo/notes smoke |
+| 7 | Controller interactive send + exact Codex resume | FloatPaneEvidenceTests, FloatSessionDuplicateTests and FloatPaneOpenTests extended across clients; stale state, shell target, active turn, wrong namespace, duplicate session, confirmed-process outcomes; preserve Claude refusals |
+| 8 | Gemini launch validation + exec + MCP/profile adapter | First record version/help and verify isolation; then analogous fake exec, JSON merge/rollback, ancestry and environment tests; unsupported capabilities remain disabled |
+| 9 | Optional context/transcript adapters, one client/version at a time | Memory clean/live tests for user/tool/final events, controller versus owner provenance, redaction, partial writes, compaction and dedup; hook install/uninstall preserves foreign settings and instructions |
+| 10 | Remaining automation and optional permission adapters | Schedule/restart/close/mobile/list tests for unknown readiness; per-client exact permission fixtures, stale hash and owner-only denials. Cross-account switching/quotas only as separately verified work |
+
+Release gates: default Claude golden fixtures unchanged; no new-client credentials leak into other launches; MCP peer spoofing remains denied; unknown state never enables destructive close/update or task injection. Verify at least one real interactive launch and an authenticated tool round trip per advertised client in a disposable environment. Unverified features remain visibly unavailable. This design does not authorize implementation, config installation, or upstream publication.
