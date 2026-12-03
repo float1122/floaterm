@@ -194,7 +194,7 @@ let tools: [[String: Any]] = [
         "q": ["type": "string", "description": "Text to find"],
         "limit": ["type": "integer", "description": "Max count (default 50, max 500)"],
      ])],
-    ["name": "todo_restore", "description": "[controller only] Bring a deleted to-do back to the top of the list. An id from the done archive → reopen it (status: 담당 앱B: assigned, 오너's → todo). id = id from the delete log or todo_done_list.",
+    ["name": "todo_restore", "description": "[controller only] Bring a deleted to-do back to the top of the list. An id from the done archive → reopen it (status follows the assignee: session's → assigned, 오너's → todo). id = id from the delete log or todo_done_list.",
      "inputSchema": schema(["id": ["type": "string", "description": "Deleted to-do id"]], required: ["id"])],
     ["name": "todo_mine_list", "description": "Shows only open to-dos assigned to this pane's Claude session (my to-dos; done ones excluded). An item with ownerReply(오너 답) = the 오너's answer, follow it as is. Other sessions' to-dos are not shown.",
      "inputSchema": schema()],
