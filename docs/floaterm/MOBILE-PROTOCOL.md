@@ -10,7 +10,7 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
 Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
-in stage 3, **S3b** = implemented in stage 3b (practice). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
+in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
 until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
@@ -381,10 +381,10 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/panes` | read | S1 |
 | `GET /v1/panes/{id}/text` | read | S2 |
 | `GET /v1/events` | read | S2 |
-| `POST /v1/panes/{id}/send` | write | Later (stage 4) |
-| `POST /v1/panes/{id}/prompt-answer` | write | Later (stage 4) |
-| `POST /v1/panes/{id}/resume` | write | Later (stage 4) |
-| `POST /v1/panes/{id}/switch-account` | write | Later (stage 4) |
+| `POST /v1/panes/{id}/send` | write | S4 |
+| `POST /v1/panes/{id}/prompt-answer` | write | S4 |
+| `POST /v1/panes/{id}/resume` | write | S4 |
+| `POST /v1/panes/{id}/switch-account` | write | S4 |
 | `GET /v1/todos`, `POST /v1/todos` | read / write | Later (stage 5) |
 | `GET /v1/chat`, `GET /v1/chat/search` | read | S3 |
 | `POST /v1/chat/messages` | write | S3 |
@@ -409,6 +409,12 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
   "quota":{"remaining5h":62,"remaining7d":80,"resetsAt":"…"}
 }]}
 ```
+
+**S4 additions.** Each row also carries `prompt`: `null`, or for a pane whose `state` is `question` and whose screen
+shows a Claude Code permission dialog, `{"hash":"…","title":"…","detail":"…","question":"…","options":[{"number":1,"label":"Yes"}]}`
+(every string masked like pane text, §10.2; `hash` is the value `prompt-answer` needs). `GET /v1/panes` also
+answers `"profiles":[{"profileID":"p1","profileName":"Account 1"}]`, the logins `switch-account` can name. The
+`panes` WebSocket topic carries the same `prompt` field (not `profiles`).
 
 `role`, `sessionName`, `quota`, `tokens1h` may be `null`. `quota` is the same object the Mac's
 `panes_list` tool shows. Account e-mail, working folder and Claude session id are **not** sent.
@@ -457,30 +463,45 @@ that event type (`FloatMobileText.eventFieldAllowlist`, e.g. `turn_done` → `st
 booleans, lists of those). An event type not on the list arrives with empty `fields`. Account e-mail,
 folders, session ids and any other key are never sent. Every string is masked like pane text (§10.2). A record larger than 16 KiB arrives with `"fields":{"truncated":true}`.
 
-### 10.4 `POST /v1/panes/{id}/send` — Later
+### 10.4 `POST /v1/panes/{id}/send` — S4
 
 ```json
-{"text":"one line, at most 500 characters","clientID":"<uuid>"}
+{"text":"one line, at most 500 characters","clientID":"<8-64 of [A-Za-z0-9-]>"}
 ```
 
-`200 {"sent":true}`. Refused unless Claude in that pane is idle or done, the text is one line, has no
-control characters and is at most 500 characters: `409 busy {"reason":"…"}` or `400 bad_request`.
-There is no mobile bypass of this gate.
+`200 {"sent":true}`. The text goes through the same gate as the controller's `pane_send_text`
+(`FloatNudgeGate`): one line, at most 500 characters, no control, zero-width or bidi characters, no peer text
+→ otherwise `400 bad_request` with `reason`. Then the live check: Claude in that pane must be running, idle or
+done, with no subagent or background shell → otherwise `409 busy` with `reason` (the Mac's own words, e.g.
+"Claude가 아직 작업 중이거나 답을 기다리는 중이라 안 보냈어 (state: running)"). There is no mobile bypass of this gate.
+`clientID` is optional; a send that went through is remembered for 10 minutes per device, pane and clientID,
+and a repeat answers `200 {"sent":true,"duplicate":true}` without typing again. A refused send is not remembered.
 
-### 10.5 `POST /v1/panes/{id}/prompt-answer` — Later
+Command error bodies (§10.4–10.6) are the usual `{"error":{…}}` plus a top-level `"reason"` string the app shows
+as is. Reasons are fixed Mac texts; they never echo the request.
+
+### 10.5 `POST /v1/panes/{id}/prompt-answer` — S4
 
 ```json
-{"hash":"<prompt hash from the event>","choice":1}
+{"hash":"<prompt hash from the event or the pane row>","choice":1}
 ```
 
-`200 {"answered":true}`; `409` when the pane is no longer asking or the hash changed;
-`403 forbidden` for the controller pane's own prompt.
+Exactly these two keys; `hash` 1–128 letters and digits, `choice` an integer 1–9. The answer is pressed with
+the owner's authority (`FloatPromptAnswer`, answerer `owner`) and only while the dialog on screen still has
+that hash. `200 {"answered":true}`; `409 conflict` with `reason` when the pane is no longer asking or the hash
+changed; `403 forbidden` for the controller pane's own prompt.
 
-### 10.6 `POST /v1/panes/{id}/resume`, `POST /v1/panes/{id}/switch-account` — Later
+### 10.6 `POST /v1/panes/{id}/resume`, `POST /v1/panes/{id}/switch-account` — S4
 
-`resume`: `{}` → `200 {"resumed":true}`.
-`switch-account`: `{"profileID":"p2"}` (or `{"best":true}` to take the account with the most room) →
-`200 {"profileID":"p2"}`.
+`resume`: `{}` (or no body) → `200 {"resumed":true}`. Same checks as the controller's `pane_resume`
+(dead Claude, known session, no resume or switch already running); a refusal is `409 busy` with `reason`.
+
+`switch-account`: `{"profileID":"p2"}` (one of `GET /v1/panes` `profiles`, 1–64 characters) →
+`200 {"profileID":"p2"}` once the switch started (its result arrives as `switch_*` events). An unknown login is
+`400 bad_request` with `reason`; a pane that is working is `409 busy` with `reason`. `{"best":true}` (the
+account with the most room) is not taken yet: `400 bad_request`.
+
+An unknown pane is `404 not_found` for all four commands.
 
 ### 10.7 To-dos — Later
 
@@ -828,7 +849,10 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 | `mobile_chat_message` | `by`, `length` (characters of the text). Only for a new message, not for a repeated `clientID`. | S3 |
 | `mobile_ask_answered` | `by`, `kind` (card kind), `answer` (`code`, `choice` or `cancel`), and `codeLength` for a code or `choice` for a button. **Never the code itself.** | S3 |
 | `mobile_decision_answered` | `by`, `noteLength`. | S3 |
-| `mobile_send`, `mobile_prompt_answer`, … | lengths | Later |
+| `mobile_send` | `by`, `pane`, `length` (characters), `result` (`ok`, `busy`, `bad_request`, `not_found`, `failed`, `duplicate`). Never the text. | S4 |
+| `mobile_prompt_answer` | `by`, `pane`, `choice`, `result` (`ok`, `conflict`, `forbidden`, `not_found`, …). | S4 |
+| `mobile_resume` | `by`, `pane`, `result`. | S4 |
+| `mobile_switch_account` | `by`, `pane`, `profileID`, `result`. | S4 |
 
 Reading the chat, asks, decisions or the avatar records nothing. Chat text lives only in the inbox and chat log
 files of §10.8. A code or CAPTCHA answer from the phone is not written to the inbox, the chat log, the event
