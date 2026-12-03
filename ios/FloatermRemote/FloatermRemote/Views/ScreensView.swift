@@ -84,7 +84,7 @@ struct StateBadge: View {
         case "working": "작업 중"
         case "idle": "대기"
         case "done": "끝남"
-        case "permission": "권한 질문"
+        case "permission", "question": "권한 질문"
         case "crashed": "멈춤"
         default: "알 수 없음"
         }
@@ -93,7 +93,7 @@ struct StateBadge: View {
     private var color: Color {
         switch state {
         case "working": .blue
-        case "permission", "crashed": .red
+        case "permission", "question", "crashed": .red
         case "done": .green
         default: .secondary
         }
@@ -135,11 +135,15 @@ struct TerminalText: View {
     }
 }
 
-/// One pane's whole screen, updated live (§7 `pane` topic). Sending commands comes in a later stage.
+/// One pane's whole screen, updated live (§7 `pane` topic), with the command bar under it (stage 4).
 struct PaneDetailView: View {
     @EnvironmentObject private var model: AppModel
     let paneID: String
     @State private var wrap = true
+    @State private var pending: PendingCommand?
+    @State private var line = ""
+
+    private var pane: RemotePane? { model.panes.first { $0.id == paneID } }
 
     var body: some View {
         ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
@@ -158,12 +162,28 @@ struct PaneDetailView: View {
             }
         }
         .tabBarClearance()
+        .safeAreaInset(edge: .bottom) {
+            if let pane { CommandBar(pane: pane, pending: $pending, text: $line) }
+        }
+        .sheet(item: $pending) { item in
+            if let pane {
+                CommandConfirmSheet(pane: pane, pending: item) {
+                    if case .send = item.command { line = "" }
+                }
+            }
+        }
         .navigationTitle(model.panes.first { $0.id == paneID }?.displayName ?? "화면")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button(wrap ? "줄바꿈 끄기" : "줄바꿈 켜기") { wrap.toggle() }
         }
-        .onAppear { model.open(pane: paneID) }
+        .onAppear {
+            model.open(pane: paneID)
+            // Screenshots only (`-ConfirmText …` with fake data): open the confirmation sheet for that line.
+            if model.fakeData, let text = UserDefaults.standard.string(forKey: "ConfirmText"), pending == nil {
+                pending = PendingCommand(command: .send(text: text, clientID: UUID().uuidString))
+            }
+        }
         .onDisappear { if model.openPane == paneID { model.open(pane: nil) } }
     }
 }

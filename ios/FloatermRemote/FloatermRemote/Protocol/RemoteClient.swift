@@ -4,6 +4,8 @@ import Foundation
 enum RemoteClientError: Error, Equatable {
     /// The Mac answered with a protocol error code (§8).
     case server(status: Int, code: String)
+    /// A pane command the Mac refused, with its reason to show as is (busy pane, changed prompt, §10.4–10.6).
+    case refused(status: Int, code: String, reason: String)
     /// Someone other than the Mac in the QR code answered (bad HMAC, fingerprint or confirm tag).
     case wrongMac
     case malformed
@@ -30,7 +32,8 @@ final class RemoteClient {
 
     let mac: PairedMac
     let keys: RemoteKeyStore.Keys
-    private(set) var session: Session?
+    /// The open session. Only `openSession` sets it in the app; tests set it to skip the handshake.
+    var session: Session?
     var now: () -> Date = { Date() }
     /// Sends request bytes; replaced in tests.
     var transport: (_ host: String, _ port: UInt16, _ request: Data) async throws -> RemoteHTTPResponse = RemoteHTTP.send
@@ -205,6 +208,9 @@ final class RemoteClient {
             object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] ?? [:]
         }
         guard (200..<300).contains(response.status) else {
+            if let reason = object["reason"] as? String, !reason.isEmpty {
+                throw RemoteClientError.refused(status: response.status, code: errorCode(object), reason: String(reason.prefix(500)))
+            }
             throw RemoteClientError.server(status: response.status, code: errorCode(object))
         }
         return object
@@ -293,9 +299,14 @@ struct RemotePane: Identifiable, Equatable {
     var profileName: String?
     var remaining5h: Int?
     var tail: String?
+    var profileID: String?
+    var claudeRunning: Bool
+    /// The permission dialog the pane shows now, when it is asking (§10.1, S4).
+    var prompt: RemotePrompt?
 
     init(id: String, title: String, sessionName: String?, role: String?, state: String, isController: Bool, busy: Bool = false,
-         crashed: Bool = false, profileName: String? = nil, remaining5h: Int? = nil, tail: String? = nil) {
+         crashed: Bool = false, profileName: String? = nil, remaining5h: Int? = nil, tail: String? = nil, profileID: String? = nil,
+         claudeRunning: Bool = true, prompt: RemotePrompt? = nil) {
         self.id = id
         self.title = title
         self.sessionName = sessionName
@@ -307,6 +318,9 @@ struct RemotePane: Identifiable, Equatable {
         self.profileName = profileName
         self.remaining5h = remaining5h
         self.tail = tail
+        self.profileID = profileID
+        self.claudeRunning = claudeRunning
+        self.prompt = prompt
     }
 
     init?(_ row: [String: Any]) {
@@ -316,8 +330,12 @@ struct RemotePane: Identifiable, Equatable {
                   busy: row["busy"] as? Bool ?? false, crashed: row["crashed"] as? Bool ?? false,
                   profileName: row["profileName"] as? String,
                   remaining5h: ((row["quota"] as? [String: Any])?["remaining5h"] as? NSNumber)?.intValue,
-                  tail: row["tail"] as? String)
+                  tail: row["tail"] as? String, profileID: row["profileID"] as? String,
+                  claudeRunning: row["claudeRunning"] as? Bool ?? true, prompt: RemotePrompt(row["prompt"] as? [String: Any]))
     }
+
+    /// A pane whose Claude stopped and can be brought back (`resume`).
+    var canResume: Bool { crashed || state == "crashed" || !claudeRunning }
 
     var displayName: String { sessionName ?? (title.isEmpty ? String(id.prefix(8)) : title) }
 }

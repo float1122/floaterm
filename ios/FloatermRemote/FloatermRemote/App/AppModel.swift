@@ -22,6 +22,8 @@ final class AppModel: ObservableObject {
     @Published var link: Link = .unpaired
     @Published var chatMode: ChatMode = .talk
     @Published var panes: [RemotePane] = []
+    /// Logins a pane can switch to (stage 4).
+    @Published var profiles: [RemoteProfile] = []
     /// The pane open in the detail view and its latest text (memory only, never stored).
     @Published var openPane: String?
     @Published var openText: RemotePaneText?
@@ -56,6 +58,7 @@ final class AppModel: ObservableObject {
         if fakeData {
             mac = FakeData.mac
             panes = FakeData.panes
+            profiles = FakeData.profiles
             link = .connected
             messages = FakeData.messages
             asks = arguments.string(forKey: "Screen") == "request" ? FakeData.asks : []
@@ -114,8 +117,9 @@ final class AppModel: ObservableObject {
             link = .connecting
             Task {
                 do {
-                    let panes = try await client.panes()
+                    let (panes, profiles) = try await client.panesAndProfiles()
                     self.panes = panes
+                    self.profiles = profiles
                     try await client.openSocket(onMessage: { message in
                         Task { @MainActor in self.handle(message) }
                     }, onClose: {
@@ -174,6 +178,7 @@ final class AppModel: ObservableObject {
         case RemoteTransportError.unreachable: "맥에 닿지 않아 (Tailscale 확인)"
         case RemoteClientError.wrongMac: "맥 확인값이 안 맞아. 다시 연결해"
         case RemoteClientError.server(_, let code): "맥이 거절했어 (\(code))"
+        case RemoteClientError.refused(_, _, let reason): reason
         default: "연결하지 못했어"
         }
     }

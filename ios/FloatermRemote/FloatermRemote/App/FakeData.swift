@@ -21,13 +21,16 @@ enum FakeData {
                    PASS (37 tests)
                    $
                    """),
-        RemotePane(id: "C3", title: "docs", sessionName: "docs", role: "worker", state: "permission", isController: false,
+        RemotePane(id: "C3", title: "docs", sessionName: "docs", role: "worker", state: "question", isController: false,
                    profileName: "Account 1", remaining5h: 64, tail: """
                    Edit file docs/guide.md
                    Do you want to make this edit?
                    ❯ 1. Yes
                      2. No, and tell Claude what to do
-                   """),
+                   """, profileID: "p1",
+                   prompt: RemotePrompt(hash: "0f1e2d3c4b5a6978", title: "Edit file", detail: "docs/guide.md",
+                                        question: "Do you want to make this edit?",
+                                        options: [.init(number: 1, label: "Yes"), .init(number: 2, label: "No, and tell Claude what to do")])),
         RemotePane(id: "D4", title: "deploy", sessionName: "deploy", role: nil, state: "done", isController: false,
                    profileName: "Account 3", remaining5h: 12, tail: """
                    $ export API_TOKEN=‹가림›
@@ -35,6 +38,17 @@ enum FakeData {
                    health check: 200 OK
                    """),
     ]
+
+    static let profiles = [RemoteProfile(id: "p1", name: "Account 1"), RemoteProfile(id: "p2", name: "Account 2"),
+                           RemoteProfile(id: "p3", name: "Account 3")]
+
+    /// Stage 4 without a Mac: a working pane refuses a line with the Mac's own words; everything else goes through.
+    static func refusal(for command: RemoteCommand, pane: RemotePane) -> String? {
+        if case .send = command, pane.state == "working" {
+            return "Claude가 아직 작업 중이거나 답을 기다리는 중이라 안 보냈어 (state: running)"
+        }
+        return nil
+    }
 
     static func text(for pane: String) -> RemotePaneText? {
         guard let row = panes.first(where: { $0.id == pane }) else { return nil }
