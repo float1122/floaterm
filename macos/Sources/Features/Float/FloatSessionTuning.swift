@@ -44,9 +44,10 @@ enum FloatContextTotal {
     static let range = 5...95
     static let step = 5
 
-    /// The value written to mem: 0 when the toggle is off.
+    /// The value written to mem: 0 when the toggle is off. The stepper moves in 5s from 5, but mem also
+    /// takes 1-4 (set with the CLI); such a value is kept as it is, not raised to 5, until the user steps.
     static func stored(on: Bool, percent: Int) -> Int {
-        on ? min(max(percent, range.lowerBound), range.upperBound) : 0
+        on ? min(max(percent, 1), range.upperBound) : 0
     }
 
     /// One line when Claude Code compacts before memory could fill up to `percent`.

@@ -39,6 +39,8 @@ struct FloatSessionTuningTests {
         #expect(FloatContextTotal.stored(on: false, percent: 50) == 0)
         #expect(FloatContextTotal.stored(on: true, percent: 50) == 50)
         #expect(FloatContextTotal.stored(on: true, percent: 200) == 95)
+        #expect(FloatContextTotal.stored(on: true, percent: 3) == 3)   // a CLI-set 1-4 is not rewritten to 5
+        #expect(FloatContextTotal.stored(on: true, percent: 0) == 1)
     }
 
     @Test func contextTotalWarnsOnlyAboveTheCompactThreshold() {
