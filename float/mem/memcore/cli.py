@@ -182,7 +182,7 @@ def cmd_search(args, conn, roles):
     if not args.all and not args.hot_only and len(hits) < args.k and (args.query or "").strip():
         cold = tier.cold_search(args.query, scope=_role(roles, args.scope), k=args.k - len(hits))
         if cold is None:
-            note = "(cold 계층 연결 안 됨 — 옛 기억 못 봄)"
+            note = "(cold 계층 not connected — 옛 기억 unavailable)"
         else:
             have = {h["hash"] for h in hits}
             for h in cold:
@@ -311,7 +311,7 @@ def cmd_expand(args, conn, roles):
         if cold is not None and cold.strip():
             text = "[cold] " + cold.strip()
         elif cold is None:
-            text += " (cold 계층 연결 안 됨 — 옛 기억 못 봄)"
+            text += " (cold 계층 not connected — 옛 기억 unavailable)"
     _out(text)
 
 

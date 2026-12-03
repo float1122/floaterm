@@ -24,8 +24,8 @@ RENDER_LINE_CHARS = 120
 ARCHIVE_HOURS = 72
 
 HEADERS = {
-    "task": "[끝낼 때까지 꼭 기억 — 이 패널] 끝난 항목은 note_delete(slot=task, key) 로 지워.",
-    "carry": "[다음에도 가져갈 기억 — %s] 틀렸거나 필요 없어진 건 note_delete(slot=carry, key) 로 지워.",
+    "task": "[끝낼 때까지 꼭 기억 — 이 패널] 完 items → delete via note_delete(slot=task, key).",
+    "carry": "[다음에도 가져갈 기억 — %s] Wrong·不要 → delete via note_delete(slot=carry, key).",
 }
 
 

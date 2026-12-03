@@ -31,8 +31,8 @@ enum FloatPreNotice {
 
     static func text(_ kind: Kind, at: Date, name: String, why: String? = nil, timeZone: TimeZone = .current) -> String {
         let when = hhmm(at, timeZone: timeZone)
-        let what = "\(when)에 Floaterm 업데이트로 재시작해(세션 재시작)."
-        return sanitized("[Floaterm] \(what) 지금 하던 걸 커밋하고 note_set(slot=task)에 남은 단계를 적어 둬.")
+        let what = "Floaterm restarts at \(when) for an update (세션 재시작)."
+        return sanitized("[Floaterm] \(what) Commit current work and write 남은 단계 into note_set(slot=task).")
     }
 
     /// One line the hook can put inside a JSON string as is: no quotes, backslashes or control characters.

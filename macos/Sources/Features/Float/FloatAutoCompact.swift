@@ -23,7 +23,7 @@ enum FloatAutoCompactRules {
     static let minimumPrefixLength = 4
     static let controllerEntry = "controller"
 
-    static let handoffText = "[Floaterm] 컨텍스트가 높아서 곧 /compact 할게. 지금 하던 일·다음 할 일·중요한 ID/경로를 메모리나 인계 파일에 짧게 남기고, 남겼다고 한 줄로 답해줘."
+    static let handoffText = "[Floaterm] Context high, /compact soon. Briefly leave current work·next steps·key IDs/paths in memory or a handoff file, then reply in one line that you did."
     static let compactText = "/compact"
 
     static func isHighContext(_ used: Double?, threshold: Int) -> Bool {

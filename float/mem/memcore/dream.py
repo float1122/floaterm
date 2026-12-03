@@ -52,27 +52,27 @@ TIMELINE_FORMAT = """  전제: 지금 유효한 결론 한두 줄
   타임라인:
   - YYYY-MM-DD HH:MM · 누가 · 무엇을(세부) · 출처(tg 번호/세션)"""
 
-PROMPT = """너는 한 AI 세션의 장기 기억을 정리한다. 아래는 같은 세션의 기억들이다(번호·날짜·앞부분).
-JSON 하나만 답해: {"drop":[{"id":번호,"reason":"짧게"}],"merge":[{"ids":[번호,...],"text":"합친 기억","reason":"짧게"}]}
-- drop: 내용 없는 잡담, 다른 기억과 완전히 같은 중복, 뒤 기억이 뒤집은 옛 결정만. 숫자·경로·커밋·결정·위치가 하나라도 있는 보고는 drop 금지(나중에 찾을 사실이다). 애매하면 남겨.
-- 합칠 게 없으면 merge는 빈 목록.
-- merge: 같은 키워드(같은 일·같은 대상)가 겹치는 기억 2~5개만. 날짜만 같고 주제가 다르면 합치지 마. text는 한국어 %d자 이내, 이 꼴로:
+PROMPT = """You tidy one AI session's long-term memory. Below are that session's memories (number·date·opening).
+Reply with only one JSON: {"drop":[{"id":번호,"reason":"짧게"}],"merge":[{"ids":[번호,...],"text":"합친 기억","reason":"짧게"}]}
+- drop: only contentless 잡담, exact duplicates of another memory, and old decisions a later memory overturned. A report with even one number·path·commit·decision·location → drop 禁 (a fact to find later). Unsure → keep it.
+- Nothing to merge → merge is an empty list.
+- merge: only 2~5 memories sharing the same keyword (same work·same target). Same date but different topic → don't merge. text in 한국어 within %d chars, in this form:
 """ + TIMELINE_FORMAT + """
-  날짜순, 바뀐 결정도 줄로 남겨. 숫자·커밋·파일 경로·「」 안 오너 원문은 그대로 둬.
-- 한 번호는 drop이나 merge 중 한 곳에만.
+  Date order; keep changed decisions as lines too. Keep numbers·commits·file paths·오너 原文 in 「」 as is.
+- Each number in only one of drop or merge.
 기억:
 """
 
-TOPIC_PROMPT = """아래는 「%s」 키워드가 나온 기억 조각들이다(날짜순, #번호 날짜 scope 출처: 내용).
-한 주제 기억으로 정리해. JSON 하나만: {"premise":"지금 유효한 결론 1~2줄","premise_src":[근거 #번호],"covered":[이 주제 얘기만 있는 조각 #번호],"timeline":[{"what":"원문 표현을 그대로 짧게 옮긴 것","src":[#번호]}]}
-- 추출만 해. what·premise의 숫자·이름·커밋·「」 인용은 그 src 조각에 실제로 적힌 것만 쓴다. 계산·추정·해석으로 새 숫자를 만들지 마.
-- 날짜와 누가는 쓰지 마(조각 번호에서 자동으로 붙는다).
-- 「」는 원문을 글자 그대로 복사할 때만 써. 바꿔 말했으면 「」 없이 써. 원문에 없는 영어 단어(OFF 등)도 쓰지 마.
-- 결정·사실이 바뀐 지점은 모두 타임라인 줄로 남겨서 언제 무엇이 무엇으로 바뀌었는지 보이게.
-- premise는 지금 라이브에서 실제로 어떻게 돌아가는지(공식·숫자·커밋)를 구체적으로. 추측·「가능성」은 빼.
-- covered: 다른 주제가 섞이지 않은 조각만. 섞였으면 넣지 마.
-- 나중 기억이 앞 기억을 뒤집으면 premise는 가장 늦은 확인된 사실로. 틀린 말로 판명된 줄은 what에 「(틀림 → #번호)」.
-- 잡담·같은 말 반복은 빼. 타임라인 최대 12줄, 날짜순. 「」 오너 원문은 그대로.
+TOPIC_PROMPT = """Below are memory fragments where keyword 「%s」 appears (date order, #번호 날짜 scope 출처: 내용).
+Tidy them into one topic memory. Only one JSON: {"premise":"지금 유효한 결론 1~2줄","premise_src":[근거 #번호],"covered":[이 주제 얘기만 있는 조각 #번호],"timeline":[{"what":"원문 표현을 그대로 짧게 옮긴 것","src":[#번호]}]}
+- Extract only. Numbers·names·commits·「」 quotes in what·premise: only those actually written in that src fragment. No new numbers by calculation·estimate·interpretation.
+- No date or who (auto-attached from fragment numbers).
+- Use 「」 only when copying 原文 verbatim. Paraphrased → no 「」. No English words absent from 原文 (OFF etc.) either.
+- Keep every point where a decision·fact changed as a timeline line, so it shows when what changed into what.
+- premise: concretely how it actually runs live now (formula·numbers·commits). Leave out guesses·「가능성」.
+- covered: only fragments with no other topic mixed in. Mixed → leave out.
+- A later memory overturns an earlier one → premise = the latest confirmed fact. A line proven wrong: 「(틀림 → #번호)」 in what.
+- Leave out 잡담·repeats of the same words. Timeline max 12 lines, date order. 「」 오너 原文 as is.
 조각:
 """
 

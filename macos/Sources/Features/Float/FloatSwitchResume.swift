@@ -21,7 +21,7 @@ enum FloatSwitchResumeRules {
     /// Enter presses per typed line. The text itself is never typed twice.
     static let maxEnterPresses = 3
 
-    static let resumeText = "[Floaterm] 계정 전환으로 세션이 다시 시작됐어. 하던 작업을 그대로 이어서 해. 멈춘 서브에이전트(백그라운드 에이전트)가 있으면 SendMessage로 이어서 하게 하거나, 안 되면 같은 작업으로 다시 띄워서 끝까지 진행해."
+    static let resumeText = "[Floaterm] Session restarted by account switch. 하던 작업 그대로 이어서 해. Stopped subagents (background agents) → continue them via SendMessage, or if that fails relaunch with the same task and carry it to the end."
 
     /// The folder-trust screen. Used only to raise an alert; it is never answered.
     static func isTrustPrompt(_ screen: String) -> Bool {

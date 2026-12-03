@@ -24,14 +24,14 @@ def _own_dream_scope(roles, caller: Optional[str], given: Optional[str]) -> str:
 
 
 def _retry_hint(packet: int) -> str:
-    return " · 다시 받으려면: mem dream retry --packet %d 뒤 같은 packet path로 Agent를 다시 불러" % packet
+    return " · to retry: mem dream retry --packet %d, then call Agent again with the same packet path" % packet
 
 
 def _prepare(args, conn, scope: str, cfg: dict, base: str) -> None:
     out = dream_session.prepare(conn, scope, max_chars=cfg["dream_packet_chars"], max_rows=cfg["dream_packet_rows"],
                                 reply_dir=base if args.out is not None else None)
     if not out["packet"]:
-        _out("꿈 할 기억이 없어 (%s, %d개). apply 하지 말고 끝내." % (scope, out["rows"]))
+        _out("No memories to dream (%s, %d). apply 禁, stop here." % (scope, out["rows"]))
         return
     _dream_status("꿈꾸는중... (%s · 꾸러미 #%d · 기억 %d개 · %d자)" % (scope, out["packet"], out["rows"], out["chars"]))
     if args.out is None:

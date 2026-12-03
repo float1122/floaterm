@@ -47,7 +47,7 @@ enum FloatContribute {
         switch mode {
         case .ask:
             return lead + "after the change, ALWAYS ask the user whether to contribute it upstream "
-                + "(a PR to \(upstream)); 수정이 끝나면 매번 코드 기부(PR)할지 물어봐. " + scrub
+                + "(a PR to \(upstream)); 수정 完 → 매번 ask whether to 코드 기부 (PR). " + scrub
         case .auto:
             return lead + "commit it (and push to the user's own configured remote, not upstream) without asking; "
                 + "never open an upstream PR without the user's yes, so still ask whether to contribute it to \(upstream). "

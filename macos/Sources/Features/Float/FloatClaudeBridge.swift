@@ -126,7 +126,7 @@ enum FloatClaudeBridge {
             ok = os.path.realpath(os.path.dirname(p)) == base and not os.path.lexists(p)
     print("allow" if ok else "deny")' "$packets" 2>/dev/null)
           if [ "$verdict" != allow ]; then
-            echo "[Floaterm] dream-haiku는 mem/dream-packets/ 의 꾸러미 읽기와 새 reply 쓰기만 돼." >&2
+            echo "[Floaterm] dream-haiku: only reading 꾸러미 in mem/dream-packets/ and writing a new reply allowed." >&2
             exit 2
           fi ;;
       esac

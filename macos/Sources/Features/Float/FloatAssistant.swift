@@ -340,7 +340,7 @@ enum FloatAssistant {
             + "\(config.summary). Before any action whose kind is ask, call assistant_confirm(kind, summary) with what, "
             + "to whom and how much, and go on only after it grants; off means don't do it, hand it to the user. "
             + "Floaterm refuses guarded clicks (결제·구매·Pay·Buy, 보내기·Send, 게시·Post, 가입·Sign up, 전화·Call, 삭제·Delete) "
-            + "in assistant panes without that approval, refuses targets it cannot read, and refuses browser_eval there. 비서 칸에서는 돈·보내기·게시·가입·전화·삭제 전에 assistant_confirm 을 먼저 불러. "
+            + "in assistant panes without that approval, refuses targets it cannot read, and refuses browser_eval there. 비서 칸: before 돈·보내기·게시·가입·전화·삭제, call assistant_confirm 先. "
             + "Never store or type card numbers: use the payment method saved on the site, or hand over to the user. "
             + "Passwords only via browser_fill_secret; 2FA codes and CAPTCHAs via browser_ask_owner. "
             + "Mail tidying only reads, labels and archives (deleting is the delete kind). " + phone

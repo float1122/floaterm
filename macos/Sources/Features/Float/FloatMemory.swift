@@ -805,14 +805,14 @@ enum FloatMemoryBridge {
       SessionStart)
         # Auto lists: names only, never their rows; panes and accounts are controller-only.
         lists=$(ls "$HOME/.config/floaterm/lists" 2>/dev/null | sed -n 's/^\([a-z0-9-]\{1,32\}\)\.json$/\1/p' | grep -vxE 'panes|accounts' | tr '\n' ' ' | sed 's/ *$//; s/ /, /g')
-        [ -n "$lists" ] && printf '[목록] 쓸 수 있는 목록: %s. 직접 조사하기 전에 list_get 먼저 (lists_all 로 갱신 시각 확인).\n' "$lists"
+        [ -n "$lists" ] && printf '[목록] 쓸 수 있는 목록: %s. 직접 조사하기 전에 list_get 먼저 (check refresh time via lists_all).\n' "$lists"
         cli="$dir/bin/mem"
         [ -e "$cli" ] || exit 0
         py=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
         if [ -e "$dir/recall-on" ]; then
           printf '%s' "$input" | MEM_DB="$dir/mem.db" "$py" -B "$cli" recall --scope "$role" --usage "$usage" 2>/dev/null
         else
-          printf '[기억] 자동 주입은 꺼져 있어. 필요할 때만 찾아: MEM_DB="%s/mem.db" python3 "%s" search "키워드" --scope %s\n' "$dir" "$cli" "$role"
+          printf '[기억] 자동 주입은 꺼져 있어. Search only when needed: MEM_DB="%s/mem.db" python3 "%s" search "키워드" --scope %s\n' "$dir" "$cli" "$role"
         fi
         # The session's own notes (note_set): task for this pane, carry for its role.
         MEM_DB="$dir/mem.db" "$py" -B "$cli" note render --pane "$id" --scope "$role" 2>/dev/null
@@ -825,16 +825,16 @@ enum FloatMemoryBridge {
           model=$(printf '%s' "$flat" | sed -n 's/.*"model" *: *"\([^"]*\)".*/\1/p')
           [ -n "$model" ] || model=$(printf '%s' "$flat" | sed -n 's/.*"model" *: *{[^}]*"id" *: *"\([^"]*\)".*/\1/p')
           if [ -z "$want" ]; then
-            printf '[아바타] 아직 네 아바타가 없어. avatar_save 로 직접 그려 첫 세대를 남겨 (modelID=네 모델 ID).\n'
+            printf '[아바타] 아직 네 아바타가 없어. Draw it yourself via avatar_save and leave the first 세대 (modelID=your model ID).\n'
           elif [ -z "$model" ]; then
-            printf '[아바타] 최신 세대는 %s 가 그렸어. 네 모델 ID 가 다르면 avatar_list·avatar_get 으로 이전 세대를 보고 avatar_save 로 새 세대를 그려.\n' "$want"
+            printf '[아바타] 최신 세대는 %s 가 그렸어. If your model ID differs, view previous 세대 via avatar_list·avatar_get and draw a new 세대 via avatar_save.\n' "$want"
           elif [ "$model" != "$want" ]; then
-            printf '[아바타] 모델이 바뀌었어 (%s → %s). avatar_list·avatar_get 으로 이전 세대를 참고해서 avatar_save 로 새 세대를 그려.\n' "$want" "$model"
+            printf '[아바타] 모델이 바뀌었어 (%s → %s). Refer to previous 세대 via avatar_list·avatar_get and draw a new 세대 via avatar_save.\n' "$want" "$model"
           fi
           # Practice stage above the latest generation's (third line, e.g. "3 다짐").
           stage=$(sed -n 3p "$hint" 2>/dev/null)
           if [ -n "$stage" ]; then
-            printf '[아바타] 수행 단계가 올랐어 (%s). avatar_list·avatar_get 으로 이전 세대를 보고 practice_summary 로 수행 요약을 읽은 뒤 avatar_save 로 새 세대를 그려 (stage·practiceRefs 포함).\n' "$stage"
+            printf '[아바타] 수행 단계가 올랐어 (%s). View previous 세대 via avatar_list·avatar_get, read 수행 요약 via practice_summary, then draw a new 세대 via avatar_save (with stage·practiceRefs).\n' "$stage"
           fi
         fi
         ;;
