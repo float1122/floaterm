@@ -163,12 +163,21 @@ final class FloatEventLog {
 
 /// Main-thread entry point: builds the common context from live pane state and appends one line.
 enum FloatEvents {
+    #if DEBUG
+    /// Observe attempted records even when the XCTest host disables the real event feed.
+    static var automationRecord: ((String, String) -> Void)?
+    #endif
+
     /// Unit-test hosts never write the user's real feed.
     static var isEnabled: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
     }
 
     static func record(_ type: String, paneID: String, profile: FloatProfile? = nil, fields: [String: Any] = [:], now: Date = Date()) {
+        #if DEBUG
+        if let automationRecord { return automationRecord(type, paneID) }
+        #endif
+
         guard isEnabled else { return }
         let context = context(paneID: paneID, profile: profile)
         guard let data = FloatEventRecord.line(type: type, paneID: paneID, context: context, fields: fields, at: now) else { return }

@@ -139,6 +139,19 @@ final class FloatSwitchResume {
     private var submits: [String: FloatResumeSubmit] = [:]
     private var timer: Timer?
 
+    #if DEBUG
+    var automationLines: [String: String] { lines }
+    var automationWatches: [String: FloatSwitchResumeWatch] { watches }
+    var automationSubmits: [String: FloatResumeSubmit] { submits }
+    func automationTick() { tick() }
+    func automationAdvanceSubmit(paneID: String, now: Date) {
+        guard let submit = submits[paneID] else { return }
+        advanceSubmit(paneID, submit, now: now)
+    }
+    func automationStop() { timer?.invalidate(); timer = nil }
+    #endif
+
+
     /// True while a typed line of this pane has not been submitted yet. Other typing waits for it.
     func isSubmitPending(paneID: String) -> Bool {
         submits[paneID] != nil

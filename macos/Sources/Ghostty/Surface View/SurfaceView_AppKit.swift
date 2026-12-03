@@ -234,6 +234,19 @@ extension Ghostty {
         // We need to support being a first responder so that we can get input events
         override var acceptsFirstResponder: Bool { return true }
 
+        #if DEBUG
+        /// A model-free view for automation tests: no PTY, process, or renderer is created.
+        init(automationFixture id: UUID, launch: FloatLaunch, screen: String = "") {
+            self.markedText = NSMutableAttributedString()
+            self.derivedConfig = DerivedConfig()
+            let contents = CachedValue<String>(duration: .milliseconds(500)) { screen }
+            self.cachedScreenContents = contents
+            self.cachedVisibleContents = contents
+            self._floatLaunch = Published(initialValue: launch)
+            super.init(id: id, frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        }
+        #endif
+
         init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil) {
             self.markedText = NSMutableAttributedString()
 

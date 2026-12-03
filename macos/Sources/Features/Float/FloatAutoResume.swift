@@ -163,6 +163,11 @@ final class FloatAutoResume {
 
     private var book = FloatAutoResumeBook()
 
+    #if DEBUG
+    var automationStates: [String: FloatAutoResumeState] { book.states }
+    #endif
+
+
     /// Runs the pane_resume checks and typing, then calls back on main. Replaced in tests.
     var resumer: (String, @escaping (FloatResumeOutcome) -> Void) -> Void = { paneID, done in
         FloatControllerTools.performResume(paneID: paneID, completion: done)

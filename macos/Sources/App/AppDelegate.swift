@@ -1014,6 +1014,10 @@ class AppDelegate: NSObject,
     // MARK: - GhosttyAppDelegate
 
     func findSurface(forUUID uuid: UUID) -> Ghostty.SurfaceView? {
+        #if DEBUG
+        if let resolve = FloatControllerTools.automationSurface { return resolve(uuid.uuidString) }
+        #endif
+
         for c in TerminalController.all {
             for view in c.surfaceTree where view.id == uuid {
                 return view

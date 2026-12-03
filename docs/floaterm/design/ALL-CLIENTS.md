@@ -360,6 +360,69 @@ re-resolves the role and checks the actual pane before consuming the slot.
 
 ### Step 10 validation limits
 
+Follow-up runtime fixtures (2026-12-03, **authored; XCTest not run in this session**):
+`FloatClientAutomationRuntimeTests` in `FloatClientAutomationGateTests.swift` calls
+the real entry points with an app-owned Codex launch and paired legacy nil / explicit
+Claude launches. The original Boundary tests and the historical validation notes
+below are retained. This follow-up supersedes their statement that *all* of these
+paths have only source coverage; it does not claim live-client integration coverage.
+
+| Path | New executable tests / observed boundary |
+|---|---|
+| pane_resume | `testRuntimePaneResumeRefusesBeforeRootReadOrGuard`: Codex returns `readiness_unavailable`, never reads the shell root or acquires the resume guard; both Claude cases acquire and release the real guard around a refused background decision. |
+| typeResume fresh recheck | `testRuntimeTypeResumeRechecksBeforeFactsTrustOrTyping`: Codex never gathers facts or writes trust/input/events; Claude reaches a successful pure decision and then the missing-model refusal. |
+| auto-resume observe | `testRuntimeAutoResumeObservePreservesBookAndNeverCallsResumerForCodex`: seeded failure book stays identical for Codex; Claude marks pending and invokes the existing resumer seam. |
+| non-interactive account switch | `testRuntimeAccountSwitchRefusesBeforeGuardProfileOrLaunchMutation`: Codex never acquires the switch guard, prepares a profile, writes trust/input/events, changes launch or switch-start time; Claude acquires the real guard and then refuses the missing model. |
+| auto-compact live gate | `testRuntimeCompactLiveGateRefusesBeforeShellProbe`: Codex returns the refusal before root/process evidence; Claude reaches the existing no-live-Claude decision. |
+| role /rename | `testRuntimeRoleRenameRefusesBeforeRenameBookTypingOrEvent`: actual apply loop; Codex performs no rename-book/transport/event write; Claude reaches all three through intercepted book and input transports. |
+| permission screen / prompt event | `testRuntimePermissionScreenReturnsUnavailableForCodex`: actual current/scan path, no parsed prompt, reported-book entry or event for Codex; Claude reports the prompt. |
+| folder-trust digit / delayed Enter | `testRuntimeFolderTrustRefusesBeforeBookDigitEventAndDelayedEnter`, `testRuntimeFolderTrustDelayedEnterRechecksLaunch`: Codex never mutates the trust-handled book or queries trusted logins; Claude sends digit and delayed Enter. A Claude-to-Codex change before the actual queued callback suppresses Enter and leaves book/events unchanged. Trusted-login evidence is injected; no new approval policy is introduced. |
+| pane_answer_prompt / delayed Enter / askOwner | `testRuntimePromptAnswerRefusesWithoutDigitEventOrDelayedEnter`, `testRuntimePromptAnswerDelayedEnterRechecksLaunch`, `testRuntimeAskOwnerRefusesBeforePendingOrQuestion`: Codex has no key/event/pending mutation; Claude uses the existing **deny** option and delayed Enter. Owner requests use the test host's existing no-channel transport: Claude reserves a real pending handle and expires it; Codex never reserves one. No owner is contacted. |
+| switch-resume setLine / arm / typeLine | `testRuntimeSwitchResumeSetLineArmAndTypeLineRefuseWithoutMutation`: Codex leaves line/watch/submit books empty; Claude reserves all three and types once. |
+| switch-resume tick / submit retries | `testRuntimeSwitchResumeTickRechecksBeforeWatchConsumptionOrTyping`, `testRuntimeSwitchResumeTickRechecksBeforeDelayedAndRetriedEnter`: seeded Claude work changes to Codex before the real tick/submit callback; books, events and keys stay unchanged. Claude consumes the notice and sends initial/retried Enter. The submit callback's existing `now` argument advances the retry window deterministically. |
+| pre-restart notice deliver | `testRuntimePreRestartNoticeRefusesBeforeFilesOrEvent`: hook-only delivery still refuses Codex before directory/key/notice creation; Claude writes unique temporary fixture files and records delivery. |
+| cloud login/token reservations | `testRuntimeCloudLoginAndTokenReservationsRefuseWithoutPendingMutation`: both real enumeration loops; the pending observer detects even transient insert/remove mutations. Codex makes none; Claude reserves before the missing-session decision drops the entry. |
+| cloud decision / retry | `testRuntimeCloudDecisionAndRetryRefuseBeforeRetryBookMutation`: Codex drops before credential access and changes neither pending nor refusal count; Claude returns wait and reserves retry state. A later Codex recheck preserves seeded pending/count state. |
+| mobile answerPrompt / switchAccount | `testRuntimeMobileAnswerPromptAndSwitchAccountRefuseBeforeEffects`: actual live commands; Codex refuses both without effects; Claude sends the existing deny digit/Enter, and account switching acquires the real switch guard before the missing-model refusal. |
+
+The fixture's `SurfaceView.init(automationFixture:launch:screen:)` calls the existing
+`OSSurfaceView.init(id:frame:)` (notification registration only). It does not call
+`ghostty_surface_new`, construct `Ghostty.Surface`, or create a PTY/process/renderer.
+A `TerminalController` receives this existing fixture tree and the test host's
+already-loaded app; `BaseTerminalController` therefore skips its real surface
+initializer. No window is shown. The suite requires the normal Floaterm Test app
+host and main-thread execution; it does not bootstrap a separate Ghostty app.
+All mutable seams default to nil under `#if DEBUG`; teardown resets them, stops
+fixture timers and restores the monitor's prior in-memory row. Input, event,
+profile preparation and trust-write entry points are intercepted. Account refresh is
+intercepted before lazy profile-store initialization so it cannot persist real login
+metadata. Release paths
+retain their original behavior. No hook/settings/approval changes are made.
+
+**Still structural-only client gates (model-required exception):**
+
+- Account-switch successful completion, process-exit callback, `confirmLaunch` retry,
+  and each delayed automated Ctrl-C. These closures capture a real `Ghostty.Surface`
+  after `switchPane`'s non-optional model guard. There is no existing model fake;
+  constructing one would create a real terminal. The nearest existing pure decisions
+  are exercised by `testModelRequiredSwitchExitAndCompletionDecisions`
+  (`FloatSwitchExitStart.decide` and `FloatSwitchTypeGate.refusal`). They do **not**
+  prove the client rechecks, signals, trust writes or delayed keys in those closures.
+- `FloatPaneTyper.submit`'s final client gate is after its real-model guard.
+  `testModelRequiredCompactTyperAndPureTextDecision` calls the real typer (false,
+  no transport/event/write for all three clients) and its existing pure text
+  validation. It deliberately does **not** count that earlier model refusal as
+  runtime coverage of the client gate. The auto-compact live gate above is covered.
+
+The successful PTY typing / trust-write tail of `typeResume`, account switching,
+cloud relaunch and mobile account switching remains unverified with a live client.
+No real Codex/Gemini or Claude process is launched. This session ran Swift syntax
+parsing and diff/static checks only; no xcodebuild, XCTest or commit was run.
+The historical XCTest counts below predate these additions and do not validate them.
+
+Historical step 10 validation (retained):
+
+
 `FloatClientAutomationGateTests` adds executable synthetic launch fixtures for
 own-pane/explicit-pane/role schedule registration and layout/preset restore-all.
 They assert refusal before schedule persistence/profile access/open planning and

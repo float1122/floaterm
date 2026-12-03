@@ -131,7 +131,14 @@ final class FloatPaneRoots {
     private let lock = NSLock()
     private var roots: [String: FloatPaneRoot] = [:]
 
+    #if DEBUG
+    static var automationRoot: ((String) -> FloatPaneRoot?)?
+    #endif
+
     func root(for paneID: String) -> FloatPaneRoot? {
+        #if DEBUG
+        if let automationRoot = Self.automationRoot { return automationRoot(paneID) }
+        #endif
         lock.lock()
         defer { lock.unlock() }
         return roots[paneID.uppercased()]

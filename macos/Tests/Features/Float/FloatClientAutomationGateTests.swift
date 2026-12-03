@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import XCTest
 @testable import Ghostty
 
@@ -501,3 +502,596 @@ final class FloatClientAutomationGateTests: XCTestCase {
         }
     }
 }
+
+#if DEBUG
+/// Runtime fixtures use the real entry points and gates. The transport is intercepted, never a PTY.
+/// Kept in this file so the existing XCTest target/source mirror includes these tests automatically.
+final class FloatClientAutomationRuntimeTests: XCTestCase {
+    private let id = "AAAA0000-0000-0000-0000-000000000010"
+    private let session = "11111111-1111-1111-1111-111111111111"
+    private let clients: [FloatClient?] = [.codex, nil, .claude]
+    private var input: [String] = []
+    private var events: [String] = []
+    private var writes: [String] = []
+    private var savedState: FloatPaneState?
+    private var savedStatus: FloatClaudeStatus?
+    private var capturedMonitor = false
+    private var switches: [FloatSwitchResume] = []
+    private var clouds: [FloatCloudLoginRelaunch] = []
+    private var permissions: [FloatPermissionWatch] = []
+
+    override func tearDown() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { resetFixtures() }
+        } else {
+            DispatchQueue.main.sync { MainActor.assumeIsolated { self.resetFixtures() } }
+        }
+        super.tearDown()
+    }
+
+    @MainActor
+    private func resetFixtures() {
+        XCTAssertEqual(writes, [])
+        switches.forEach { $0.automationStop() }
+        clouds.forEach {
+            $0.automationStop()
+            $0.automationPendingChanged = nil
+        }
+        permissions.forEach { $0.automationTrusted = nil }
+        FloatControllerTools.automationSurface = nil
+        FloatControllerTools.automationPanes = nil
+        FloatControllerTools.automationResumeFacts = nil
+        FloatControllerTools.automationSubmit = nil
+        FloatAccountSwitcher.automationInput = nil
+        FloatAccountSwitcher.automationSwitchBegan = nil
+        FloatEvents.automationRecord = nil
+        FloatPaneRoots.automationRoot = nil
+        FloatProfileStore.automationPrepare = nil
+        FloatProfileStore.automationRefreshAccounts = nil
+        FloatTrustCarryOver.automationWrite = nil
+        FloatPaneRoleStore.automationRole = nil
+        FloatPaneRoleStore.automationRenamed = nil
+        FloatClaudeTokenPreference.automationPreferred = nil
+        FloatClaudeLoginCache.automationLogin = nil
+        if capturedMonitor {
+            FloatUsageMonitor.shared.automationSet(paneID: id, state: savedState, status: savedStatus)
+        }
+    }
+
+    @MainActor
+    private func fixture(_ client: FloatClient?, screen: String = "") -> Ghostty.SurfaceView {
+        // Lazy initialization of the live profile store otherwise refreshes/persists real account data.
+        FloatProfileStore.automationRefreshAccounts = {}
+        if !capturedMonitor {
+            savedState = FloatUsageMonitor.shared.states[id]
+            savedStatus = FloatUsageMonitor.shared.byPane[id]
+            capturedMonitor = true
+        }
+        FloatUsageMonitor.shared.automationSet(paneID: id, state: nil, status: nil)
+        XCTAssertEqual(writes, [], "A prior fixture must not attempt a profile/trust write")
+        input = []
+        events = []
+        writes = []
+        let pane = Ghostty.SurfaceView(automationFixture: UUID(uuidString: id)!,
+            launch: FloatLaunch(presetName: "runtime-fixture", command: client == .codex ? "codex" : "claude --resume \(session)",
+                                profileID: FloatProfile.defaultID, client: client), screen: screen)
+        XCTAssertNil(pane.surfaceModel)
+        XCTAssertNil(pane.surface)
+        FloatControllerTools.automationSurface = { [id] in $0 == id ? pane : nil }
+        // Passing an existing tree bypasses BaseTerminalController's real SurfaceView initializer.
+        // No window is shown, and no Ghostty surface/PTY/renderer/process is created.
+        if let delegate = NSApp.delegate as? AppDelegate, delegate.ghostty.app != nil {
+            let controller = TerminalController(delegate.ghostty, withSurfaceTree: .init(view: pane))
+            FloatControllerTools.automationPanes = { [(pane: pane, window: controller)] }
+        } else {
+            XCTFail("These app-hosted fixtures require the Floaterm Test AppDelegate and loaded Ghostty app")
+            FloatControllerTools.automationPanes = { [] }
+        }
+        FloatAccountSwitcher.automationInput = { [weak self] text, _ in self?.input.append(text) }
+        FloatControllerTools.automationSubmit = { [weak self] text, _ in
+            self?.input += [text, "enter"]
+            return true
+        }
+        FloatProfileStore.automationPrepare = { [weak self] _ in self?.writes.append("profile") }
+        FloatTrustCarryOver.automationWrite = { [weak self] kind in
+            self?.writes.append(kind)
+            return .alreadyTrusted
+        }
+        FloatEvents.automationRecord = { [weak self] type, _ in self?.events.append(type) }
+        FloatClaudeTokenPreference.automationPreferred = { _ in false }
+        FloatClaudeLoginCache.automationLogin = { _ in false }
+        return pane
+    }
+
+    @MainActor
+    private func idle(at: Date = Date().addingTimeInterval(-10), sessionID: String? = nil) {
+        let state = FloatPaneState(phase: .idle, at: at, event: "SessionStart", message: "")
+        let status = FloatClaudeStatus(paneID: id, sessionID: sessionID, modelName: nil,
+            contextUsedPercentage: nil, fiveHour: nil, sevenDay: nil, updatedAt: at)
+        FloatUsageMonitor.shared.automationSet(paneID: id, state: state, status: status)
+    }
+
+    @MainActor
+    private func noEffects(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(input, [], file: file, line: line)
+        XCTAssertEqual(events, [], file: file, line: line)
+        XCTAssertEqual(writes, [], file: file, line: line)
+    }
+
+    /// Drain the actual 0.6-second main-queue callbacks, including unexpected ones on refusals.
+    @MainActor
+    private func drainDelayedKeys() {
+        let done = expectation(description: "delayed keys drained")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { done.fulfill() }
+        wait(for: [done], timeout: 3)
+    }
+
+    @MainActor
+    func testRuntimePaneResumeRefusesBeforeRootReadOrGuard() {
+        for client in clients {
+            _ = fixture(client)
+            idle(sessionID: session)
+            var rootReads = 0
+            FloatPaneRoots.automationRoot = { [id] paneID in
+                guard paneID == id else { return nil }
+                rootReads += 1
+                return FloatPaneRoot(pid: 42, startTime: 1)
+            }
+            // Refuse the background decision so the Claude pair releases its real resume guard.
+            FloatControllerTools.automationResumeFacts = { _ in FloatPaneResume.Facts() }
+            var outcomes: [FloatResumeOutcome] = []
+            let done = expectation(description: "resume decision")
+            FloatControllerTools.performResume(paneID: id) {
+                outcomes.append($0)
+                done.fulfill()
+            }
+            XCTAssertEqual(FloatControllerTools.isResumeInFlight(id), client != .codex)
+            wait(for: [done], timeout: 3)
+            XCTAssertEqual(outcomes, [.refused(client == .codex ? "readiness_unavailable" : "이 패널의 세션 ID를 아직 몰라서 안 보냈어")])
+            XCTAssertEqual(rootReads, client == .codex ? 0 : 1)
+            XCTAssertFalse(FloatControllerTools.isResumeInFlight(id))
+            noEffects()
+        }
+    }
+
+    @MainActor
+    func testRuntimeTypeResumeRechecksBeforeFactsTrustOrTyping() {
+        for client in clients {
+            let pane = fixture(client)
+            var factsReads = 0
+            let sid = session
+            FloatControllerTools.automationResumeFacts = { _ in
+                factsReads += 1
+                var facts = FloatPaneResume.Facts()
+                facts.sessionRaw = sid
+                facts.folder = NSHomeDirectory() + "/float-automation-fixture"
+                facts.folderIsDirectory = true
+                facts.folderUnderHome = true
+                facts.exitEvidence = true
+                facts.transcriptFound = true
+                return facts
+            }
+            var outcomes: [FloatResumeOutcome] = []
+            FloatControllerTools.automationTypeResume(paneID: id, pane: pane,
+                root: FloatPaneRoot(pid: 42, startTime: 1), sessionID: session) { outcomes.append($0) }
+            XCTAssertEqual(outcomes, [.refused(client == .codex ? "readiness_unavailable" : "패널을 준비하지 못했어")])
+            XCTAssertEqual(factsReads, client == .codex ? 0 : 1)
+            XCTAssertNil(pane.floatLaunch?.tokenCarried)
+            noEffects()
+        }
+    }
+
+    @MainActor
+    func testRuntimeAutoResumeObservePreservesBookAndNeverCallsResumerForCodex() {
+        for client in clients {
+            _ = fixture(client)
+            let watchdog = FloatAutoResume()
+            watchdog.noteExit(paneID: id, unexpected: true)
+            let before = watchdog.automationStates
+            var resumes = 0
+            watchdog.resumer = { _, _ in resumes += 1 }
+            let start = Date()
+            watchdog.observe(paneID: id, claudeAlive: false, now: start)
+            watchdog.observe(paneID: id, claudeAlive: false, now: start.addingTimeInterval(61))
+            if client == .codex {
+                XCTAssertEqual(watchdog.automationStates, before)
+                XCTAssertEqual(resumes, 0)
+            } else {
+                XCTAssertEqual(resumes, 1)
+                XCTAssertEqual(watchdog.automationStates[id]?.pending, true)
+            }
+            noEffects()
+        }
+    }
+
+    @MainActor
+    func testRuntimeAccountSwitchRefusesBeforeGuardProfileOrLaunchMutation() {
+        for client in clients {
+            let pane = fixture(client)
+            let launch = pane.floatLaunch
+            let lastStart = FloatAccountSwitcher.lastSwitchStart(id)
+            var failures: [String] = []
+            var began = 0
+            FloatAccountSwitcher.automationSwitchBegan = { _ in began += 1 }
+            let result = FloatAccountSwitcher.switchPane(pane, to: .default, interactive: false,
+                onSilentFailure: { failures.append($0) })
+            XCTAssertEqual(result, .refused(client == .codex ? "readiness_unavailable" : "패널을 준비하지 못했어"))
+            XCTAssertFalse(FloatAccountSwitcher.isSwitchInFlight(id))
+            XCTAssertEqual(FloatAccountSwitcher.lastSwitchStart(id), lastStart)
+            XCTAssertEqual(pane.floatLaunch, launch)
+            XCTAssertEqual(failures, [])
+            XCTAssertEqual(began, client == .codex ? 0 : 1)
+            noEffects()
+        }
+    }
+
+    @MainActor
+    func testRuntimeCompactLiveGateRefusesBeforeShellProbe() {
+        for client in clients {
+            _ = fixture(client)
+            var roots = 0
+            FloatPaneRoots.automationRoot = { _ in roots += 1; return nil }
+            let refusal = FloatAutoCompact.automationLiveGate(id)
+            if client == .codex {
+                XCTAssertEqual(refusal, "readiness_unavailable")
+                XCTAssertEqual(roots, 0)
+            } else {
+                XCTAssertNotNil(refusal)
+                XCTAssertNotEqual(refusal, "readiness_unavailable")
+                XCTAssertEqual(roots, 1)
+            }
+            noEffects()
+        }
+    }
+
+    @MainActor
+    func testRuntimeRoleRenameRefusesBeforeRenameBookTypingOrEvent() {
+        for client in clients {
+            _ = fixture(client)
+            let now = Date()
+            idle(at: now.addingTimeInterval(-2))
+            let start = Int64(now.addingTimeInterval(-5).timeIntervalSince1970 * 1_000_000)
+            var renamed: [Int64] = []
+            FloatPaneRoleStore.automationRole = { _ in "worker" }
+            FloatPaneRoleStore.automationRenamed = { _, value in renamed.append(value) }
+            FloatPaneRoleRenamer().automationApply([id: "worker"], starts: [id: start], now: now)
+            XCTAssertEqual(renamed, client == .codex ? [] : [start])
+            XCTAssertEqual(input, client == .codex ? [] : ["/rename worker", "enter"])
+            XCTAssertEqual(events, client == .codex ? [] : ["pane_role_renamed"])
+        }
+    }
+
+    private var promptScreen: String {
+        """
+        ╭──────────────────────────────────────────────╮
+        │ Bash command
+        │   npm test
+        │ Do you want to proceed?
+        │ ❯ 1. Yes
+        │   2. No, and tell Claude what to do differently (esc)
+        ╰──────────────────────────────────────────────╯
+        """
+    }
+
+    @MainActor
+    func testRuntimePermissionScreenReturnsUnavailableForCodex() {
+        for client in clients {
+            _ = fixture(client, screen: promptScreen)
+            let watch = FloatPermissionWatch()
+            permissions.append(watch)
+            FloatUsageMonitor.shared.automationSet(paneID: id,
+                state: FloatPaneState(phase: .question, at: Date(), event: "Notification", message: "permission"), status: nil)
+            XCTAssertEqual(FloatPermissionWatch.current(paneID: id) == nil, client == .codex)
+            watch.automationScan()
+            XCTAssertEqual(watch.automationReported.count, client == .codex ? 0 : 1)
+            XCTAssertEqual(events, client == .codex ? [] : ["permission_prompt"])
+            XCTAssertEqual(input, [])
+            XCTAssertEqual(writes, [])
+        }
+    }
+
+    @MainActor
+    func testRuntimeFolderTrustRefusesBeforeBookDigitEventAndDelayedEnter() {
+        for client in clients {
+            let folder = NSHomeDirectory() + "/float-automation-fixture"
+            let pane = fixture(client, screen: "Do you trust the files in this folder?\n\(folder)\n1. Yes, proceed")
+            pane.pwd = folder
+            let watch = FloatPermissionWatch()
+            permissions.append(watch)
+            var trustReads = 0
+            watch.automationTrusted = { _ in trustReads += 1; return true }
+            watch.automationScanTrust(now: Date())
+            drainDelayedKeys()
+            XCTAssertEqual(trustReads, client == .codex ? 0 : 1)
+            XCTAssertEqual(watch.automationTrustHandled, client == .codex ? [:] : [id: folder])
+            XCTAssertEqual(input, client == .codex ? [] : ["digit:1", "enter"])
+            XCTAssertEqual(events, client == .codex ? [] : ["trust_dialog_answered"])
+        }
+    }
+
+    @MainActor
+    func testRuntimeFolderTrustDelayedEnterRechecksLaunch() {
+        let folder = NSHomeDirectory() + "/float-automation-fixture"
+        let pane = fixture(.claude, screen: "Do you trust the files in this folder?\n\(folder)\n1. Yes, proceed")
+        pane.pwd = folder
+        let watch = FloatPermissionWatch()
+        permissions.append(watch)
+        watch.automationTrusted = { _ in true }
+        watch.automationScanTrust(now: Date())
+        XCTAssertEqual(input, ["digit:1"])
+        pane.floatLaunch?.client = .codex
+        let before = watch.automationTrustHandled
+        let recorded = events
+        drainDelayedKeys()
+        XCTAssertEqual(input, ["digit:1"])
+        XCTAssertEqual(watch.automationTrustHandled, before)
+        XCTAssertEqual(events, recorded)
+    }
+
+    @MainActor
+    func testRuntimePromptAnswerRefusesWithoutDigitEventOrDelayedEnter() throws {
+        let prompt = try XCTUnwrap(FloatPermissionPrompt.parse(promptScreen, paneID: id))
+        for client in clients {
+            _ = fixture(client, screen: promptScreen)
+            let before = Set(FloatPromptAnswer.pending.keys)
+            let result = FloatPromptAnswer.answer(paneID: id, choice: 2, hash: prompt.hash, by: .owner)
+            if client == .codex {
+                guard case .failure(let error) = result else { return XCTFail("Expected refusal") }
+                XCTAssertEqual(error.message, "readiness_unavailable")
+            } else {
+                XCTAssertTrue(try result.get().contains("2."))
+            }
+            drainDelayedKeys()
+            XCTAssertEqual(Set(FloatPromptAnswer.pending.keys), before)
+            XCTAssertEqual(input, client == .codex ? [] : ["digit:2", "enter"])
+            XCTAssertEqual(events, client == .codex ? [] : ["permission_answered"])
+        }
+    }
+
+    @MainActor
+    func testRuntimePromptAnswerDelayedEnterRechecksLaunch() throws {
+        let pane = fixture(.claude, screen: promptScreen)
+        let prompt = try XCTUnwrap(FloatPermissionWatch.current(paneID: id))
+        _ = try FloatPromptAnswer.answer(paneID: id, choice: 2, hash: prompt.hash, by: .owner).get()
+        pane.floatLaunch?.client = .codex
+        drainDelayedKeys()
+        XCTAssertEqual(input, ["digit:2"])
+        XCTAssertEqual(events, ["permission_answered"])
+    }
+
+    @MainActor
+    func testRuntimeAskOwnerRefusesBeforePendingOrQuestion() throws {
+        let prompt = try XCTUnwrap(FloatPermissionPrompt.parse(promptScreen, paneID: id))
+        for client in clients {
+            _ = fixture(client, screen: promptScreen)
+            let before = Set(FloatPromptAnswer.pending.keys)
+            let done = expectation(description: "owner request returned")
+            var refusal: String?
+            FloatPromptAnswer.askOwner(paneID: id, hash: prompt.hash, note: nil) { result in
+                if case .failure(let error) = result { refusal = error.message }
+                done.fulfill()
+            }
+            if client == .codex {
+                XCTAssertEqual(Set(FloatPromptAnswer.pending.keys), before)
+                XCTAssertEqual(refusal, "readiness_unavailable")
+            } else {
+                // The real unit-test owner transport has no window/bot; it still reserves a handle,
+                // then asynchronously reports no channel and expires that handle. No owner is contacted.
+                XCTAssertNotNil(FloatPromptAnswer.pending[id])
+            }
+            wait(for: [done], timeout: 3)
+            drainDelayedKeys()
+            XCTAssertNil(FloatPromptAnswer.pending[id])
+            XCTAssertEqual(input, [])
+            XCTAssertEqual(events, client == .codex ? [] : ["permission_owner_expired"])
+        }
+    }
+
+    @MainActor
+    func testRuntimeSwitchResumeSetLineArmAndTypeLineRefuseWithoutMutation() {
+        for client in clients {
+            let pane = fixture(client)
+            let resume = FloatSwitchResume()
+            switches.append(resume)
+            resume.setLine("notice", for: id)
+            resume.arm(paneID: id, reason: .manual)
+            resume.typeLine("continue", paneID: id, pane: pane)
+            XCTAssertEqual(resume.automationLines, client == .codex ? [:] : [id: "notice"])
+            XCTAssertEqual(resume.automationWatches.count, client == .codex ? 0 : 1)
+            XCTAssertEqual(resume.automationSubmits.count, client == .codex ? 0 : 1)
+            XCTAssertEqual(input, client == .codex ? [] : ["continue"])
+            XCTAssertEqual(events, [])
+            resume.automationStop()
+        }
+    }
+
+    @MainActor
+    func testRuntimeSwitchResumeTickRechecksBeforeWatchConsumptionOrTyping() {
+        for client in clients {
+            let pane = fixture(.claude)
+            let resume = FloatSwitchResume()
+            switches.append(resume)
+            let now = Date()
+            resume.setLine("notice", for: id)
+            resume.arm(paneID: id, reason: .manual, now: now.addingTimeInterval(-5))
+            idle(at: now.addingTimeInterval(-2))
+            pane.floatLaunch?.client = client
+            let watch = resume.automationWatches
+            resume.automationTick()
+            if client == .codex {
+                XCTAssertEqual(resume.automationWatches, watch)
+                XCTAssertEqual(resume.automationLines, [id: "notice"])
+                XCTAssertEqual(resume.automationSubmits, [:])
+                noEffects()
+            } else {
+                XCTAssertEqual(resume.automationWatches, [:])
+                XCTAssertEqual(resume.automationLines, [:])
+                XCTAssertNotNil(resume.automationSubmits[id])
+                XCTAssertEqual(input, ["notice"])
+                XCTAssertEqual(events, ["switch_resume_sent"])
+            }
+            resume.automationStop()
+        }
+    }
+
+    @MainActor
+    func testRuntimeSwitchResumeTickRechecksBeforeDelayedAndRetriedEnter() {
+        for client in clients {
+            let pane = fixture(.claude)
+            let resume = FloatSwitchResume()
+            switches.append(resume)
+            resume.typeLine("continue", paneID: id, pane: pane, now: Date().addingTimeInterval(-10))
+            idle()
+            input = []
+            pane.floatLaunch?.client = client
+            let before = resume.automationSubmits
+            resume.automationTick()
+            if client == .codex {
+                XCTAssertEqual(resume.automationSubmits, before)
+                noEffects()
+            } else {
+                XCTAssertEqual(input, ["enter"])
+                XCTAssertEqual(resume.automationSubmits[id]?.presses, 1)
+                // Advance the actual submit callback beyond the retry window without sleeping.
+                let retryAt = Date().addingTimeInterval(5)
+                resume.automationAdvanceSubmit(paneID: id, now: retryAt)
+                XCTAssertEqual(input, ["enter", "enter"])
+                XCTAssertEqual(resume.automationSubmits[id]?.presses, 2)
+                pane.floatLaunch?.client = .codex
+                let pressed = resume.automationSubmits
+                resume.automationAdvanceSubmit(paneID: id, now: retryAt.addingTimeInterval(5))
+                XCTAssertEqual(resume.automationSubmits, pressed)
+                XCTAssertEqual(input, ["enter", "enter"])
+            }
+            resume.automationStop()
+        }
+    }
+
+    @MainActor
+    func testRuntimePreRestartNoticeRefusesBeforeFilesOrEvent() throws {
+        for client in clients {
+            _ = fixture(client)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            // Hook-only delivery still reserves a file; it must be gated even without typing.
+            let delivered = FloatPreNotice.deliver(paneID: id, kind: .update, key: "fixture", text: "notice",
+                usageDirectory: directory, typeIfIdle: false)
+            XCTAssertEqual(delivered, client != .codex)
+            if client == .codex {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+                noEffects()
+            } else {
+                let base = directory.appendingPathComponent(id + ".notice")
+                XCTAssertTrue(try String(contentsOf: base, encoding: .utf8).contains("notice"))
+                XCTAssertEqual(try String(contentsOf: base.appendingPathExtension("keys"), encoding: .utf8), "fixture")
+                XCTAssertEqual(events, ["pre_restart_notice"])
+                XCTAssertEqual(input, [])
+                // Only this test's unique temporary fixture directory is removed.
+                try FileManager.default.removeItem(at: directory)
+            }
+        }
+    }
+
+    @MainActor
+    func testRuntimeCloudLoginAndTokenReservationsRefuseWithoutPendingMutation() {
+        for client in clients {
+            for tokenMove in [false, true] {
+                let pane = fixture(client)
+                pane.floatLaunch?.tokenCarried = !tokenMove
+                let cloud = FloatCloudLoginRelaunch()
+                clouds.append(cloud)
+                var changes: [Set<String>] = []
+                cloud.automationPendingChanged = { changes.append($0) }
+                if tokenMove {
+                    cloud.startTokenMove(for: .default, except: "another-pane")
+                } else {
+                    cloud.start(for: .default)
+                }
+                if client == .codex {
+                    XCTAssertEqual(changes, [])
+                } else {
+                    XCTAssertTrue(changes.contains([id]), "Claude must reserve before the missing session drops it")
+                }
+                XCTAssertEqual(cloud.automationPending, [])
+                XCTAssertEqual(cloud.automationRefusals, [:])
+                noEffects()
+                cloud.automationStop()
+            }
+        }
+    }
+
+    @MainActor
+    func testRuntimeCloudDecisionAndRetryRefuseBeforeRetryBookMutation() {
+        for client in clients {
+            let pane = fixture(client)
+            pane.floatLaunch?.tokenCarried = true
+            idle(sessionID: session)
+            let state = FloatPaneState(phase: .running, at: Date(), event: "UserPromptSubmit", message: "")
+            FloatUsageMonitor.shared.automationSet(paneID: id, state: state, status: FloatUsageMonitor.shared.byPane[id])
+            var credentialReads = 0
+            FloatClaudeLoginCache.automationLogin = { _ in credentialReads += 1; return true }
+            let cloud = FloatCloudLoginRelaunch()
+            clouds.append(cloud)
+            XCTAssertEqual(cloud.automationDecision(paneID: id, profile: .default), client == .codex ? .drop : .wait)
+            XCTAssertEqual(credentialReads, client == .codex ? 0 : 1)
+            cloud.automationRefused(paneID: id, profile: .default)
+            XCTAssertEqual(cloud.automationRefusals, client == .codex ? [:] : [id: 1])
+            XCTAssertEqual(cloud.automationPending, client == .codex ? [] : [id])
+            if client != .codex {
+                pane.floatLaunch?.client = .codex
+                cloud.automationRefused(paneID: id, profile: .default)
+                XCTAssertEqual(cloud.automationRefusals, [id: 1])
+                XCTAssertEqual(cloud.automationPending, [id])
+            }
+            noEffects()
+        }
+    }
+
+    @MainActor
+    func testRuntimeMobileAnswerPromptAndSwitchAccountRefuseBeforeEffects() throws {
+        for client in clients {
+            _ = fixture(client, screen: promptScreen)
+            FloatUsageMonitor.shared.automationSet(paneID: id,
+                state: FloatPaneState(phase: .question, at: Date(), event: "Notification", message: "permission"), status: nil)
+            let hash = try XCTUnwrap(FloatPermissionPrompt.parse(promptScreen, paneID: id)).hash
+            XCTAssertEqual(FloatMobileLiveCommands.answerPrompt(paneID: id, hash: hash, choice: 2),
+                client == .codex ? .refused("readiness_unavailable") : .ok)
+            var began = 0
+            FloatAccountSwitcher.automationSwitchBegan = { _ in began += 1 }
+            XCTAssertEqual(FloatMobileLiveCommands.switchAccount(paneID: id, profileID: FloatProfile.defaultID),
+                .refused(client == .codex ? "readiness_unavailable" : "패널을 준비하지 못했어"))
+            XCTAssertEqual(began, client == .codex ? 0 : 1)
+            drainDelayedKeys()
+            XCTAssertFalse(FloatAccountSwitcher.isSwitchInFlight(id))
+            XCTAssertEqual(input, client == .codex ? [] : ["digit:2", "enter"])
+            XCTAssertEqual(events, client == .codex ? [] : ["permission_answered"])
+            XCTAssertEqual(writes, [])
+        }
+    }
+
+    @MainActor
+    func testModelRequiredCompactTyperAndPureTextDecision() {
+        for client in clients {
+            _ = fixture(client)
+            // The real typer stops at its model check before its client gate in this fixture.
+            // Keep this explicitly separate from the liveGate runtime assertion above.
+            XCTAssertFalse(FloatPaneTyper().submit("/compact", to: id))
+            XCTAssertNil(FloatNudgeGate.validate("/compact"))
+            XCTAssertNotNil(FloatNudgeGate.validate("/compact\n"))
+            noEffects()
+        }
+    }
+
+    /// The account-switch callbacks and compact typer require Ghostty.Surface. These pure decisions
+    /// are executable, but do not claim runtime coverage of their client rechecks (see validation limits).
+    func testModelRequiredSwitchExitAndCompletionDecisions() {
+        XCTAssertEqual(FloatSwitchExitStart.decide(targetCount: 0, hookSaysRunning: false), .typeNow)
+        XCTAssertEqual(FloatSwitchExitStart.decide(targetCount: 0, hookSaysRunning: true), .ctrlCFallback)
+        XCTAssertEqual(FloatSwitchExitStart.decide(targetCount: 1, hookSaysRunning: false), .signalTargets)
+        let root = FloatPaneRoot(pid: 42, startTime: 1)
+        let shell = FloatShellSnapshot(execPath: "/bin/zsh", startTime: 1, processGroup: 42,
+                                      foregroundGroup: 42, hasChildren: false)
+        XCTAssertNil(FloatSwitchTypeGate.refusal(root: root, shell: shell))
+        XCTAssertEqual(FloatSwitchTypeGate.refusal(root: root, shell: nil), "no_shell")
+    }
+}
+#endif

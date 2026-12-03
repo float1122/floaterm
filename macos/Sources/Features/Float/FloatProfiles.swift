@@ -165,7 +165,15 @@ final class FloatProfileStore: ObservableObject {
 
     /// Creates the profile directory and (re)links shared ~/.claude entries.
     /// Safe to call before every launch so new entries in ~/.claude get linked.
+    #if DEBUG
+    static var automationRefreshAccounts: (() -> Void)?
+    static var automationPrepare: ((FloatProfile) -> Void)?
+    #endif
+
     func prepare(_ profile: FloatProfile) throws {
+        #if DEBUG
+        if let automationPrepare = Self.automationPrepare { return automationPrepare(profile) }
+        #endif
         guard let dir = profile.configDirectory else { return }
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -219,6 +227,9 @@ final class FloatProfileStore: ObservableObject {
     /// Re-reads the signed-in account for each profile (only files that changed).
     /// Detects a designated login that logged out (succession) and a login that changed account.
     func refreshAccounts() {
+        #if DEBUG
+        if let automationRefreshAccounts = Self.automationRefreshAccounts { return automationRefreshAccounts() }
+        #endif
         let designatedID = designated.id
         let lostAccount = accounts[designatedID]
         var next = accounts

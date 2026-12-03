@@ -263,7 +263,14 @@ final class FloatClaudeTokenPreference: ObservableObject {
     }
 
     /// Read-only, so a view can ask during its update. `prune` drops marks a fresh login ended.
+    #if DEBUG
+    static var automationPreferred: ((String) -> Bool)?
+    #endif
+
     func isPreferred(_ profileID: String) -> Bool {
+        #if DEBUG
+        if let automationPreferred = Self.automationPreferred { return automationPreferred(profileID) }
+        #endif
         guard let markedAt = preferredAt[profileID] else { return false }
         return Self.stillPreferred(markedAt: markedAt, lastLogin: loginMark(profileID))
     }
@@ -323,7 +330,14 @@ final class FloatClaudeLoginCache {
         self.timeout = timeout
     }
 
+    #if DEBUG
+    static var automationLogin: ((FloatProfile) -> Bool)?
+    #endif
+
     func hasLogin(_ profile: FloatProfile, now: Date = Date()) -> Bool {
+        #if DEBUG
+        if let automationLogin = Self.automationLogin { return automationLogin(profile) }
+        #endif
         lock.lock()
         let entry = entries[profile.id]
         lock.unlock()

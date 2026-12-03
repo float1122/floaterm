@@ -253,6 +253,14 @@ final class FloatUsageMonitor: ObservableObject {
         watcher = source
     }
 
+    #if DEBUG
+    /// Reversible in-memory fixture state; does not run the scanner or publish hook events.
+    func automationSet(paneID: String, state: FloatPaneState?, status: FloatClaudeStatus?) {
+        states[paneID] = state
+        byPane[paneID] = status
+    }
+    #endif
+
     private struct ScanResult {
         var byPane: [String: FloatClaudeStatus]
         var states: [String: FloatPaneState]

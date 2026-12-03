@@ -79,10 +79,31 @@ final class FloatCloudLoginRelaunch {
     }
 
     /// Panes still waiting for an idle moment (or for a switch in flight to end), by pane ID.
+    #if DEBUG
+    private var pending: [String: Pending] = [:] {
+        didSet { automationPendingChanged?(Set(pending.keys)) }
+    }
+    var automationPendingChanged: ((Set<String>) -> Void)?
+    #else
     private var pending: [String: Pending] = [:]
+    #endif
+
     /// Relaunch attempts that were refused, by pane ID. Reset when the pane is finished with.
     private var refusals: [String: Int] = [:]
     private var timer: Timer?
+
+    #if DEBUG
+    var automationPending: Set<String> { Set(pending.keys) }
+    var automationRefusals: [String: Int] { refusals }
+    func automationDecision(paneID: String, profile: FloatProfile) -> FloatCloudLoginRelaunchRules.Action {
+        decision(paneID: paneID, entry: Pending(profile: profile, direction: .toLogin), now: Date())
+    }
+    func automationRefused(paneID: String, profile: FloatProfile) {
+        refused(paneID: paneID, entry: Pending(profile: profile, direction: .toLogin), reason: "fixture", now: Date())
+    }
+    func automationStop() { timer?.invalidate(); timer = nil }
+    #endif
+
 
     /// Called when /login credentials are seen for an account. Relaunches its token-carrying panes
     /// now when they are idle, otherwise as soon as they are.

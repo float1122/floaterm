@@ -342,6 +342,10 @@ final class FloatAutoCompact {
             backgroundBusy: FloatBackgroundWork.paneHasBackgroundShells(paneID: paneID))
     }
 
+    #if DEBUG
+    static func automationLiveGate(_ paneID: String) -> String? { liveGateRefusal(paneID) }
+    #endif
+
     // MARK: Persistence
 
     /// `{"<paneID>": [epoch seconds, ...]}`. A missing or unreadable file starts empty.

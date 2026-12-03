@@ -81,6 +81,11 @@ final class FloatPaneRoleStore {
     /// Pane ID (uppercase) → start (microseconds) of the Claude process that got its `/rename`. Not persisted: an app
     /// restart restarts every pane's Claude anyway.
     private(set) var renamed: [String: Int64] = [:]
+    #if DEBUG
+    static var automationRole: ((String) -> String?)?
+    static var automationRenamed: ((String, Int64) -> Void)?
+    #endif
+
     private let fileURL: URL
 
     init(fileURL: URL) {
@@ -94,7 +99,10 @@ final class FloatPaneRoleStore {
     }
 
     func role(of paneID: String) -> String? {
-        FloatPaneRoleRules.effective(paneID: paneID, roles: roles, controllerPaneID: FloatController.paneID)
+        #if DEBUG
+        if let automationRole = Self.automationRole { return automationRole(paneID) }
+        #endif
+        return FloatPaneRoleRules.effective(paneID: paneID, roles: roles, controllerPaneID: FloatController.paneID)
     }
 
     /// Sets or clears a pane's role; the running Claude is renamed again at the next idle moment.
@@ -105,6 +113,9 @@ final class FloatPaneRoleStore {
     }
 
     func noteRenamed(_ paneID: String, claudeStart: Int64) {
+        #if DEBUG
+        if let automationRenamed = Self.automationRenamed { return automationRenamed(paneID, claudeStart) }
+        #endif
         renamed[paneID.uppercased()] = claudeStart
     }
 
@@ -196,6 +207,12 @@ final class FloatPaneRoleRenamer {
             DispatchQueue.main.async { self.apply(targets.mapValues(\.role), starts: starts) }
         }
     }
+
+    #if DEBUG
+    func automationApply(_ roles: [String: String], starts: [String: Int64], now: Date) {
+        apply(roles, starts: starts, now: now)
+    }
+    #endif
 
     private func apply(_ roles: [String: String], starts: [String: Int64], now: Date = Date()) {
         scanning = false

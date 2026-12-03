@@ -23,6 +23,11 @@ enum FloatTrustCarryOver {
         case notWorkFolder
     }
 
+    #if DEBUG
+    /// Intercepts trust write entry points before any account file is read or changed.
+    static var automationWrite: ((String) -> Outcome)?
+    #endif
+
     static let trustKey = "hasTrustDialogAccepted"
 
     private static let logger = Logger(subsystem: "do.float.term", category: "switch")
@@ -122,6 +127,9 @@ enum FloatTrustCarryOver {
     @discardableResult
     static func ensure(cwd: String?, accountFile: URL, home: String = NSHomeDirectory(),
                        extraRoots: [String]? = nil, loginFiles: [URL]? = nil) -> Outcome {
+        #if DEBUG
+        if let automationWrite { return automationWrite("ensure") }
+        #endif
         guard let cwd, !cwd.isEmpty else { return .noFolder }
         guard isOwnWorkFolder(cwd, home: home, extraRoots: extraRoots) else { return .notWorkFolder }
         writeLock.lock()
@@ -147,6 +155,9 @@ enum FloatTrustCarryOver {
     /// Carry-over first; when the previous login did not trust the folder, a work folder another login
     /// already trusts is carried from there.
     static func prepare(cwd: String?, from sourceFile: URL, to targetFile: URL) -> Outcome {
+        #if DEBUG
+        if let automationWrite { return automationWrite("prepare") }
+        #endif
         let carried = carry(cwd: cwd, from: sourceFile, to: targetFile)
         guard carried != .carried, carried != .alreadyTrusted else { return carried }
         let ensured = ensure(cwd: cwd, accountFile: targetFile)

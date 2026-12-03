@@ -143,6 +143,15 @@ final class FloatPermissionWatch {
     private var trustHandled: [String: (folder: String, at: Date)] = [:]
     private static let trustRetry: TimeInterval = 15
 
+    #if DEBUG
+    var automationTrusted: ((String) -> Bool)?
+    var automationReported: [String: String] { reported }
+    func automationScan() { scan() }
+    var automationTrustHandled: [String: String] { trustHandled.mapValues { $0.folder } }
+    func automationScanTrust(now: Date) { scanTrustDialogs(now: now) }
+    #endif
+
+
     func start() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] _ in self?.scan() }
@@ -192,7 +201,11 @@ final class FloatPermissionWatch {
             trustHandled[paneID] = (dialog.folder, now)
             let paneFolder = monitor.byPane[paneID]?.cwd ?? pane.pwd
             let samePane = paneFolder.map { Self.samePath($0, dialog.folder) } ?? false
+            #if DEBUG
+            let trustedElsewhere = automationTrusted?(dialog.folder) ?? FloatTrustCarryOver.trustedByAnyLogin(dialog.folder, loginFiles: FloatTrustCarryOver.allLoginFiles())
+            #else
             let trustedElsewhere = FloatTrustCarryOver.trustedByAnyLogin(dialog.folder, loginFiles: FloatTrustCarryOver.allLoginFiles())
+            #endif
             guard samePane, FloatTrustDialog.mayAnswer(dialog, trustedElsewhere: trustedElsewhere) else {
                 // Left to a person: reported once while this dialog stays.
                 trustHandled[paneID] = (dialog.folder, .distantFuture)

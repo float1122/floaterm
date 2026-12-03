@@ -704,7 +704,10 @@ enum FloatControllerTools {
 
     /// Reads the live process table and shell. Safe on any thread: no UI state is touched.
     private static func resumeFacts(_ request: FloatPaneResume.Request) -> FloatPaneResume.Facts {
-        FloatPaneResume.gather(request, candidates: FloatProcessTable.candidates(),
+        #if DEBUG
+        if let automationResumeFacts { return automationResumeFacts(request) }
+        #endif
+        return FloatPaneResume.gather(request, candidates: FloatProcessTable.candidates(),
                                shell: FloatProcessTable.shellSnapshot(pid: request.root.pid),
                                trusted: FloatPeerAuth.trustedClaudeExecutables())
     }
@@ -776,6 +779,9 @@ enum FloatControllerTools {
     /// False when the pane has no terminal surface to type into (nothing was sent).
     @discardableResult
     static func typeAndSubmit(_ text: String, to pane: Ghostty.SurfaceView) -> Bool {
+        #if DEBUG
+        if let automationSubmit { return automationSubmit(text, pane) }
+        #endif
         guard let model = pane.surfaceModel else { return false }
         MainActor.assumeIsolated {
             model.sendText(text)
@@ -801,14 +807,35 @@ enum FloatControllerTools {
 
     // MARK: Helpers
 
+    #if DEBUG
+    /// Scoped by the test fixture; nil preserves the live resolver.
+    static var automationResumeFacts: ((FloatPaneResume.Request) -> FloatPaneResume.Facts)?
+    static var automationSubmit: ((String, Ghostty.SurfaceView) -> Bool)?
+    static var automationSurface: ((String) -> Ghostty.SurfaceView?)?
+    static var automationPanes: (() -> [(pane: Ghostty.SurfaceView, window: TerminalController)])?
+
+    static func automationTypeResume(paneID: String, pane: Ghostty.SurfaceView,
+                                     root: FloatPaneRoot, sessionID: String,
+                                     finish: @escaping (FloatResumeOutcome) -> Void) {
+        typeResume(paneID: paneID, pane: pane, root: root, sessionID: sessionID, finish: finish)
+    }
+    #endif
+
+
     static func allPanes() -> [(pane: Ghostty.SurfaceView, window: TerminalController)] {
-        TerminalController.all.flatMap { controller in
+        #if DEBUG
+        if let automationPanes { return automationPanes() }
+        #endif
+        return TerminalController.all.flatMap { controller in
             controller.surfaceTree.map { (pane: $0, window: controller) }
         }
     }
 
     static func surface(_ paneID: String) -> Ghostty.SurfaceView? {
-        UUID(uuidString: paneID).flatMap { (NSApp.delegate as? AppDelegate)?.findSurface(forUUID: $0) }
+        #if DEBUG
+        if let automationSurface { return automationSurface(paneID) }
+        #endif
+        return UUID(uuidString: paneID).flatMap { (NSApp.delegate as? AppDelegate)?.findSurface(forUUID: $0) }
     }
 
     private static func verdict(_ status: String, _ reason: String? = nil) -> String {

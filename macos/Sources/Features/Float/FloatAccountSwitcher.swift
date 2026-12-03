@@ -51,6 +51,12 @@ enum FloatSwitchTypeGate {
 /// process and resumes the same session id with the other CLAUDE_CONFIG_DIR.
 /// Session history is shared between profiles, so the conversation continues.
 enum FloatAccountSwitcher {
+    #if DEBUG
+    /// Replaces the input transport only; callers still execute their real gates.
+    static var automationSwitchBegan: ((String) -> Void)?
+    static var automationInput: ((String, String) -> Void)?
+    #endif
+
     private static let logger = Logger(subsystem: "do.float.term", category: "switch")
     private static let ctrlCGap: TimeInterval = 0.3
     /// Fallback without a known PID: let Ctrl-C take effect before the first check.
@@ -88,6 +94,9 @@ enum FloatAccountSwitcher {
             logger.notice("switch already in progress pane=\(paneID, privacy: .public); ignored")
             return .refused("이미 전환 중이야")
         }
+        #if DEBUG
+        automationSwitchBegan?(paneID)
+        #endif
         let state = monitor.states[paneID]?.phase
         if state == .running {
             finish(paneID)
@@ -444,17 +453,29 @@ enum FloatAccountSwitcher {
 
     /// Types text without Enter. The caller presses Enter separately (see FloatSwitchResume.typeLine).
     static func typeText(_ text: String, to pane: Ghostty.SurfaceView) {
+        #if DEBUG
+        if let automationInput { return automationInput(text, pane.id.uuidString) }
+        #endif
+
         guard let model = pane.surfaceModel else { return }
         MainActor.assumeIsolated { model.sendText(text) }
     }
 
     static func pressEnter(to pane: Ghostty.SurfaceView) {
+        #if DEBUG
+        if let automationInput { return automationInput("enter", pane.id.uuidString) }
+        #endif
+
         guard let model = pane.surfaceModel else { return }
         press(model, key: .enter, mods: [])
     }
 
     /// One digit as a real key press. Typed text would land as a paste, which a menu does not take as a pick.
     static func pressDigit(_ digit: Int, to pane: Ghostty.SurfaceView) {
+        #if DEBUG
+        if let automationInput { return automationInput("digit:\(digit)", pane.id.uuidString) }
+        #endif
+
         guard (0...9).contains(digit), let key = Ghostty.Input.Key(rawValue: "digit\(digit)"),
               let model = pane.surfaceModel else { return }
         let text = String(digit)
