@@ -404,6 +404,7 @@ struct FloatMemorySettingsView: View {
                     .foregroundStyle(.secondary)
             }
             FloatTaggerSection(tagger: FloatTagger.shared)
+            FloatLegalMCPSection()
             FloatSessionTuningSection()
             Section {
                 HStack {

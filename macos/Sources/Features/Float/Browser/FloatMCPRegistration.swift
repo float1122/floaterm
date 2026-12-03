@@ -22,35 +22,55 @@ enum FloatMCPRegistration {
     struct Entry: Equatable {
         var command: String
         var args: [String]
+        var env: [String: String] = [:]
     }
 
     /// Our entry in a Claude config file (`~/.claude.json`, or `.claude.json` in a profile's
     /// CLAUDE_CONFIG_DIR), read as a plain file: no `claude` run, no server spawned.
-    static func registered(inConfig data: Data) -> Entry? {
+    static func registered(inConfig data: Data, serverName: String = Self.serverName) -> Entry? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let servers = object["mcpServers"] as? [String: Any],
               let entry = servers[serverName] as? [String: Any],
               let command = entry["command"] as? String else { return nil }
-        return Entry(command: command, args: entry["args"] as? [String] ?? [])
+        return Entry(command: command,
+                     args: entry["args"] as? [String] ?? [],
+                     env: entry["env"] as? [String: String] ?? [:])
     }
 
-    static func registered(for profile: FloatProfile) -> Entry? {
-        (try? Data(contentsOf: profile.accountFile)).flatMap(registered(inConfig:))
+    static func registered(for profile: FloatProfile, serverName: String = Self.serverName) -> Entry? {
+        (try? Data(contentsOf: profile.accountFile)).flatMap { registered(inConfig: $0, serverName: serverName) }
+    }
+
+    static func addCommand(serverName: String, entry: Entry, quote: (String) -> String) -> String {
+        var parts = ["claude mcp add --scope user \(serverName)"]
+        for (key, value) in entry.env.sorted(by: { $0.key < $1.key }) {
+            parts += ["-e", quote("\(key)=\(value)")]
+        }
+        parts += ["--", quote(entry.command)]
+        parts += entry.args.map(quote)
+        return parts.joined(separator: " ")
+    }
+
+    /// nil = already registered with `desired`, nothing to run. A different entry is replaced, and when
+    /// adding the new one fails the old one is put back, so a failed add never loses the registration.
+    static func registerScript(serverName: String, existing: Entry?, desired: Entry,
+                               quote: (String) -> String) -> String? {
+        let add = addCommand(serverName: serverName, entry: desired, quote: quote)
+        guard let existing else { return add }
+        guard existing != desired else { return nil }
+        let restore = addCommand(serverName: serverName, entry: existing, quote: quote)
+        return "claude mcp remove --scope user \(serverName) >/dev/null 2>&1 && { \(add) || { \(restore); false; }; }"
     }
 
     /// nil = already registered with this helper, nothing to run. A different entry is replaced, and when
     /// adding the new one fails the old one is put back, so a failed add never loses the registration.
     static func registerScript(existing: Entry?, helper: String, quote: (String) -> String) -> String? {
-        let add = "claude mcp add --scope user \(serverName) -- \(quote(helper))"
-        guard let existing else { return add }
-        guard existing != Entry(command: helper, args: []) else { return nil }
-        let restore = (["claude mcp add --scope user \(serverName) --", quote(existing.command)] + existing.args.map(quote))
-            .joined(separator: " ")
-        return "claude mcp remove --scope user \(serverName) >/dev/null 2>&1 && { \(add) || { \(restore); false; }; }"
+        registerScript(serverName: Self.serverName, existing: existing,
+                       desired: Entry(command: helper, args: []), quote: quote)
     }
 
     /// nil = nothing registered, nothing to run.
-    static func unregisterScript(existing: Entry?) -> String? {
+    static func unregisterScript(serverName: String = Self.serverName, existing: Entry?) -> String? {
         existing == nil ? nil : "claude mcp remove --scope user \(serverName)"
     }
 
@@ -78,6 +98,12 @@ enum FloatMCPRegistration {
         guard helperExists else {
             return completion(false, false, "브라우저 도구 파일이 앱에 없어 (\(helperURL.path)). float/build.sh 로 다시 빌드해줘.")
         }
+        runProfiles(script: script, verb: verb, completion: completion)
+    }
+
+    /// Runs `script` for the default login and every Claude profile in the background, reporting on main.
+    static func runProfiles(script: @escaping (FloatProfile, (String) -> String) -> String?, verb: String,
+                            completion: @escaping (_ ok: Bool, _ changed: Bool, _ report: String) -> Void) {
         let profiles = FloatProfileStore.shared.all
         DispatchQueue.global(qos: .utility).async {
             var lines: [String] = []

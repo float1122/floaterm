@@ -105,7 +105,7 @@ if [ "$ACTION" = test ]; then
       --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.DS_Store' \
       --include='/macos/' --include='/macos/Sources/***' --include='/macos/Tests/***' \
       --include='/macos/Ghostty.xcodeproj/' --include='/macos/Ghostty.xcodeproj/project.pbxproj' \
-      --include='/float/***' --include='/examples/***' --exclude='*' \
+      --include='/float/***' --include='/examples/***' --include='/skills/***' --exclude='*' \
       "$ROOT/" "$SRC/"; then
     echo "error: could not mirror the test sources to $SRC" >&2
     exit 2
