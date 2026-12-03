@@ -66,6 +66,89 @@ final class FloatClientJobsTests: XCTestCase {
         XCTAssertNotNil(result.startedAt)
         XCTAssertNotNil(result.endedAt)
         XCTAssertTrue(result.json.contains("agent_output"))
+        XCTAssertEqual(result.kind, "code")
+        XCTAssertNil(result.alternative)
+    }
+
+    func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
+        XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
+                       ["exec", "--json", "-C", cwd, "-s", "workspace-write", "-"])
+        let script = try fixture(#"""
+        [ "$#" -eq 7 ] || exit 21
+        [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = -C ] || exit 22
+        [ "$4" = "$EXPECTED_CWD" ] || exit 23
+        [ "$5" = -s ] && [ "$6" = workspace-write ] && [ "$7" = - ] || exit 24
+        text=$(/bin/cat)
+        [ "$text" = "$EXPECTED_PROMPT" ] || exit 25
+        printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"browsed"}}'
+        """#)
+        let prompt = "Inspect the page; literal $(exit 99)"
+        let jobs = FloatClientJobs(environment: ["EXPECTED_CWD": URL(fileURLWithPath: cwd).standardizedFileURL.path,
+                                                 "EXPECTED_PROMPT": FloatClientJobs.browsePreamble + "\n" + prompt],
+                                   executable: { script })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: prompt, kind: "browse").id)
+        XCTAssertEqual(result.state, .succeeded)
+        XCTAssertEqual(result.finalMessage, "browsed")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
+        XCTAssertEqual(json["kind"] as? String, "browse")
+        XCTAssertNil(json["alternative"])
+        for action in ["payment", "purchase", "sending messages or mail", "posting", "sign-up", "deletion",
+                       "Stop and report", "human approval"] {
+            XCTAssertTrue(FloatClientJobs.browsePreamble.contains(action))
+        }
+    }
+
+    func testBrowseRefusalIncludesExactMessageAndAlternative() throws {
+        let message = "MCP tool call requires approval, but approval policy is never"
+        for body in [
+            "printf '%s\\n' '{\"type\":\"error\",\"message\":\"\(message)\"}'",
+            "printf '%s\\n' '\(message)' >&2"
+        ] {
+            let script = try fixture("/bin/cat >/dev/null\n" + body + "\nexit 1")
+            let jobs = FloatClientJobs(executable: { script })
+            let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: "browse").id)
+            XCTAssertEqual(result.state, .blocked)
+            XCTAssertEqual(result.message, "approval_required: " + message)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
+            XCTAssertEqual(json["alternative"] as? String,
+                           "open a Codex pane and send the task so a human approves browser prompts")
+        }
+    }
+
+    func testBrowseRefusalPrefixFitsOutputCap() throws {
+        let message = "approval required: " + String(repeating: "x", count: 230)
+        let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '\(message)' >&2")
+        let jobs = FloatClientJobs(outputCap: 256, executable: { script })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: "browse").id)
+        XCTAssertEqual(result.state, .blocked)
+        XCTAssertTrue(result.message.hasPrefix("approval_required: "))
+        XCTAssertLessThanOrEqual(result.message.utf8.count, 256)
+        XCTAssertNotNil(result.alternative)
+    }
+
+    func testInvalidKindRejectedBeforeLaunch() throws {
+        let jobs = FloatClientJobs(executable: { nil })
+        for kind in ["probe", "", "Browse"] {
+            XCTAssertThrowsError(try jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind))
+        }
+        for kind in ["probe", 7, NSNull()] as [Any] {
+            let result = FloatClientExecTools.run(tool: "client_exec_start",
+                                                 args: ["client": "codex", "cwd": cwd, "prompt": "task", "kind": kind],
+                                                 jobs: jobs)
+            guard case .failure(let error) = result else { return XCTFail("Invalid kind accepted") }
+            XCTAssertTrue(error.message.contains("kind must be code or browse"))
+        }
+    }
+
+    func testSchemaListsOptionalKinds() throws {
+        guard let root = FloatTestSource.root else { throw XCTSkip("Run through float/xctest.sh for source mirror") }
+        let source = try String(contentsOf: root.appendingPathComponent("float/mcp/main.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: #"["name": "client_exec_start""#))
+        let end = try XCTUnwrap(source.range(of: #"["name": "client_exec_status""#,
+                                            range: start.upperBound..<source.endIndex))
+        let schema = String(source[start.lowerBound..<end.lowerBound])
+        XCTAssertTrue(schema.contains(#""kind": ["type": "string", "enum": ["code", "browse"], "default": "code""#))
+        XCTAssertTrue(schema.contains(#"required: ["client", "cwd", "prompt"]"#))
     }
 
     func testBoundsMalformedAndNonzero() throws {

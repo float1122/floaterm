@@ -9,12 +9,25 @@ final class FloatClientJobs: @unchecked Sendable {
     static let defaultTimeout: TimeInterval = 300
     static let maximumTimeout: TimeInterval = 1800
 
+    static let browsePreamble = """
+    Browse job safety instructions: Do not perform payment, purchase, sending messages or mail,
+    posting, sign-up, or deletion actions. Stop and report any such action as needing human approval.
+
+    """
+
+    /// No scoped browser approval override has been verified for the installed Codex CLI.
+    static func browseArguments(cwd: String) -> [String] {
+        ["exec", "--json", "-C", cwd, "-s", "workspace-write", "-"]
+    }
+
     enum State: String { case queued, running, succeeded, failed, blocked, cancelled, timed_out }
 
     struct Snapshot {
         let id: String
         let client: String
         let cwd: String
+        var kind = "code"
+        var alternative: String?
         var state: State = .queued
         var startedAt: Date?
         var endedAt: Date?
@@ -28,8 +41,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var exitStatus: Int32?
 
         var json: String {
-            let row: [String: Any] = [
-                "job_id": id, "client": client, "cwd": cwd, "state": state.rawValue,
+            var row: [String: Any] = [
+                "job_id": id, "client": client, "cwd": cwd, "kind": kind, "state": state.rawValue,
                 "started_at": startedAt.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
                 "ended_at": endedAt.map { ISO8601DateFormatter().string(from: $0) } as Any? ?? NSNull(),
                 "stdout": stdout, "stderr": stderr, "final_message": finalMessage, "message": message,
@@ -37,6 +50,7 @@ final class FloatClientJobs: @unchecked Sendable {
                 "malformed_events": malformedEvents, "exit_status": exitStatus as Any? ?? NSNull(),
                 "provenance": "agent_output"
             ]
+            if let alternative { row["alternative"] = alternative }
             guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return "{}" }
             return String(decoding: data, as: UTF8.self)
         }
@@ -57,9 +71,10 @@ final class FloatClientJobs: @unchecked Sendable {
         var errors = Data()
         var blockedMessage: String?
         var eventFailure: String?
-        init(client: String, cwd: String, prompt: String, timeout: TimeInterval) {
+        init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String) {
             result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
-            self.prompt = Data(prompt.utf8)
+            result.kind = kind
+            self.prompt = Data((kind == "browse" ? FloatClientJobs.browsePreamble + "\n" + prompt : prompt).utf8)
             self.timeout = timeout
         }
     }
@@ -93,7 +108,11 @@ final class FloatClientJobs: @unchecked Sendable {
         var errorDescription: String? { if case .invalid(let message) = self { return message }; return nil }
     }
 
-    func start(client: String, cwd: String, prompt: String, timeout: TimeInterval? = nil) throws -> Snapshot {
+    func start(client: String, cwd: String, prompt: String, timeout: TimeInterval? = nil,
+               kind: String = "code") throws -> Snapshot {
+        guard kind == "code" || kind == "browse" else {
+            throw InputError.invalid("kind must be code or browse")
+        }
         guard client == "codex" else { throw InputError.invalid("Unsupported client: \(client)") }
         var directory: ObjCBool = false
         guard cwd.hasPrefix("/"), !cwd.contains("\0"),
@@ -108,7 +127,7 @@ final class FloatClientJobs: @unchecked Sendable {
             throw InputError.invalid("prompt must contain 1...1048576 UTF-8 bytes")
         }
         let job = Job(client: client, cwd: URL(fileURLWithPath: cwd).standardizedFileURL.path,
-                      prompt: prompt, timeout: seconds)
+                      prompt: prompt, timeout: seconds, kind: kind)
         lock.lock()
         guard jobs.count < 256 else {
             lock.unlock()
@@ -176,7 +195,8 @@ final class FloatClientJobs: @unchecked Sendable {
             finishLocked(job, status: nil); lock.unlock(); return
         }
         process.executableURL = path
-        process.arguments = ["exec", "--json", "-C", job.result.cwd, "-s", "workspace-write", "-"]
+        process.arguments = job.result.kind == "browse" ? Self.browseArguments(cwd: job.result.cwd)
+            : ["exec", "--json", "-C", job.result.cwd, "-s", "workspace-write", "-"]
         process.currentDirectoryURL = URL(fileURLWithPath: job.result.cwd)
         var env = FloatClientAdapters.isolatedEnvironment(environment)
         // Exec children have no authority to impersonate a pane MCP helper.
@@ -263,8 +283,15 @@ final class FloatClientJobs: @unchecked Sendable {
         job.result.stderr = bounded(String(decoding: job.errors, as: UTF8.self))
         if job.result.state == .running {
             let refusal = job.blockedMessage ?? refusalMessage(job.result.stderr)
-            if let refusal { job.result.state = .blocked; job.result.message = bounded(refusal) }
-            else {
+            if let refusal {
+                job.result.state = .blocked
+                job.result.message = bounded(refusal)
+                if job.result.kind == "browse" {
+                    let prefix = "approval_required: "
+                    job.result.message = prefix + bounded(refusal, limit: cap - prefix.utf8.count)
+                    job.result.alternative = "open a Codex pane and send the task so a human approves browser prompts"
+                }
+            } else {
                 job.result.state = status == 0 && job.eventFailure == nil ? .succeeded : .failed
                 if let failure = job.eventFailure { job.result.message = bounded(failure) }
             }
@@ -274,9 +301,10 @@ final class FloatClientJobs: @unchecked Sendable {
         scheduleLocked()
     }
 
-    private func bounded(_ text: String) -> String {
-        var value = String(decoding: Data(FloatRedact.redact(text).utf8).suffix(cap), as: UTF8.self)
-        while value.utf8.count > cap { value.removeFirst() }
+    private func bounded(_ text: String, limit: Int? = nil) -> String {
+        let budget = limit ?? cap
+        var value = String(decoding: Data(FloatRedact.redact(text).utf8).suffix(budget), as: UTF8.self)
+        while value.utf8.count > budget { value.removeFirst() }
         return value
     }
 
@@ -378,8 +406,12 @@ enum FloatClientExecTools {
                    !(value is NSNumber) || CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
                     throw FloatClientJobs.InputError.invalid("timeout_seconds must be a number")
                 }
+                if let kind = args["kind"], !(kind is String) {
+                    throw FloatClientJobs.InputError.invalid("kind must be code or browse")
+                }
                 snapshot = try jobs.start(client: client, cwd: cwd, prompt: prompt,
-                                          timeout: (args["timeout_seconds"] as? NSNumber)?.doubleValue)
+                                          timeout: (args["timeout_seconds"] as? NSNumber)?.doubleValue,
+                                          kind: args["kind"] as? String ?? "code")
             } else {
                 guard let id = args["job_id"] as? String,
                       let found = tool == "client_exec_cancel" ? jobs.cancel(id) : jobs.status(id) else {

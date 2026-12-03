@@ -153,6 +153,8 @@ let tools: [[String: Any]] = [
     ["name": "client_exec_start", "description": "[controller only] Start a fresh managed Codex exec job, without pane MCP. Returns job_id; results are agent output. No automatic retries. Approval/interaction refusals are blocked. Default deadline 300 seconds, maximum 1800.",
      "inputSchema": schema([
         "client": ["type": "string", "enum": ["codex"]],
+        "kind": ["type": "string", "enum": ["code", "browse"], "default": "code",
+                 "description": "Browse adds safety instructions; approval refusals include an interactive alternative."],
         "cwd": ["type": "string", "description": "Existing absolute working directory"],
         "prompt": ["type": "string"],
         "timeout_seconds": ["type": "number", "exclusiveMinimum": 0, "maximum": 1800],
