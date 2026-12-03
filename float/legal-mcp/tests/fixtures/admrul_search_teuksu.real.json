@@ -1,0 +1,29 @@
+{
+ "_fixture_note": "REAL DRF response captured 2026-10-21 (OC masked; masked value replaced by __OC__ placeholder). target=admrul query=특수판매, 1 row (admrul is an object, not a list)",
+ "AdmRulSearch": {
+  "resultMsg": "success",
+  "키워드": "특수판매",
+  "page": "1",
+  "resultCode": "00",
+  "target": "admrul",
+  "admrul": {
+   "현행연혁구분": "현행",
+   "행정규칙명": "특수판매에서의 소비자보호 지침",
+   "발령일자": "20251223",
+   "행정규칙종류": "예규",
+   "소관부처명": "공정거래위원회",
+   "제개정구분코드": "200403",
+   "행정규칙상세링크": "/DRF/lawService.do?OC=__OC__&target=admrul&ID=2100000272822&type=HTML&mobileYn=",
+   "제개정구분명": "일부개정",
+   "id": "1",
+   "생성일자": "20260115",
+   "행정규칙ID": "38988",
+   "시행일자": "20251223",
+   "발령번호": "493",
+   "행정규칙일련번호": "2100000272822"
+  },
+  "totalCnt": "1",
+  "section": "admRulNm",
+  "numOfRows": "1"
+ }
+}

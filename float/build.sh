@@ -130,6 +130,26 @@ if find "$MEM_DEST" \( -name __pycache__ -o -name '*.pyc' \) | grep -q .; then
   exit 1
 fi
 
+echo "==> legal-mcp (Korean law lookup MCP, Python) -> Resources/legal-mcp"
+if [ "$run_tests" = 1 ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    (cd "$ROOT/float/legal-mcp" && PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests)
+  else
+    echo "warning: python3 not installed; legal-mcp tests skipped" >&2
+  fi
+fi
+LEGAL_DEST="$APP/Contents/Resources/legal-mcp"
+rm -rf "$LEGAL_DEST"
+mkdir -p "$LEGAL_DEST/legal_mcp"
+cp "$ROOT/float/legal-mcp/run_server.py" "$ROOT/float/legal-mcp/LICENSE" "$ROOT/float/legal-mcp/README.md" "$LEGAL_DEST/"
+cp "$ROOT"/float/legal-mcp/legal_mcp/*.py "$LEGAL_DEST/legal_mcp/"
+chmod 755 "$LEGAL_DEST/run_server.py"
+# Bytecode in the bundle breaks the seal later (macOS then re-asks for volume access).
+if find "$LEGAL_DEST" \( -name __pycache__ -o -name '*.pyc' \) | grep -q .; then
+  echo "error: __pycache__ inside $LEGAL_DEST; it would break the code signature" >&2
+  exit 1
+fi
+
 echo "==> floatterm-mcp (pane browser tools for Claude Code)"
 xcrun swiftc -O -target arm64-apple-macos13.0 \
   -o "$APP/Contents/MacOS/floatterm-mcp" "$ROOT/float/mcp/main.swift" \

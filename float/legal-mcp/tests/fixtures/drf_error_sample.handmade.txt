@@ -1,0 +1,1 @@
+HAND-MADE non-JSON error body (wording is a placeholder, not copied from DRF). link: /DRF/lawService.do?OC=__OC__&target=law

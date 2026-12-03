@@ -1,0 +1,10 @@
+{
+  "_fixture_note": "HAND-MADE. Query 「민법」 page 1: only names that merely contain 민법; totalCnt exceeds display so page 2 must be fetched. Names/numbers fictional.",
+  "LawSearch": {
+    "target": "eflaw", "키워드": "민법", "totalCnt": "150", "page": "1",
+    "law": [
+      {"법령일련번호": "777101", "현행연혁코드": "현행", "법령명한글": "난민법", "법령약칭명": "", "법령ID": "077710", "시행일자": "20260301", "공포일자": "20260101", "공포번호": "10"},
+      {"법령일련번호": "777102", "현행연혁코드": "현행", "법령명한글": "민법 시행령(샘플)", "법령약칭명": "", "법령ID": "077711", "시행일자": "20260201", "공포일자": "20260101", "공포번호": "11"}
+    ]
+  }
+}

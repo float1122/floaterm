@@ -1,0 +1,33 @@
+{
+ "_fixture_note": "REAL DRF response captured 2026-10-21 (OC masked; masked value replaced by __OC__ placeholder). target=eflaw nw=3 query=전자금융거래법 시행령, trimmed",
+ "LawSearch": {
+  "law": [
+   {
+    "현행연혁코드": "현행",
+    "법령일련번호": "285727",
+    "자법타법여부": "",
+    "법령상세링크": "/DRF/lawService.do?OC=__OC__&target=eflaw&MST=285727&type=HTML&mobileYn=&efYd=20260428",
+    "법령명한글": "전자금융거래법 시행령",
+    "법령구분명": "대통령령",
+    "소관부처명": "금융위원회",
+    "공포번호": "36281",
+    "제개정구분명": "타법개정",
+    "소관부처코드": "1160100",
+    "id": "1",
+    "법령ID": "010366",
+    "공동부령정보": "",
+    "시행일자": "20260428",
+    "공포일자": "20260428",
+    "법령약칭명": ""
+   }
+  ],
+  "resultMsg": "success",
+  "키워드": "전자금융거래법 시행령",
+  "page": "1",
+  "resultCode": "00",
+  "target": "eflaw",
+  "totalCnt": "1",
+  "section": "lawNm",
+  "numOfRows": "1"
+ }
+}

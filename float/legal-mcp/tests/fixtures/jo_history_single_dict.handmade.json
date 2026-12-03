@@ -1,0 +1,10 @@
+{
+  "_fixture_note": "HAND-MADE. Presumed shape when only one history row exists: 'law' is a dict, not a list, with nested 법령정보/조문정보. Unverified.",
+  "LawService": {
+    "법령ID": "001565",
+    "law": {
+      "법령정보": {"법령일련번호": "999128", "공포일자": "20251230", "공포번호": "21100", "제개정구분명": "일부개정", "시행일자": "20260101"},
+      "조문정보": {"조문번호": "012800", "변경사유": "조문개정", "조문변경일": "20260101"}
+    }
+  }
+}

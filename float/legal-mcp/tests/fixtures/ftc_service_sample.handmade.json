@@ -1,0 +1,15 @@
+{
+  "_fixture_note": "HAND-MADE fixture built from the response fields listed in guide ftcInfoGuide. Decision content is fictional.",
+  "FtcService": {
+    "결정문일련번호": "770001",
+    "문서유형": "의결서",
+    "사건번호": "2099서감0001",
+    "사건명": "샘플 사업자의 표시광고법 위반행위에 대한 건",
+    "회의종류": "소회의",
+    "결정번호": "2099-001",
+    "결정일자": "20990102",
+    "주문": "1. 피심인은 샘플 행위를 하여서는 아니 된다.",
+    "이유": "샘플 이유.",
+    "결정요지": "샘플 결정요지."
+  }
+}
