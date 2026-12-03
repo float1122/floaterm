@@ -72,12 +72,12 @@ final class FloatClientJobsTests: XCTestCase {
 
     func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
         XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
-                       ["exec", "--json", "-C", cwd, "-s", "workspace-write", "-"])
+                       ["exec", "--json", "--approve-for-me", "-C", cwd, "-s", "workspace-write", "-"])
         let script = try fixture(#"""
-        [ "$#" -eq 7 ] || exit 21
-        [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = -C ] || exit 22
-        [ "$4" = "$EXPECTED_CWD" ] || exit 23
-        [ "$5" = -s ] && [ "$6" = workspace-write ] && [ "$7" = - ] || exit 24
+        [ "$#" -eq 8 ] || exit 21
+        [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = --approve-for-me ] && [ "$4" = -C ] || exit 22
+        [ "$5" = "$EXPECTED_CWD" ] || exit 23
+        [ "$6" = -s ] && [ "$7" = workspace-write ] && [ "$8" = - ] || exit 24
         text=$(/bin/cat)
         [ "$text" = "$EXPECTED_PROMPT" ] || exit 25
         printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"browsed"}}'
@@ -92,10 +92,56 @@ final class FloatClientJobsTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
         XCTAssertEqual(json["kind"] as? String, "browse")
         XCTAssertNil(json["alternative"])
-        for action in ["payment", "purchase", "sending messages or mail", "posting", "sign-up", "deletion",
+        for action in ["payment", "purchase", "entering card numbers", "sending messages or mail", "posting", "sign-up", "deletion",
                        "Stop and report", "human approval"] {
             XCTAssertTrue(FloatClientJobs.browsePreamble.contains(action))
         }
+    }
+
+    func testApprovalAuditPreservesLinesAndIsBrowseOnly() throws {
+        let events = [
+            #"{ "type": "approval.requested", "id": "one" }"#,
+            #"{"type":"item.completed","item":{"type":"guardian_review","approved":false}}"#,
+            #"{"payload":{"decision":"allow"}}"#,
+            #"{"type":"future.event","payload":[{"denied":false}]}"#
+        ]
+        let body = "/bin/cat >/dev/null\n" + events.enumerated().map { index, event in
+            "printf '%s\\n' '\(event)'" + (index == 3 ? " >&2" : "")
+        }.joined(separator: "\n")
+        let script = try fixture(body)
+        for kind in ["browse", "code"] {
+            let jobs = FloatClientJobs(executable: { script })
+            let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind).id)
+            // stdout and stderr are drained concurrently, so cross-stream order is not fixed.
+            XCTAssertEqual(result.approvals.sorted(), kind == "browse" ? events.sorted() : [])
+            XCTAssertEqual(result.approvalCount, kind == "browse" ? events.count : 0)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
+            XCTAssertEqual(json["approvals"] as? [String], result.approvals)
+            XCTAssertEqual(json["approval_count"] as? Int, result.approvalCount)
+        }
+    }
+
+    func testApprovalAuditBoundsNewestAndRedacts() throws {
+        let script = try fixture(#"""
+        /bin/cat >/dev/null
+        i=0
+        while [ "$i" -lt 20 ]; do
+            printf '{"type":"review","decision":"allow","id":%s}\n' "$i"
+            i=$((i+1))
+        done
+        printf '%s\n' '{"type":"guardian","message":"API_KEY=synthetic-secret-value"}'
+        """#)
+        let jobs = FloatClientJobs(outputCap: 256, executable: { script })
+        let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: "browse").id)
+        XCTAssertEqual(result.approvalCount, 21)
+        XCTAssertLessThanOrEqual(result.approvals.reduce(0) { $0 + $1.utf8.count }, 256)
+        XCTAssertTrue(result.approvals.contains { $0.contains(#""id":19"#) })
+        XCTAssertFalse(result.approvals.contains { $0.contains(#""id":0}"#) })
+        XCTAssertTrue(try XCTUnwrap(result.approvals.last).contains("[REDACTED]"))
+        XCTAssertFalse(result.approvals.joined().contains("synthetic-secret-value"))
+        let arguments = FloatClientJobs.browseArguments(cwd: cwd)
+        XCTAssertFalse(arguments.contains("--dangerously-bypass-approvals-and-sandbox"))
+        XCTAssertFalse(arguments.contains("danger-full-access"))
     }
 
     func testBrowseRefusalIncludesExactMessageAndAlternative() throws {

@@ -10,14 +10,14 @@ final class FloatClientJobs: @unchecked Sendable {
     static let maximumTimeout: TimeInterval = 1800
 
     static let browsePreamble = """
-    Browse job safety instructions: Do not perform payment, purchase, sending messages or mail,
+    Browse job safety instructions: Do not perform payment, purchase, entering card numbers, sending messages or mail,
     posting, sign-up, or deletion actions. Stop and report any such action as needing human approval.
 
     """
 
-    /// No scoped browser approval override has been verified for the installed Codex CLI.
+    /// Automatic review is browse-only; the workspace-write sandbox remains explicit.
     static func browseArguments(cwd: String) -> [String] {
-        ["exec", "--json", "-C", cwd, "-s", "workspace-write", "-"]
+        ["exec", "--json", "--approve-for-me", "-C", cwd, "-s", "workspace-write", "-"]
     }
 
     enum State: String { case queued, running, succeeded, failed, blocked, cancelled, timed_out }
@@ -37,6 +37,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var message = ""
         var stdoutTruncated = false
         var stderrTruncated = false
+        var approvals: [String] = []
+        var approvalCount = 0
         var malformedEvents = 0
         var exitStatus: Int32?
 
@@ -48,6 +50,7 @@ final class FloatClientJobs: @unchecked Sendable {
                 "stdout": stdout, "stderr": stderr, "final_message": finalMessage, "message": message,
                 "stdout_truncated": stdoutTruncated, "stderr_truncated": stderrTruncated,
                 "malformed_events": malformedEvents, "exit_status": exitStatus as Any? ?? NSNull(),
+                "approvals": approvals, "approval_count": approvalCount,
                 "provenance": "agent_output"
             ]
             if let alternative { row["alternative"] = alternative }
@@ -71,6 +74,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var errors = Data()
         var blockedMessage: String?
         var eventFailure: String?
+        var approvalBytes = 0
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String) {
             result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
             result.kind = kind
@@ -345,6 +349,7 @@ final class FloatClientJobs: @unchecked Sendable {
 
     private func collectLine(_ data: Data, job: Job, isError: Bool) {
         let text = String(decoding: data, as: UTF8.self)
+        recordApproval(data, job: job)
         if isError {
             if let refusal = refusalMessage(text) { job.blockedMessage = bounded(refusal) }
         } else { parse(data, job: job) }
@@ -365,6 +370,36 @@ final class FloatClientJobs: @unchecked Sendable {
         let markers = ["requires approval", "approval required", "approval_required", "approval policy",
                        "requires interaction", "interactive input", "unsupported interaction", "not a terminal"]
         return markers.contains(where: lower.contains) ? text : nil
+    }
+
+    // Exact CLI event names are unverified; inspect nested objects without interpreting decisions.
+    private func isApprovalEvent(_ value: Any) -> Bool {
+        if let object = value as? [String: Any] {
+            for (key, value) in object {
+                let field = key.lowercased()
+                if ["decision", "approved", "denied"].contains(field) { return true }
+                if field == "type", let type = value as? String,
+                   ["approval", "review", "guardian"].contains(where: type.lowercased().contains) { return true }
+                if isApprovalEvent(value) { return true }
+            }
+        } else if let array = value as? [Any] {
+            return array.contains(where: isApprovalEvent)
+        }
+        return false
+    }
+
+    private func recordApproval(_ data: Data, job: Job) {
+        guard job.result.kind == "browse",
+              let object = try? JSONSerialization.jsonObject(with: data), isApprovalEvent(object) else { return }
+        job.result.approvalCount += 1
+        let line = FloatRedact.redact(String(decoding: data, as: UTF8.self))
+        // Keep complete redacted lines, newest first in retention priority, in arrival order.
+        guard line.utf8.count <= cap else { return }
+        job.result.approvals.append(line)
+        job.approvalBytes += line.utf8.count
+        while job.approvalBytes > cap || job.result.approvals.count > 256 {
+            job.approvalBytes -= job.result.approvals.removeFirst().utf8.count
+        }
     }
 
     private func parse(_ data: Data, job: Job) {
