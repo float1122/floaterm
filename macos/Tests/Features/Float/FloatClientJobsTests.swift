@@ -590,18 +590,20 @@ extension FloatClientJobsTests {
             let event = expectation(description: "feed " + state.rawValue)
             event.assertForOverFulfill = true
             let recorder = FloatJobMemoryRecorder(event)
-            let script = try threadScript(tail: state == .failed ? "exit 7" : "exec /bin/sleep 3")
+            let script = try threadScript(tail: state == .failed ? "exit 7" : "exec /bin/sleep 5")
             let jobs = FloatClientJobs(grace: 0.02, environment: ["CODEX_HOME": home.path], executable: { script },
                                        memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
-            let job = try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: state == .timed_out ? 0.3 : 3)
-            if state == .cancelled {
+            let job = try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: state == .timed_out ? 2 : 3)
+            if state == .cancelled || state == .timed_out {
                 let deadline = Date().addingTimeInterval(2)
-                while jobs.status(job.id)?.threadID == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+                while jobs.status(job.id)?.threadID != memoryThread, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
                 XCTAssertEqual(jobs.status(job.id)?.threadID, memoryThread)
-                _ = jobs.cancel(job.id)
+                if state == .cancelled {
+                    _ = jobs.cancel(job.id)
+                }
             }
             XCTAssertEqual(try wait(jobs, job.id).state, state)
-            wait(for: [event], timeout: 2)
+            wait(for: [event], timeout: 5)
             _ = jobs.cancel(job.id)
             Thread.sleep(forTimeInterval: 0.05)
             XCTAssertEqual(recorder.values.count, 1)
