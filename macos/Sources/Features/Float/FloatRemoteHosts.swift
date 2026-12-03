@@ -233,9 +233,23 @@ enum FloatRemoteHosts {
         sshOptions + [host.ssh, host.os == .windows ? "exit 0" : "true"]
     }
 
+    private static let observationLock = NSLock()
+    private static var observations: [String: Bool] = [:]
+
+    /// Last result of an existing host check; reading this never opens a connection.
+    static func observedAlive(_ host: FloatRemoteHost) -> Bool? {
+        observationLock.lock()
+        defer { observationLock.unlock() }
+        return observations[host.ssh]
+    }
+
     /// `ssh -o BatchMode=yes -o ConnectTimeout=5 <alias> true`. Blocks: call off the main thread.
     static func isAlive(_ host: FloatRemoteHost, runner: FloatRemoteRunning) -> Bool {
-        runner.run(sshExecutable, livenessArguments(host), stdin: nil, timeout: 10).status == 0
+        let alive = runner.run(sshExecutable, livenessArguments(host), stdin: nil, timeout: 10).status == 0
+        observationLock.lock()
+        observations[host.ssh] = alive
+        observationLock.unlock()
+        return alive
     }
 
     // MARK: Tailscale (read-only, optional)

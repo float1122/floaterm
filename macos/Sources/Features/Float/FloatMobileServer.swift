@@ -113,6 +113,13 @@ struct FloatMobileEnvironment {
     var prompt: (_ paneID: String) -> [String: Any]? = { _ in nil }
     /// The logins a pane can switch to: `profileID` and `profileName` only.
     var profiles: () -> [[String: Any]] = { [] }
+    /// Collector location and read-only local data sources, injectable in tests.
+    var dashboardDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/floaterm/dashboard.d")
+    var dashboardTimeout: TimeInterval = 25
+    var dashboardAccounts: () -> [[String: Any]] = { [] }
+    var dashboardTodos: () -> [[String: Any]] = { [] }
+    var dashboardHosts: () -> [[String: Any]] = { [] }
+    var dashboardPeerCount: () -> Int = { 0 }
     /// False in unit tests: no socket is opened.
     var listens = true
 
@@ -145,6 +152,17 @@ struct FloatMobileEnvironment {
         env.asks = .shared
         env.avatars = FloatAvatarStore()
         env.practice = .shared
+        env.dashboardAccounts = { FloatListBuiltIns.live("accounts") ?? [] }
+        env.dashboardTodos = { FloatListBuiltIns.live("todos") ?? [] }
+        env.dashboardHosts = {
+            FloatRemoteHosts.load().hosts.map { host in
+                ["name": host.name, "alive": FloatRemoteHosts.observedAlive(host) as Any? ?? NSNull()]
+            }
+        }
+        env.dashboardPeerCount = {
+            let read = { FloatPeerService.shared.pins.peers.count }
+            return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+        }
         env.sendText = { FloatMobileLiveCommands.sendText(paneID: $0, text: $1) }
         env.answerPrompt = { FloatMobileLiveCommands.answerPrompt(paneID: $0, hash: $1, choice: $2) }
         env.resume = { FloatMobileLiveCommands.resume(paneID: $0) }
@@ -322,6 +340,7 @@ final class FloatMobileServer {
     private var timer: Timer?
     /// clientIDs of sends that went through (a retry never types twice).
     let sentBook = FloatMobileSentBook()
+    let dashboard = FloatMobileDashboard()
 
     init(environment: FloatMobileEnvironment) {
         env = environment
@@ -860,7 +879,7 @@ final class FloatMobileServer {
             return (rest[0] + "_answer", .write, true)
         case ("GET", 1, "avatar"): return ("avatar", .read, true)
         case ("GET", 1, "practice"): return ("practice", .read, true)
-        case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, false)
+        case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, true)
         case ("GET", 1, "settings"): return ("settings", .read, false)
         case ("PATCH", 1, "settings"): return ("settings_patch", .write, false)
         case ("GET", 1, "devices"): return ("devices", .read, false)
@@ -980,6 +999,10 @@ final class FloatMobileServer {
             return sealed(answer.status, answer.body)
         case "avatar":
             let answer = avatarAnswer(query: request.query)
+            return sealed(answer.status, answer.body)
+        case "dashboard":
+            let key = request.path.split(separator: "/").dropFirst(2).first.map(String.init)
+            let answer = dashboard.answer(key: key, environment: env)
             return sealed(answer.status, answer.body)
         case "practice":
             let answer = practiceAnswer(query: request.query)

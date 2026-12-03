@@ -13,6 +13,7 @@ targets:
     type: application
     platform: iOS
     sources:
+      # Includes Protocol/RemoteDashboard.swift (also registered in the local generated project).
       - FloatermRemote
       - path: ../../macos/Sources/Features/Float/FloatAvatarShape.swift
         group: Shared
@@ -41,6 +42,7 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources:
+      # Includes RemoteDashboardTests.swift.
       - FloatermRemoteTests
       - path: ../../macos/Tests/Features/Float/Fixtures/mobile-vectors.json
         buildPhase: resources

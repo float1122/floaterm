@@ -10,7 +10,7 @@ This is the exact protocol between Floaterm on the Mac (`FloatMobileServer`) and
 - On top of WireGuard, every request and response body is end-to-end encrypted with a per-session key.
 
 Status column used below: **S1** = implemented in stage 1, **S2** = implemented in stage 2, **S3** = implemented
-in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
+in stage 3, **S3b** = implemented in stage 3b (practice), **S4** = implemented in stage 4 (pane commands), **S5** = implemented in stage 5 (dashboard). **Later** = shape fixed here, implemented in a later stage (the server answers `501 not_implemented`
 until then).
 
 All examples use fake names, addresses and keys (`mac.example-tailnet.ts.net`, `100.64.0.10`).
@@ -394,7 +394,7 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/decisions`, `POST /v1/decisions/{id}/answer` | read / write | S3 |
 | `GET /v1/avatar` | read | S3 |
 | `GET /v1/practice` | read | S3b |
-| `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | Later (stage 5) |
+| `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | S5 |
 | `GET /v1/settings`, `PATCH /v1/settings` | read / write | Later (stage 6) |
 | `GET /v1/devices`, `DELETE /v1/devices/{id}` | read / write | Later |
 | `POST /v1/push/register` | write | Later |
@@ -795,18 +795,70 @@ Generation objects (`GET /v1/avatar` `current`, `generations[]`, `generation`) m
 Both are absent on older generations. The validator refuses other values; the existing limits (256
 elements, 64 KiB shape, strict keys) are unchanged.
 
-### 10.11 Dashboard — Later
+### 10.11 Dashboard — S5
 
-`GET /v1/dashboard` → `{"cards":[{"key":"example","title":"…","updatedAt":"…"}]}`.
-`GET /v1/dashboard/{key}` → the collector's JSON as is:
+Both endpoints are **read** grade, signed and sealed under §6. They never write settings or data.
+
+- `GET /v1/dashboard` → `{"cards":[{"key":"example","title":"Example","updatedAt":"…"}]}`.
+  Lists built-ins (`accounts`, `todos`, `hosts`) first, then collector keys in lexical order.
+  The list resolves each card through the same cache as the detail route. An error entry is
+  `{"key":"example","error":"collector_failed"}` (no title or timestamp).
+- `GET /v1/dashboard/{key}` → a full card, or the same error entry (HTTP 200):
 
 ```json
-{"key":"example","title":"Example","rows":[{"label":"visits","today":12,"yesterday":9,"d7":70,"total":900}],
- "now":3,"note":null,"updatedAt":"…"}
+{"key":"example","title":"Example","rows":[{"label":"items","today":12,"yesterday":9,"d7":70,"total":900}],
+ "now":3,"note":null,"updatedAt":"2026-01-31T12:00:00Z"}
 ```
 
-Collectors are executables in `~/.config/floaterm/dashboard.d/` that print this JSON (25 s timeout,
-10-minute cache). Built-in cards: `accounts` (remaining quota per account), `todos`, `hosts`.
+The phone reads the list, then fetches each successful card's detail. It shows each table, an optional
+`now` badge, note, timestamp and fixed error text. Loading on appear and pull-to-refresh use the same
+10-minute cache; refresh does not bypass it. Different collector keys are collected independently
+on a cold list, so their deadlines do not add up. Dashboard HTTP reads allow 35 seconds on the phone;
+other endpoints keep their existing timeout.
+
+**Collectors.** Only executables directly inside `~/.config/floaterm/dashboard.d/` are discovered.
+Regular files and symlinks to regular executable files are accepted; directories, non-executables,
+broken links and invalid names are ignored. Key = file name without its final extension, matching
+`[a-z0-9_-]{1,32}`. Built-in keys are reserved. If multiple entries have the same key, the first
+executable in lexical filename order wins.
+
+Run directly, with no arguments or shell, empty stdin, discarded stderr, a 25-second deadline and
+256 KiB stdout cap. Timeout or overflow kills the entire process group. Failures never return or log
+collector stdout/stderr. Error codes: `collector_failed` (launch/nonzero/signal), `timeout`,
+`invalid_output` (oversize, invalid JSON or contract violation). Successes and errors are cached for
+10 minutes from completion per key; simultaneous requests for a key share one run. Unknown valid key
+→ `404 not_found`; malformed key → `400 bad_request`.
+
+**Output contract.** A JSON object with exactly `key`, `title`, `rows`, `now`, `note`, optionally
+`updatedAt`; no unknown fields. `key` must equal the discovered key. `title`: 1–80 characters.
+`rows`: 0–100 objects, each with exactly `label` (1–80 characters), `today`, `yesterday`, `d7`, `total`.
+All numeric fields, including `now`, are finite JSON numbers or `null` (never booleans/strings).
+`note`: `null` or up to 1000 characters. Text rejects control characters except newline.
+Optional collector `updatedAt` must be an ISO 8601 timestamp of at most 32 characters; the Mac always
+replaces it with its own UTC completion timestamp. A list too large for the response limit answers
+`413 too_large`.
+
+**Built-ins.** Reuse the app's existing local data; no additional network request:
+
+- `accounts`: one row per account using the app's display name, `today` = remaining 5h quota %, `d7` =
+  remaining 7d quota %. Other columns are null. Reset times appear in the note, with display names.
+  No emails, credentials or tokens are sent.
+- `todos`: `open` (all unfinished), `blocked` (subset), `stale` (unfinished and last updated more than
+  72 hours ago); each count is in `today`. Other columns are null.
+- `hosts`: one row per configured host, `today` = last observed alive state (1/0), or null before an
+  existing host check has run. Dashboard never triggers SSH or Tailscale checks. A `peers` row contains
+  the paired-peer count. Other columns are null.
+
+**Install the fake example** (run from the repository root):
+
+```sh
+mkdir -p ~/.config/floaterm/dashboard.d
+cp docs/floaterm/examples/dashboard.d/example.sh ~/.config/floaterm/dashboard.d/example.sh
+chmod +x ~/.config/floaterm/dashboard.d/example.sh
+```
+
+Or symlink the executable example using an absolute source path. Keep the filename `example.sh`
+so its key matches the JSON. This example contains only invented labels and fake values.
 
 ### 10.12 Settings — Later
 

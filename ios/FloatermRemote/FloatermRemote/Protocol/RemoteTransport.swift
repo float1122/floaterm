@@ -62,6 +62,17 @@ enum RemoteTransportError: Error, Equatable {
 /// Raw TCP (Network.framework), so the request line and headers are exactly what was signed.
 enum RemoteHTTP {
     static let timeout: TimeInterval = 15
+    /// A dashboard cold read can use the collector's full 25-second deadline.
+    static let dashboardTimeout: TimeInterval = 35
+
+    static func responseTimeout(for request: Data) -> TimeInterval {
+        let line = String(decoding: request.prefix(1024), as: UTF8.self).components(separatedBy: "\r\n")[0]
+        let parts = line.split(separator: " ")
+        guard parts.count == 3, parts[0] == "GET" else { return timeout }
+        let path = parts[1].split(separator: "?", maxSplits: 1).first ?? ""
+        return path == "/v1/dashboard" || path.hasPrefix("/v1/dashboard/") ? dashboardTimeout : timeout
+    }
+
     static let maxResponse = RemoteHTTPResponse.maxHead + RemoteHTTPResponse.maxBody
 
     static func send(host: String, port: UInt16, request: Data) async throws -> RemoteHTTPResponse {
@@ -99,7 +110,7 @@ enum RemoteHTTP {
                 }
             }
             connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) { finish(.failure(RemoteTransportError.unreachable)) }
+            queue.asyncAfter(deadline: .now() + responseTimeout(for: request)) { finish(.failure(RemoteTransportError.unreachable)) }
         }
     }
 }

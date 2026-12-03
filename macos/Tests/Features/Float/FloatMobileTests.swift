@@ -71,7 +71,7 @@ struct MobileHarness {
     let practice: FloatPracticeStore
     let commands: MobileCommands
 
-    static func make(code: String = "K7P2QX9M", panes: [[String: Any]]? = nil) -> MobileHarness {
+    static func make(code: String = "K7P2QX9M", panes: [[String: Any]]? = nil, configure: (inout FloatMobileEnvironment) -> Void = { _ in }) -> MobileHarness {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("float-mobile-\(UUID().uuidString)", isDirectory: true)
         let clock = MobileClock()
         let events = MobileEvents()
@@ -117,6 +117,7 @@ struct MobileHarness {
         env.prompt = { commands.prompts[$0] }
         env.profiles = { commands.profiles }
         env.makeCode = { code }
+        env.dashboardDirectory = dir.appendingPathComponent("dashboard.d")
         env.listens = false
         env.paneText = { id, _ in screens.text(id) }
         env.scrub = { registry.scrub($0) }
@@ -126,6 +127,7 @@ struct MobileHarness {
             let attributes = try? FileManager.default.attributesOfItem(atPath: eventLog.file.path)
             return (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
         }
+        configure(&env)
         return MobileHarness(server: FloatMobileServer(environment: env), clock: clock, events: events, dir: dir,
                              macKey: macKey, whois: whois, screens: screens, registry: registry, eventLog: eventLog,
                              chatConfig: chatConfig, asks: asks, avatars: avatars, practice: practice, commands: commands)

@@ -117,3 +117,12 @@ enum FakeData {
                              "note": gen == 2 ? "1세대를 보고 눈매를 다듬었어" : "처음 그린 얼굴", "shape": shape])!
     }
 }
+
+extension FakeData {
+    static let dashboard: [RemoteDashboardCard] = [
+        RemoteDashboardCard(["key": "example", "title": "Example", "rows": [
+            ["label": "items", "today": 12, "yesterday": 9, "d7": 70, "total": 900]
+        ], "now": 3, "note": "Preview data", "updatedAt": "2026-01-31T12:00:00Z"]),
+        RemoteDashboardCard(["key": "example_error", "error": "timeout"]),
+    ].compactMap { $0 }
+}

@@ -36,6 +36,9 @@ final class AppModel: ObservableObject {
     @Published var avatars: [RemoteAvatar] = []
     /// The controller role's practice stage and newest records (read only).
     @Published var practice: RemotePractice?
+    @Published var dashboardCards: [RemoteDashboardCard] = []
+    @Published var dashboardProblem: String?
+    @Published var dashboardLoading = false
     @Published var queue = ChatQueue.load()
     @Published var chatProblem: String?
     /// The owner's own service and admin links (phone only).
@@ -69,6 +72,7 @@ final class AppModel: ObservableObject {
             avatars = FakeData.avatars
             avatar = FakeData.avatars.first
             practice = FakeData.practice
+            dashboardCards = FakeData.dashboard
             queue = ChatQueue()
             if let pane = arguments.string(forKey: "OpenPane") {
                 openPane = pane
@@ -77,6 +81,22 @@ final class AppModel: ObservableObject {
         } else {
             mac = PairedMac.load()
             locked = mac != nil
+        }
+    }
+
+    func loadDashboard() async {
+        if fakeData { dashboardCards = FakeData.dashboard; return }
+        guard !dashboardLoading, let client, !locked else { return }
+        dashboardLoading = true
+        defer { dashboardLoading = false }
+        do {
+            let cards = try await client.dashboard()
+            guard self.client === client, !locked else { return }
+            dashboardCards = cards
+            dashboardProblem = nil
+        } catch {
+            guard self.client === client else { return }
+            dashboardProblem = Self.describe(error)
         }
     }
 
@@ -130,6 +150,7 @@ final class AppModel: ObservableObject {
                     })
                     self.link = .connected
                     self.subscribe()
+                    Task { await self.loadDashboard() }
                     await self.loadChat()
                 } catch {
                     self.connectFailed(error)
@@ -161,6 +182,8 @@ final class AppModel: ObservableObject {
         forgetStored()
         mac = nil
         panes = []
+        dashboardCards = []
+        dashboardProblem = nil
         link = .unpaired
     }
 

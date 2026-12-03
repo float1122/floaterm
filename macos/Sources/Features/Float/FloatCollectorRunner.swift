@@ -51,11 +51,21 @@ enum FloatCollectorRunner {
 
     // MARK: Running
 
-    /// Standard output of one run, nil when it did not start, exited non-zero, was killed by a signal, timed
-    /// out or printed more than `maxOutput` bytes. Blocks the calling thread (never the main thread).
+    /// Fixed failure codes; collector output never appears in an error.
+    enum RunFailure: String, Error {
+        case collectorFailed = "collector_failed"
+        case timeout
+        case invalidOutput = "invalid_output"
+    }
+
+    /// Compatibility entry point for practice/list collectors. Blocks off the main thread.
     static func run(_ executable: URL, in folder: URL, timeout: TimeInterval, maxOutput: Int) -> Data? {
+        try? runResult(executable, in: folder, timeout: timeout, maxOutput: maxOutput).get()
+    }
+
+    static func runResult(_ executable: URL, in folder: URL, timeout: TimeInterval, maxOutput: Int) -> Result<Data, RunFailure> {
         var pipeFDs: [Int32] = [-1, -1]
-        guard pipe(&pipeFDs) == 0 else { return nil }
+        guard pipe(&pipeFDs) == 0 else { return .failure(.collectorFailed) }
         let readFD = pipeFDs[0], writeFD = pipeFDs[1]
         _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
 
@@ -95,16 +105,17 @@ enum FloatCollectorRunner {
         close(writeFD)
         guard spawned == 0, pid > 0 else {
             close(readFD)
-            return nil
+            return .failure(.collectorFailed)
         }
 
         let deadline = Date().addingTimeInterval(timeout)
         var data = Data()
         var ok = true
+        var failure: RunFailure = .collectorFailed
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         reading: while true {
             let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0 else { ok = false; break }
+            guard remaining > 0 else { failure = .timeout; ok = false; break }
             var poller = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
             let ready = poll(&poller, 1, Int32(min(remaining * 1000, 1000).rounded(.up)))
             if ready < 0 {
@@ -123,7 +134,7 @@ enum FloatCollectorRunner {
                 break reading
             default:
                 data.append(buffer, count: count)
-                if data.count > maxOutput { ok = false; break reading }
+                if data.count > maxOutput { failure = .invalidOutput; ok = false; break reading }
             }
         }
         close(readFD)
@@ -136,15 +147,15 @@ enum FloatCollectorRunner {
             let result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
             if result == 0 && info.si_pid == pid { exited = true; break }
             if result < 0 && errno != EINTR { break }
-            if Date() >= deadline { ok = false; break }
+            if Date() >= deadline { failure = .timeout; ok = false; break }
             usleep(10_000)
         }
         // Kill whatever is left in the group: the collector on timeout, stragglers it started otherwise.
         kill(-pid, SIGKILL)
         var status: Int32 = 0
         while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-        guard ok, exited, isNormalExit(status), exitCode(status) == 0 else { return nil }
-        return data
+        guard ok, exited, isNormalExit(status), exitCode(status) == 0 else { return .failure(failure) }
+        return .success(data)
     }
 
     private static func isNormalExit(_ status: Int32) -> Bool { (status & 0x7f) == 0 }
