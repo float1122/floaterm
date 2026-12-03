@@ -201,3 +201,42 @@ def test_stale_usage_counts_as_empty(tmp_path, capsys, monkeypatch):
     _usage(usage, 0.0, size=4000)             # the file's window size still applies: 50% of 4,000 = 2,000
     out = _recall(capsys, monkeypatch, db, "--usage", str(usage), hook={"session_id": "S2", "source": "startup"})
     assert out and store.est_tokens(out) <= 2000
+
+
+# ---- odd usage files fall back to the fixed limits instead of failing --------------------
+
+from memcore import budget  # noqa: E402
+
+HOOK = {"session_id": "S1", "source": "resume"}
+
+
+def test_non_finite_or_huge_numbers_mean_fixed_limits(tmp_path):
+    usage = tmp_path / "usage.json"
+    for size, used in (("NaN", "10"), ("Infinity", "10"), ("-Infinity", "10"),
+                       ("1000000", "NaN"), ("1000000", "Infinity"), ("1" + "0" * 400, "10")):
+        usage.write_text('{"session_id": "S1", "context_window": {"context_window_size": %s, '
+                         '"used_percentage": %s}}' % (size, used), encoding="utf-8")
+        assert budget.remaining_tokens(50, str(usage), HOOK) is None, (size, used)
+    _usage(usage, 10.0)                       # a sane file still works
+    assert budget.remaining_tokens(50, str(usage), HOOK) == 400000
+
+
+def test_deeply_nested_or_oversized_usage_means_fixed_limits(tmp_path):
+    usage = tmp_path / "usage.json"
+    usage.write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
+    assert budget.remaining_tokens(50, str(usage), HOOK) is None
+    pad = " " * budget.MAX_USAGE_BYTES
+    usage.write_text('{"session_id": "S1", "context_window": {"context_window_size": 1000000, '
+                     '"used_percentage": 10}}' + pad, encoding="utf-8")
+    assert budget.remaining_tokens(50, str(usage), HOOK) is None
+
+
+def test_odd_usage_file_keeps_recall_and_topic_on_fixed_limits(tmp_path, capsys, monkeypatch):
+    db, usage = _cli_env(tmp_path, monkeypatch, pct=50)
+    base_r = _recall(capsys, monkeypatch, db)
+    base_t = _topic(capsys, monkeypatch, db)
+    usage.write_text('{"session_id": "S1", "context_window": {"context_window_size": NaN, '
+                     '"used_percentage": 10}}', encoding="utf-8")
+    assert _recall(capsys, monkeypatch, db, "--usage", str(usage), hook=HOOK) == base_r
+    usage.write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
+    assert _topic(capsys, monkeypatch, db, "--usage", str(usage)) == base_t

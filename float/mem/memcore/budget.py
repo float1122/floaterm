@@ -10,18 +10,25 @@ from typing import Optional
 
 # SessionStart sources whose context starts (almost) empty: the last status line is from before
 FRESH_SOURCES = frozenset(("startup", "compact", "clear"))
+# A status line is a few hundred bytes; anything bigger is not one (fixed limits).
+MAX_USAGE_BYTES = 1 << 20
 
 
 def _number(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        value = float(value)
+    except OverflowError:  # an int past float range
+        return None
+    return value if math.isfinite(value) else None
 
 
 def remaining_tokens(pct: int, usage_path: Optional[str], hook: Optional[dict]) -> Optional[int]:
     """Tokens memory may still add, or None for the fixed limits.
 
-    None when pct is 0 or the usage file is missing, unreadable or lacks the fields. Used tokens are
+    None when pct is 0 or the usage file is missing, unreadable, over MAX_USAGE_BYTES, too deeply
+    nested, or lacks finite fields. Used tokens are
     context_window.used_percentage x context_window_size: the same share Claude Code shows and compacts
     on. A status line from another session (session_id differs) or from before a startup / compact /
     clear counts as 0 used; its window size still applies. The result may be 0 or negative: no room.
@@ -29,11 +36,14 @@ def remaining_tokens(pct: int, usage_path: Optional[str], hook: Optional[dict]) 
     if not pct or not usage_path:
         return None
     try:
-        with open(usage_path, encoding="utf-8") as f:
-            usage = json.load(f)
+        with open(usage_path, "rb") as f:
+            text = f.read(MAX_USAGE_BYTES + 1)
+        if len(text) > MAX_USAGE_BYTES:
+            return None
+        usage = json.loads(text)
         ctx = usage["context_window"]
         size = _number(ctx["context_window_size"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
     if size is None or size <= 0:
         return None
