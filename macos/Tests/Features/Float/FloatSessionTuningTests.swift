@@ -48,3 +48,49 @@ struct FloatSessionTuningTests {
         #expect(FloatContextTotal.warning(percent: 60, compactPercent: nil) == nil)   // threshold not set
     }
 }
+
+/// context_total_pct writes follow the last requested value, so quick changes always end with disk == UI.
+@MainActor
+struct FloatContextTotalWriterTests {
+    @Test func quickChangesBeforeAWriteLandsStillSendTheLastValue() {
+        let saved = FloatMemoryCLI.runner
+        defer { FloatMemoryCLI.runner = saved }
+        var sent: [String] = []
+        var tokens: [Bool] = []
+        var pending: [(Int32, Data) -> Void] = []
+        FloatMemoryCLI.runner = { args, _, ownerToken, done in
+            if let i = args.firstIndex(of: "--context-total-pct") { sent.append(args[i + 1]) }
+            tokens.append(ownerToken)
+            if let done { pending.append(done) }   // the write has not landed yet
+        }
+        let writer = FloatContextTotalWriter(current: 0)
+        #expect(writer.request(30) { _ in })      // toggle ON
+        #expect(writer.request(0) { _ in })       // OFF before the ON write lands
+        #expect(writer.request(35) { _ in })
+        #expect(writer.request(30) { _ in })      // 30 -> 35 -> 30
+        #expect(!writer.request(30) { _ in })     // same as the last request: nothing sent
+        #expect(sent == ["30", "0", "35", "30"])
+        #expect(tokens.allSatisfy { $0 })
+        pending.forEach { $0(0, Data()) }
+        #expect(writer.requested == 30)
+    }
+
+    @Test func aFailedWriteLetsTheSameValueBeSentAgain() {
+        let saved = FloatMemoryCLI.runner
+        defer { FloatMemoryCLI.runner = saved }
+        var calls = 0
+        var codes: [Int32] = []
+        FloatMemoryCLI.runner = { _, _, _, done in
+            calls += 1
+            done?(1, Data())
+        }
+        let disk = FloatMemoryConfig.load().contextTotalPct
+        let wanted = disk == 40 ? 45 : 40         // never the value already on disk
+        let writer = FloatContextTotalWriter(current: wanted + 1)
+        writer.request(wanted) { codes.append($0) }
+        #expect(codes == [1])
+        #expect(writer.requested == disk)         // back to the disk value
+        #expect(writer.request(wanted) { _ in })  // so the same value is sent again
+        #expect(calls == 2)
+    }
+}

@@ -56,12 +56,43 @@ enum FloatContextTotal {
     }
 }
 
+/// Sends context_total_pct writes in request order. It compares against the last requested value, not
+/// config.json: a write still waiting on the mem queue has not landed yet, so a quick ON then OFF (or
+/// 30 -> 35 -> 30) would otherwise skip the last write and leave the disk behind the UI. Main thread.
+final class FloatContextTotalWriter {
+    private(set) var requested: Int
+
+    init(current: Int) { requested = current }
+
+    /// Starts over from what config.json holds now (the section reloads).
+    func reset(to current: Int) { requested = current }
+
+    /// Writes `wanted` unless it is already the last requested value; false when nothing was sent.
+    /// `done` gets mem's exit code. A failed write puts `requested` back to the disk value.
+    @discardableResult
+    func request(_ wanted: Int, done: @escaping (Int32) -> Void) -> Bool {
+        guard wanted != requested else { return false }
+        requested = wanted
+        var config = FloatMemoryConfig.load()
+        config.contextTotalPct = wanted
+        // context_total_pct is an owner key: mem config takes it only with FloatTerm's owner token.
+        FloatMemoryCLI.run(config.arguments, ownerToken: true) { [weak self] code, _ in
+            if code != 0, let self, self.requested == wanted {
+                self.requested = FloatMemoryConfig.load().contextTotalPct
+            }
+            done(code)
+        }
+        return true
+    }
+}
+
 /// Settings ▸ 기억: how many memories the memory engine hands a session (mem config.json recall_k) and the
 /// session context compaction threshold. Both apply from the next Claude start.
 struct FloatSessionTuningSection: View {
     @State private var recallK = FloatMemoryConfig.load().recallK
     @State private var totalOn = FloatMemoryConfig.load().contextTotalPct > 0
     @State private var totalPercent = FloatMemoryConfig.load().contextTotalPct > 0 ? FloatMemoryConfig.load().contextTotalPct : 30
+    @State private var totalWriter = FloatContextTotalWriter(current: FloatMemoryConfig.load().contextTotalPct)
     @State private var compactOn = FloatCompactThreshold.load() != nil
     @State private var compactPercent = FloatCompactThreshold.load() ?? 30
     @State private var message: String?
@@ -109,6 +140,7 @@ struct FloatSessionTuningSection: View {
     private func reload() {
         let config = FloatMemoryConfig.load()
         recallK = config.recallK
+        totalWriter.reset(to: config.contextTotalPct)
         totalOn = config.contextTotalPct > 0
         if config.contextTotalPct > 0 { totalPercent = config.contextTotalPct }
         let percent = FloatCompactThreshold.load()
@@ -129,20 +161,14 @@ struct FloatSessionTuningSection: View {
     }
 
     private func saveTotal() {
-        var config = FloatMemoryConfig.load()
         let wanted = FloatContextTotal.stored(on: totalOn, percent: totalPercent)
-        guard config.contextTotalPct != wanted else { return }
-        config.contextTotalPct = wanted
-        message = "저장 중…"
-        // context_total_pct is an owner key: mem config takes it only with FloatTerm's owner token.
-        FloatMemoryCLI.run(config.arguments, ownerToken: true) { code, _ in
-            DispatchQueue.main.async {
-                let saved = FloatMemoryConfig.load().contextTotalPct
-                if code != 0 {
-                    message = "저장 실패 (mem \(code))"
-                } else {
-                    message = saved > 0 ? "세션 컨텍스트 \(saved)%까지만 기억을 채우게 저장했어." : "기억 한도를 예전 고정 한도로 돌렸어."
-                }
+        if wanted != totalWriter.requested { message = "저장 중…" }
+        totalWriter.request(wanted) { code in
+            let saved = FloatMemoryConfig.load().contextTotalPct
+            if code != 0 {
+                message = "저장 실패 (mem \(code))"
+            } else {
+                message = saved > 0 ? "세션 컨텍스트 \(saved)%까지만 기억을 채우게 저장했어." : "기억 한도를 예전 고정 한도로 돌렸어."
             }
         }
     }
