@@ -163,12 +163,46 @@ Each step is a separate reviewable change; no step requires completing later ada
 | 4b | Step 4c: browse-only `--approve-for-me` routes approvals through automatic review with explicit `-s workspace-write`; code argv unchanged. Safety preamble also forbids entering card numbers. Snapshot `approvals` retains bounded, redacted verbatim JSONL events, newest kept; `approval_count` counts detected events; code jobs return empty/zero. Defensive nested type/decision detection on stdout and stderr; complete lines only, at most 256 records within the output byte cap. Existing overlong-line omission applies before detection (omitted lines cannot be counted); refusals retain `blocked` / `approval_required` and the human-pane alternative. No bypass flags or config overrides | LOCAL: maintainer verified Codex CLI 0.173.0 `exec --help`; fake-executable tests added. UNVERIFIED: exact approval event names/schema, actual browser round trip and runtime preamble compliance; macOS tests await maintainer execution. This supersedes the step-4b no-auto-review decision below |
 | 5 | Versioned Codex registration/profile adapter in temporary CODEX_HOME | Merge/idempotence/rollback preserving unrelated TOML, profile/account distinction, no credential copying; verify helper env inheritance and daemon/direct modes in disposable smoke test |
 | 6 | Refusal-only implemented: app-owned non-Claude launch metadata denies MCP; Codex state is `readiness_unavailable`; send, close (including force), auto-close and unattended update gates stay closed. LOCAL: interactive help documents `--no-daemon`. UNVERIFIED: launched executable/package identity, MCP ancestry, lifecycle events, runtime transport and macOS tests | Extend process-table/peer tests: spoofed env/argv, unrelated node, wrong pane, reused PID, daemon topology refusal; fake lifecycle freshness/readiness and background-work tests; browser/todo/notes smoke |
-| 7 | Controller interactive send + exact Codex resume | FloatPaneEvidenceTests, FloatSessionDuplicateTests and FloatPaneOpenTests extended across clients; stale state, shell target, active turn, wrong namespace, duplicate session, confirmed-process outcomes; preserve Claude refusals |
+| 7 | UNVERIFIED: exact Codex pane/session binding. Restore retains the existing fresh `codex` launch; no resume metadata or behavior added. Controller send stays refused with `readiness_unavailable` (step 6 unchanged) | Added FloatClientTests regression for a saved Codex layout without a session ID: exact fresh launch line, layout round-trip, stale Claude status ignored and refusal gates retained. Existing legacy layout, FloatResumePlanTests and FloatPaneOpenTests remain unchanged; XCTest execution pending |
 | 8 | Gemini launch validation + exec + MCP/profile adapter | First record version/help and verify isolation; then analogous fake exec, JSON merge/rollback, ancestry and environment tests; unsupported capabilities remain disabled |
 | 9 | Optional context/transcript adapters, one client/version at a time | Memory clean/live tests for user/tool/final events, controller versus owner provenance, redaction, partial writes, compaction and dedup; hook install/uninstall preserves foreign settings and instructions |
 | 10 | Remaining automation and optional permission adapters | Schedule/restart/close/mobile/list tests for unknown readiness; per-client exact permission fixtures, stale hash and owner-only denials. Cross-account switching/quotas only as separately verified work |
 
 Release gates: default Claude golden fixtures unchanged; no new-client credentials leak into other launches; MCP peer spoofing remains denied; unknown state never enables destructive close/update or task injection. Verify at least one real interactive launch and an authenticated tool round trip per advertised client in a disposable environment. Unverified features remain visibly unavailable. This design does not authorize implementation, config installation, or upstream publication.
+
+### Step 7 offline exact-resume investigation (2026-12-03)
+
+Only local `codex resume --help` and `codex --help` were executed for this investigation.
+Resume help reports `codex resume [OPTIONS] [SESSION_ID] [PROMPT]` and describes
+`SESSION_ID` as a UUID or session name, with UUIDs taking precedence. It also
+documents `--last` and a picker. This verifies the exact-ID command syntax only;
+neither help documents a launch-time session-ID assignment flag, an exported
+session-ID environment variable, or a rollout naming/notification contract that
+binds an interactive pane to its newly created conversation. Generic `--config`
+overrides do not establish any particular session-ID configuration key.
+
+The current launch metadata has no Codex session binding. `FloatSessionTracker`
+ignores explicit non-Claude launches; `FloatPaneResume`, `FloatResumePlan` and
+layout session extraction use Claude evidence. Layout restoration delegates to
+`FloatPresetLauncher.restoration(of:)`, whose non-Claude branch reruns the saved
+command through the existing quoted, environment-isolated input path.
+
+**UNVERIFIED:** acquiring and verifying the exact Codex conversation owned by a
+pane. No optional ID field or resume behavior was added without that contract.
+No `--last`, name/cwd matching, screen scraping, transcript scanning or guessed
+configuration keys are used to discover sessions. This finding does not prove
+that no binding mechanism exists; it is the limit of the permitted help-only
+evidence. No interactive sessions, network calls, or reads/listings/edits of the
+real Codex home were performed. PATH-alias warnings were harmless.
+
+The new `FloatClientTests.testCodexLayoutWithoutSessionBindingRestoresFresh`
+uses a synthetic saved layout and checks exact fresh launch bytes, unchanged
+layout encoding, rejection of stale Claude session adoption and retained
+`readiness_unavailable` / MCP refusal. ID round-trip, resume quoting and duplicate
+Codex ID behavior remain deferred with the unavailable binding mechanism.
+Production code and Claude resume paths are unchanged. No xcodebuild or XCTest
+was run; maintainer validation: `float/xctest.sh -only-testing:GhosttyTests/FloatClientTests
+-only-testing:GhosttyTests/FloatResumePlanTests -only-testing:GhosttyTests/FloatPaneOpenTests`.
 
 ### Step 4b local approval investigation (2026-12-03)
 

@@ -44,6 +44,37 @@ final class FloatClientTests: XCTestCase {
         XCTAssertEqual(try layout.encoded(), bytes)
     }
 
+    func testCodexLayoutWithoutSessionBindingRestoresFresh() throws {
+        let json = #"{"version":1,"windows":[{"frame":{"height":600,"width":800,"x":0,"y":0},"selectedTab":0,"tabs":[{"root":{"leaf":{"_0":{"launch":{"client":"codex","command":"codex","presetName":"Codex"},"paneID":"pane"}}}}]}]}"#
+        let bytes = Data(json.utf8)
+        let layout = try XCTUnwrap(FloatLayoutSnapshot.decode(bytes))
+        guard case .leaf(let leaf) = layout.windows[0].tabs[0].root else {
+            return XCTFail("Expected a leaf")
+        }
+        let launch = try XCTUnwrap(leaf.launch)
+        XCTAssertNil(leaf.sessionID)
+        XCTAssertEqual(try layout.encoded(), bytes)
+        // Claude status must never supply a session binding for a Codex launch.
+        XCTAssertEqual(FloatSessionTracker.launch(current: launch,
+            sessionID: "11111111-1111-1111-1111-111111111111", ended: false, profile: .default), launch)
+
+        let restored = FloatPresetLauncher.restoration(of: launch, workingDirectory: "/tmp", autoMemoryOff: true)
+        let input = try XCTUnwrap(restored.config.initialInput)
+        let program = FloatShell.clientDirectory("codex").map { $0 + "/codex" } ?? "codex"
+        let quoted = FloatClaudeBridge.shellQuoted(program)
+        let cleanup = "unset $(/usr/bin/env | /usr/bin/sed -n 's/^\\(CLAUDE_[A-Za-z0-9_]*\\)=.*/\\1/p') ANTHROPIC_API_KEY; "
+        XCTAssertEqual(input, cleanup + "if command -v " + quoted
+            + " >/dev/null 2>&1; then " + quoted
+            + "; else printf '%s\\n' '실행 파일 없음: codex'; fi\n")
+        XCTAssertEqual(restored.config.client, .codex)
+        XCTAssertEqual(restored.config.workingDirectory, "/tmp")
+        XCTAssertEqual(restored.launch.command, "codex")
+        XCTAssertEqual(restored.launch.tokenInjected, false)
+        XCTAssertEqual(restored.launch.tokenCarried, false)
+        XCTAssertEqual(FloatClientAdapters.readinessRefusal(for: restored.config.client), "readiness_unavailable")
+        XCTAssertNotNil(FloatClientAdapters.mcpRefusal(for: restored.config.client))
+    }
+
     func testKnownClientsAndUnknownWireValue() throws {
         for client in [FloatClient.claude, .codex, .gemini, .custom] {
             XCTAssertEqual(try JSONDecoder().decode(FloatClient.self, from: encoded(client)), client)
