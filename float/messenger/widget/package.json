@@ -1,0 +1,31 @@
+{
+  "name": "@floaterm/messenger-widget",
+  "version": "0.1.0",
+  "description": "One-line embeddable Floaterm Messenger chat widget (launcher + iframe panel)",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "vitest run",
+    "test:e2e": "node build.mjs && playwright test",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "demo": "node build.mjs && node demo/server.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.0",
+    "@playwright/test": "1.61.1",
+    "esbuild": "^0.25.0",
+    "jsdom": "^26.0.0",
+    "typescript": "^5.6.0",
+    "vitest": "4.1.12",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

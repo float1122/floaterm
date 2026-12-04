@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Floaterm Messenger widget demo</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src http://localhost:8788; frame-src http://localhost:8788; style-src 'self'">
+</head>
+<body>
+<main>
+  <h1>Example Shop</h1>
+  <p>Local demo page. The chat button in the corner is the widget; it is served from localhost:8788 and talks to a fake relay on localhost:8787.</p>
+  <p>Run <code>npm run demo</code>, open this page, send a message, then post an owner reply with
+    <code>curl -X POST http://localhost:8787/__test/reply -d '{"text":"Hi! We will ship today."}'</code>.</p>
+</main>
+<!-- The one-line embed: -->
+<script src="http://localhost:8788/widget/widget.js" data-site="fms_pk_abcd2345efgh_demo0000key" data-relay="http://localhost:8787" async></script>
+</body>
+</html>

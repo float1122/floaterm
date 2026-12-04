@@ -1,0 +1,42 @@
+# Floaterm Messenger relay — example Wrangler config.
+# Copy to wrangler.toml (git-ignored) and replace every <PLACEHOLDER>. Secrets are NOT set here:
+#   npx wrangler secret put MASTER_KEY        # base64 of 32 random bytes (openssl rand -base64 32)
+#   npx wrangler secret put HUB_LINK_SECRET   # long random string, used to mint hub link codes
+#   npx wrangler secret put TURNSTILE_SECRET  # only if a site turns Turnstile on
+#   npx wrangler secret put OPS_TOKEN         # optional: enables /v1/ops/rewrap for MASTER_KEY rotation
+# There is no JWT signing secret to set. Each site gets its own identity key (fms_ik_…, with a kid)
+# when it is created, separate from its admin secret key; it is stored wrapped under MASTER_KEY and
+# rotated per site with POST /v1/admin/keys/rotate-identity (PROTOCOL.md §8, §9.5).
+name = "floaterm-messenger-relay"   # change if you like
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+# Optional custom domain / route:
+# routes = [{ pattern = "<relay.example.com>", custom_domain = true }]
+
+[vars]
+RETENTION_DAYS = "90"   # threads are deleted this many days after their last message
+NOTIFIER = "log"        # "log" (default, logs a masked line) or "none"
+# BASE_PATH = "/fm"     # serve under a path prefix
+
+# Daily maintenance: prunes audit entries older than 365 days and expired link-code nonces.
+[triggers]
+crons = ["17 3 * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "<YOUR_D1_DATABASE_NAME>"
+database_id = "<YOUR_D1_DATABASE_ID>"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "SITES"
+class_name = "SiteDO"
+
+[[durable_objects.bindings]]
+name = "HUBS"
+class_name = "HubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SiteDO", "HubDO"]

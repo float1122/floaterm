@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+dist/
+coverage/
+*.log
+.dev.vars
+.dev.vars.*
+wrangler.toml
+!wrangler.example.toml
+.conformance-state/
+test-results/
+playwright-report/

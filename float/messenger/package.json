@@ -1,0 +1,38 @@
+{
+  "name": "floaterm-messenger",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Floaterm Messenger: protocol, self-hostable relay and conformance suite",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "sdk",
+    "widget"
+  ],
+  "scripts": {
+    "test": "npm run test:relay && npm run test:conformance:local",
+    "test:relay": "vitest run --config relay/vitest.config.ts",
+    "test:conformance": "vitest run --config conformance/vitest.config.ts",
+    "test:conformance:local": "node conformance/scripts/run-local.mjs",
+    "typecheck": "tsc --noEmit -p relay && tsc --noEmit -p conformance",
+    "link-code": "node relay/scripts/link-code.mjs",
+    "dev": "wrangler dev --config relay/wrangler.toml",
+    "deploy": "wrangler deploy --config relay/wrangler.toml",
+    "test:sdk": "npm --prefix sdk test",
+    "test:widget": "npm --prefix widget test",
+    "test:widget:e2e": "npm --prefix widget run test:e2e",
+    "build:clients": "npm --prefix sdk run build && npm --prefix widget run build",
+    "rewrap": "node relay/scripts/rewrap.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.3",
+    "@cloudflare/workers-types": "^4.20260101.0",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.6.0",
+    "vitest": "4.1.12",
+    "wrangler": "^4.124.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
