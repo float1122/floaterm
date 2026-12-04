@@ -77,6 +77,13 @@ enum FloatAccountSwitcher {
         switchStarts[paneID]
     }
 
+    /// A running turn is never cut by a switch, except one stuck on a limit (FloatLimitStall): Claude sends nothing
+    /// there, so ending it loses nothing and the resumed session continues the work. Applies to every caller
+    /// (menu, controller, phone), since a stuck turn otherwise reads as "working" forever.
+    static func refusesForWork(phase: FloatPaneState.Phase?, stalledOnLimit: Bool) -> Bool {
+        phase == .running && !stalledOnLimit
+    }
+
     /// `interactive` is a user's own menu choice: a failure gets a sheet on the pane's window.
     /// Automatic switches only ever post a notification.
     /// `tokenFallback` relaunches the same session on the same login with the stored token (see FloatTokenFallbackLedger).
@@ -98,7 +105,8 @@ enum FloatAccountSwitcher {
         automationSwitchBegan?(paneID)
         #endif
         let state = monitor.states[paneID]?.phase
-        if state == .running {
+        let stalledOnLimit = state == .running && FloatLimitStall.shared.isStalled(paneID: paneID, pane: pane)
+        if refusesForWork(phase: state, stalledOnLimit: stalledOnLimit) {
             finish(paneID)
             if !reason.failuresAreSilent {
                 FloatEvents.record("switch_failed", paneID: paneID, fields: ["to": profile.id, "reason": "working"])

@@ -75,12 +75,12 @@ enum FloatTokenBurn {
         return nil
     }
 
-    /// The last `tailBytes` of a file (from a line start).
-    static func tail(of file: URL) -> Data? {
+    /// The last `bytes` of a file (from a line start).
+    static func tail(of file: URL, bytes: Int = tailBytes) -> Data? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
-        let start = size > UInt64(tailBytes) ? size - UInt64(tailBytes) : 0
+        let start = size > UInt64(bytes) ? size - UInt64(bytes) : 0
         try? handle.seek(toOffset: start)
         guard var data = try? handle.readToEnd() else { return nil }
         if start > 0, let newline = data.firstIndex(of: UInt8(ascii: "\n")) { data = data.suffix(from: newline + 1) }
