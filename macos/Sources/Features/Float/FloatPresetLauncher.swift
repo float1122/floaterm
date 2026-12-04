@@ -31,6 +31,7 @@ enum FloatPresetLauncher {
         guard let adapter = FloatClientAdapters.launch(for: preset.client) else { return (config, false) }
         if FloatClientAdapters.isNonClaude(preset.client) {
             config.client = preset.client
+            config.clientCommand = preset.command
             config.initialInput = adapter.nonClaudeInput(command: preset.command, client: preset.client)
             return (config, false)
         }
@@ -58,6 +59,7 @@ enum FloatPresetLauncher {
         guard let adapter = FloatClientAdapters.launch(for: launch.client) else { return (config, launch) }
         if FloatClientAdapters.isNonClaude(launch.client) {
             config.client = launch.client
+            config.clientCommand = launch.command
             config.initialInput = adapter.nonClaudeInput(command: launch.command, client: launch.client)
             var restored = launch
             restored.tokenInjected = false

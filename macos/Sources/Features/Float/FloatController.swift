@@ -347,7 +347,7 @@ enum FloatControllerTools {
                 ?? store.profile(id: pane.floatLaunch?.profileID)
             let quota = store.quota(for: profile, paneLive: status, now: now)
             let subagents = monitor.runningSubagents(paneID: id, now: now)
-            return [
+            var row: [String: Any] = [
                 "paneID": id,
                 "windowTitle": window.window?.title ?? "",
                 "title": pane.title,
@@ -370,6 +370,12 @@ enum FloatControllerTools {
                 "authFailing": health.isFailing(profileID: profile.id),
                 "tokens1h": FloatTokenBurnMonitor.shared.tokens1h[id].map { $0 as Any } ?? NSNull(),
             ]
+            if FloatClientAdapters.isNonClaude(pane.floatLaunch?.client) {
+                // This is a Floaterm to-do assignee, never a provider conversation ID.
+                row["todoOwnerID"] = FloatTodoMineTools.ownershipID(client: pane.floatLaunch?.client,
+                    paneID: id, claudeSession: nil) ?? NSNull()
+            }
+            return row
         }
     }
 

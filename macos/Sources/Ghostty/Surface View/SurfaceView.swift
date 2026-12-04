@@ -595,6 +595,18 @@ extension Ghostty {
 
         var client: FloatClient?
 
+        /// Re-render client MCP configuration once the actual surface UUID is known.
+        var clientCommand: String?
+
+        /// Bind MCP env/registration to the actual new surface, never the saved layout's UUID.
+        func initialInput(forPaneID paneID: String) -> String? {
+            if let clientCommand, FloatClientAdapters.isNonClaude(client),
+               let adapter = FloatClientAdapters.launch(for: client) {
+                return adapter.nonClaudeInput(command: clientCommand, client: client, paneID: paneID)
+            }
+            return initialInput
+        }
+
         /// Wait after the command
         var waitAfterCommand: Bool = false
 
@@ -652,7 +664,7 @@ extension Ghostty {
                 return try command.withCString { cCommand in
                     config.command = cCommand
 
-                    return try initialInput.withCString { cInput in
+                    return try initialInput(forPaneID: view.id.uuidString).withCString { cInput in
                         config.initial_input = cInput
 
                         // FloatTerm: tag every pane so tools (e.g. the Claude status

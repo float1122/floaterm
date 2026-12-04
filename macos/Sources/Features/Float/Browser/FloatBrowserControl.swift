@@ -29,7 +29,7 @@ enum FloatBrowserControl {
         if let reason = FloatClientAdapters.mcpRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
             return rawCompletion(.failure(.init(message: reason)))
         }
-        // Every pane-scoped call must come from that pane's own Claude tree (defense in depth for browser_*).
+        // Every pane-scoped call needs that pane's kernel-verified identity (also for browser_*).
         guard peer == .allowed else {
             return denied(tool: tool, paneID: paneID, peer: peer, completion: rawCompletion)
         }

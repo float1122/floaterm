@@ -2792,8 +2792,8 @@ struct FloatPeerAuthTests {
         FloatPeerAuth.verdict(peerPID: peer, claimedPaneID: pane, root: root, trusted: trusted, in: candidates ?? table())
     }
 
-    @Test func unverifiedCodexAndNodeChainsNeverAuthorize() {
-        // Even a plausible direct chain is insufficient without a pinned launch identity.
+    @Test func codexAndNodeChainsRequireAppOwnedClientAndBundledHelper() {
+        // Names and --no-daemon do not authorize a legacy/unknown launch.
         for executable in ["/opt/codex/bin/codex", "/usr/local/bin/node", "/tmp/codex"] {
             let tree = [
                 proc(10, parent: 1, pane: "PANE-X"),
@@ -2801,6 +2801,51 @@ struct FloatPeerAuthTests {
                 helper(30, parent: 20, pane: "PANE-X"),
             ]
             #expect(verdict(30, "PANE-X", in: tree) == .noPaneClaude)
+            for client in [FloatClient.codex, .gemini] {
+                func bound(_ peer: Int32 = 30, pane: String = "PANE-X", root: FloatPaneRoot? = nil,
+                           candidates: [FloatProcessCandidate]? = nil, helperPath: String? = "/usr/local/bin/floatterm-mcp") -> FloatPeerAuth.Verdict {
+                    FloatPeerAuth.verdict(peerPID: peer, claimedPaneID: pane, root: root ?? rootX,
+                        trusted: trusted, in: candidates ?? tree, client: client, helperPath: helperPath)
+                }
+                #expect(bound() == .allowed)
+                #expect(FloatPeerAuth.verdict(peerPID: nil, claimedPaneID: "PANE-X", root: rootX,
+                    trusted: trusted, in: tree, client: client,
+                    helperPath: "/usr/local/bin/floatterm-mcp") == .unknownPeer)
+                #expect(FloatPeerAuth.verdict(peerPID: 30, claimedPaneID: "PANE-X", root: nil,
+                    trusted: trusted, in: tree, client: client,
+                    helperPath: "/usr/local/bin/floatterm-mcp") == .noRecordedShell)
+                #expect(bound(pane: "PANE-Y") == .paneMismatch)
+                #expect(bound(root: FloatPaneRoot(pid: 40, startTime: 100)) == .notInPaneTree)
+                #expect(bound(root: FloatPaneRoot(pid: 10, startTime: 999)) == .notInPaneTree)
+                #expect(bound(helperPath: nil) == .notBundledHelper)
+                #expect(bound(helperPath: "/Applications/Floaterm.app/Contents/MacOS/floatterm-mcp") == .notBundledHelper)
+                var spoof = tree
+                spoof[2] = proc(30, parent: 20, exec: "/tmp/evil", argv: ["floatterm-mcp"], pane: "PANE-X")
+                #expect(bound(candidates: spoof) == .notBundledHelper)
+                spoof[2] = helper(30, parent: 1, pane: "PANE-X")
+                #expect(bound(candidates: spoof) == .notInPaneTree)
+                // A real helper in pane Y cannot join pane X by changing its environment.
+                spoof = tree + [proc(40, parent: 1, pane: "PANE-Y")]
+                spoof[1] = proc(20, parent: 40, exec: executable, pane: "PANE-X")
+                #expect(bound(candidates: spoof) == .notInPaneTree)
+                spoof = tree
+                spoof[1] = proc(20, parent: 1, exec: executable, pane: "PANE-X")
+                #expect(bound(candidates: spoof) == .notInPaneTree)
+                spoof = tree
+                spoof[2].isZombie = true
+                #expect(bound(candidates: spoof) == .notInPaneTree)
+                spoof = tree
+                spoof[1].startTime = 101
+                #expect(bound(candidates: spoof) == .notInPaneTree)
+                spoof = tree
+                spoof[1].startTime = nil
+                #expect(bound(candidates: spoof) == .notInPaneTree)
+            }
+            for client in [FloatClient.custom, .unknown("future")] {
+                #expect(FloatPeerAuth.verdict(peerPID: 30, claimedPaneID: "PANE-X", root: rootX,
+                    trusted: trusted, in: tree, client: client,
+                    helperPath: "/usr/local/bin/floatterm-mcp") == .unsupportedClient)
+            }
             #expect(verdict(30, "PANE-Y", in: tree) == .paneMismatch)
             #expect(verdict(30, "PANE-X", root: FloatPaneRoot(pid: 10, startTime: 999), in: tree) == .notInPaneTree)
             var daemon = tree
@@ -2811,6 +2856,70 @@ struct FloatPeerAuthTests {
 
     @Test func helperUnderItsPaneClaudeAndShellIsAllowed() {
         #expect(verdict(30, "PANE-X") == .allowed)
+    }
+
+    /// Composition of the real pure authorization and tool logic; not live socket/app dispatch.
+    @Test func verifiedNonClaudeIdentityComposesWithTodoAndNoteRequests() throws {
+        let pane = "12345678-1234-1234-1234-123456789ABC"
+        let other = "22345678-1234-1234-1234-123456789ABC"
+        for client in [FloatClient.codex, .gemini] {
+            let tree = [
+                proc(10, parent: 1, pane: nil),
+                proc(20, parent: 10, exec: "/usr/local/bin/node", pane: pane),
+                helper(30, parent: 20, pane: pane),
+                proc(40, parent: 1, pane: nil),
+            ]
+            let store = FloatTodoStore(file: temporaryURL("composed-todos.json"))
+            let owner = try #require(FloatTodoMineTools.ownershipID(client: client, paneID: pane, claudeSession: "stale"))
+            var noteRequests = 0
+            func perform(_ candidates: [FloatProcessCandidate], claimed: String = pane,
+                         root: FloatPaneRoot = rootX) throws -> FloatPeerAuth.Verdict {
+                let peer = FloatPeerAuth.verdict(peerPID: 30, claimedPaneID: claimed, root: root,
+                    trusted: trusted, in: candidates, client: client, helperPath: "/usr/local/bin/floatterm-mcp")
+                guard peer == .allowed else { return peer }
+                #expect(FloatTodoMineTools.execute(tool: "todo_mine_add", args: ["title": "verified task"],
+                    sessionID: owner, store: store, live: []).isSuccess)
+                let todo = try #require(store.todos.first)
+                #expect(todo.assignee == .session(owner))
+                let listed = try #require(FloatTodoMineTools.execute(tool: "todo_mine_list", args: [:],
+                    sessionID: owner, store: store, live: []).successValue)
+                #expect(listed.contains("verified task"))
+                #expect(FloatTodoMineTools.execute(tool: "todo_mine_update", args: ["id": todo.id, "status": "in_progress"],
+                    sessionID: owner, store: store, live: []).isSuccess)
+                for (tool, args) in [
+                    ("note_set", ["slot": "carry", "key": "task", "value": "remember"]),
+                    ("note_list", [:]),
+                    ("note_delete", ["slot": "carry", "key": "task"]),
+                ] {
+                    let request = try #require(FloatNoteTools.request(tool: tool, paneID: pane, scope: "fixture-role",
+                        args: args, sessionID: owner, isController: false, secrets: []).successValue)
+                    #expect(request.arguments.contains(pane))
+                    #expect(request.arguments.contains("fixture-role"))
+                    noteRequests += 1
+                }
+                #expect(FloatNoteTools.request(tool: "notes_all", paneID: pane, scope: "fixture-role", args: [:],
+                    sessionID: owner, isController: false, secrets: []).isFailure)
+                #expect(FloatNoteTools.request(tool: "notes_all", paneID: pane, scope: "fixture-role", args: [:],
+                    sessionID: owner, isController: true, secrets: []).isSuccess)
+                return peer
+            }
+            #expect(try perform(tree) == .allowed)
+            #expect(noteRequests == 3)
+            #expect(store.todos.count == 1)
+            #expect(store.todos.first?.status == .inProgress)
+            let saved = store.todos
+            #expect(try perform(tree, claimed: other) == .paneMismatch)
+            #expect(try perform(tree, root: FloatPaneRoot(pid: 10, startTime: 999)) == .notInPaneTree)
+            var spoof = tree
+            spoof[2] = helper(30, parent: 40, pane: pane)
+            #expect(try perform(spoof) == .notInPaneTree)
+            spoof[2] = helper(30, parent: 1, pane: pane)
+            #expect(try perform(spoof) == .notInPaneTree)
+            spoof[2] = proc(30, parent: 20, exec: "/tmp/impostor", argv: ["floatterm-mcp"], pane: pane)
+            #expect(try perform(spoof) == .notBundledHelper)
+            #expect(store.todos == saved)
+            #expect(noteRequests == 3)
+        }
     }
 
     @Test func paneIDMatchIgnoresCase() {
@@ -4686,6 +4795,41 @@ private func todoFixture(_ title: String, assignee: FloatTodoAssignee?, at now: 
 
 @Suite struct FloatTodoMineToolsTests {
     private let now = Date(timeIntervalSince1970: 3_000_000)
+
+    @Test func nonClaudeOwnershipIsPaneScopedAndIgnoresStaleClaudeSession() throws {
+        let pane = "12345678-1234-1234-1234-123456789abc"
+        let other = "22345678-1234-1234-1234-123456789abc"
+        for client in [FloatClient.codex, .gemini] {
+            let identity = try #require(FloatTodoMineTools.ownershipID(client: client, paneID: pane,
+                                                                      claudeSession: "stale-claude"))
+            #expect(identity == "floaterm-pane:\(client.rawValue):\(pane.uppercased())")
+            #expect(FloatTodoMineTools.ownershipID(client: client, paneID: pane.uppercased(), claudeSession: nil) == identity)
+            let otherIdentity = try #require(FloatTodoMineTools.ownershipID(client: client, paneID: other, claudeSession: nil))
+            let store = FloatTodoStore(file: temporaryURL("todos.json"))
+            #expect(run("todo_mine_add", ["title": "pane task"], session: identity, store: store).isSuccess)
+            let todo = try #require(store.todos.first)
+            #expect(todo.assignee == .session(identity))
+            #expect(run("todo_mine_list", [:], session: identity, store: store).isSuccess)
+            #expect(run("todo_mine_update", ["id": todo.id, "status": "in_progress"], session: identity, store: store).isSuccess)
+            #expect(!run("todo_mine_update", ["id": todo.id, "status": "done"], session: otherIdentity, store: store).isSuccess)
+            #expect(!run("todo_mine_update", ["id": todo.id, "status": "done"], session: "stale-claude", store: store).isSuccess)
+            #expect(store.todo(id: todo.id)?.status == .inProgress)
+            let live = [FloatLiveSession(sessionID: identity, name: "client", paneID: pane, busy: true)]
+            #expect(FloatTodoSessions.paneID(for: .session(identity), live: live) == pane)
+            #expect(FloatTodoTools.add(["title": "controller task", "assigneeSessionID": identity],
+                                      store: store, live: live, now: now, recorder: { _, _, _, _ in }).isSuccess)
+            #expect(store.todos.first(where: { $0.title == "controller task" })?.assignee == .session(identity))
+        }
+        for client in [FloatClient.custom, .unknown("future")] {
+            #expect(FloatTodoMineTools.ownershipID(client: client, paneID: pane, claudeSession: "stale") == nil)
+        }
+        #expect(FloatTodoMineTools.ownershipID(client: .codex, paneID: "invalid", claudeSession: "stale") == nil)
+        for client in [nil, FloatClient.claude] {
+            #expect(FloatTodoMineTools.ownershipID(client: client, paneID: pane, claudeSession: "legacy") == "legacy")
+            #expect(FloatTodoMineTools.ownershipID(client: client, paneID: pane, claudeSession: "") == nil)
+            #expect(FloatTodoMineTools.ownershipID(client: client, paneID: pane, claudeSession: nil) == nil)
+        }
+    }
 
     private func fixture(_ title: String, owner: String?) -> (FloatTodoStore, FloatTodo) {
         let store = FloatTodoStore(file: temporaryURL("todos.json"))

@@ -9,13 +9,16 @@ enum FloatTodoSessions {
         let monitor = FloatUsageMonitor.shared
         return FloatControllerTools.allPanes().compactMap { entry -> FloatLiveSession? in
             let paneID = entry.pane.id.uuidString
-            guard let sessionID = monitor.byPane[paneID]?.sessionID, !sessionID.isEmpty else { return nil }
+            let client = entry.pane.floatLaunch?.client
+            guard let sessionID = FloatTodoMineTools.ownershipID(client: client, paneID: paneID,
+                claudeSession: monitor.byPane[paneID]?.sessionID) else { return nil }
             let phase = monitor.states[paneID]?.phase
             return FloatLiveSession(
                 sessionID: sessionID,
                 name: entry.pane.title,
                 paneID: paneID,
-                busy: phase == .running || phase == .question,
+                // The legacy Bool has no unknown state: never advertise an unverified client as idle.
+                busy: FloatClientAdapters.isNonClaude(client) || phase == .running || phase == .question,
                 folder: FloatTodoLabels.folderName(cwd: entry.pane.pwd),
                 presetName: entry.pane.floatLaunch?.presetName ?? "")
         }

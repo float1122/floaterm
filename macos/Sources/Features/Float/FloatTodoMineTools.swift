@@ -1,6 +1,6 @@
 import Foundation
 
-/// Per-pane to-do tools: any pane's Claude manages only the to-dos handed to its own session.
+/// Per-pane to-do tools: each authenticated pane manages only its own assigned to-dos.
 /// The caller is the pane the MCP connection belongs to (kernel-verified in FloatBrowserControl);
 /// a sessionID in the arguments is never trusted. Controller tools keep full power (FloatTodoTools).
 enum FloatTodoMineTools {
@@ -10,9 +10,21 @@ enum FloatTodoMineTools {
         names.contains(tool)
     }
 
-    /// The Claude session running in `paneID`, nil when none is known yet.
+    /// Floaterm ownership identity, not necessarily a provider's conversation/session ID.
+    /// Non-Claude identities are app-owned pane namespaces until lifecycle adapters exist.
+    static func ownershipID(client: FloatClient?, paneID: String, claudeSession: String?) -> String? {
+        if !FloatClientAdapters.isNonClaude(client) {
+            return claudeSession.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        guard let client, client == .codex || client == .gemini,
+              let pane = UUID(uuidString: paneID) else { return nil }
+        return "floaterm-pane:\(client.rawValue):\(pane.uuidString)"
+    }
+
+    /// Client metadata is read from the app's surface; a stale Claude hook cannot rename another client.
     static func sessionID(forPane paneID: String) -> String? {
-        FloatUsageMonitor.shared.byPane[paneID]?.sessionID.flatMap { $0.isEmpty ? nil : $0 }
+        ownershipID(client: FloatControllerTools.surface(paneID)?.floatLaunch?.client, paneID: paneID,
+                    claudeSession: FloatUsageMonitor.shared.byPane[paneID]?.sessionID)
     }
 
     /// Runs a per-pane tool and hands the output to the control completion.

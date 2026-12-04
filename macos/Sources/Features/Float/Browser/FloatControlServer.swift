@@ -152,9 +152,9 @@ final class FloatControlServer {
             return reply(["ok": false, "error": "bad request"])
         }
         let args = object["args"] as? [String: Any] ?? [:]
-        let peer = FloatPeerAuth.verdict(
-            peerPID: peerPID, claimedPaneID: pane, root: FloatPaneRoots.shared.root(for: pane),
-            trusted: FloatPeerAuth.trustedClaudeExecutables(), in: FloatProcessTable.candidates())
+        let root = FloatPaneRoots.shared.root(for: pane)
+        let trusted = FloatPeerAuth.trustedClaudeExecutables()
+        let candidates = FloatProcessTable.candidates()
         // A stalled main thread (it has stood still for minutes) must not leave callers hanging nor run their tools late.
         let ticket = FloatControlTicket()
         let queuedAt = Date()
@@ -165,6 +165,11 @@ final class FloatControlServer {
         }
         DispatchQueue.main.async {
             guard ticket.start() else { return }
+            // Surface launch metadata is main-thread-owned. Never infer the client from argv/env.
+            let client = FloatControllerTools.surface(pane)?.floatLaunch?.client
+            let peer = FloatPeerAuth.verdict(
+                peerPID: peerPID, claimedPaneID: pane, root: root, trusted: trusted, in: candidates,
+                client: client, helperPath: FloatMCPRegistration.helperURL.path)
             FloatBrowserControl.run(tool: tool, paneID: pane, args: args, peer: peer) { result in
                 switch result {
                 case .success(let output):

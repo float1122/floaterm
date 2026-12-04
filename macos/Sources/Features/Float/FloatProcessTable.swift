@@ -199,8 +199,9 @@ final class FloatPaneRoots {
 
 /// Who connected to the control socket. The helper's pane ID is only a claim. A peer is
 /// authorized when, in the kernel's process table, it runs under the pane's recorded shell
-/// (exact PID and start time), a real Claude binary of that same pane sits between them, and
-/// the peer's own environment names the pane. Environment and argv alone are forgeable.
+/// (exact PID and start time), and the peer's own environment names the pane. Legacy Claude
+/// also requires a trusted Claude ancestor; explicit Codex/Gemini launches require the exact
+/// bundled helper. Environment, executable names and argv alone are never identity.
 enum FloatPeerAuth {
     enum Verdict: Equatable {
         case allowed
@@ -214,17 +215,37 @@ enum FloatPeerAuth {
         case notInPaneTree
         /// The pane's shell has no real Claude binary of this pane between it and the peer.
         case noPaneClaude
+        /// This app-owned launch has no MCP identity adapter.
+        case unsupportedClient
+        /// A non-Claude peer must be the exact bundled helper, not a caller-named executable.
+        case notBundledHelper
     }
 
     /// Ancestor walk limit; real trees are far shallower.
     static let maxDepth = 64
 
     static func verdict(peerPID: Int32?, claimedPaneID: String, root: FloatPaneRoot?, trusted: [String],
-                        in candidates: [FloatProcessCandidate]) -> Verdict {
+                        in candidates: [FloatProcessCandidate], client: FloatClient? = nil,
+                        helperPath: String? = nil) -> Verdict {
         guard let peerPID, let peer = candidates.first(where: { $0.pid == peerPID }) else { return .unknownPeer }
         guard !claimedPaneID.isEmpty, pane(of: peer, is: claimedPaneID) else { return .paneMismatch }
         guard let root else { return .noRecordedShell }
         guard let chain = ancestry(of: peer, reachingRoot: root, in: candidates) else { return .notInPaneTree }
+        if FloatClientAdapters.isNonClaude(client) {
+            guard client == .codex || client == .gemini else { return .unsupportedClient }
+            // Client identity comes only from the surface's app-owned launch metadata.
+            // Node wrappers are acceptable inside the tree; daemon/orphan trees never are.
+            guard let helperPath, !helperPath.isEmpty,
+                  resolved(peer.args.execPath) == resolved(helperPath) else { return .notBundledHelper }
+            let processes = [peer] + chain
+            guard processes.allSatisfy({ !$0.isZombie && $0.startTime != nil }),
+                  let shell = candidates.first(where: { $0.pid == root.pid }), !shell.isZombie,
+                  zip(processes, Array(processes.dropFirst()) + [shell]).allSatisfy({ child, parent in
+                      guard let childStart = child.startTime, let parentStart = parent.startTime else { return false }
+                      return childStart >= parentStart
+                  }) else { return .notInPaneTree }
+            return .allowed
+        }
         guard chain.contains(where: { isPaneClaude($0, paneID: claimedPaneID, trusted: trusted) }) else {
             return .noPaneClaude
         }

@@ -63,11 +63,12 @@ enum FloatClientAdapters {
         isNonClaude(client) ? "readiness_unavailable" : nil
     }
 
-    /// Help documents --no-daemon, but does not establish MCP ancestry or launch identity.
+    /// Supported adapters still require kernel peer authentication at the socket boundary.
     static func mcpRefusal(for client: FloatClient?) -> String? {
-        isNonClaude(client)
-            ? "client_auth_unavailable: MCP launch identity and direct ancestry are unverified; shared daemon topology is refused"
-            : nil
+        switch client?.effectiveClient {
+        case nil, .claude, .codex, .gemini: return nil
+        default: return "client_auth_unavailable: no MCP identity adapter for this client"
+        }
     }
 
     static func isolatedEnvironment(_ environment: [String: String]) -> [String: String] {
@@ -103,7 +104,8 @@ enum FloatClientAdapters {
 
         /// Typed argv are quoted once; custom shell programs retain their exact bytes.
         func nonClaudeInput(command: String, client: FloatClient? = nil,
-                            clientDirectory: (String) -> String? = FloatShell.clientDirectory) -> String {
+                            clientDirectory: (String) -> String? = FloatShell.clientDirectory,
+                            paneID: String = "", helper: String = FloatMCPRegistration.helperURL.path) -> String {
             let cleanup = "unset $(/usr/bin/env | /usr/bin/sed -n 's/^\\(CLAUDE_[A-Za-z0-9_]*\\)=.*/\\1/p') ANTHROPIC_API_KEY; "
             if case .unknown = client, FloatClaudeCommand.isClaude(command.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 return cleanup + "printf '%s\\n' '알 수 없는 클라이언트: Claude 실행 차단'\n"
@@ -126,10 +128,41 @@ enum FloatClientAdapters {
             guard let arguments = try? Self.arguments(command: command, program: program) else {
                 return cleanup + "printf '%s\\n' '명령 오류: 따옴표 또는 이스케이프 확인 필요'\n"
             }
-            let line = Self.render(executable: executable, arguments: arguments)
+            let mcp = Self.mcpArguments(program: program, paneID: paneID, helper: helper)
+            // Global options precede resume subcommands and positional prompts.
+            let line = Self.render(executable: executable, arguments: mcp + arguments)
             let error = FloatClaudeBridge.shellQuoted("실행 파일 없음: " + program)
             return cleanup + "if command -v " + FloatClaudeBridge.shellQuoted(executable)
                 + " >/dev/null 2>&1; then " + line + "; else printf '%s\\n' " + error + "; fi\n"
+        }
+
+        /// JSON strings are also valid TOML basic strings. Encode before shell quoting.
+        static func mcpArguments(program: String, paneID: String, helper: String) -> [String] {
+            func json<T: Encodable>(_ value: T) -> String {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                // These inputs contain only strings and string dictionaries.
+                return String(decoding: try! encoder.encode(value), as: UTF8.self)
+            }
+            let serverName = UUID(uuidString: paneID).map {
+                FloatMCPRegistration.serverName + "-" + $0.uuidString.lowercased()
+            } ?? FloatMCPRegistration.serverName
+            if program == "codex" {
+                // Codex deep-merges overrides; a pane UUID avoids foreign same-name URL/tool filters.
+                return ["--no-daemon", "-c", "mcp_servers." + serverName + "={command=" + json(helper)
+                        + ",args=[],env={FLOATTERM_PANE_ID=" + json(paneID) + "},enabled=true}"]
+            }
+            if program == "agy" {
+                struct Entry: Encodable {
+                    let command: String
+                    let args: [String]
+                    let env: [String: String]
+                }
+                return ["--settings", json(["mcpServers": [serverName:
+                    Entry(command: helper, args: [], env: ["FLOATTERM_PANE_ID": paneID])]])]
+            }
+            // Standalone Gemini CLI has no locally verified session configuration contract.
+            return []
         }
 
         static func render(executable: String, arguments: [String]) -> String {
