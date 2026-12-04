@@ -25,7 +25,7 @@ Floaterm listens only while at least one app is connected.
 
 | Transport | Address |
 |---|---|
-| TCP | `http://127.0.0.1:47823`, also held on `[::1]:47823` (loopback only, never another interface) |
+| TCP | `http://127.0.0.1:47823`, also bound on `[::1]:47823` when free (loopback only, never another interface) |
 | Unix socket | `~/Library/Application Support/FloatTerm/api.sock` (mode 600) |
 
 `~/Library/Application Support/FloatTerm/api.json` (mode 600) gives `{apiVersion, port, socket}` while
@@ -38,13 +38,15 @@ listen on 47823 first and receive the token your app sends. Clients that use TCP
 resend the token in a loop.
 
 **Connect to `127.0.0.1` (or the socket), never to `localhost`.** Many clients (Node 17+ `fetch`, for one)
-resolve `localhost` to `::1` first. Floaterm holds `[::1]:47823` too, so no other program can listen there
-while it runs, but a literal `127.0.0.1` never depends on that.
+resolve `localhost` to `::1` first. Floaterm also binds `[::1]:47823`, but if another program took that
+address first, Floaterm runs on 127.0.0.1 alone (it retries ::1 whenever the app list changes), and a
+`localhost` client would hand its token to that program. So over TCP, Floaterm answers `Host: localhost`
+with 403 `bad_host`: such a client fails at once instead of working until the day it does not.
 
 ## Requests
 
-- `Host` must be `127.0.0.1:47823` or `localhost:47823`. Over the Unix socket, `localhost` without a port
-  is also accepted. Anything else gets 403 `bad_host`, which blocks DNS rebinding.
+- `Host` must be `127.0.0.1:47823`. Over the Unix socket, `localhost` and `127.0.0.1` (with or without the
+  port) are also accepted. Anything else gets 403 `bad_host`, which blocks DNS rebinding.
 - Requests carrying an `Origin` header are refused (403 `origin_refused`) unless that exact origin is in
   the app's allowed origins, set in Settings. The browser page must also send that app's token.
   Non-browser clients send no `Origin` and need nothing here.
@@ -82,7 +84,7 @@ Errors other than a tool's own refusal are `{"error": {"code", "message", "scope
 | 404 | `not_found` | No such route, or a tool that is not available over the API |
 | 405 | `method_not_allowed` | |
 | 413 | `too_large` | Head over 8 KB or body over 1 MB |
-| 413 | `too_long_to_confirm` | A call that asks the owner carries an argument (any of them, names included) over 1000 characters, or with control, invisible, bidi or separator characters, or with parts the secret mask would hide. The question shows every argument whole and as is, so anything it cannot show faithfully is refused before asking. The same answer comes when the question cannot show what it describes: a pane title, preset or permission dialog that is not plain or too long, or a `pane_answer_prompt` whose dialog or option is not there any more |
+| 413 | `too_long_to_confirm` | A call that asks the owner carries an argument the tool does not take (`timeout_ms` is always accepted), a question longer than 3500 characters in all, or an argument (any of them, names included) over 1000 characters, or with control, invisible, bidi or separator characters, or with parts the secret mask would hide. The question shows every argument whole and as is, so anything it cannot show faithfully is refused before asking. The same answer comes when the question cannot show what it describes: a pane title, preset or permission dialog that is not plain or too long, or a `pane_answer_prompt` whose dialog or option is not there any more |
 | 415 | `unsupported_media_type` | Body without `Content-Type: application/json` |
 | 429 | `rate_limited` | Too many requests |
 | 501 | `not_available` | A reserved tool (`messenger_*`) that is not built yet |
@@ -97,8 +99,12 @@ Limits:
 - How long a connection waits for a tool's answer is fixed per tool (30 s by default, up to 2 minutes for
   remote calls), plus 2 minutes when the call asks the owner. `timeout_ms` in a body does not extend it.
 - TCP and the Unix socket each have their own connection pools, and the socket takes only processes of
-  your own user. Connections without a valid token share a small pool; when it is full, its oldest
-  connection is cut to make room. Requests with a valid token move to a separate, reserved pool.
+  your own user. Connections without a valid token share a small pool. A connection must send its first
+  byte within 2 s. When the pool is full, one connection is cut to make room: from the peer holding the most
+  slots (on the socket, each process is its own peer; all TCP clients count as one), one that has sent
+  nothing yet before one that has, oldest first. Requests with a valid token move to a separate, reserved
+  pool. A process that opens connections in a loop therefore cuts its own on the socket; on TCP it can still
+  crowd out other clients, so apps that must stay reachable should use the socket.
 
 ## Scopes
 
@@ -275,9 +281,11 @@ A browser page can call the API only from an origin listed for its app. Never sh
 
 - Only processes on this Mac can connect. The socket file and the token store are owner-only (600).
 - The token store carries one HMAC-SHA256 over the whole file and a save counter. The HMAC key and the
-  counter are Keychain items that only Floaterm can read. A file another program edited (for example to
-  widen its own scopes), or an older copy put back (to restore a revoked app or a replaced token), fails the
-  check and nothing in it is trusted. Floaterm logs only how many entries were ignored.
+  counter share one Keychain item that only Floaterm can read, so the counter cannot be removed without
+  losing the key. A file another program edited (for example to widen its own scopes), or an older copy put
+  back (to restore a revoked app or a replaced token), fails the check and nothing in it is trusted. The
+  older per-entry format is read only until the first save in the new one. Floaterm logs only how many
+  entries were ignored.
 - Dangerous scopes reach far. `pane:input` types into other panes, `exec` runs coding jobs, and
   `pane:manage` can open a pane with a command. `remote` and `peer` reach other Macs and their browsers. Grant
   them only to programs you trust as much as your own shell.
@@ -292,9 +300,11 @@ A browser page can call the API only from an origin listed for its app. Never sh
     - for a peer message: the peer, title and body;
     - for a remote call: the host;
     - for `pane_set_role`: the new role, or that the role is cleared;
-    - for `preset_launch`: the preset and its command, folder and account;
+    - for `preset_launch`: the preset and its command, folder and account (if the preset changes before
+      the answer, the yes does not count and the call is refused; an allowed call runs that preset by its id);
     - for `pane_open` / `preset_create`: command, folder, name, account, savePreset and target;
-    - for `pane_answer_prompt`: the dialog's command (masked) and the chosen option;
+    - for `pane_answer_prompt`: the dialog's command (masked) and the chosen option. For a file edit or
+      write dialog that is the path only, not the content: allowing it lets the pane change that file once;
     - `force`, where a tool takes it.
   - A yes from the external link inbox never counts, because any local program can write it.
 - Calls run on the same handlers as the controller's MCP tools. A stalled main thread answers busy instead

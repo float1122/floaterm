@@ -10,6 +10,8 @@ final class FloatAPIServer {
 
     private static let logger = Logger(subsystem: "do.float.term", category: "api")
     static let readDeadline: TimeInterval = 10
+    /// A connection that has sent nothing this long is dropped (its pre-auth slot frees early).
+    static let firstByteDeadline: TimeInterval = 2
     static let loopback = "127.0.0.1"
     static let loopback6 = "::1"
     /// How long a connection waits for a tool past its own timeout_ms (default 15 s), and at most.
@@ -34,6 +36,10 @@ final class FloatAPIServer {
     /// 127.0.0.1 and ::1: both are bound, so no other program can take [::1]:port and receive tokens from
     /// clients that resolve `localhost` to ::1 first.
     private var tcpSources: [DispatchSourceRead] = []
+    /// Which of them are bound (true = ::1).
+    private var tcpFamilies: Set<Bool> = []
+    /// Addresses whose bind failure is already logged (true = ::1).
+    private var tcpFailuresLogged: Set<Bool> = []
     private var unixSource: DispatchSourceRead?
     private var unixInode: ino_t = 0
     private var started = false
@@ -103,7 +109,8 @@ final class FloatAPIServer {
         queue.async { [weak self] in
             guard let self else { return }
             if wanted {
-                if tcpSources.isEmpty { startTCP() }
+                // Also retries a family that failed to bind before (::1 taken at launch, review L-A4).
+                if tcpFamilies.count < 2 { startTCP() }
                 if unixSource == nil || !unixIntact() { stopUnix(); startUnix() }
                 writeDiscovery()
             } else {
@@ -121,6 +128,7 @@ final class FloatAPIServer {
     private func stopAll() {
         tcpSources.forEach { $0.cancel() }
         tcpSources = []
+        tcpFamilies = []
         stopUnix()
         try? FileManager.default.removeItem(at: Self.discoveryURL)
     }
@@ -136,16 +144,21 @@ final class FloatAPIServer {
     }
 
     private func startTCP() {
-        for ipv6 in [false, true] {
+        for ipv6 in [false, true] where !tcpFamilies.contains(ipv6) {
             guard let fd = Self.bindLoopback(ipv6: ipv6, port: FloatAPIRegistry.port) else {
-                Self.logger.error("api tcp listener not started (\(ipv6 ? "::1" : "127.0.0.1", privacy: .public)): errno \(errno, privacy: .public)")
+                // Once per address while it keeps failing: refresh retries on every app list change.
+                if tcpFailuresLogged.insert(ipv6).inserted {
+                    Self.logger.error("api tcp listener not started (\(ipv6 ? "::1" : "127.0.0.1", privacy: .public)): errno \(errno, privacy: .public)")
+                }
                 continue
             }
+            tcpFailuresLogged.remove(ipv6)
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             source.setEventHandler { [weak self] in self?.acceptAll(fd, transport: .tcp) }
             source.setCancelHandler { close(fd) }
             source.resume()
             tcpSources.append(source)
+            tcpFamilies.insert(ipv6)
         }
     }
 
@@ -260,12 +273,22 @@ final class FloatAPIServer {
                 continue
             }
             let slots = self.slots(for: transport)
-            let ticket = slots.enter { shutdown(client, SHUT_RDWR) }
+            let ticket = slots.enter(peer: Self.peerKey(client, transport: transport)) { shutdown(client, SHUT_RDWR) }
             let service = self.service
             workers.async {
                 Self.serve(client, transport: transport, service: service, slots: slots, ticket: ticket)
             }
         }
+    }
+
+    /// Who holds a connection, for sharing the pre-auth pool fairly: the peer's process on api.sock
+    /// (LOCAL_PEERPID), one shared key for TCP (loopback gives no process).
+    static func peerKey(_ fd: Int32, transport: FloatAPITransport) -> String {
+        guard transport == .unix else { return "tcp" }
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 else { return "unix" }
+        return "pid:\(pid)"
     }
 
     /// True when the Unix-socket peer runs as this user (getpeereid).
@@ -291,7 +314,11 @@ final class FloatAPIServer {
             close(client)
         }
         let request: FloatMobileRequest
-        switch readRequest(client, deadline: Date().addingTimeInterval(readDeadline)) {
+        let now = Date()
+        var firstByte: (() -> Void)?
+        if let slots, let ticket { firstByte = { slots.started(ticket) } }
+        switch readRequest(client, deadline: now.addingTimeInterval(readDeadline),
+                           firstByteBy: now.addingTimeInterval(firstByteDeadline), onFirstByte: firstByte) {
         case .request(let parsed): request = parsed
         case .refused(let error):
             connection.write(FloatAPIService.wire(error.response))
@@ -366,8 +393,9 @@ final class FloatAPIServer {
         case gone
     }
 
-    /// One request within the deadline.
-    static func readRequest(_ fd: Int32, deadline: Date) -> Read {
+    /// One request within the deadline. `firstByteBy`: the client must have sent something by then, or it is
+    /// gone. `onFirstByte` runs once, when the first byte arrives.
+    static func readRequest(_ fd: Int32, deadline: Date, firstByteBy: Date? = nil, onFirstByte: (() -> Void)? = nil) -> Read {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         var limit = FloatAPIHTTP.maxHeaderBytes + 1
@@ -390,7 +418,7 @@ final class FloatAPIServer {
                 }
             }
             guard data.count < limit else { return .refused(.tooLarge) }
-            let wait = FloatPeerListener.remaining(deadline)
+            let wait = FloatPeerListener.remaining(data.isEmpty ? min(deadline, firstByteBy ?? deadline) : deadline)
             guard wait > 0 else { return data.isEmpty ? .gone : .refused(.badRequest) }
             var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let ready = poll(&poller, 1, wait)
@@ -400,6 +428,7 @@ final class FloatAPIServer {
             let count = read(fd, &buffer, min(headRead ? buffer.count : 1, limit - data.count))
             if count < 0, errno == EAGAIN || errno == EINTR { continue }
             guard count > 0 else { return .gone }
+            if data.isEmpty { onFirstByte?() }
             data.append(contentsOf: buffer[0..<count])
         }
     }
@@ -434,6 +463,8 @@ enum FloatAPIOwnerAsk {
         var command: String
         var folder: String
         var profileID: String?
+        /// Which preset it is, so one renamed into its place between the question and the run is not taken for it.
+        var id: UUID? = nil
     }
 
     /// The permission dialog a pane_answer_prompt call answers: its command (masked policy text) and the label of
@@ -445,6 +476,10 @@ enum FloatAPIOwnerAsk {
 
     /// Longest value (argument or described thing) the owner can still read in full before allowing the call.
     static let shownLimit = 1000
+    /// Longest whole question (UTF-16 units), so it still fits one Telegram message (4096) with its framing.
+    static let summaryLimit = 3500
+    /// Arguments any call may carry whether or not its schema lists them (still shown as `인자 key: value`).
+    static let commonArgs: Set<String> = ["timeout_ms"]
     /// Arguments that are typed, run or sent as is; checked first, so a refusal names them.
     static let actedOn: [String: String] = [
         "pane_send_text": "text", "client_exec_start": "prompt", "remote_send": "msg",
@@ -527,6 +562,11 @@ enum FloatAPIOwnerAsk {
                         preset: PresetInfo? = nil, prompt: PromptInfo? = nil,
                         scrub: (String) -> String = { $0 }) -> String? {
         guard cannotShow(tool: tool.name, args: args, scrub: scrub) == nil else { return nil }
+        // An argument the tool does not take is never shown in place of one it does (review L-A1).
+        if let properties = tool.inputSchema["properties"] as? [String: Any],
+           args.keys.contains(where: { properties[$0] == nil && !commonArgs.contains($0) }) {
+            return nil
+        }
         var lines = ["\(app.name) (\(app.id)) → \(tool.name) [\(tool.scope)]"]
         var shown: Set<String> = []
         var described: [String] = []
@@ -595,7 +635,9 @@ enum FloatAPIOwnerAsk {
             lines.append("인자 \(key): " + render(args[key] ?? NSNull(), scrub: scrub))
         }
         guard !described.contains(where: { $0.count > shownLimit || hides($0) }) else { return nil }
-        return lines.joined(separator: "\n")
+        // Whole, or not at all: a question longer than a chat message holds would show only part of the call.
+        let text = lines.joined(separator: "\n")
+        return text.utf16.count <= summaryLimit ? text : nil
     }
 
     /// Main thread: the pane an argument names, for the question.
@@ -611,7 +653,7 @@ enum FloatAPIOwnerAsk {
         let key = (args["preset"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, case .success(let preset) = FloatControllerPresets.resolve(key, in: FloatPresetStore.shared.presets)
         else { return nil }
-        return PresetInfo(name: preset.name, command: preset.command, folder: preset.folder, profileID: preset.profileID)
+        return PresetInfo(name: preset.name, command: preset.command, folder: preset.folder, profileID: preset.profileID, id: preset.id)
     }
 
     /// Main thread: the dialog a pane_answer_prompt call answers, only when it is the one its hash names.
@@ -625,11 +667,14 @@ enum FloatAPIOwnerAsk {
     }
 
     /// Main thread.
-    static func ask(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any], done: @escaping (Verdict) -> Void) {
+    /// `done` gets the verdict and, when allowed, the arguments to run with (`pinned`).
+    static func ask(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any],
+                    done: @escaping (Verdict, _ run: [String: Any]) -> Void) {
+        let preset = presetInfo(tool: tool.name, args: args)
         guard let summary = summary(app: app, tool: tool, args: args, pane: paneInfo(args: args),
-                                    preset: presetInfo(tool: tool.name, args: args), prompt: promptInfo(tool: tool.name, args: args),
+                                    preset: preset, prompt: promptInfo(tool: tool.name, args: args),
                                     scrub: { FloatMobileText.redact($0, scrub: FloatSecretRegistry.shared.scrub).text })
-        else { return done(.cannotShow) }
+        else { return done(.cannotShow, args) }
         let inApp = FloatOwnerQuestion.InApp(title: "연결된 앱 확인 / Connected app", message: summary,
                                              buttons: ["허락 / Allow"], neutralButton: "거절 / Deny")
         let question = "[Floaterm 연결된 앱] 이 호출 허락할까?\n\(summary)\n(이 메시지에 예/아니 로 답장)"
@@ -637,6 +682,27 @@ enum FloatAPIOwnerAsk {
                                check: FloatAssistantTools.replyCheck,
                                mobile: .init(kind: .confirm, title: inApp.title, detail: summary, choices: inApp.buttons, takesCode: false),
                                asked: { _, _ in },
-                               done: { done(isApproval($0) ? .allowed : .denied) })
+                               done: { answer in
+                                   // The preset may have changed while the owner looked: run only the one shown (review L-A2).
+                                   let settle = {
+                                       done(verdict(approved: isApproval(answer), shown: preset, now: presetInfo(tool: tool.name, args: args)),
+                                            pinned(args, preset: preset))
+                                   }
+                                   if Thread.isMainThread { settle() } else { DispatchQueue.main.async(execute: settle) }
+                               })
+    }
+
+    /// Pure: the arguments an allowed call runs with. A preset is named by the id of the one the question showed,
+    /// so the run resolves exactly that preset, never another one given its name in between.
+    static func pinned(_ args: [String: Any], preset: PresetInfo?) -> [String: Any] {
+        guard let id = preset?.id, args["preset"] != nil else { return args }
+        var out = args
+        out["preset"] = id.uuidString
+        return out
+    }
+
+    /// Pure: an approval holds only while the preset the call names is still the one the question showed.
+    static func verdict(approved: Bool, shown: PresetInfo?, now: PresetInfo?) -> Verdict {
+        approved && shown == now ? .allowed : .denied
     }
 }

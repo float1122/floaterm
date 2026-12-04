@@ -50,6 +50,9 @@ enum FloatTodoDelivery {
     static func enqueueOwnerEdit(_ action: String, _ todo: FloatTodo, reply: String? = nil,
                                  store: FloatTodoStore, now: Date,
                                  recorder: FloatTodoTools.Recorder = FloatTodoTools.recordEvent) -> Bool {
+        // A peer's or an app's to-do is never typed into a pane, also when it is already gone from the list
+        // (a delete), where the store can no longer tell whose it was (review M-A3).
+        if todo.createdBy.isUntrusted { return true }
         let text = line(author: .ownerUI, action: action, todo: todo, reply: reply)
         var ok = true
         for target in targets(for: todo.assignee) where !store.enqueue(target: target, todoID: todo.id, text: text, now: now) {
@@ -84,7 +87,8 @@ enum FloatTodoDelivery {
         var fields = [
             "[\(headerTag) · 작성: \(author.label)]",
             "동작=\(quoted(action, limit: 20))",
-            "제목=\(quoted(todo.title, limit: titleLimit))",
+            // An untrusted to-do's title is someone else's text, so it carries their untrusted head.
+            "제목=\(quoted(todo.createdBy.isUntrusted ? FloatPeerWrap.listedTitle(todo.title, source: todo.source) : todo.title, limit: titleLimit))",
             "상태=\(todo.status.label)",
             "담당=\(assigneeWord(todo.assignee))",
             "id=\(todo.id.prefix(8))",

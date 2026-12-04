@@ -138,8 +138,11 @@ final class FloatAPIAuthThrottle {
 
 /// Connection slots of one API transport (TCP and api.sock each have their own): a small pool for connections
 /// not yet authenticated (which may be tarpitted) and a reserved pool that only requests with a valid token move
-/// into. When the first pool is full, its oldest connection is cut to make room, so connections held open
-/// without a request cannot lock a real app out. Thread-safe.
+/// into. When the first pool is full, one of its connections is cut to make room, so connections held open
+/// without a request cannot lock a real app out. The one cut comes from the peer holding the most pre-auth
+/// slots (api.sock knows each peer's process; TCP peers all count as one), and within it a connection that has
+/// not sent a byte yet goes before one that has, oldest first: a process opening connections in a loop cuts its
+/// own, not another app's request in flight (review M-A1). Thread-safe.
 final class FloatAPIConnectionSlots {
     static let preAuth = 16
     static let authenticated = 16
@@ -149,10 +152,17 @@ final class FloatAPIConnectionSlots {
         fileprivate let id: UInt64
     }
 
+    private struct Waiting {
+        let id: UInt64
+        let peer: String
+        var started: Bool
+        let cut: () -> Void
+    }
+
     private let lock = NSLock()
     private var next: UInt64 = 0
-    /// Pre-auth connections, oldest first, each with how to cut it.
-    private var waiting: [(id: UInt64, cut: () -> Void)] = []
+    /// Pre-auth connections, oldest first, each with its peer and how to cut it.
+    private var waiting: [Waiting] = []
     private var trusted: Set<UInt64> = []
     let preAuthLimit: Int
     let authenticatedLimit: Int
@@ -162,17 +172,38 @@ final class FloatAPIConnectionSlots {
         authenticatedLimit = authenticated
     }
 
-    /// A new connection, always admitted: when the pre-auth pool is full, the oldest pre-auth connection is cut
-    /// (`cut` runs under the lock, so its socket is still open: the listener closes a socket only after `leave`).
-    func enter(cut: @escaping () -> Void) -> Ticket {
+    /// A new connection from `peer`, always admitted: when the pre-auth pool is full, one pre-auth connection is
+    /// cut (`victim`). `cut` runs under the lock, so its socket is still open: the listener closes a socket only
+    /// after `leave`.
+    func enter(peer: String = "", cut: @escaping () -> Void) -> Ticket {
         lock.lock()
         defer { lock.unlock() }
-        while waiting.count >= max(1, preAuthLimit) {
-            waiting.removeFirst().cut()
+        while waiting.count >= max(1, preAuthLimit), let index = Self.victim(waiting.map { ($0.peer, $0.started) }) {
+            waiting.remove(at: index).cut()
         }
         next += 1
-        waiting.append((next, cut))
+        waiting.append(Waiting(id: next, peer: peer, started: false, cut: cut))
         return Ticket(id: next)
+    }
+
+    /// Pure: which pre-auth connection (index into `entries`, oldest first) to cut. The peer with the most
+    /// entries (on a tie, the one whose first entry is oldest); within it the oldest that has not started, else
+    /// its oldest. nil for none.
+    static func victim(_ entries: [(peer: String, started: Bool)]) -> Int? {
+        guard !entries.isEmpty else { return nil }
+        var counts: [String: Int] = [:]
+        for entry in entries { counts[entry.peer, default: 0] += 1 }
+        let most = counts.values.max() ?? 0
+        guard let first = entries.firstIndex(where: { counts[$0.peer] == most }) else { return nil }
+        let peer = entries[first].peer
+        return entries.indices.first { entries[$0].peer == peer && !entries[$0].started } ?? first
+    }
+
+    /// The connection sent its first byte: it is cut only after its peer's silent ones.
+    func started(_ ticket: Ticket) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let index = waiting.firstIndex(where: { $0.id == ticket.id }) { waiting[index].started = true }
     }
 
     /// The connection's request carries a valid token: it leaves the pre-auth pool for the reserved one.

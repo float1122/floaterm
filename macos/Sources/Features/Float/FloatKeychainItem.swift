@@ -72,6 +72,9 @@ protocol FloatSecretStore {
     func add(_ secret: Data) -> FloatSecretAdd
     func access() -> FloatSecretAccess
     @discardableResult func delete() -> OSStatus
+    /// Changes the value of the existing item in place (its access list stays), or adds it when there is none.
+    /// No moment without an item, unlike `replace`. True when stored.
+    func update(_ secret: Data) -> Bool
 }
 
 /// Who the item's access list lets decrypt without asking.
@@ -108,6 +111,11 @@ extension FloatSecretStore {
     func replace(with secret: Data) -> FloatSecretAdd {
         delete()
         return add(secret)
+    }
+
+    /// Stores that have no in-place change fall back to `replace`.
+    func update(_ secret: Data) -> Bool {
+        replace(with: secret) == .added
     }
 }
 
@@ -211,6 +219,14 @@ struct FloatKeychainSecretStore: FloatSecretStore {
     func delete() -> OSStatus {
         guard FloatKeychainGate.allow() else { return errSecItemNotFound }
         return SecItemDelete(baseQuery as CFDictionary)
+    }
+
+    /// SecItemUpdate keeps the item and its access list; call it only on an item `trustedRead` accepted.
+    func update(_ secret: Data) -> Bool {
+        guard FloatKeychainGate.allow() else { return false }
+        let status = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: secret] as CFDictionary)
+        if status == errSecItemNotFound { return add(secret) == .added }
+        return status == errSecSuccess
     }
 
     /// An access list whose only trusted application is the calling app.

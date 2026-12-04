@@ -308,8 +308,10 @@ final class FloatAPIAppStore {
     // MARK: File
 
     /// Version 2: the whole file carries one MAC (`mac`, over the body without it) and the save `generation`,
-    /// which must equal the one kept in the Keychain. Version 1 (one MAC per entry, no generation) is read only
-    /// before the first version-2 save.
+    /// which must equal the one kept in the Keychain next to the MAC key. Its entries carry no MAC of their own,
+    /// so none can be lifted into a version-1 file. Version 1 (one MAC per entry, no generation) is read only
+    /// while the Keychain item holds the key alone, i.e. until the first version-2 save; that item cannot be put
+    /// back to its key-only form without reading the key (review M7/M-A2).
     struct FileBody: Codable {
         var version = 2
         var generation: UInt64?
@@ -355,7 +357,7 @@ final class FloatAPIAppStore {
     /// Pure: the apps a file body may be trusted with. No key or an unreadable generation: none. Version 2:
     /// all or none — the file MAC must match and its generation must be the stored one (an older copy put back
     /// to restore a revoked app or an old secret has a lower one). Version 1: only while no generation was ever
-    /// stored, entries whose own MAC matches.
+    /// stored next to the key, entries whose own MAC matches.
     static func trusted(_ body: FileBody, key: SymmetricKey?, generation: FloatAPIAppsGeneration.Read) -> [FloatAPIApp] {
         guard let key else { return [] }
         let apps = body.apps.filter { isHex8($0.id) }
@@ -378,9 +380,10 @@ final class FloatAPIAppStore {
         case .missing: next = 1
         case .value(let stored): next = stored &+ 1
         }
+        // No per-entry MAC in version 2: the file MAC covers every entry.
         let sealed = list.map { app -> FloatAPIApp in
             var copy = app
-            copy.mac = Self.mac(of: app, key: key)
+            copy.mac = nil
             return copy
         }
         var body = FileBody(generation: next, apps: sealed)
@@ -455,21 +458,27 @@ final class FloatAPIAppStore {
 }
 
 /// The api-apps.json integrity key: 32 random bytes in a self-only login Keychain item (like the peer and mobile
-/// keys), created on first use. Nil when the Keychain refuses or holds an item another program made; the store
-/// then loads and saves nothing.
+/// keys), created on first use. After the first version-2 save the same item also holds the save generation
+/// (8 more bytes, `FloatAPIAppsGeneration.keychain`). Nil when the Keychain refuses or holds an item another
+/// program made; the store then loads and saves nothing.
 enum FloatAPIAppsKey {
+    static let keyLength = 32
+    static let withGenerationLength = keyLength + 8
+
     static var service: String { (Bundle.main.bundleIdentifier ?? "do.float.term") + ".api-apps" }
 
     static func store() -> FloatSecretStore {
         FloatKeychainSecretStore(service: service, account: "hmac", label: "Floaterm connected apps integrity key")
     }
 
-    static func loadOrCreate(store: FloatSecretStore = store()) -> SymmetricKey? {
-        switch store.trustedRead() {
+    static func loadOrCreate(store: FloatSecretStore = store(),
+                             selfApp: String? = FloatKeychainAccessCheck.selfApp) -> SymmetricKey? {
+        switch store.trustedRead(selfApp: selfApp) {
         case .found(let data):
-            return data.count == 32 ? SymmetricKey(data: data) : nil
+            guard data.count == keyLength || data.count == withGenerationLength else { return nil }
+            return SymmetricKey(data: data.prefix(keyLength))
         case .missing:
-            let bytes = FloatAPIAppStore.secureRandom(32)
+            let bytes = FloatAPIAppStore.secureRandom(keyLength)
             return store.replace(with: bytes) == .added ? SymmetricKey(data: bytes) : nil
         case .failed:
             return nil
@@ -477,8 +486,10 @@ enum FloatAPIAppsKey {
     }
 }
 
-/// The api-apps.json save counter, kept outside the file in a self-only login Keychain item (8 bytes, big
-/// endian). Every save writes one more; a file whose generation differs is refused.
+/// The api-apps.json save counter, kept outside the file: in the app, 8 big-endian bytes after the MAC key in its
+/// Keychain item. Every save writes one more; a file whose generation differs is refused. Sharing the key's item
+/// means the counter cannot be deleted on its own to reopen the version-1 path: deleting the item loses the key,
+/// and no old entry verifies under the new one (review M-A2).
 struct FloatAPIAppsGeneration {
     enum Read: Equatable {
         case value(UInt64)
@@ -490,24 +501,52 @@ struct FloatAPIAppsGeneration {
     var write: (UInt64) -> Bool
 
     static var keychain: FloatAPIAppsGeneration {
-        stored(in: FloatKeychainSecretStore(service: FloatAPIAppsKey.service, account: "generation",
-                                            label: "Floaterm connected apps generation"))
+        withKey(in: FloatAPIAppsKey.store(),
+                legacy: FloatKeychainSecretStore(service: FloatAPIAppsKey.service, account: "generation",
+                                                 label: "Floaterm connected apps generation"))
     }
 
-    static func stored(in store: FloatSecretStore) -> FloatAPIAppsGeneration {
-        FloatAPIAppsGeneration(
+    /// The counter in the key's item: key only = none stored yet (`.missing`), key + 8 bytes = that value.
+    /// Writing changes the item in place (`update`), so the key is never gone for a moment. `legacy`: the item an
+    /// earlier build kept the counter in on its own; a key-only item takes its value over once, then it is removed.
+    static func withKey(in store: FloatSecretStore, legacy: FloatSecretStore? = nil,
+                        selfApp: String? = FloatKeychainAccessCheck.selfApp) -> FloatAPIAppsGeneration {
+        let keyLength = FloatAPIAppsKey.keyLength
+        func write(_ value: UInt64) -> Bool {
+            guard case .found(let data) = store.trustedRead(selfApp: selfApp),
+                  data.count == keyLength || data.count == FloatAPIAppsKey.withGenerationLength else { return false }
+            return store.update(data.prefix(keyLength) + counterBytes(value))
+        }
+        return FloatAPIAppsGeneration(
             read: {
-                switch store.trustedRead() {
-                case .found(let data):
-                    guard data.count == 8 else { return .failed }
-                    return .value(data.reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
-                case .missing: return .missing
-                case .failed: return .failed
+                switch store.trustedRead(selfApp: selfApp) {
+                case .found(let data) where data.count == keyLength:
+                    guard let legacy else { return .missing }
+                    switch legacy.trustedRead(selfApp: selfApp) {
+                    case .missing:
+                        return .missing
+                    case .found(let old) where old.count == 8:
+                        let value = counter(old)
+                        guard write(value) else { return .failed }
+                        legacy.delete()
+                        return .value(value)
+                    case .found, .failed:
+                        return .failed
+                    }
+                case .found(let data) where data.count == FloatAPIAppsKey.withGenerationLength:
+                    return .value(counter(data.suffix(8)))
+                case .found, .failed:
+                    return .failed
+                case .missing:
+                    return .missing
                 }
             },
-            write: { value in
-                let bytes = Data((0..<8).reversed().map { UInt8(truncatingIfNeeded: value >> (UInt64($0) * 8)) })
-                return store.replace(with: bytes) == .added
-            })
+            write: write)
+    }
+
+    static func counter(_ bytes: Data) -> UInt64 { bytes.reduce(UInt64(0)) { $0 << 8 | UInt64($1) } }
+
+    static func counterBytes(_ value: UInt64) -> Data {
+        Data((0..<8).reversed().map { UInt8(truncatingIfNeeded: value >> (UInt64($0) * 8)) })
     }
 }

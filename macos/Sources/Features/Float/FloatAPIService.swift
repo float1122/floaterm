@@ -16,7 +16,7 @@ struct FloatAPIError: Error, Equatable {
     static let badJSON = FloatAPIError(status: 400, code: "bad_json", message: "body must be a JSON object")
     static let unauthorized = FloatAPIError(status: 401, code: "unauthorized", message: "missing, unknown or revoked token")
     static let expired = FloatAPIError(status: 401, code: "token_expired", message: "token expired")
-    static let badHost = FloatAPIError(status: 403, code: "bad_host", message: "Host must be 127.0.0.1 or localhost on the API port")
+    static let badHost = FloatAPIError(status: 403, code: "bad_host", message: "Host must be 127.0.0.1:\(FloatAPIRegistry.port) (connect to 127.0.0.1, not localhost)")
     static let originRefused = FloatAPIError(status: 403, code: "origin_refused", message: "Origin is not allowed for this app")
     static let ownerDenied = FloatAPIError(status: 403, code: "owner_denied", message: "the owner did not allow this call")
     static let notFound = FloatAPIError(status: 404, code: "not_found", message: "no such route or tool")
@@ -127,7 +127,8 @@ final class FloatAPIService {
         /// Asks the owner before a call of a scope that asks every time (FloatAPIRegistry.mustAsk); gets the call's
         /// arguments so the question can say what it will do. `.cannotShow`: the question could not show
         /// everything faithfully (FloatAPIOwnerAsk.summary), so the owner was never asked.
-        var ask: (FloatAPIApp, FloatAPITool, [String: Any], @escaping (FloatAPIOwnerAsk.Verdict) -> Void) -> Void
+        /// The owner question; answers the verdict and the arguments an allowed call runs with.
+        var ask: (FloatAPIApp, FloatAPITool, [String: Any], @escaping (FloatAPIOwnerAsk.Verdict, [String: Any]) -> Void) -> Void
         /// One event-feed record (type, fields). Never request arguments or tool output.
         var audit: (String, [String: Any]) -> Void
         /// Secret registry scrub + text redaction for everything a tool returns.
@@ -264,12 +265,14 @@ final class FloatAPIService {
         }
     }
 
-    /// Strict Host: 127.0.0.1 or localhost on the API port; over the Unix socket also without a port.
+    /// Strict Host: over TCP only 127.0.0.1 on the API port. `localhost` is refused there: a client that uses it
+    /// may reach ::1, where another program can listen if Floaterm could not bind it (review L-A4), so such a
+    /// client fails at once instead of working until the day its token goes elsewhere. Over the Unix socket
+    /// (no address to take) also localhost, with or without the port.
     static func isAllowedHost(_ raw: String?, transport: FloatAPITransport, port: UInt16) -> Bool {
         guard let host = raw?.lowercased(), !host.isEmpty else { return false }
-        let allowed = ["127.0.0.1:\(port)", "localhost:\(port)"]
-        if allowed.contains(host) { return true }
-        return transport == .unix && (host == "localhost" || host == "127.0.0.1")
+        if host == "127.0.0.1:\(port)" { return true }
+        return transport == .unix && ["localhost", "127.0.0.1", "localhost:\(port)"].contains(host)
     }
 
     static func preflight(origin: String, privateNetwork: Bool) -> FloatMobileResponse {
@@ -392,7 +395,7 @@ final class FloatAPIService {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "concurrency")
             return reply(FloatAPIError.rateLimited.response)
         }
-        let run = { [self] in
+        let run = { [self] (args: [String: Any]) in
             deps.execute(tool, args, app) { [self] result in
                 deps.limiter.leave(app: app.id)
                 switch result {
@@ -407,11 +410,11 @@ final class FloatAPIService {
                 }
             }
         }
-        guard asks else { return run() }
-        deps.ask(app, tool, args) { [self] verdict in
+        guard asks else { return run(args) }
+        deps.ask(app, tool, args) { [self] verdict, pinned in
             switch verdict {
             case .allowed:
-                run()
+                run(pinned)
             case .denied:
                 deps.limiter.leave(app: app.id)
                 audit(app: app, tool: tool.name, outcome: "owner_denied", reason: nil)
