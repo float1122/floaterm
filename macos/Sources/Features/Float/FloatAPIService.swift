@@ -23,7 +23,7 @@ struct FloatAPIError: Error, Equatable {
     static let methodNotAllowed = FloatAPIError(status: 405, code: "method_not_allowed", message: "method not allowed")
     static let tooLarge = FloatAPIError(status: 413, code: "too_large", message: "request too large")
     static let tooLongToConfirm = FloatAPIError(status: 413, code: "too_long_to_confirm",
-                                                message: "text the owner must approve is longer than 1000 characters")
+                                                message: "text the owner must approve must be plain and at most 1000 characters (no control, invisible or masked parts)")
     static let unsupportedMedia = FloatAPIError(status: 415, code: "unsupported_media_type", message: "send Content-Type: application/json")
     static let rateLimited = FloatAPIError(status: 429, code: "rate_limited", message: "too many requests")
     static let notAvailable = FloatAPIError(status: 501, code: "not_available", message: "this tool is reserved and not available yet")
@@ -377,7 +377,7 @@ final class FloatAPIService {
             return reply(FloatAPIError.notAvailable.response)
         }
         let asks = dangerous && FloatAPIRegistry.mustAsk(scope: tool.scope, app: app)
-        if asks, FloatAPIOwnerAsk.tooLongToShow(tool: tool.name, args: args) != nil {
+        if asks, FloatAPIOwnerAsk.cannotShow(tool: tool.name, args: args, scrub: deps.scrub) != nil {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
             return reply(FloatAPIError.tooLongToConfirm.response)
         }

@@ -389,15 +389,24 @@ enum FloatAPIOwnerAsk {
         "pane_open": "command", "preset_create": "command",
     ]
 
-    /// Pure: the acted-on argument too long to show whole in the question, if any. Such calls are refused
-    /// before the owner is asked, so nothing can hide past what the question shows.
-    static func tooLongToShow(tool: String, args: [String: Any]) -> String? {
-        guard let key = actedOn[tool], let raw = args[key] as? String, raw.count > shownLimit else { return nil }
-        return key
+    /// Pure: the acted-on argument the question cannot show faithfully, if any: too long to show whole,
+    /// changed by masking, or carrying control, invisible format or bidi characters (only newline, return and
+    /// tab pass). Such calls are refused before the owner is asked, so what is allowed is exactly what runs.
+    static func cannotShow(tool: String, args: [String: Any], scrub: (String) -> String = { $0 }) -> String? {
+        guard let key = actedOn[tool], let raw = args[key] as? String else { return nil }
+        if raw.count > shownLimit || scrub(raw) != raw { return key }
+        let hidden = raw.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .control: return !["\n", "\r", "\t"].contains(scalar)
+            case .format, .lineSeparator, .paragraphSeparator: return true
+            default: return false
+            }
+        }
+        return hidden ? key : nil
     }
 
     /// Pure: what the owner sees before allowing the call — who, which tool, and what it will do: the target
-    /// pane's title and role, the whole text it types, runs or sends (scrubbed; tooLongToShow keeps it short),
+    /// pane's title and role, the whole text it types, runs or sends (cannotShow keeps it short and plain),
     /// the folder and kind of a job, the peer and title of a peer message, the host of a remote call.
     static func summary(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any] = [:], pane: PaneInfo? = nil,
                         scrub: (String) -> String = { $0 }) -> String {
@@ -405,8 +414,12 @@ enum FloatAPIOwnerAsk {
         guard !args.isEmpty else { return lines[0] }
         func head(_ key: String) -> String? {
             guard let raw = args[key] as? String, !raw.isEmpty else { return nil }
+            if actedOn[tool.name] == key {
+                // Return and newline both act as Enter in a pane, so both show as ⏎.
+                return scrub(raw).replacingOccurrences(of: "\r\n", with: " ⏎ ").replacingOccurrences(of: "\r", with: " ⏎ ")
+                    .replacingOccurrences(of: "\n", with: " ⏎ ").replacingOccurrences(of: "\t", with: " ⇥ ")
+            }
             let flat = scrub(raw).replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ⏎ ")
-            if actedOn[tool.name] == key { return flat }
             return flat.count > textHead ? String(flat.prefix(textHead)) + "…" : flat
         }
         func plain(_ key: String) -> String? {

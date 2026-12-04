@@ -77,7 +77,7 @@ Errors other than a tool's own refusal are `{"error": {"code", "message", "scope
 | 404 | `not_found` | No such route, or a tool that is not available over the API |
 | 405 | `method_not_allowed` | |
 | 413 | `too_large` | Head over 8 KB or body over 1 MB |
-| 413 | `too_long_to_confirm` | A call that asks the owner carries text to type, run or send (`text`, `prompt`, `msg`, `command`) over 1000 characters. The question shows that text whole, so longer text is refused before asking |
+| 413 | `too_long_to_confirm` | A call that asks the owner carries text to type, run or send (`text`, `prompt`, `msg`, `command`) over 1000 characters, or with control, invisible or bidi characters, or with parts the secret mask would hide. The question shows that text whole and as is, so anything it cannot show faithfully is refused before asking |
 | 415 | `unsupported_media_type` | Body without `Content-Type: application/json` |
 | 429 | `rate_limited` | Too many requests |
 | 501 | `not_available` | A reserved tool (`messenger_*`) that is not built yet |

@@ -664,6 +664,13 @@ final class FloatAPIServiceTests: XCTestCase {
                        "too_long_to_confirm")
         XCTAssertTrue(f.asked.isEmpty)
         XCTAssertTrue(f.executed.isEmpty)
+        for hidden in ["ls\u{1B}[2K", "echo ok\u{202E}txt.sh", "ls\u{200B}", "say\u{2028}hi"] {
+            XCTAssertEqual(FloatAPIOwnerAsk.cannotShow(tool: "pane_send_text", args: ["text": hidden]), "text", hidden.debugDescription)
+        }
+        XCTAssertEqual(FloatAPIOwnerAsk.cannotShow(tool: "pane_send_text", args: ["text": "use hunter2"],
+                                                   scrub: { $0.replacingOccurrences(of: "hunter2", with: "[masked]") }), "text")
+        XCTAssertNil(FloatAPIOwnerAsk.cannotShow(tool: "pane_send_text", args: ["text": "make\ttest\n"]))
+        XCTAssertTrue(f.asked.isEmpty)
         let fits = String(repeating: "c", count: FloatAPIOwnerAsk.shownLimit)
         XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/pane_send_text", token: token, json: ["pane": "x", "text": fits]))?.status, 200)
         XCTAssertEqual(f.asked, ["pane_send_text"])
@@ -759,6 +766,9 @@ final class FloatAPIOwnerAskTests: XCTestCase {
         let open = FloatAPIOwnerAsk.summary(app: Self.app, tool: try XCTUnwrap(registry.tool(named: "pane_open")),
                                             args: ["command": "make deploy", "folder": "/a/b/site"])
         XCTAssertTrue(open.contains("명령: make deploy"))
+        let typed = FloatAPIOwnerAsk.summary(app: Self.app, tool: try XCTUnwrap(registry.tool(named: "pane_send_text")),
+                                             args: ["text": "ls\rrm x"])
+        XCTAssertTrue(typed.contains("입력: ls ⏎ rm x"), "a bare return shows as Enter")
         XCTAssertTrue(open.contains("폴더: site"))
     }
 }
