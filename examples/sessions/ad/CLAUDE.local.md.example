@@ -1,0 +1,60 @@
+# Ad session: local values (private, not committed)
+
+Copy to `CLAUDE.local.md` next to `CLAUDE.md` and fill every slot.
+Keep secrets out of this file: put paths to secret files, never the values.
+
+## Who
+- `<controller-session>`:
+- How to reach it (socket / tool):
+- Operator's standing rules that override CLAUDE.md (quote + date/source each):
+  -
+
+## Channels
+- `<forbidden-channels>` (never post here):
+- Accounts this session may post to:
+
+## Shared browser
+- `<shared-browser-port>`:
+- `<lock-command>` (wraps every shared-browser command; include the who= label):
+- `<blocked-windows>` (no shared-browser use, local time):
+- `<tunnel-port>` (never use for anything else):
+
+## Login recovery
+- `<login-port>`:
+- `<login-profile-dir>`:
+- `<scripts-dir>`:
+- `<login-script>`:
+- Secret file path the login script reads (path only):
+
+## Generation
+- `<gen-submit-command>`:
+- `<gen-wait-command>`:
+- `<generation-order>` (e.g. stills before clips; holds):
+- `<quota-rule>` (which series uses the shared video quota on which day; reset time):
+- `<heavy-cmd-prefix>` (e.g. `nice -n 19 -threads 2`):
+- `<heavy-cmd-ban-window>`:
+
+## Series
+| Series | Cadence / publish time | Lock file (characters, style) | Plans dir | Queue |
+|---|---|---|---|---|
+| | | | | |
+
+- `<plans-dir>` default:
+- `<series-queue>` default:
+
+## Caption lines
+| Series | Line to put in every caption/description | Link |
+|---|---|---|
+| | | |
+
+## Subagents
+- `<slot-file>`:
+- `<model-plan>` (plan, final review):
+- `<model-mid>` (mid work):
+- `<model-write>` (writing):
+
+## Records
+- `<ledger>`:
+- `<qa-checklist>`:
+- `<light-llm-command>`:
+- Other docs to read when relevant:
