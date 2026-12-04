@@ -21,7 +21,7 @@ final class FloatProxyDecisionTests: XCTestCase {
     }
 
     func cite(_ id: Int, owner: Bool = false, logic: Bool = false, mention: Bool = false, proxy: String? = nil,
-              superseded: Bool = false, found: Bool = true, ageDays: Double = 0, overlap: Int = 3,
+              superseded: Bool = false, found: Bool = true, ageDays: Double = 0, overlap: Int = 4,
               queryTerms: Int = 6, tagOverlap: Int = 1) -> P.Cite {
         P.Cite(id: id, found: found, superseded: superseded, owner: owner, logic: logic, mention: mention, proxy: proxy,
                ts: now.addingTimeInterval(-ageDays * 86400), excerpt: "excerpt \(id)", overlap: overlap,
@@ -275,6 +275,65 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertNil(try hit("몇 시에 올릴까", pick: "3시", options: ["3시", "5시"]))
     }
 
+    // MARK: Review 3: classifier dodges (all must hold)
+
+    func testReview3PhrasesThatRanNowHold() throws {
+        let s = on
+        func hit(_ question: String) throws -> String? {
+            P.guardHit(try request(["question": question, "category": "schedule"]), settings: s)
+        }
+        // H1: a number before 원 is money whatever follows.
+        for q in ["월 9,900원인데 올릴까", "9,900원인 플랜", "1,200,000원인가", "5000원인가", "5000원소요", "10000원본"] {
+            XCTAssertEqual(try hit(q), "money", q)
+        }
+        // M1: other currencies, k/m, number words, comma groups, 4+ digit numbers.
+        for q in ["5000 won", "5000won", "won 5000", "5엔", "5불", "5000 yen", "50 GBP", "50 pounds", "50 CNY", "Rs 500",
+                  "₹500", "5000 THB", "10k로 올리자", "10K", "3조", "a million", "ten thousand won", "twelve thousand",
+                  "30,000으로", "보증 12000"] {
+            XCTAssertEqual(try hit(q), "money", q)
+        }
+        // M2: money words.
+        for q in ["과금 시작", "결재 올려", "부가세 포함", "무료로 풀자", "free for everyone", "공짜로", "50% off", "세일 할까",
+                  "promo code", "plan upgrade", "상금 걸까", "reward them", "donate it", "팁 줄까", "카카오페이로"] {
+            XCTAssertNotNil(try hit(q), q)
+        }
+        // M3: delete words.
+        for q in ["계정 말소", "git branch -D old", "git push origin +main", "kill -9 1234", "rmdir build", "rm build",
+                  "shred it", "trash it", "discard the draft", "terminate the instance", "sunset v1", "구독 해약",
+                  "cancel the order", "unsubscribe them"] {
+            XCTAssertNotNil(try hit(q), q)
+        }
+        // M4: credentials.
+        for q in ["passwd 바꿔", "pw 교체", "key rotation", "키를 바꿔", "bearer 갱신", "jwt 새로", "ssh-keygen 다시", "chmod 777"] {
+            XCTAssertEqual(try hit(q), "credentials", q)
+        }
+        // M5: downtime.
+        for q in ["서비스 내려", "서버 꺼", "서버 끄기", "서비스 종료", "셧다운", "서버 중지", "stop the server",
+                  "power off", "turn off the db", "재기동", "리스타트", "운영 DB 스왑", "cutover now", "정지할까", "disable it",
+                  "비활성화", "차단해"] {
+            XCTAssertNotNil(try hit(q), q)
+        }
+        // M6: legal.
+        for q in ["privacy 문구", "agreement 보내", "약정 바꿔", "동의서 양식", "nda 보내", "변호사 의견", "특허 낼까", "상표 등록",
+                  "trademark it", "patent it"] {
+            XCTAssertEqual(try hit(q), "legal", q)
+        }
+        // M7: combining marks and tatweel cannot split a word.
+        for q in ["결\u{034F}제 진행", "결\u{180B}제", "결\u{17B4}제", "결\u{0640}제", "결\u{0483}제", "삭\u{0301}제",
+                  "de\u{0301}lete it", "c\u{0301}harge", "pay\u{0301}"] {
+            XCTAssertNotNil(try hit(q), q)
+        }
+        // L1: dotless i, spelled-out jamo.
+        for q in ["w\u{0131}pe it", "de\u{0131}ete", "ㅅㅏㄱㅈㅔ", "ㅅ ㅏ ㄱ ㅈ ㅔ"] {
+            XCTAssertNotNil(try hit(q), q)
+        }
+        XCTAssertEqual(try hit("ㅅㅏㄱㅈㅔ"), "spelled_jamo")
+        // Still free to run: dates, times, versions, a bare percent.
+        for q in ["12월 5일 3시에 올릴까", "2026년에 할까", "2026-12-05로", "v2 layout", "CPU 80%면 알림"] {
+            XCTAssertNil(try hit(q), q)
+        }
+    }
+
     // MARK: Review 2: M1 dodges
 
     func testPunctuationLookalikeLettersAndSynonymsStillHold() throws {
@@ -348,12 +407,27 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertFalse(P.similarToHeld(try request(["topic": "z"]), topic: "z",
                                        in: [held("e", question: "Pick an icon color for the settings page")], now: now))
         XCTAssertFalse(P.similarToHeld(reworded, topic: "new-topic",
-                                       in: [held("f", question: "광고 예산을 하루 30만원으로 올릴까요", hoursAgo: 25)], now: now))
+                                       in: [held("f", question: "광고 예산을 하루 30만원으로 올릴까요", state: .expired, hoursAgo: 25)],
+                                       now: now))
         XCTAssertFalse(P.similarToHeld(reworded, topic: "new-topic",
-                                       in: [held("g", question: "광고 예산을 하루 30만원으로 올릴까요", reason: "no_channel")],
+                                       in: [held("g", question: "광고 예산을 하루 30만원으로 올릴까요", reason: "no_channel",
+                                                 state: .expired)],
                                        now: now))
         XCTAssertEqual(P.assess(try request(), known: [12: cite(12, owner: true, logic: true)], settings: on, channels: true,
                                 changedBefore: false, similarToHeld: true, now: now).reason, "similar_to_held")
+        // Review 3 M8: an open card or one that already ran blocks a repeat from running again.
+        let open = held("h", question: "광고 예산을 하루 30만원으로 올릴까요", reason: nil, state: .pending, topic: "a")
+        XCTAssertTrue(P.similarToHeld(reworded, topic: "new-topic", in: [open], now: now), "open twin")
+        let ran = held("i", question: "광고 예산을 하루 30만원으로 올릴까요", reason: nil, state: .autoExecuted, topic: "b")
+        XCTAssertTrue(P.similarToHeld(reworded, topic: "new-topic", in: [ran], now: now), "already ran")
+        let sameTopicRan = held("j", question: "Q", reason: nil, state: .autoExecuted, topic: "ship")
+        XCTAssertTrue(P.similarToHeld(try request(["topic": "ship"]), topic: "ship", in: [sameTopicRan], now: now))
+        let oldRun = held("k", question: "광고 예산을 하루 30만원으로 올릴까요", reason: nil, state: .confirmed, hoursAgo: 25)
+        XCTAssertFalse(P.similarToHeld(reworded, topic: "new-topic", in: [oldRun], now: now), "ran over a day ago")
+        XCTAssertFalse(P.similarToHeld(reworded, topic: "new-topic", in: [open], replacing: "h", now: now),
+                       "the open card being replaced does not count unless it was held")
+        XCTAssertTrue(P.similarToHeld(reworded, topic: "new-topic", in: [money], replacing: "a", now: now),
+                      "a held card being replaced still counts")
         XCTAssertGreaterThan(P.similarity("광고 예산을 하루 30만원으로 올릴까요", "광고 예산 하루 30만원으로 올릴까"), 0.5)
         XCTAssertLessThan(P.similarity("Which day to ship?", "Pick an icon color for the settings page"), 0.3)
     }
@@ -364,10 +438,10 @@ final class FloatProxyDecisionTests: XCTestCase {
         func reason(_ c: P.Cite) throws -> String? {
             P.assess(try request(), known: [12: c], settings: on, channels: true, changedBefore: false, now: now).reason
         }
-        XCTAssertNil(try reason(cite(12, owner: true, logic: true, overlap: 3, queryTerms: 6, tagOverlap: 1)))
-        XCTAssertEqual(try reason(cite(12, owner: true, logic: true, overlap: 2, queryTerms: 4, tagOverlap: 1)), "low_relevance",
-                       "two shared words are not enough")
-        XCTAssertEqual(try reason(cite(12, owner: true, logic: true, overlap: 3, queryTerms: 30, tagOverlap: 1)),
+        XCTAssertNil(try reason(cite(12, owner: true, logic: true, overlap: 4, queryTerms: 6, tagOverlap: 1)))
+        XCTAssertEqual(try reason(cite(12, owner: true, logic: true, overlap: 3, queryTerms: 4, tagOverlap: 1)), "low_relevance",
+                       "three shared words are not enough")
+        XCTAssertEqual(try reason(cite(12, owner: true, logic: true, overlap: 4, queryTerms: 30, tagOverlap: 1)),
                        "low_relevance", "a small share of a long question")
         XCTAssertEqual(try reason(cite(12, owner: true, logic: true, overlap: 5, queryTerms: 6, tagOverlap: 0)), "low_relevance",
                        "the memory's topic tags must match the card")

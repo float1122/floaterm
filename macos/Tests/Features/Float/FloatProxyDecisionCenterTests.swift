@@ -63,7 +63,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    func logicCite(_ id: Int, overlap: Int = 3, superseded: Bool = false) -> P.Cite {
+    func logicCite(_ id: Int, overlap: Int = 4, superseded: Bool = false) -> P.Cite {
         P.Cite(id: id, found: true, superseded: superseded, owner: true, logic: true, mention: false, proxy: nil, ts: clock,
                excerpt: "Ship on Monday, never on Friday", overlap: overlap, queryTerms: 4, tagOverlap: 1)
     }
@@ -360,19 +360,20 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         // A hold word added before the deadline.
         settings.enabled = true
         c = center()
-        _ = try decide(c, ["topic": "b"])
-        settings.keywords = ["monday"]
+        _ = try decide(c, ["topic": "b", "question": "Icon color for the settings page?", "options": ["Blue", "Green"],
+                           "pick": "Blue", "category": "design"])
+        settings.keywords = ["blue"]
         clock = clock.addingTimeInterval(300)
         c.tick()
         XCTAssertEqual(c.record("pd-2")?.state, .held)
         XCTAssertEqual(c.record("pd-2")?.holdReason, "category:custom")
 
         // The cited owner memory was superseded before the deadline.
-        // (Another question: the same one as the card just held would hold at once as similar_to_held.)
+        // (Another question: one like an open or held card would hold at once as similar_to_held.)
         settings.keywords = []
         c = center()
-        let out = try decide(c, ["topic": "c", "question": "Icon color for the settings page?", "options": ["Blue", "Green"],
-                                 "pick": "Blue", "category": "design"])
+        let out = try decide(c, ["topic": "c", "question": "Font for the docs site?", "options": ["Serif", "Sans"],
+                                 "pick": "Serif", "category": "design"])
         XCTAssertEqual(out["mode"] as? String, "auto")
         known?[12] = logicCite(12, superseded: true)
         clock = clock.addingTimeInterval(300)
@@ -420,8 +421,18 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         let c = center()
         _ = try decide(c, ["timeout_min": 1])
         XCTAssertEqual(c.record("pd-1")?.deadline, clock.addingTimeInterval(600))
-        _ = try decide(c, ["topic": "longer", "timeout_min": 30])
+        _ = try decide(c, ["topic": "longer", "timeout_min": 30, "question": "Icon color for the settings page?",
+                           "options": ["Blue", "Green"], "pick": "Blue", "category": "design"])
         XCTAssertEqual(c.record("pd-2")?.deadline, clock.addingTimeInterval(1800))
+    }
+
+    func testTheSameQuestionWhileTheFirstIsOpenHolds() throws {
+        let c = center()
+        _ = try decide(c)
+        XCTAssertNotNil(c.record("pd-1")?.deadline)
+        _ = try decide(c, ["topic": "again"])
+        XCTAssertNil(c.record("pd-2")?.deadline, "a twin of an open card never runs on its own")
+        XCTAssertEqual(c.record("pd-2")?.holdReason, "similar_to_held")
     }
 
     // MARK: H4 card

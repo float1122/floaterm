@@ -215,7 +215,8 @@ final class FloatProxyDecisionCenter {
             // A held card replaced (same topic) or reworded (new topic) holds too.
             let a = P.assess(request, known: known, settings: settings, channels: channels,
                              changedBefore: P.changedBefore(topic: topic, in: all),
-                             similarToHeld: P.similarToHeld(request, topic: topic, in: all, now: now), now: now)
+                             similarToHeld: P.similarToHeld(request, topic: topic, in: all, replacing: replaced?.id,
+                                                            now: now), now: now)
             var excerpts: [Int: String] = [:]
             for cite in a.kept { excerpts[cite.id] = cite.excerpt }
             let record = P.Record(id: deps.makeID(), question: request.question, choices: request.options,
@@ -487,7 +488,9 @@ final class FloatProxyDecisionCenter {
             }
             // Quiet hours began while the cites were read: the next tick pauses it.
             if P.isQuiet(now, settings: settings) { return }
-            let a = P.assess(P.request(of: r), known: known, settings: settings, channels: true,
+            // The owner must still be reachable now (phone unpaired or bot gone since posting → hold).
+            let channels = self.deps.channel.isReachable || self.deps.phonePaired()
+            let a = P.assess(P.request(of: r), known: known, settings: settings, channels: channels,
                              changedBefore: history.changed, similarToHeld: history.similar, now: now)
             if let reason = a.reason {
                 self.hold(r.id, by: "timer", reason: reason)

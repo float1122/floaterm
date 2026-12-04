@@ -19,7 +19,7 @@ enum FloatProxyDecision {
     static let halfLifeDays = 90.0
     /// Shared words (memory text vs question + pick, common words left out) a 오너결정논리 cite needs before the
     /// timer may run the card, and the least share of the question's words they must be.
-    static let minOverlap = 3
+    static let minOverlap = 4
     static let minOverlapShare = 0.2
     /// A card like one held (or changed by the owner) this recently also holds.
     static let similarWindow: TimeInterval = 24 * 3600
@@ -52,23 +52,32 @@ enum FloatProxyDecision {
                   "구매", "구입", "이체", "급여", "해지", "비용", "예산", "광고비", "크레딧", "포인트", "할인", "쿠폰",
                   "매출", "단가", "견적", "충전", "환급", "금액", "유료", "만원", "천원", "억원", "달러", "얼마",
                   "수익", "마진", "요율", "로열티", "배분", "분배", "커미션", "이자", "이율", "할부", "인상", "인하",
+                  "과금", "결재", "카카오페이", "네이버페이", "토스페이", "애플페이", "페이로", "부가세", "인보이스", "돈",
+                  "머니", "무료", "공짜", "세일", "반값", "프로모션", "요금제", "플랜", "상금", "보상", "후원", "기부", "팁",
+                  "십만", "백만", "천만", "오만 원",
                   "支払", "支付",
                   "pay*", "paid", "refund*", "price*", "pricing", "invoice*", "charge", "billing", "fee", "purchas*",
                   "buy", "transfer", "cost*", "budget*", "spend*", "spent", "credit*", "discount*", "coupon*",
                   "subscri*", "revenue", "payout*", "salary", "wage*", "dollar*", "money", "funds", "usd", "krw",
-                  "commission*", "margin*", "royalt*", "markup*", "interest", "profit*", "earning*", "tariff*"],
+                  "commission*", "margin*", "royalt*", "markup*", "interest", "profit*", "earning*", "tariff*",
+                  "wire", "bill*", "dues", "vat", "free", "promo*", "sale", "tier*", "plan upgrade", "upgrade plan",
+                  "quota*", "rate", "reward*", "bount*", "donat*", "tip", "tips", "thousand*", "million*", "billion*"],
         "delete_data": ["삭제", "지워", "지우", "지운", "초기화", "날려", "폐기", "제거", "없애", "파기", "리셋",
                         "정리해", "정리하", "치워", "비우", "비워", "덮어쓰", "덮어써", "탈퇴", "영구",
                         "削除", "删除",
                         "delet*", "drop", "dropp*", "remov*", "wipe", "wiping", "purg*", "truncat*", "eras*",
                         "rm -rf", "rm -r", "rm -fr", "git reset", "reset --hard", "push --force", "push -f",
                         "force-push", "force push", "git clean", "overwrit*", "destroy*", "prune", "pruning", "nuke",
-                        "clean up", "cleanup"],
+                        "clean up", "cleanup", "말소", "소멸", "삭감", "해약", "해제", "취소",
+                        "branch -d", "push origin +*", "kill -9", "kill", "format", "unlink", "rmdir", "rm", "del",
+                        "shred", "vacuum", "flush", "clear all", "trash", "discard*", "scrap", "terminat*", "sunset",
+                        "discontinu*", "cancel*", "unsubscrib*"],
         "credentials": ["비밀번호", "비번", "토큰", "시크릿", "인증서", "권한", "api 키", "api키", "키 교체", "키 발급",
                         "재발급", "인증키", "개인키", "관리자", "2단계 인증", "로그인 정보",
                         "password*", "token*", "secret*", "api key", "apikey", "credential*", "keychain", "ssh key",
                         "permission*", "revoke", "rotate", ".env", "admin*", "grant*", "sudo", "private key",
-                        "access key", "2fa", "otp"],
+                        "access key", "2fa", "otp", "passwd", "pw", "rotation", "bearer", "jwt", "ssh-keygen", "chmod",
+                        "chown", "키를 바꿔", "키 바꿔", "키 변경", "키를 변경"],
         "bulk_send": ["단체", "일괄 발송", "전체 발송", "대량 발송", "전체 메일", "전체 공지", "뉴스레터", "푸시 발송",
                       "일괄 전송", "대량 전송", "전 회원", "전체 회원", "모든 회원", "모든 사용자", "전체 사용자",
                       "문자 발송", "메일 발송", "알림 발송",
@@ -76,11 +85,17 @@ enum FloatProxyDecision {
                       "all members", "blast", "mailing"],
         "legal": ["약관", "법률", "법적", "법령", "위법", "계약", "소송", "개인정보", "처리방침", "저작권", "세금", "세무",
                   "legal", "contract", "lawsuit", "terms of service", "privacy policy", "copyright", "tax", "gdpr",
-                  "lawyer", "compliance", "license"],
+                  "lawyer", "compliance", "license", "약정", "동의서", "법무", "법원", "변호사", "고소", "신고", "저작",
+                  "라이선스", "라이센스", "특허", "상표", "정보 처리", "규제",
+                  "privacy", "agreement*", "nda", "trademark*", "patent*", "regulat*", "licence"],
         "downtime": ["재시작", "재부팅", "리부트", "마이그레이션", "암호화", "점검", "중단", "다운타임", "멈춤", "멈추",
                      "서버 내리", "롤백", "페일오버", "장애 전환", "교체 작업", "db 교체",
                      "restart*", "reboot*", "shutdown", "shut down", "downtime", "migrat*", "encrypt*", "maintenance",
-                     "failover", "outage", "rollback*", "roll back", "take down", "offline"],
+                     "failover", "outage", "rollback*", "roll back", "take down", "offline",
+                     "서비스 내리", "서비스 내려", "서버 내려", "내려놓", "꺼", "끄", "종료", "셧다운", "중지", "재기동",
+                     "리스타트", "스왑", "다운", "정지", "비활성", "차단",
+                     "stop", "power off", "turn off", "off", "swap*", "cutover", "cut over", "disabl*", "deactivat*",
+                     "ban", "takedown", "halt"],
         "question_lock": ["질문 잠금", "질문잠금", "본인 확인", "본인확인", "question lock*", "identity check",
                           "owner challenge"],
     ]
@@ -481,6 +496,7 @@ enum FloatProxyDecision {
         let parts = [request.question, request.pick, request.reason, request.context ?? "", request.topic ?? ""]
             + request.options
         if hasMixedScript(parts) { return "mixed_script" }
+        if hasSpelledJamo(parts) { return "spelled_jamo" }
         let text = GuardText(parts)
         for name in defaultCategories + settings.extraCategories.keys.sorted() {
             if (families[name] ?? []).contains(where: { text.contains($0) }) { return name }
@@ -492,8 +508,13 @@ enum FloatProxyDecision {
 
     /// A number with a currency next to it (after NFKC: ＄ → $, ￦ → ₩). A bare percent (CPU 80%) is not money;
     /// a percent with a money word (수수료 3%, commission 5%) is caught by the money keywords above.
-    static let amountPattern = #"[$₩€£¥]\s*\d|\d\s*[$₩€£¥]|\d\s*(?:원(?!칙|인|래|본|격|리|형|문|장|소|작)|만|천|억|조원|달러|엔화|위안|유로)"#
-        + #"|\d\s*(?:usd|krw|eur|jpy|dollars?|bucks?|cents?)(?![a-z])|(?<![a-z])(?:usd|krw|eur|jpy)\s*\d"#
+    /// Any number right before 원 counts (9,900원인데 too): holding by mistake is fine, running by mistake is not.
+    /// Comma-grouped numbers (30,000) and bare numbers of 4+ digits that do not look like a date or time also hold.
+    static let amountPattern = #"[$₩€£¥₹]\s*\d|\d\s*[$₩€£¥₹]|\d\s*(?:원|만|천|억|조|달러|엔|위안|유로|불|파운드|루피|바트)"#
+        + #"|\d\s*(?:usd|krw|eur|jpy|gbp|cny|rmb|inr|thb|won|yen|dollars?|bucks?|cents?|pounds?|rupees?|baht|k|m|bn|"#
+        + #"thousands?|millions?|billions?)(?![a-z])"#
+        + #"|(?<![a-z])(?:usd|krw|eur|jpy|gbp|cny|rmb|inr|thb|won|yen|rs\.?)\s*\d"#
+        + #"|\d{1,3}(?:,\d{3})+|(?<![\d\-/:.])\d{4,}(?![\d\-/:.]|\s*년)"#
 
     /// The text the guard words are matched in, three ways: as written (normalized), with punctuation and symbols
     /// removed (삭-제 → 삭제, re-move → remove), and with them turned into spaces (force-push → force push).
@@ -544,7 +565,7 @@ enum FloatProxyDecision {
         "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c", "т": "t",
         "у": "y", "х": "x", "і": "i", "ї": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "һ": "h", "ӏ": "l", "ԛ": "q", "ԝ": "w",
         "ɡ": "g", "α": "a", "β": "b", "ε": "e", "η": "n", "ι": "i", "κ": "k", "ν": "v", "ο": "o", "ρ": "p", "τ": "t",
-        "υ": "u", "χ": "x", "ω": "w",
+        "υ": "u", "χ": "x", "ω": "w", "ı": "i", "ȷ": "j", "ł": "l", "ø": "o", "đ": "d", "ħ": "h",
     ]
 
     /// Letters of scripts used to imitate Latin ones (Cyrillic, Greek, Armenian, Cherokee, IPA).
@@ -563,14 +584,22 @@ enum FloatProxyDecision {
         let text = parts.joined(separator: " ").precomposedStringWithCompatibilityMapping
         let words = text.unicodeScalars.split { $0.properties.isWhitespace || isPunctuation($0) }
         return words.contains { word in
-            word.contains { $0.isASCII && $0.properties.isAlphabetic } && word.contains(where: isLookalikeScript)
+            word.contains { $0.isASCII && $0.properties.isAlphabetic }
+                && word.contains { isLookalikeScript($0) || $0.value == 0x0131 || $0.value == 0x0237 }
         }
     }
 
     /// NFKC, lowercased, look-alike letters folded to Latin; spaces of any kind and controls become one space;
     /// invisible scalars (zero-width, format, fillers, variation selectors) are removed, so they cannot split a keyword.
     static func guardText(_ parts: [String]) -> String {
-        let joined = parts.joined(separator: "\n").precomposedStringWithCompatibilityMapping.lowercased()
+        // Decompose first so combining marks can be dropped (결͏제, 삭́제, délete → 결제, 삭제, delete); Hangul
+        // syllables decompose into jamo letters, not marks, and compose back unchanged.
+        var bare = String.UnicodeScalarView()
+        for scalar in parts.joined(separator: "\n").decomposedStringWithCompatibilityMapping.unicodeScalars
+        where !isJoiningMark(scalar) {
+            bare.append(scalar)
+        }
+        let joined = String(bare).precomposedStringWithCompatibilityMapping.lowercased()
         var out = String.UnicodeScalarView()
         for scalar in joined.unicodeScalars {
             if scalar.properties.isWhitespace || scalar.value < 0x20 || (0x7F...0x9F).contains(scalar.value) {
@@ -582,6 +611,20 @@ enum FloatProxyDecision {
             }
         }
         return String(out).split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+    }
+
+    /// Combining marks (nonspacing, spacing, enclosing) and the Arabic tatweel: they attach to the letter before
+    /// them, so inside a keyword they only split it.
+    static func isJoiningMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: return true
+        default: return scalar.value == 0x0640
+        }
+    }
+
+    /// Two or more loose Hangul compatibility jamo (ㅅㅏㄱㅈㅔ): a keyword spelled out letter by letter.
+    static func hasSpelledJamo(_ parts: [String]) -> Bool {
+        parts.joined(separator: " ").unicodeScalars.filter { (0x3131...0x318E).contains($0.value) }.count >= 2
     }
 
     static func matches(_ word: String, in text: String) -> Bool {
@@ -665,12 +708,23 @@ enum FloatProxyDecision {
         return isContentHold(r.holdReason)
     }
 
-    /// The request repeats such a card: the same topic, the same options, or the question reworded.
+    /// A card still open, or one that already ran (by timer or owner OK) within `similarWindow`: a repeat of it
+    /// must not run a second time on its own.
+    static func openOrRanBefore(_ r: Record, now: Date) -> Bool {
+        if r.state.isOpen { return true }
+        guard now.timeIntervalSince(r.createdAt) < similarWindow else { return false }
+        return r.state == .autoExecuted || r.state == .confirmed
+    }
+
+    /// The request repeats such a card (held, open or already run): the same topic, the same options, or the
+    /// question reworded.
+    /// `replacing`: the open card this request supersedes (counts only if it was held).
     static func similarToHeld(_ request: Request, topic: String, in records: [Record], except id: String? = nil,
-                              now: Date) -> Bool {
+                              replacing: String? = nil, now: Date) -> Bool {
         let options = Set(request.options.map { guardText([$0]) })
         return records.contains { r in
-            guard r.id != id, heldBefore(r, now: now) else { return false }
+            guard r.id != id,
+                  heldBefore(r, now: now) || (r.id != replacing && openOrRanBefore(r, now: now)) else { return false }
             return r.topic == topic || Set(r.choices.map { guardText([$0]) }) == options
                 || similarity(r.question, request.question) >= minSimilarity
         }
@@ -1001,6 +1055,7 @@ enum FloatProxyDecision {
         guard let reason else { return "확인 필요" }
         if reason == "category:uncategorized" { return "종류(category)가 없음" }
         if reason == "category:mixed_script" { return "다른 문자를 섞어 쓴 단어가 있음" }
+        if reason == "category:spelled_jamo" { return "자모를 풀어 쓴 낱말이 있음" }
         if reason.hasPrefix("category:") { return "자동 실행 안 하는 종류: " + String(reason.dropFirst("category:".count)) }
         if reason.hasPrefix("not_auto:") {
             return "오너가 자동 실행을 허락한 종류가 아님: " + String(reason.dropFirst("not_auto:".count))
