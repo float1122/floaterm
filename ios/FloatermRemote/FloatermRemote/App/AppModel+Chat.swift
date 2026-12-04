@@ -14,9 +14,7 @@ extension AppModel {
             self.avatar = avatar.current
             avatars = avatar.generations
             await loadPractice()
-            // Reconnected: messages that only timed out go out again (offline queue, §10.8).
-            if queue.renewTimedOut(now: Date()) { saveQueue() }
-            await flushQueue()
+            await resumeQueueAfterReconnect()
             ackShown()
         } catch {
             chatProblem = Self.describe(error)
@@ -111,23 +109,43 @@ extension AppModel {
         return true
     }
 
+    /// On (re)connect: sends only what is still pending. Failed items, timed out or not, stay failed: every
+    /// send asks for Face ID, so they wait for the owner's tap (「다시 보내기」 or 재시도).
+    func resumeQueueAfterReconnect() async {
+        await flushQueue()
+    }
+
+    /// 「못 보낸 글 N개 — 다시 보내기」: the owner's one tap renews every timed-out item under 24 h and sends them.
+    func resendTimedOut() async {
+        guard sendBlock == nil, queue.renewTimedOut(now: Date()) else { return }
+        saveQueue()
+        await flushQueue()
+    }
+
+    /// How a queued item goes out: the injected sender in tests, otherwise the client's signed send.
+    private func chatSender() -> ((ChatQueue.Item) async throws -> RemoteChatMessage)? {
+        if let sendChatItem { return sendChatItem }
+        guard let client else { return nil }
+        return { item in try await client.sendChat(item) }
+    }
+
     func flushQueue() async {
         queue.expireFiles(now: Date())
         queue.failTimedOut(now: Date())
         saveQueue()
-        guard !fakeData, !sending, client != nil, link == .connected else { return }
+        guard !fakeData, !sending, chatSender() != nil, link == .connected else { return }
         sending = true
         defer { sending = false }
         // Re-read the queue (and the client) each turn so a message added while an earlier one is in flight
         // still goes out. A failed item waits for the owner and does not hold back the ones after it; stop
         // when the link drops. Each attempt is bounded, so one that never ends cannot hold the queue.
-        while link == .connected, let client, let item = queue.due(now: Date()).first,
+        while link == .connected, let send = chatSender(), let item = queue.due(now: Date()).first,
               let attempt = queue.begin(item.clientID, now: Date()) {
             inFlight = item.clientID
             saveQueue()
             do {
                 _ = try await ChatQueue.withDeadline(ChatQueue.timeout(for: item)) { [weak self] in
-                    let stored = try await client.sendChat(item)
+                    let stored = try await send(item)
                     // Recorded here so a success that arrives after the deadline still counts:
                     // delivered is delivered, even if the attempt was already marked timed out.
                     self?.delivered(stored, clientID: item.clientID)
@@ -153,7 +171,7 @@ extension AppModel {
 
     /// Writes the queue off the main actor (it can hold hundreds of MB of attachments). Nothing in fake mode.
     func saveQueue() {
-        if !fakeData { queue.saveInBackground() }
+        if !fakeData { queue.saveInBackground(to: queueFile) }
     }
 
     /// Marks pending messages that ran past the send timeout as failed (called by the chat screen's timer).

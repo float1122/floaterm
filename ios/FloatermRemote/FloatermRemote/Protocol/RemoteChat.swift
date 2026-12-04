@@ -41,8 +41,25 @@ struct RemoteChatMessage: Identifiable, Equatable {
     /// The app's name, from "app:<name>".
     var appName: String? {
         guard isApp, let source, source.hasPrefix("app:") else { return nil }
-        let name = source.dropFirst(4)
-        return name.isEmpty ? nil : String(name)
+        return Self.displayName(source.dropFirst(4))
+    }
+
+    static let appNameLimit = 32
+
+    /// An app's own name, made safe to show: control, format (bidi overrides and isolates included) and
+    /// line/paragraph separator characters removed, outer spaces trimmed, at most `appNameLimit` characters.
+    static func displayName<S: StringProtocol>(_ raw: S) -> String? {
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: continue
+            default: break
+            }
+            if (0x202A...0x202E).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value) { continue }
+            scalars.append(scalar)
+        }
+        let name = String(String(scalars).trimmingCharacters(in: .whitespaces).prefix(appNameLimit))
+        return name.isEmpty ? nil : name
     }
 
     init(id: String, from: String, ts: String, text: String, replyTo: String? = nil, state: String = "sent", clientID: String? = nil) {
@@ -223,8 +240,10 @@ extension RemoteClient {
 /// order when the Mac is reachable; the Mac drops repeats. Items older than 24 h are not sent silently.
 /// A send attempt that gets no answer within its timeout (counted from when it was picked), or whose send
 /// failed, marks the item failed; it waits for the owner to retry or delete it and does not hold back the
-/// items after it. Items that only timed out go out again by themselves on the next reconnect.
-/// Stored with complete file protection (encrypted while the phone is locked).
+/// items after it. A failed item is never sent again without an owner tap: neither a reconnect nor a relaunch
+/// renews it, because every send is signed with the Face ID key. Items that only timed out can all be resent
+/// with one tap (「못 보낸 글 N개 — 다시 보내기」); each failed item also has its own 재시도.
+/// Stored with complete file protection (encrypted while the phone is locked) and excluded from backups.
 struct ChatQueue: Equatable {
     static let staleAfter: TimeInterval = 24 * 3600
     /// Longer than one request with a session reopen (two 15 s transport waits) plus a Face ID prompt.
@@ -233,7 +252,8 @@ struct ChatQueue: Equatable {
     static let uploadBytesPerSecond: Double = 100_000
 
     enum FailReason: String, Codable, Equatable {
-        /// No answer in time, the connection broke or the Mac had a passing error: sent again on reconnect.
+        /// No answer in time, the connection broke or the Mac had a passing error: offered in the one-tap
+        /// 「다시 보내기」 bar. Never resent without that tap.
         case timeout
         /// The Mac refused it, or Face ID was cancelled or failed: waits for the owner.
         case rejected
@@ -256,7 +276,8 @@ struct ChatQueue: Equatable {
     /// Only errors that say "it may not have arrived, try again later" are `.timeout`: transport failures,
     /// network errors, an attempt past its limit, a 5xx from the Mac, and an unreadable answer (the Mac may
     /// have stored it; the clientID drops a repeat). Everything else — 4xx, refusals, Face ID cancel or
-    /// failure, a wrong Mac — is `.rejected`, so nothing re-prompts Face ID on its own.
+    /// failure, a wrong Mac — is `.rejected`. Either way the item stays failed until the owner taps: a
+    /// `.timeout` item may be resent from the one-tap bar, a `.rejected` one only by its own 재시도.
     static func failReason(_ error: Error) -> FailReason {
         switch error {
         case is RemoteTransportError, is AttemptTimedOut: return .timeout
@@ -421,17 +442,18 @@ struct ChatQueue: Equatable {
         Self.clearAttempt(&items[index])
     }
 
-    /// On reconnect: items that only timed out and are younger than a day are pending again (offline queue).
-    /// Items the Mac refused, or whose reason is unknown, still wait for the owner. Returns whether anything changed.
+    /// Failed items that only timed out and are younger than a day: what the 「다시 보내기」 bar offers.
+    func resendable(now: Date) -> [Item] {
+        items.filter { $0.failReason == .timeout && now.timeIntervalSince($0.createdAt) < Self.staleAfter }
+    }
+
+    /// Only after the owner taps 「다시 보내기」: every `resendable` item is pending again (age kept, so the
+    /// 24 h limit still applies). Refused items and unknown reasons stay failed. Returns whether anything changed.
     @discardableResult
     mutating func renewTimedOut(now: Date) -> Bool {
-        var changed = false
-        for index in items.indices where items[index].failReason == .timeout
-            && now.timeIntervalSince(items[index].createdAt) < Self.staleAfter {
-            Self.clearAttempt(&items[index])
-            changed = true
-        }
-        return changed
+        let ids = Set(resendable(now: now).map(\.clientID))
+        for index in items.indices where ids.contains(items[index].clientID) { Self.clearAttempt(&items[index]) }
+        return !ids.isEmpty
     }
 
     private static func clearAttempt(_ item: inout Item) {
@@ -477,5 +499,11 @@ struct ChatQueue: Equatable {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        // Unsent messages and attachment bytes stay on this phone only: set after every write, since an
+        // atomic write replaces the file and its resource values.
+        var file = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? file.setResourceValues(values)
     }
 }

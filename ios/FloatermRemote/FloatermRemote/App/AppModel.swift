@@ -71,6 +71,10 @@ final class AppModel: ObservableObject {
     var sending = false
     /// The clientID whose send request is running right now, if any (it cannot be deleted meanwhile).
     @Published var inFlight: String?
+    /// Where the send queue is saved; replaced in tests.
+    var queueFile = ChatQueue.file
+    /// Sends one queued item (signed with the Face ID key); replaced in tests. Nil: the client's `sendChat`.
+    var sendChatItem: ((ChatQueue.Item) async throws -> RemoteChatMessage)?
 
     private(set) var client: RemoteClient?
     /// Removes the stored pairing and keys; replaced in tests.

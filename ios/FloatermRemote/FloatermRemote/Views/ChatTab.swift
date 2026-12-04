@@ -154,6 +154,21 @@ struct ConversationView: View {
                 try? await Task.sleep(for: .milliseconds(300))
                 results = await model.search(query)
             }
+            // Timed-out messages never go out on their own (each send asks for Face ID): one tap resends them all.
+            let resendable = model.queue.resendable(now: Date()).count
+            if resendable > 0 {
+                Button {
+                    Task { await model.resendTimedOut() }
+                } label: {
+                    Label("못 보낸 글 \(resendable)개 — 다시 보내기", systemImage: "arrow.clockwise")
+                        .font(.footnote.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.sendBlock != nil)
+                .padding(.horizontal)
+                .padding(.vertical, 4)
+            }
             Composer(draft: $draft, replyTo: $replyTo, dictation: dictation) {
                 if model.send(draft, replyTo: replyTo?.id) {
                     draft = ""

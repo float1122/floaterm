@@ -324,7 +324,7 @@ final class ChatAttemptTests: XCTestCase {
         XCTAssertEqual(queue.items[0].failReason, .rejected)
     }
 
-    func testReconnectRenewsTimedOutItemsButNotRejectedOrDayOldOnes() throws {
+    func testOneTapRenewsTimedOutItemsButNotRejectedOrDayOldOnes() throws {
         var queue = ChatQueue()
         _ = queue.add(text: "old", replyTo: nil, now: start, clientID: "c0")
         _ = queue.begin("c0", now: start)
@@ -337,6 +337,8 @@ final class ChatAttemptTests: XCTestCase {
         queue.fail("c2", attempt: refused, reason: .rejected, now: now)
         queue.failTimedOut(now: now.addingTimeInterval(ChatQueue.sendTimeout))
         XCTAssertEqual(queue.items.map(\.failReason), [.timeout, .timeout, .rejected])
+        XCTAssertEqual(queue.resendable(now: now.addingTimeInterval(ChatQueue.sendTimeout + 1)).map(\.clientID), ["c1"],
+                       "what the 「다시 보내기」 bar counts")
 
         XCTAssertTrue(queue.renewTimedOut(now: now.addingTimeInterval(ChatQueue.sendTimeout + 1)))
         XCTAssertFalse(queue.items[1].failed)
@@ -406,7 +408,7 @@ final class ChatFailureReasonTests: XCTestCase {
         XCTAssertEqual(queue.items[0].failedAt, late, "a late timeout changes nothing")
         queue.fail("c1", attempt: attempt, reason: .rejected, now: late.addingTimeInterval(2))
         XCTAssertEqual(queue.items[0].failReason, .rejected)
-        XCTAssertFalse(queue.renewTimedOut(now: late.addingTimeInterval(3)), "refused: not resent on reconnect")
+        XCTAssertFalse(queue.renewTimedOut(now: late.addingTimeInterval(3)), "refused: not in the one-tap resend")
     }
 
     func testUnknownFailReasonDoesNotBreakTheSavedQueue() throws {
@@ -476,6 +478,106 @@ final class ChatDeadlineTests: XCTestCase {
         }
         try await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertTrue(recorded, "the abandoned attempt finishes and records its own success")
+    }
+}
+
+/// Security review: no send (so no Face ID prompt) without an owner tap, backups, app names.
+@MainActor
+final class ChatOwnerTapTests: XCTestCase {
+    private var files: [URL] = []
+
+    override func tearDown() {
+        files.forEach { try? FileManager.default.removeItem(at: $0.deletingLastPathComponent()) }
+        super.tearDown()
+    }
+
+    /// A real (not fake-data) model whose sends are counted instead of signed, saving to a temp file.
+    private func model(sent: @escaping (String) -> Void) -> AppModel {
+        let defaults = UserDefaults(suiteName: "owner-tap-\(UUID().uuidString)")!
+        let model = AppModel(arguments: defaults)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("tap-\(UUID().uuidString)/chat-queue.json")
+        files.append(url)
+        model.queueFile = url
+        model.queue = ChatQueue()
+        model.link = .connected
+        model.sendChatItem = { item in
+            sent(item.clientID)
+            return RemoteChatMessage(id: "a-" + item.clientID, from: "owner", ts: "", text: item.text, clientID: item.clientID)
+        }
+        return model
+    }
+
+    func testReconnectNeverSendsTimedOutItemsUntilTheOwnerTaps() async throws {
+        var sent: [String] = []
+        let model = model { sent.append($0) }
+        let now = Date()
+        _ = model.queue.add(text: "timed out", replyTo: nil, now: now, clientID: "c1")
+        _ = model.queue.add(text: "refused", replyTo: nil, now: now, clientID: "c2")
+        _ = model.queue.begin("c1", now: now)
+        let refused = try XCTUnwrap(model.queue.begin("c2", now: now))
+        model.queue.fail("c2", attempt: refused, reason: .rejected, now: now)
+        model.checkSendTimeouts(now: now.addingTimeInterval(ChatQueue.sendTimeout + 1))
+        XCTAssertEqual(model.queue.items[0].failReason, .timeout)
+
+        await model.resumeQueueAfterReconnect()
+        await model.resumeQueueAfterReconnect()
+        XCTAssertEqual(sent, [], "a reconnect never signs and sends a failed item on its own")
+        XCTAssertTrue(model.queue.items.allSatisfy(\.failed))
+
+        await model.resendTimedOut()
+        XCTAssertEqual(sent, ["c1"], "the owner's tap sends the timed-out one only")
+        XCTAssertEqual(model.queue.items.map(\.clientID), ["c2"])
+        XCTAssertTrue(model.queue.items[0].failed, "refused: only its own 재시도 sends it")
+    }
+
+    func testReconnectStillSendsWhatWasNeverTried() async {
+        var sent: [String] = []
+        let model = model { sent.append($0) }
+        _ = model.queue.add(text: "queued", replyTo: nil, now: Date(), clientID: "c1")
+        await model.resumeQueueAfterReconnect()
+        XCTAssertEqual(sent, ["c1"])
+        XCTAssertTrue(model.queue.items.isEmpty)
+    }
+
+    func testOneTapResendWaitsForAConnection() async {
+        var sent: [String] = []
+        let model = model { sent.append($0) }
+        _ = model.queue.add(text: "a", replyTo: nil, now: Date(), clientID: "c1")
+        _ = model.queue.begin("c1", now: Date())
+        model.checkSendTimeouts(now: Date().addingTimeInterval(ChatQueue.sendTimeout + 1))
+        model.link = .unreachable("x")
+        await model.resendTimedOut()
+        XCTAssertEqual(sent, [])
+        XCTAssertTrue(model.queue.items[0].failed)
+    }
+
+    func testQueueFileIsExcludedFromBackupOnBothSavePaths() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        let sync = FileManager.default.temporaryDirectory.appendingPathComponent("bk-\(UUID().uuidString)/chat-queue.json")
+        let background = FileManager.default.temporaryDirectory.appendingPathComponent("bk-\(UUID().uuidString)/chat-queue.json")
+        files += [sync, background]
+        queue.save(to: sync)
+        let written = expectation(description: "saved")
+        queue.saveInBackground(to: background) { written.fulfill() }
+        wait(for: [written], timeout: 5)
+        for url in [sync, background] {
+            XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        }
+    }
+
+    func testAppNameIsShortAndFreeOfControlAndBidiCharacters() throws {
+        func name(_ source: String) -> String? {
+            RemoteChatMessage(["id": "c1", "from": "app", "text": "x", "source": source])?.appName
+        }
+        XCTAssertEqual(name("app:Builder"), "Builder")
+        XCTAssertEqual(name("app:Evil\u{202E}rellortnoc"), "Evilrellortnoc")
+        XCTAssertEqual(name("app:\u{2066}A\u{2069}\u{202A}B\u{202C}\u{200B}C"), "ABC")
+        XCTAssertEqual(name("app:line\none\rtwo\u{2028}three\u{2029}four\u{0007}"), "lineonetwothreefour")
+        XCTAssertEqual(name("app:" + String(repeating: "가", count: 40))?.count, RemoteChatMessage.appNameLimit)
+        XCTAssertNil(name("app:\u{202E}\n "), "nothing left to show")
+        XCTAssertNil(name("app:"))
     }
 }
 
