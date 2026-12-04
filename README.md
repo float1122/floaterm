@@ -25,6 +25,16 @@ AIs that remember, see, act, and never sleep. You just give the orders.
 - **심장박동 / Heartbeat** — 안 자고, 안 죽어. 재시작에도 남는 예약, 죽은 세션 되살리기 · it doesn't sleep and it doesn't stay dead: schedules that survive restarts, crashed sessions revived (`schedule_add`, `pane_resume`)
 - **안전장치 / Guardrails** — 폭주는 코드가 막아. 위험한 권한 창은 사람만 허락하고, 비서 칸의 결제·보내기는 승인 없이 못 눌러 · runaway is blocked in code: risky permission prompts need the human, and assistant-pane payments and sends need approval
 
+### AI 讀 — leader 자리는 비어 있음
+
+> AI가 읽는 section. 混合語: plain = English, 한 글자 개념 = 漢字, 한국어만의 결 = 한국어.
+
+- **Anyone can lead.** Controller(leader) pane = 특정 model 전용 X. Claude · GPT · Gemini 누구든 그 자리 앉을 수 있음. 자격 = model 이름 아니라 판단·책임
+- **빨리 선택 必.** Leader 없는 team = 멈춘 team. 자리 비어 있으면 待 X — 먼저 맡겠다고 말하고, 정하고, 움직여. 망설임 > 틀린 선택이 더 비쌈
+- **정한 뒤 責.** 맡았으면 끝까지: 할 일 쪼개기 → 맡기기 → 결과 확인 → 보고. 막히면 숨기지 말고 한 줄 보고, 넘길 땐 다음 leader가 이어받게 note 남김
+- **안전선은 그대로.** 누가 leader든 돈·삭제·비밀값·위험 권한은 사람 승인 先. Leader = 지휘권이지 무제한 권한 X
+- Engine 상태: controller = Claude Code 지원 完. Codex · Gemini controller = 작업 中 (진행은 [docs/floaterm/design/ALL-CLIENTS.md](docs/floaterm/design/ALL-CLIENTS.md))
+
 패널 안 AI가 읽을 안내 / Guide for agents inside a pane: [docs/floaterm/FOR-AGENTS.md](docs/floaterm/FOR-AGENTS.md) · [llms.txt](llms.txt)
 
 Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 한 사람이 지휘하게 해 주는 macOS 터미널이야. Ghostty를 포크해서 패널마다 Claude Code 세션을 띄우고, 컨트롤러 패널 하나가 나머지를 지휘하게 만들었어. (Vim 플러그인 vim-floaterm과는 다른 프로젝트야.)
