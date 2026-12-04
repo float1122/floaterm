@@ -14,7 +14,11 @@ Floaterm listens only while at least one app is connected.
 1. Open **Settings ▸ 연결된 앱**.
 2. Name the app, tick its scopes and choose an expiry. Scopes marked ⚠︎ are dangerous. Floaterm asks you
    to confirm them, and you can tick **매번 나한테 묻기** so that every call of that scope asks you first.
-   `pane:input`, `pane:manage`, `exec` and `remote` always ask before every call; that cannot be turned off.
+   `pane:input`, `pane:manage`, `exec`, `remote` and `app:update` always ask before every call; that
+   cannot be turned off. In `peer`, every call that changes something always asks too (`peer_invite`,
+   `peer_join`, `peer_confirm`, `peer_remove`, `peer_send`, `peer_reply`, and `peer_presets` with
+   `addPanePresets: true`); the reads (`peer_inbox`, `peer_presets` without it) follow the scope's
+   **매번 나한테 묻기** box. A peer tool added later always asks unless it is listed as a read.
 3. Press **연결하고 토큰 만들기**. The token (`ftk_<id>_<secret>`) is shown **once**. Store it in your app,
    for example in its Keychain item. Floaterm keeps only a salted SHA-256 of it. **복사** marks the copy as
    concealed, so clipboard managers skip it, and clears the clipboard after 60 seconds.
@@ -28,14 +32,23 @@ Floaterm listens only while at least one app is connected.
 | TCP | `http://127.0.0.1:47823`, also bound on `[::1]:47823` when free (loopback only, never another interface) |
 | Unix socket | `~/Library/Application Support/FloatTerm/api.sock` (mode 600) |
 
-`~/Library/Application Support/FloatTerm/api.json` (mode 600) gives `{apiVersion, port, socket}` while
-Floaterm is listening. It holds no token.
+`~/Library/Application Support/FloatTerm/api.json` (mode 600) gives `{apiVersion, port, socket, pid}` while
+Floaterm is listening. It holds no token. `port` is `null` unless Floaterm holds `127.0.0.1:47823`: when
+another program has that address, Floaterm opens no TCP listener at all (not even `[::1]`) and serves the
+socket only. Floaterm removes the file when it stops listening or quits; `pid` is the Floaterm process that
+wrote it.
 
 **Prefer the Unix socket.** Only your user can open it, and Floaterm refuses to take it over from another
 live process. The TCP port is a fixed number on loopback: if Floaterm is not running, any local program can
-listen on 47823 first and receive the token your app sends. Clients that use TCP should first check that
-`api.json` exists and names the port. Treat a refused or odd answer as "Floaterm is not there", and never
-resend the token in a loop.
+listen on 47823 first and receive the token your app sends. Before sending a token over TCP, a client must
+check all of these, and otherwise treat Floaterm as not running:
+
+1. `api.json` exists and names the port.
+2. The process `pid` is alive and is Floaterm, owned by your user: for example, its executable path (from
+   `proc_pidpath`) is inside an app bundle whose identifier is `do.float.term`. A crash or kill leaves the
+   file behind, so a stale `pid` means the file is stale.
+
+Treat a refused or odd answer as "Floaterm is not there", and never resend the token in a loop.
 
 **Connect to `127.0.0.1` (or the socket), never to `localhost`.** Many clients (Node 17+ `fetch`, for one)
 resolve `localhost` to `::1` first. Floaterm also binds `[::1]:47823`, but if another program took that
@@ -84,7 +97,7 @@ Errors other than a tool's own refusal are `{"error": {"code", "message", "scope
 | 404 | `not_found` | No such route, or a tool that is not available over the API |
 | 405 | `method_not_allowed` | |
 | 413 | `too_large` | Head over 8 KB or body over 1 MB |
-| 413 | `too_long_to_confirm` | A call that asks the owner carries an argument the tool does not take (`timeout_ms` is always accepted), a question longer than 3500 characters in all, or an argument (any of them, names included) over 1000 characters, or with control, invisible, bidi or separator characters, or with parts the secret mask would hide. The question shows every argument whole and as is, so anything it cannot show faithfully is refused before asking. The same answer comes when the question cannot show what it describes: a pane title, preset or permission dialog that is not plain or too long, or a `pane_answer_prompt` whose dialog or option is not there any more |
+| 413 | `too_long_to_confirm` | A call that asks the owner carries an argument the tool does not take (`timeout_ms` is always accepted), a question longer than 3500 characters in all, or an argument (any of them, names included) over 1000 characters, or with control, invisible, bidi or separator characters (U+FE0F right after an emoji, as in ❤️, is shown as is), or with parts the secret mask would hide (a UUID standing alone, such as the session in `claude --resume <uuid>`, is not masked by its shape alone). The question shows every argument whole and as is, so anything it cannot show faithfully is refused before asking. The same answer comes when the question cannot show what it describes: a pane title, preset (command, folder, account) or permission dialog that is not plain, too long, or has parts the secret mask would hide, or a `pane_answer_prompt` whose dialog or option is not there any more |
 | 415 | `unsupported_media_type` | Body without `Content-Type: application/json` |
 | 429 | `rate_limited` | Too many requests |
 | 501 | `not_available` | A reserved tool (`messenger_*`) that is not built yet |
@@ -284,7 +297,8 @@ A browser page can call the API only from an origin listed for its app. Never sh
   counter share one Keychain item that only Floaterm can read, so the counter cannot be removed without
   losing the key. A file another program edited (for example to widen its own scopes), or an older copy put
   back (to restore a revoked app or a replaced token), fails the check and nothing in it is trusted. The
-  older per-entry format is read only until the first save in the new one. Floaterm logs only how many
+  older per-entry format is read only until the first save in the new one. A save raises the counter
+  before it writes the file, so a save that fails halfway leaves nothing trusted rather than the older file. Floaterm logs only how many
   entries were ignored.
 - Dangerous scopes reach far. `pane:input` types into other panes, `exec` runs coding jobs, and
   `pane:manage` can open a pane with a command. `remote` and `peer` reach other Macs and their browsers. Grant
@@ -299,14 +313,25 @@ A browser page can call the API only from an origin listed for its app. Never sh
     - for a job: the folder, kind, client and prompt;
     - for a peer message: the peer, title and body;
     - for a remote call: the host;
-    - for `pane_set_role`: the new role, or that the role is cleared;
+    - for `pane_set_role`: the new role, or that the role is cleared; an assistant role (`assistant`,
+      `assistant-2`, ...) adds a warning that the pane becomes an assistant pane;
     - for `preset_launch`: the preset and its command, folder and account (if the preset changes before
       the answer, the yes does not count and the call is refused; an allowed call runs that preset by its id);
     - for `pane_open` / `preset_create`: command, folder, name, account, savePreset and target;
-    - for `pane_answer_prompt`: the dialog's command (masked) and the chosen option. For a file edit or
+    - for `pane_answer_prompt`: the dialog's command and the chosen option. For a file edit or
       write dialog that is the path only, not the content: allowing it lets the pane change that file once;
     - `force`, where a tool takes it.
+  - Nothing in a question is shown as `[REDACTED]`: a call whose question would need the secret mask is
+    refused (`too_long_to_confirm`) instead.
   - A yes from the external link inbox never counts, because any local program can write it.
+- `pane_open`, `preset_create` and `preset_launch` refuse, when the call runs (after any owner question):
+  - a command that names the Claude session of the controller pane or of an assistant pane (any UUID written
+    out in the command is checked, not only `--resume`);
+  - a command with a resume or continue flag (`-r`, `--resume`, `-c`, `--continue`, also inside quotes or a
+    short-flag cluster) that also has any of `'` `"` `\` `$` `` ` `` `;` `|` `&` or a line break, so a
+    session id can't be put together by the shell;
+  - a continue flag in the working folder of the controller pane or an assistant pane, or with no folder
+    while such a pane exists (it would open that folder's latest session).
 - Calls run on the same handlers as the controller's MCP tools. A stalled main thread answers busy instead
   of running a call late.
 

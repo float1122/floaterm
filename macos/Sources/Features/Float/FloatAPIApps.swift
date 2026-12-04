@@ -40,6 +40,11 @@ extension FloatAPIRegistry {
     static func mustAsk(scope: String, app: FloatAPIApp) -> Bool {
         forcedAsk.contains(scope) || app.askScopes.contains(scope)
     }
+
+    /// The same for one call: also true for a peer write (isForcedAsk), whatever the app chose for the peer scope.
+    static func mustAsk(tool: FloatAPITool, args: [String: Any], app: FloatAPIApp) -> Bool {
+        isForcedAsk(tool: tool.name, scope: tool.scope, args: args) || app.askScopes.contains(tool.scope)
+    }
 }
 
 /// api-apps.json (mode 600) in ~/.config/floaterm. Thread-safe.
@@ -391,15 +396,22 @@ final class FloatAPIAppStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(body),
-              (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else { return false }
+        guard let data = try? encoder.encode(body) else { return false }
+        // The counter first, then the file. A failed file write then leaves the Keychain one
+        // ahead of the file, which trusts nothing (fail-closed); the other order left the file ahead and the
+        // stored generation behind, so an older copy put back after a restart matched it again.
         guard generationStore.write(next) else {
-            // The file is now ahead of the stored generation: a reload trusts nothing, so neither does the cache.
+            // Unknown whether the Keychain took it: read it again next time, trust nothing until then.
             generation = nil
             cache = []
             return false
         }
         generation = .value(next)
+        guard (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else {
+            // The file is now behind the stored generation: a reload trusts nothing, so neither does the cache.
+            cache = []
+            return false
+        }
         // The cache holds what a reload would give (dates at whole seconds, like the file).
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

@@ -154,7 +154,7 @@ extension FloatMobileServer {
         case "pane_switch-account":
             guard Set(payload.keys) == ["profileID"], let profileID = payload["profileID"] as? String,
                   (1...Self.maxProfileID).contains(profileID.count),
-                  profileID.unicodeScalars.allSatisfy({ !FloatNudgeGate.isUnsafe($0) }) else { return bad }
+                  !FloatNudgeGate.hasUnsafe(profileID) else { return bad }
             let outcome = env.switchAccount(paneID, profileID)
             var fields: [String: Any] = ["by": by, "pane": paneID, "result": outcome.result]
             if env.profiles().contains(where: { $0["profileID"] as? String == profileID }) {

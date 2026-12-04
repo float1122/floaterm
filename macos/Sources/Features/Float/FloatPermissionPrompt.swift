@@ -106,12 +106,18 @@ enum FloatRedact {
         #"(?i)\bmysql\b[^\n]*?\s-p\S+"#,
         // memcore's env_secret is upper-case only; masking stays case-insensitive (db_password=...).
         #"(?i)\b[A-Z0-9_]*(SECRET|TOKEN|PASSWORD|PASSWD|_KEY|APIKEY)[A-Z0-9_]*\s*=\s*["']?[^\s"']{4,}"#,
-        // Long opaque runs (keys, tokens, also hashes): a wrapped token may still leave a short tail.
-        #"\b[A-Za-z0-9_-]{32,}\b"#,
     ].map { try! NSRegularExpression(pattern: $0) }
 
-    static func redact(_ text: String) -> String {
-        let patterns = FloatSecretDetector.rules.map(\.regex) + extra
+    /// Long opaque runs (keys, tokens, also hashes): a wrapped token may still leave a short tail. Applied last.
+    private static let longRun = try! NSRegularExpression(pattern: #"\b[A-Za-z0-9_-]{32,}\b"#)
+    /// The long-run rule without canonical UUIDs (8-4-4-4-12 hex standing alone): only the connected-app question
+    /// uses it, so `claude --resume <session uuid>` can be shown. Every other rule (the
+    /// registry's filled values first, then keys by context such as `TOKEN=<uuid>`) still masks a UUID.
+    private static let longRunKeepingUUIDs = try! NSRegularExpression(
+        pattern: #"\b(?![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{32,}\b"#)
+
+    static func redact(_ text: String, keepUUIDs: Bool = false) -> String {
+        let patterns = FloatSecretDetector.rules.map(\.regex) + extra + [keepUUIDs ? longRunKeepingUUIDs : longRun]
         let masked = patterns.reduce(text) { current, regex in
             regex.stringByReplacingMatches(in: current, range: NSRange(current.startIndex..., in: current), withTemplate: mask)
         }
@@ -164,6 +170,11 @@ final class FloatPermissionWatch {
     /// The dialog on a pane's screen right now, or nil.
     static func current(paneID: String) -> FloatPermissionPrompt? {
         screen(paneID: paneID).flatMap { FloatPermissionPrompt.parseMasked($0, paneID: paneID) }
+    }
+
+    /// The same dialog unmasked (same hash), for the connected-app question, which masks and compares itself.
+    static func currentUnmasked(paneID: String) -> FloatPermissionPrompt? {
+        screen(paneID: paneID).flatMap { FloatPermissionPrompt.parse($0, paneID: paneID) }
     }
 
     private static func screen(paneID: String) -> String? {

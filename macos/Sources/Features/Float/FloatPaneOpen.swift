@@ -336,7 +336,8 @@ enum FloatPaneOpenTools {
             FloatEvents.record("controller_presets_reload", paneID: callerPaneID, fields: ["count": count])
             return FloatControllerTools.json(["status": "reloaded", "count": count])
         } catch {
-            return verdict("refused", "presets.json 을 못 읽어서 그대로 뒀어: \(error.localizedDescription)")
+            // Fixed text: the error's description can carry file paths.
+            return verdict("refused", "presets.json 을 못 읽어서 그대로 뒀어 (파일이 없거나 형식이 맞지 않아)")
         }
     }
 

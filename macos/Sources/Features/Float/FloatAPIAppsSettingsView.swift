@@ -90,7 +90,9 @@ struct FloatAPIAppsSettingsView: View {
                                     .toggleStyle(.checkbox)
                                     .disabled(true)
                             } else {
-                                Toggle("매번 나한테 묻기", isOn: binding(scope.name, in: $askEveryCall))
+                                // Peer writes (pair, send, reply, remove) always ask; this toggle covers peer reads.
+                                Toggle(scope.name == FloatAPIRegistry.peerScope ? "매번 나한테 묻기 (쓰기는 항상)" : "매번 나한테 묻기",
+                                       isOn: binding(scope.name, in: $askEveryCall))
                                     .toggleStyle(.checkbox)
                             }
                         }

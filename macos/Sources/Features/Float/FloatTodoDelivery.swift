@@ -129,10 +129,11 @@ enum FloatTodoDelivery {
         String(stripped(raw).prefix(lineLimit))
     }
 
-    /// Every unsafe scalar (line breaks, C0/C1 controls, ESC, bidi, zero-width, tag characters) becomes a space.
+    /// Every unsafe scalar (line breaks, C0/C1 controls, ESC, bidi, zero-width, tag characters) becomes a space;
+    /// U+FE0F right after an emoji base is kept (the same context rule as pane_send_text).
     private static func stripped(_ raw: String) -> String {
-        raw.unicodeScalars.reduce(into: "") { text, scalar in
-            text.append(FloatNudgeGate.isUnsafe(scalar) ? " " : Character(scalar))
+        FloatInvisibleScalars.withPrevious(raw).reduce(into: "") { text, pair in
+            text.unicodeScalars.append(FloatNudgeGate.isUnsafe(pair.scalar, after: pair.previous) ? " " : pair.scalar)
         }
     }
 

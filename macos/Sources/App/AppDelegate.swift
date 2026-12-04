@@ -471,6 +471,8 @@ class AppDelegate: NSObject,
         FloatLayoutStore.shared.saveNow()
         // FloatTerm: remote_cdp ssh tunnels never outlive the app.
         FloatRemoteTunnels.shared.closeAll()
+        // FloatTerm: api.json goes with the listeners, so no client sends its token to a port we no longer hold.
+        FloatAPIServer.shared.stopForQuit()
     }
 
     /// This is called when the application is already open and someone double-clicks the icon

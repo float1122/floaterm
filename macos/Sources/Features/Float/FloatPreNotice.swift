@@ -41,10 +41,10 @@ enum FloatPreNotice {
 
     /// One line the hook can put inside a JSON string as is: no quotes, backslashes or control characters.
     static func sanitized(_ text: String) -> String {
-        String(String.UnicodeScalarView(text.unicodeScalars.compactMap { scalar in
+        String(String.UnicodeScalarView(FloatInvisibleScalars.withPrevious(text).compactMap { previous, scalar in
             if scalar == "\"" { return "'" }
             if scalar == "\\" { return "/" }
-            return FloatNudgeGate.isUnsafe(scalar) ? nil : scalar
+            return FloatNudgeGate.isUnsafe(scalar, after: previous) ? nil : scalar
         }))
     }
 

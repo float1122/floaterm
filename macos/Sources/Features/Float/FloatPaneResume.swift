@@ -101,7 +101,7 @@ enum FloatPaneResume {
     /// True when `text` has a control character, a line/paragraph separator, or a bidi/invisible character.
     /// The same set pane_send_text rejects (FloatNudgeGate.isUnsafe), so both paths share one guard.
     static func hasControlCharacters(_ text: String) -> Bool {
-        text.unicodeScalars.contains { FloatNudgeGate.isUnsafe($0) }
+        FloatNudgeGate.hasUnsafe(text)
     }
 
     /// Canonical absolute path (symlinks resolved), or nil when the input is not absolute.

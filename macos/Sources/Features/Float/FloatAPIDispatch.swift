@@ -67,6 +67,140 @@ enum FloatAPIDispatch {
         return nil
     }
 
+    /// Tools that start a command which may resume a Claude session by id: pane_open and preset_create take the
+    /// command, preset_launch runs the preset's.
+    static let commandTools: Set<String> = ["pane_open", "preset_create", "preset_launch"]
+
+    private static let uuidPattern = try! NSRegularExpression(
+        pattern: #"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"#)
+
+    /// Pure: every UUID in the text (anywhere, any flag: `--resume`, `-r`, `--resume=`, a shell wrapper), lowercase.
+    static func sessionIDs(in text: String) -> Set<String> {
+        let range = NSRange(text.startIndex..., in: text)
+        return Set(uuidPattern.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { text[$0].lowercased() }
+        })
+    }
+
+    /// Pure: the Claude sessions an app may never start again elsewhere (lowercase): the controller's (the one
+    /// remembered for it, and the one its pane runs now) and every assistant pane's. A copy of either session
+    /// would carry its context and standing without the pane guard.
+    static func protectedSessions(controllerSessionID: String?, controllerPaneID: String?,
+                                  panes: [(paneID: String, sessionIDs: [String])],
+                                  roleOf: (String) -> String?) -> Set<String> {
+        var out = Set(controllerSessionID.map { sessionIDs(in: $0) } ?? [])
+        for pane in panes {
+            let isController = controllerPaneID.map { pane.paneID.caseInsensitiveCompare($0) == .orderedSame } ?? false
+            let role = roleOf(pane.paneID) ?? roleOf(pane.paneID.uppercased())
+            guard isController || FloatAssistant.isAssistantRole(role) else { continue }
+            for raw in pane.sessionIDs { out.formUnion(sessionIDs(in: raw)) }
+        }
+        return out
+    }
+
+    /// Characters a shell could use to assemble a session id the UUID match does not see (quotes, escapes,
+    /// expansions, command separators, line breaks).
+    static let shellAssembly: Set<Character> = ["'", "\"", "\\", "$", "`", ";", "|", "&", "\n", "\r"]
+
+    /// Pure: the resume flags in `command` (quotes and backslashes ignored, so `"-r"` still counts).
+    /// `continues` = -c / --continue, or a short-flag cluster with c; `resumes` = any resume or continue flag.
+    static func resumeFlags(in command: String) -> (resumes: Bool, continues: Bool) {
+        let bare = String(command.filter { $0 != "'" && $0 != "\"" && $0 != "\\" }).lowercased()
+        var resumes = false, continues = false
+        for token in bare.split(whereSeparator: { $0.isWhitespace || $0 == ";" || $0 == "|" || $0 == "&" }) {
+            let word = String(token)
+            if word == "--continue" || word.hasPrefix("--continue=") { resumes = true; continues = true }
+            if word == "--resume" || word.hasPrefix("--resume=") { resumes = true }
+            if word.hasPrefix("-"), !word.hasPrefix("--"), word.count > 1 {
+                let letters = word.dropFirst()
+                if letters.contains("c") { resumes = true; continues = true }
+                if letters.contains("r") { resumes = true }
+            }
+        }
+        return (resumes, continues)
+    }
+
+    /// Pure: why an app may not start `command` in `folder`, or nil. Refused: a protected session named in it; a
+    /// resume or continue flag next to shell assembly characters (the id could be put together past the match);
+    /// a continue flag in a protected pane's folder, or with no folder while any folder is protected (it would
+    /// open that folder's latest session, likely the protected one).
+    static func protectedSessionRefusal(command: String?, protected: Set<String>, folder: String? = nil,
+                                        protectedFolders: Set<String> = []) -> String? {
+        guard let command else { return nil }
+        let refusal = "연결된 앱은 컨트롤러나 비서 패널의 세션을 이어 열 수 없어"
+        if !protected.isEmpty, !sessionIDs(in: command).isDisjoint(with: protected) { return refusal }
+        let flags = resumeFlags(in: command)
+        guard flags.resumes else { return nil }
+        if command.contains(where: { shellAssembly.contains($0) }) {
+            return "세션을 이어 여는 명령엔 따옴표·\\·$·`·;·|·& 를 쓸 수 없어"
+        }
+        if flags.continues, !protectedFolders.isEmpty {
+            guard let folder else { return refusal }
+            if protectedFolders.contains(folder) { return refusal }
+        }
+        return nil
+    }
+
+    /// Pure: a folder as compared for the continue rule (`~` expanded, standardized, written `~/...` inside home).
+    static func folderKey(_ raw: String?, home: String = NSHomeDirectory()) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return FloatPaneOpenRules.normalizedFolder(raw, home: home)
+    }
+
+    /// Main thread: the working folders of the controller pane and every assistant pane (folderKey form).
+    static func liveProtectedFolders() -> Set<String> {
+        let monitor = FloatUsageMonitor.shared
+        var out = Set<String>()
+        for entry in FloatControllerTools.allPanes() {
+            let id = entry.pane.id.uuidString.uppercased()
+            let role = FloatPaneRoleStore.shared.role(of: id)
+            guard FloatController.isController(id) || FloatAssistant.isAssistantRole(role) else { continue }
+            for raw in [monitor.byPane[id]?.cwd, entry.pane.pwd] {
+                if let key = folderKey(raw) { out.insert(key) }
+            }
+        }
+        return out
+    }
+
+    /// Main thread: the folder a commandTools call would start in (preset_launch: its preset's).
+    static func startedFolder(tool: String, args: [String: Any]) -> String? {
+        guard commandTools.contains(tool) else { return nil }
+        if tool == "preset_launch" { return folderKey(FloatAPIOwnerAsk.presetInfo(tool: tool, args: args)?.folder) }
+        return folderKey(args["folder"] as? String)
+    }
+
+    /// Main thread: the refusal for a commandTools call against live state, or nil.
+    static func liveCommandRefusal(tool: String, args: [String: Any]) -> String? {
+        guard commandTools.contains(tool) else { return nil }
+        return protectedSessionRefusal(command: startedCommand(tool: tool, args: args), protected: liveProtectedSessions(),
+                                       folder: startedFolder(tool: tool, args: args),
+                                       protectedFolders: liveProtectedFolders())
+    }
+
+    /// Main thread: protectedSessions from live state (the usage monitor's sessions and each pane's launch line).
+    static func liveProtectedSessions() -> Set<String> {
+        let monitor = FloatUsageMonitor.shared
+        var sessions: [String: [String]] = [:]
+        for (paneID, status) in monitor.byPane {
+            if let session = status.sessionID { sessions[paneID.uppercased(), default: []].append(session) }
+        }
+        for entry in FloatControllerTools.allPanes() {
+            if let command = entry.pane.floatLaunch?.command {
+                sessions[entry.pane.id.uuidString.uppercased(), default: []].append(command)
+            }
+        }
+        return protectedSessions(controllerSessionID: FloatController.sessionID, controllerPaneID: FloatController.paneID,
+                                 panes: sessions.map { (paneID: $0.key, sessionIDs: $0.value) },
+                                 roleOf: { FloatPaneRoleStore.shared.role(of: $0) })
+    }
+
+    /// Main thread: the command a commandTools call would start (preset_launch: the preset it resolves to).
+    static func startedCommand(tool: String, args: [String: Any]) -> String? {
+        guard commandTools.contains(tool) else { return nil }
+        if tool == "preset_launch" { return FloatAPIOwnerAsk.presetInfo(tool: tool, args: args)?.command }
+        return args["command"] as? String
+    }
+
     /// panes_list rows for an app: no account emails or profile names, working folders by last component only.
     static func appPaneRows(_ rows: [[String: Any]]) -> [[String: Any]] {
         rows.map { row in
@@ -83,6 +217,10 @@ enum FloatAPIDispatch {
         let caller = callerID(app)
         if let refusal = protectedPaneRefusal(tool: tool, args: args, controllerPaneID: FloatController.paneID,
                                               roleOf: { FloatPaneRoleStore.shared.role(of: $0) }) {
+            return completion(.failure(.init(message: refusal)))
+        }
+        // Checked when the call runs (after any owner question), against the panes as they are now.
+        if let refusal = liveCommandRefusal(tool: tool, args: args) {
             return completion(.failure(.init(message: refusal)))
         }
         if controllerRoutes.contains(tool) {

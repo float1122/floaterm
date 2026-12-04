@@ -103,7 +103,7 @@ enum FloatNudgeGate {
     static func validate(_ text: String) -> String? {
         if text.allSatisfy({ $0 == " " }) { return "보낼 내용이 비어 있어" }
         if text.unicodeScalars.count > maxLength { return "\(maxLength)자를 넘으면 안 돼" }
-        if text.unicodeScalars.contains(where: isUnsafe) {
+        if hasUnsafe(text) {
             return "제어 문자, 줄바꿈, 보이지 않는 문자나 방향 제어 문자는 못 보내. 평문 한 줄만 보내줘"
         }
         if carriesPeerText(text) {
@@ -128,7 +128,65 @@ enum FloatNudgeGate {
         case 0x2060...0x206F: true                // word joiner, invisible operators, bidi isolates (U+2066-2069)
         case 0xFEFF, 0xFFF9...0xFFFB: true        // BOM, interlinear annotation marks
         case 0xE0000...0xE007F: true              // tag characters (invisible ASCII smuggling)
-        default: false
+        default: FloatInvisibleScalars.contains(scalar)
+        }
+    }
+
+    /// `isUnsafe` in context: U+FE0F right after an emoji base (❤️, ✔️) is the emoji look of a visible character
+    /// and passes; every other variation selector, and U+FE0F anywhere else, stays unsafe.
+    static func isUnsafe(_ scalar: Unicode.Scalar, after previous: Unicode.Scalar?) -> Bool {
+        !FloatInvisibleScalars.isEmojiPresentation(scalar, after: previous) && isUnsafe(scalar)
+    }
+
+    /// True when any scalar of `text` is unsafe in context (see `isUnsafe(_:after:)`).
+    static func hasUnsafe(_ text: String) -> Bool {
+        FloatInvisibleScalars.withPrevious(text).contains { isUnsafe($0.scalar, after: $0.previous) }
+    }
+}
+
+/// One list of scalars that render as nothing or hide data next to visible text: Hangul fillers, the braille
+/// blank, the combining grapheme joiner, zero-width marks and variation selectors (which can also carry hidden
+/// bytes after a visible character). Used by the pane input gate (FloatNudgeGate), the connected-app question
+/// (FloatAPIOwnerAsk.hides), proxy decision cards and the peer text rule.
+enum FloatInvisibleScalars {
+    /// Fillers, blanks and joiners (variation selectors are separate, below).
+    static let blanks: Set<UInt32> = [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800, 0x3164, 0xFEFF, 0xFFA0,
+                                      0x200B, 0x200C, 0x200D, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064]
+
+    /// U+FE00-FE0F and U+E0100-E01EF.
+    static func isVariationSelector(_ value: UInt32) -> Bool {
+        (0xFE00...0xFE0F).contains(value) || (0xE0100...0xE01EF).contains(value)
+    }
+
+    /// The scalar alone, without context: every variation selector counts (see `isEmojiPresentation`).
+    static func contains(_ scalar: Unicode.Scalar) -> Bool {
+        blanks.contains(scalar.value) || isVariationSelector(scalar.value)
+    }
+
+    /// A visible emoji a U+FE0F may follow: a non-ASCII scalar with the Unicode Emoji property. ASCII keycap
+    /// bases (digits, # and *) never count, and neither does a variation selector or a blank.
+    static func isEmojiBase(_ scalar: Unicode.Scalar?) -> Bool {
+        guard let scalar, !scalar.isASCII, !contains(scalar) else { return false }
+        return scalar.properties.isEmoji
+    }
+
+    /// True only for U+FE0F directly after an emoji base (❤️, ✔️): the one variation selector the callers let
+    /// through. Standalone, after a letter, after another selector, or U+FE00-FE0E: false (still refused).
+    static func isEmojiPresentation(_ scalar: Unicode.Scalar, after previous: Unicode.Scalar?) -> Bool {
+        scalar.value == 0xFE0F && isEmojiBase(previous)
+    }
+
+    /// True when `text` carries a listed scalar in context (U+FE0F after an emoji base excepted).
+    static func hidesIn(_ text: String) -> Bool {
+        withPrevious(text).contains { contains($0.scalar) && !isEmojiPresentation($0.scalar, after: $0.previous) }
+    }
+
+    /// Each scalar of `text` with the scalar right before it (nil for the first).
+    static func withPrevious(_ text: String) -> [(previous: Unicode.Scalar?, scalar: Unicode.Scalar)] {
+        var previous: Unicode.Scalar?
+        return text.unicodeScalars.map { scalar in
+            defer { previous = scalar }
+            return (previous, scalar)
         }
     }
 }

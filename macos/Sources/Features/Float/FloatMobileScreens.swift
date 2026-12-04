@@ -52,8 +52,8 @@ enum FloatMobileText {
     }
 
     /// Registry scrub, then FloatRedact; both masks become `mask`. Returns the text and how many were masked.
-    static func redact(_ text: String, scrub: (String) -> String) -> (text: String, count: Int) {
-        let masked = FloatRedact.redact(scrub(text))
+    static func redact(_ text: String, scrub: (String) -> String, keepUUIDs: Bool = false) -> (text: String, count: Int) {
+        let masked = FloatRedact.redact(scrub(text), keepUUIDs: keepUUIDs)
         let count = sourceMasks.reduce(0) { $0 + max(0, occurrences($1, in: masked) - occurrences($1, in: text)) }
         let shown = sourceMasks.reduce(masked) { $0.replacingOccurrences(of: $1, with: mask) }
         return (shown, count)

@@ -34,7 +34,7 @@ final class FloatAPIServer {
     private let tcpSlots = FloatAPIConnectionSlots()
     private let unixSlots = FloatAPIConnectionSlots()
     /// 127.0.0.1 and ::1: both are bound, so no other program can take [::1]:port and receive tokens from
-    /// clients that resolve `localhost` to ::1 first.
+    /// clients that resolve `localhost` to ::1 first. ::1 is never held without 127.0.0.1 (bindTCP).
     private var tcpSources: [DispatchSourceRead] = []
     /// Which of them are bound (true = ::1).
     private var tcpFamilies: Set<Bool> = []
@@ -43,6 +43,8 @@ final class FloatAPIServer {
     private var unixSource: DispatchSourceRead?
     private var unixInode: ino_t = 0
     private var started = false
+    /// Set on the queue at quit: no refresh after it writes api.json again.
+    private var quitting = false
 
     init(store: FloatAPIAppStore = .shared) {
         self.store = store
@@ -68,6 +70,7 @@ final class FloatAPIServer {
                 DispatchQueue.main.async { FloatAPIOwnerAsk.ask(app: app, tool: tool, args: args, done: done) }
             },
             audit: { type, fields in DispatchQueue.main.async { FloatEvents.record(type, paneID: "api", fields: fields) } },
+            askScrub: FloatAPIOwnerAsk.liveScrub,
             scrub: { text in
                 let run = { FloatMobileText.redact(text, scrub: FloatSecretRegistry.shared.scrub).text }
                 return Thread.isMainThread ? run() : DispatchQueue.main.sync(execute: run)
@@ -108,7 +111,7 @@ final class FloatAPIServer {
         let wanted = registry != nil && !store.apps.isEmpty
         queue.async { [weak self] in
             guard let self else { return }
-            if wanted {
+            if wanted && !quitting {
                 // Also retries a family that failed to bind before (::1 taken at launch, review L-A4).
                 if tcpFamilies.count < 2 { startTCP() }
                 if unixSource == nil || !unixIntact() { stopUnix(); startUnix() }
@@ -125,41 +128,92 @@ final class FloatAPIServer {
         transport == .unix ? unixSlots : tcpSlots
     }
 
+    /// App quit: closes the listeners and removes api.json, so a client never finds a port Floaterm no longer holds.
+    /// A crash or kill still leaves the file; its `pid` lets clients tell (docs/floaterm/API.md).
+    /// Main thread. The file goes right here: no `queue.sync`, since a request on the queue may be waiting on main.
+    func stopForQuit() {
+        guard started else { return }
+        try? FileManager.default.removeItem(at: Self.discoveryURL)
+        queue.async { [weak self] in
+            self?.quitting = true
+            self?.stopAll()
+        }
+    }
+
     private func stopAll() {
-        tcpSources.forEach { $0.cancel() }
-        tcpSources = []
-        tcpFamilies = []
+        stopTCP()
         stopUnix()
         try? FileManager.default.removeItem(at: Self.discoveryURL)
     }
 
     private func writeDiscovery() {
-        let object: [String: Any] = [
-            "apiVersion": FloatAPIRegistry.apiVersion,
-            "port": tcpSources.isEmpty ? NSNull() : Int(FloatAPIRegistry.port),
-            "socket": unixSource == nil ? NSNull() : Self.socketPath,
-        ]
+        let object = Self.discovery(families: tcpFamilies, socket: unixSource == nil ? nil : Self.socketPath)
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
         try? FloatPeerFiles.writePrivate(data, to: Self.discoveryURL)
     }
 
+    /// Pure: api.json. The port is written only while 127.0.0.1 is held: clients connect there.
+    /// `pid` is this process, so a client can check the file is not left over from a Floaterm that crashed.
+    static func discovery(families: Set<Bool>, socket: String?,
+                          pid: Int32 = ProcessInfo.processInfo.processIdentifier) -> [String: Any] {
+        [
+            "apiVersion": FloatAPIRegistry.apiVersion,
+            "port": families.contains(false) ? Int(FloatAPIRegistry.port) : NSNull(),
+            "socket": socket.map { $0 as Any } ?? NSNull(),
+            "pid": Int(pid),
+        ]
+    }
+
+    private func stopTCP() {
+        tcpSources.forEach { $0.cancel() }
+        tcpSources = []
+        tcpFamilies = []
+    }
+
     private func startTCP() {
-        for ipv6 in [false, true] where !tcpFamilies.contains(ipv6) {
-            guard let fd = Self.bindLoopback(ipv6: ipv6, port: FloatAPIRegistry.port) else {
-                // Once per address while it keeps failing: refresh retries on every app list change.
-                if tcpFailuresLogged.insert(ipv6).inserted {
-                    Self.logger.error("api tcp listener not started (\(ipv6 ? "::1" : "127.0.0.1", privacy: .public)): errno \(errno, privacy: .public)")
-                }
-                continue
-            }
-            tcpFailuresLogged.remove(ipv6)
+        // ::1 is never held alone: a listener left from before goes, and 127.0.0.1 is bound first again.
+        if !tcpFamilies.contains(false) { stopTCP() }
+        let plan = Self.bindTCP(bound: tcpFamilies, port: FloatAPIRegistry.port)
+        for failure in plan.failed where tcpFailuresLogged.insert(failure.ipv6).inserted {
+            // Once per address while it keeps failing: refresh retries on every app list change.
+            Self.logger.error("api tcp listener not started (\(failure.ipv6 ? "::1" : "127.0.0.1", privacy: .public)): errno \(failure.code, privacy: .public)")
+        }
+        for listener in plan.added {
+            let fd = listener.fd
+            tcpFailuresLogged.remove(listener.ipv6)
             let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
             source.setEventHandler { [weak self] in self?.acceptAll(fd, transport: .tcp) }
             source.setCancelHandler { close(fd) }
             source.resume()
             tcpSources.append(source)
-            tcpFamilies.insert(ipv6)
+            tcpFamilies.insert(listener.ipv6)
         }
+    }
+
+    /// What startTCP binds (true = ::1).
+    struct TCPPlan {
+        var added: [(ipv6: Bool, fd: Int32)] = []
+        var failed: [(ipv6: Bool, code: Int32)] = []
+    }
+
+    /// Pure apart from `bind` (injected in tests). `bound` is what is held now: nothing, or 127.0.0.1 and maybe
+    /// ::1. Clients must connect to 127.0.0.1 (the TCP Host rule), so when it cannot be bound nothing is opened,
+    /// ::1 included, and api.json gets no port: a program that took 127.0.0.1:port first would otherwise receive
+    /// every token sent there.
+    static func bindTCP(bound: Set<Bool>, port: UInt16,
+                        bind: (Bool, UInt16) -> Int32? = { bindLoopback(ipv6: $0, port: $1) }) -> TCPPlan {
+        var plan = TCPPlan()
+        if !bound.contains(false) {
+            guard let v4 = bind(false, port) else {
+                plan.failed.append((false, errno))
+                return plan
+            }
+            plan.added.append((false, v4))
+        }
+        if !bound.contains(true) {
+            if let v6 = bind(true, port) { plan.added.append((true, v6)) } else { plan.failed.append((true, errno)) }
+        }
+        return plan
     }
 
     /// A listening, non-blocking socket on 127.0.0.1 or ::1 (IPv6 only, never 0.0.0.0 or ::), or nil.
@@ -467,8 +521,9 @@ enum FloatAPIOwnerAsk {
         var id: UUID? = nil
     }
 
-    /// The permission dialog a pane_answer_prompt call answers: its command (masked policy text) and the label of
-    /// the chosen option (nil when the dialog has no such option).
+    /// The permission dialog a pane_answer_prompt call answers: its command (policy text) and the label of the
+    /// chosen option (nil when the dialog has no such option), both as on screen. The question masks them and
+    /// refuses the call when masking would change them.
     struct PromptInfo: Equatable {
         var command: String
         var choiceLabel: String?
@@ -486,16 +541,27 @@ enum FloatAPIOwnerAsk {
         "pane_open": "command", "preset_create": "command",
     ]
 
-    /// Pure: true when the text carries control, invisible format, bidi or line/paragraph separator characters.
+    /// Pure: true when the text carries control, invisible format, bidi or line/paragraph separator characters,
+    /// or one of FloatInvisibleScalars (fillers, blanks, variation selectors).
     /// Only newline, return and tab pass; the question shows them as ⏎ and ⇥.
+    /// U+FE0F right after an emoji base (❤️) is the one variation selector shown as is.
     static func hides(_ text: String) -> Bool {
-        text.unicodeScalars.contains { scalar in
+        if FloatInvisibleScalars.hidesIn(text) { return true }
+        return text.unicodeScalars.contains { scalar in
+            if FloatInvisibleScalars.contains(scalar) { return false } // decided in context just above
             switch scalar.properties.generalCategory {
             case .control: return !["\n", "\r", "\t"].contains(scalar)
             case .format, .lineSeparator, .paragraphSeparator: return true
             default: return false
             }
         }
+    }
+
+    /// The question's mask: the secret registry, then FloatRedact, with canonical UUID tokens kept (a session,
+    /// pane, preset or profile id is never a secret by its shape alone). Main thread or not.
+    static let liveScrub: (String) -> String = { text in
+        let run = { FloatMobileText.redact(text, scrub: FloatSecretRegistry.shared.scrub, keepUUIDs: true).text }
+        return Thread.isMainThread ? run() : DispatchQueue.main.sync(execute: run)
     }
 
     /// Pure: exactly a UUID (a pane, preset or profile id). The secret mask's long-run rule would hide it, and a
@@ -557,7 +623,8 @@ enum FloatAPIOwnerAsk {
     /// Who and which tool; then every argument with its value, whole, each on one line (paths in full): the
     /// target pane's title and role, the text it types, runs or sends, the role it sets or clears, the preset it
     /// launches and that preset's command, the dialog and option it answers, force, and any other argument by
-    /// name. Described things (pane title and role, preset, dialog) are masked and must be plain too.
+    /// name. Described things (pane title and role, preset, dialog) must be plain too, and masking must leave them
+    /// as they are: the owner never allows a call over a `[REDACTED]` they could not read.
     static func summary(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any] = [:], pane: PaneInfo? = nil,
                         preset: PresetInfo? = nil, prompt: PromptInfo? = nil,
                         scrub: (String) -> String = { $0 }) -> String? {
@@ -575,10 +642,12 @@ enum FloatAPIOwnerAsk {
             shown.insert(key)
             return render(raw, scrub: scrub)
         }
+        var masked = false
         func describe(_ text: String) -> String {
-            let masked = scrub(text)
-            described.append(masked)
-            return oneLine(masked)
+            let shown = scrub(text)
+            if shown != text { masked = true }
+            described.append(shown)
+            return oneLine(shown)
         }
         if let target = value("paneID") ?? value("pane") {
             let title = pane.map { $0.title.isEmpty ? "(제목 없음)" : describe($0.title) } ?? "(없는 패널)"
@@ -616,6 +685,10 @@ enum FloatAPIOwnerAsk {
             let raw = (args["role"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
             shown.insert("role")
             lines.append(raw.isEmpty ? "새 역할: (없음 — 역할을 지움)" : "새 역할: " + oneLine(raw))
+            // An assistant role hands the pane the owner's logins and errands.
+            if FloatAssistant.isAssistantRole(raw) {
+                lines.append("⚠ 이 역할이면 이 패널은 비서 칸이 돼 (오너 로그인·심부름 권한)")
+            }
         case "preset_launch":
             lines.append("프리셋: " + (value("preset") ?? "?"))
             if let preset {
@@ -634,7 +707,7 @@ enum FloatAPIOwnerAsk {
         for key in args.keys.sorted() where !shown.contains(key) {
             lines.append("인자 \(key): " + render(args[key] ?? NSNull(), scrub: scrub))
         }
-        guard !described.contains(where: { $0.count > shownLimit || hides($0) }) else { return nil }
+        guard !masked, !described.contains(where: { $0.count > shownLimit || hides($0) }) else { return nil }
         // Whole, or not at all: a question longer than a chat message holds would show only part of the call.
         let text = lines.joined(separator: "\n")
         return text.utf16.count <= summaryLimit ? text : nil
@@ -659,11 +732,11 @@ enum FloatAPIOwnerAsk {
     /// Main thread: the dialog a pane_answer_prompt call answers, only when it is the one its hash names.
     static func promptInfo(tool: String, args: [String: Any]) -> PromptInfo? {
         guard tool == "pane_answer_prompt", let paneID = args["paneID"] as? String, let hash = args["hash"] as? String,
-              let current = FloatPermissionWatch.current(paneID: paneID), current.hash == hash else { return nil }
-        let mask = { (text: String) in FloatRedact.redact(FloatSecretRegistry.shared.scrub(text)) }
+              let current = FloatPermissionWatch.currentUnmasked(paneID: paneID), current.hash == hash else { return nil }
         let choice = (args["choice"] as? NSNumber)?.intValue
-        let label = current.options.first { $0.number == choice }.map { mask($0.label) }
-        return PromptInfo(command: mask(current.policyText), choiceLabel: label)
+        let label = current.options.first { $0.number == choice }.map(\.label)
+        // As on screen: summary masks both and refuses the call when masking changes either.
+        return PromptInfo(command: current.policyText, choiceLabel: label)
     }
 
     /// Main thread.
@@ -673,7 +746,7 @@ enum FloatAPIOwnerAsk {
         let preset = presetInfo(tool: tool.name, args: args)
         guard let summary = summary(app: app, tool: tool, args: args, pane: paneInfo(args: args),
                                     preset: preset, prompt: promptInfo(tool: tool.name, args: args),
-                                    scrub: { FloatMobileText.redact($0, scrub: FloatSecretRegistry.shared.scrub).text })
+                                    scrub: liveScrub)
         else { return done(.cannotShow, args) }
         let inApp = FloatOwnerQuestion.InApp(title: "연결된 앱 확인 / Connected app", message: summary,
                                              buttons: ["허락 / Allow"], neutralButton: "거절 / Deny")

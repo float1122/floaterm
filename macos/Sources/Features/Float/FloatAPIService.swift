@@ -124,13 +124,15 @@ final class FloatAPIService {
         var isAvailable: (String) -> Bool
         /// Runs one tool for the app; calls back once, on any thread.
         var execute: (FloatAPITool, [String: Any], FloatAPIApp, @escaping (ToolResult) -> Void) -> Void
-        /// Asks the owner before a call of a scope that asks every time (FloatAPIRegistry.mustAsk); gets the call's
+        /// Asks the owner before a call that asks every time (FloatAPIRegistry.mustAsk(tool:args:app:)); gets the call's
         /// arguments so the question can say what it will do. `.cannotShow`: the question could not show
         /// everything faithfully (FloatAPIOwnerAsk.summary), so the owner was never asked.
         /// The owner question; answers the verdict and the arguments an allowed call runs with.
         var ask: (FloatAPIApp, FloatAPITool, [String: Any], @escaping (FloatAPIOwnerAsk.Verdict, [String: Any]) -> Void) -> Void
         /// One event-feed record (type, fields). Never request arguments or tool output.
         var audit: (String, [String: Any]) -> Void
+        /// The owner question's mask (FloatAPIOwnerAsk.liveScrub: UUID tokens kept); nil = `scrub`.
+        var askScrub: ((String) -> String)? = nil
         /// Secret registry scrub + text redaction for everything a tool returns.
         var scrub: (String) -> String
         /// Event feed pages (byte cursor, limit) and the current end of the feed.
@@ -386,8 +388,8 @@ final class FloatAPIService {
             audit(app: app, tool: tool.name, outcome: "not_available", reason: nil)
             return reply(FloatAPIError.notAvailable.response)
         }
-        let asks = dangerous && FloatAPIRegistry.mustAsk(scope: tool.scope, app: app)
-        if asks, FloatAPIOwnerAsk.cannotShow(tool: tool.name, args: args, scrub: deps.scrub) != nil {
+        let asks = dangerous && FloatAPIRegistry.mustAsk(tool: tool, args: args, app: app)
+        if asks, FloatAPIOwnerAsk.cannotShow(tool: tool.name, args: args, scrub: deps.askScrub ?? deps.scrub) != nil {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
             return reply(FloatAPIError.tooLongToConfirm.response)
         }

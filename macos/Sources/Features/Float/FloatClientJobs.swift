@@ -664,6 +664,12 @@ enum FloatClientExecTools {
                 snapshot = found
             }
             return .success(.init(text: snapshot.json))
-        } catch { return .failure(.init(message: error.localizedDescription)) }
+        } catch FloatClientJobs.InputError.invalid(let message) {
+            // Our own fixed refusal texts.
+            return .failure(.init(message: message))
+        } catch {
+            // Fixed text: a system error's description can carry file paths.
+            return .failure(.init(message: "Could not start or read the job"))
+        }
     }
 }

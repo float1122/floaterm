@@ -39,7 +39,25 @@ struct FloatAPIRegistry {
                                                "app:update", "messenger:admin", "accounts"]
     /// These scopes ask the owner before every call, whatever the app's settings say: typing into panes, running
     /// commands (pane_open takes a command) and reaching other machines (remote_cdp included) is as good as running code here.
-    static let forcedAsk: Set<String> = ["pane:input", "pane:manage", "exec", "remote"]
+    /// Applying an update is too. The peer scope is per tool: see `forcedAskPeerWrites`.
+    static let forcedAsk: Set<String> = ["pane:input", "pane:manage", "exec", "remote", "app:update"]
+    static let peerScope = "peer"
+    /// Peer tools that only read: they keep the app's own ask setting (Settings ▸ 매번 나한테 묻기).
+    /// peer_presets reads unless `addPanePresets` is true, which adds pane presets (a write, asked below).
+    static let peerReadTools: Set<String> = ["peer_inbox", "peer_presets"]
+    /// The peer tools that change state today (pairing, messaging, cutting a pairing). Documentation and tests
+    /// only: the rule below asks for every peer tool outside `peerReadTools`, so a new peer tool asks by default.
+    static let forcedAskPeerWrites: Set<String> = ["peer_invite", "peer_join", "peer_confirm", "peer_remove", "peer_send",
+                                                   "peer_reply"]
+
+    /// True when this call asks the owner whatever the app's settings say: a forced scope, or a peer write
+    /// (an app must never pair, message or cut a pairing with another Floaterm alone).
+    static func isForcedAsk(tool: String, scope: String, args: [String: Any]) -> Bool {
+        if forcedAsk.contains(scope) { return true }
+        guard scope == peerScope else { return false }
+        if tool == "peer_presets" { return args["addPanePresets"] as? Bool == true }
+        return !peerReadTools.contains(tool)
+    }
 
     // MARK: Never-list (enforced here, independent of the tools files)
 

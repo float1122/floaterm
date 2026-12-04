@@ -90,8 +90,7 @@ enum FloatPeerGuard {
     }
 
     /// Hangul fillers, the braille blank and other characters that render as nothing.
-    static let invisible: Set<UInt32> = [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180E, 0x2800, 0x3164, 0xFEFF, 0xFFA0,
-                                         0x200B, 0x200C, 0x200D, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064]
+    static let invisible: Set<UInt32> = FloatInvisibleScalars.blanks
 
     /// Allow-list on the text as sent (not normalized, so a combining mark cannot hide by composing): line feed
     /// and the ordinary space are the only control or space characters; no format (Cf), private-use, unassigned,
@@ -103,9 +102,9 @@ enum FloatPeerGuard {
             switch value {
             case 0x202A...0x202E, 0x2066...0x2069, 0x061C, 0x200E, 0x200F: return "char_bidi"
             case 0xE0000...0xE007F: return "char_tag"
-            case 0xFE00...0xFE0F, 0xE0100...0xE01EF: return "char_variation"
             default: break
             }
+            if FloatInvisibleScalars.isVariationSelector(value) { return "char_variation" }
             if invisible.contains(value) { return "char_invisible" }
             switch scalar.properties.generalCategory {
             case .control, .surrogate, .lineSeparator, .paragraphSeparator: return "char_control"

@@ -397,7 +397,7 @@ final class FloatAPIAppStoreTests: XCTestCase {
         let f = try FloatAPIFixture()
         let (app, _) = try f.app(["read", "pane:input", "exec", "remote", "pane:manage"], ask: [], name: "F")
         XCTAssertEqual(app.askScopes, ["exec", "pane:input", "pane:manage", "remote"])
-        XCTAssertEqual(FloatAPIRegistry.forcedAsk, ["pane:input", "pane:manage", "exec", "remote"])
+        XCTAssertEqual(FloatAPIRegistry.forcedAsk, ["pane:input", "pane:manage", "exec", "remote", "app:update"])
         var stale = app
         stale.askScopes = []
         XCTAssertTrue(FloatAPIRegistry.mustAsk(scope: "exec", app: stale), "an entry without them still asks")
@@ -1745,5 +1745,439 @@ final class FloatAPILimitsTests: XCTestCase {
         XCTAssertEqual(FloatAPITimeouts.connectionWait(tool: "remote_send", asks: true, askTimeout: 120),
                        120 + 120 + FloatAPITimeouts.slack)
         XCTAssertLessThan(FloatAPITimeouts.caps.values.max() ?? 0, FloatAPIServer.maxCallWait)
+    }
+}
+
+
+// MARK: Peer writes, counters, described values, invisible text, sessions, TCP
+
+extension FloatAPIRegistryTests {
+    // Pairing or messaging other Floaterms and applying an update ask every call, whatever Settings says;
+    // peer reads keep the app's own setting.
+    func testPeerWritesAndUpdateAlwaysAsk() throws {
+        let f = try FloatAPIFixture()
+        let (app, _) = try f.app(["read", "peer", "app:update"], ask: [], name: "P")
+        XCTAssertEqual(app.askScopes, ["app:update"], "peer is no longer forced as a whole scope")
+        var stale = app
+        stale.askScopes = []
+        XCTAssertTrue(FloatAPIRegistry.mustAsk(scope: "app:update", app: stale))
+        XCTAssertFalse(FloatAPIRegistry.mustAsk(scope: "read", app: stale))
+        let reg = f.registry
+        // Every peer tool in the registry is classified: a write (forced) or a read.
+        let peerTools = Set(reg.tools.filter { $0.scope == FloatAPIRegistry.peerScope }.map(\.name))
+        XCTAssertEqual(peerTools, FloatAPIRegistry.forcedAskPeerWrites.union(FloatAPIRegistry.peerReadTools))
+        XCTAssertTrue(FloatAPIRegistry.forcedAskPeerWrites.isDisjoint(with: FloatAPIRegistry.peerReadTools))
+        for name in FloatAPIRegistry.forcedAskPeerWrites.sorted() + ["app_apply_update"] {
+            let tool = try XCTUnwrap(reg.tool(named: name), name)
+            XCTAssertTrue(FloatAPIRegistry.mustAsk(tool: tool, args: [:], app: stale), name)
+        }
+        for name in FloatAPIRegistry.peerReadTools.sorted() {
+            let tool = try XCTUnwrap(reg.tool(named: name), name)
+            XCTAssertFalse(FloatAPIRegistry.isForcedAsk(tool: name, scope: tool.scope, args: [:]), name)
+            XCTAssertFalse(FloatAPIRegistry.mustAsk(tool: tool, args: [:], app: stale), name)
+            var asking = stale
+            asking.askScopes = ["peer"]
+            XCTAssertTrue(FloatAPIRegistry.mustAsk(tool: tool, args: [:], app: asking), "the Settings box still applies: \(name)")
+        }
+        // peer_presets writes only when it adds pane presets.
+        let presets = try XCTUnwrap(reg.tool(named: "peer_presets"))
+        XCTAssertTrue(FloatAPIRegistry.mustAsk(tool: presets, args: ["addPanePresets": true], app: stale))
+        XCTAssertFalse(FloatAPIRegistry.mustAsk(tool: presets, args: ["addPanePresets": false], app: stale))
+        // A peer tool nobody classified yet asks (fail closed).
+        XCTAssertTrue(FloatAPIRegistry.isForcedAsk(tool: "peer_future_thing", scope: "peer", args: [:]))
+        XCTAssertFalse(FloatAPIRegistry.isForcedAsk(tool: "peers_list", scope: "read", args: [:]))
+    }
+}
+
+extension FloatAPIServiceTests {
+    // Over the API, peer writes wait for the owner; peer reads run without a question.
+    func testPeerWritesAskAndReadsDoNot() throws {
+        let f = try FloatAPIFixture()
+        // Nine peer calls back to back: lift the dangerous bucket (burst 4) so every call reaches the ask.
+        f.limiter = FloatAPIRateLimiter(dangerous: .init(perSecond: 0, burst: 100))
+        let (_, token) = try f.app(["peer"])
+        f.askAnswer = false
+        XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/peer_inbox", token: token, json: [:]))?.status, 200)
+        XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/peer_presets", token: token, json: [:]))?.status, 200)
+        XCTAssertTrue(f.asked.isEmpty, "reads do not ask")
+        XCTAssertEqual(f.executed.map(\.tool), ["peer_inbox", "peer_presets"])
+        for (tool, args) in [("peer_send", ["alias": "a", "title": "t", "body": "b"]), ("peer_join", ["alias": "a", "code": "ABCDEFGH", "host": "h.ts.net"]),
+                             ("peer_confirm", ["alias": "a", "sas": "123456"]), ("peer_remove", ["alias": "a"]),
+                             ("peer_invite", ["alias": "a"]), ("peer_reply", ["id": "x", "type": "reply", "body": "b"])] as [(String, [String: Any])] {
+            XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/" + tool, token: token, json: args))?.code, "owner_denied", tool)
+        }
+        XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/peer_presets", token: token, json: ["addPanePresets": true]))?.code,
+                       "owner_denied")
+        XCTAssertEqual(f.asked, ["peer_send", "peer_join", "peer_confirm", "peer_remove", "peer_invite", "peer_reply", "peer_presets"])
+        XCTAssertEqual(f.executed.map(\.tool), ["peer_inbox", "peer_presets"], "no write ran")
+    }
+}
+
+extension FloatAPIAppStoreTests {
+    // The counter is raised before the file is written. When the file write then fails, nothing is
+    // trusted, and the older file (still on disk, or put back after a restart) is refused.
+    func testOlderFileAfterAFailedSaveIsRefused() throws {
+        let f = try FloatAPIFixture()
+        let (app, token) = try f.app(["read", "exec"])
+        let before = try Data(contentsOf: f.store.file)
+        XCTAssertEqual(f.generation.value, 1)
+        let folder = f.store.file.deletingLastPathComponent()
+        // The file write fails: the folder takes no new entries.
+        XCTAssertEqual(chmod(folder.path, 0o500), 0)
+        let revoked = f.store.revoke(id: app.id)
+        XCTAssertEqual(chmod(folder.path, 0o700), 0)
+        XCTAssertFalse(revoked, "the file was not written")
+        XCTAssertEqual(f.generation.value, 2, "the counter went first")
+        XCTAssertEqual(try Data(contentsOf: f.store.file), before, "the old file is still there")
+        XCTAssertTrue(f.store.apps.isEmpty, "nothing trusted in this run")
+        if case .ok = f.store.authenticate(token) { XCTFail("token accepted after a failed save") }
+        // A restart with the older file in place (or put back) trusts nothing either.
+        try before.write(to: f.store.file)
+        let relaunched = f.reopened()
+        XCTAssertTrue(relaunched.apps.isEmpty)
+        if case .ok = relaunched.authenticate(token) { XCTFail("older file brought the token back") }
+    }
+
+    // A counter that cannot be written leaves the file alone and trusts nothing in this run.
+    func testCounterFailureLeavesTheFileUntouched() throws {
+        let f = try FloatAPIFixture()
+        let (app, _) = try f.app(["read"])
+        let before = try Data(contentsOf: f.store.file)
+        f.generation.failWrites = true
+        XCTAssertFalse(f.store.revoke(id: app.id))
+        XCTAssertEqual(try Data(contentsOf: f.store.file), before)
+        XCTAssertEqual(f.generation.value, 1)
+        XCTAssertTrue(f.store.apps.isEmpty)
+    }
+}
+
+extension FloatAPIOwnerAskTests {
+    private static let uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+    // Described values (preset command, folder, account; dialog command and option; pane title and
+    // role) are refused when the mask would change them, never shown as [REDACTED].
+    func testMaskedDescribedValuesAreRefused() throws {
+        let launch = Self.tool("preset_launch")
+        let plain = FloatAPIOwnerAsk.PresetInfo(name: "Night", command: "claude", folder: "~/work", profileID: nil)
+        XCTAssertNotNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: launch, args: ["preset": "Night"], preset: plain, scrub: Self.mask))
+        var changed = plain
+        changed.command = "echo hunter2 | sh"
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: launch, args: ["preset": "Night"], preset: changed, scrub: Self.mask))
+        changed = plain
+        changed.folder = "~/hunter2"
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: launch, args: ["preset": "Night"], preset: changed, scrub: Self.mask))
+        changed = plain
+        changed.profileID = "hunter2"
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: launch, args: ["preset": "Night"], preset: changed, scrub: Self.mask))
+        changed = plain
+        changed.name = "hunter2"
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: launch, args: ["preset": "Night"], preset: changed, scrub: Self.mask))
+
+        let answer = Self.tool("pane_answer_prompt")
+        let args: [String: Any] = ["paneID": Self.paneID, "hash": "0123456789abcdef", "choice": 1]
+        XCTAssertNotNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: answer, args: args,
+                                                 prompt: .init(command: "Bash command\nls", choiceLabel: "Yes"), scrub: Self.mask))
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: answer, args: args,
+                                              prompt: .init(command: "Bash command\ncurl -d hunter2 x", choiceLabel: "Yes"), scrub: Self.mask))
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: answer, args: args,
+                                              prompt: .init(command: "Bash command\nls", choiceLabel: "Yes hunter2"), scrub: Self.mask))
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: Self.tool("pane_close"), args: ["paneID": Self.paneID],
+                                              pane: .init(title: "hunter2", role: nil), scrub: Self.mask))
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: Self.tool("pane_close"), args: ["paneID": Self.paneID],
+                                              pane: .init(title: "deploy", role: "hunter2"), scrub: Self.mask))
+        // The real mask: a long opaque run in a preset command is refused, not shown as [REDACTED].
+        changed = plain
+        changed.command = "echo " + String(repeating: "QUJD", count: 12) + " | base64 -d | sh"
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: launch, args: ["preset": "Night"], preset: changed,
+                                              scrub: { FloatRedact.redact($0, keepUUIDs: true) }))
+    }
+
+    // A canonical UUID token is not masked by its shape in the question; context rules still mask it.
+    func testUUIDTokensAreKeptOnlyByTheQuestionsMask() throws {
+        let resume = "claude --resume " + Self.uuid
+        XCTAssertEqual(FloatRedact.redact(resume, keepUUIDs: true), resume)
+        XCTAssertEqual(FloatRedact.redact(Self.uuid.uppercased(), keepUUIDs: true), Self.uuid.uppercased())
+        XCTAssertNotEqual(FloatRedact.redact(resume), resume, "everywhere else the long-run rule still masks it")
+        XCTAssertNotEqual(FloatRedact.redact("API_TOKEN=" + Self.uuid, keepUUIDs: true), "API_TOKEN=" + Self.uuid)
+        XCTAssertNotEqual(FloatRedact.redact("--password " + Self.uuid, keepUUIDs: true), "--password " + Self.uuid)
+        for glued in ["abc-" + Self.uuid, Self.uuid + "abc", Self.uuid + "-x", "a_" + Self.uuid] {
+            XCTAssertNotEqual(FloatRedact.redact(glued, keepUUIDs: true), glued, glued)
+        }
+        let long = String(repeating: "aB3", count: 14)
+        XCTAssertNotEqual(FloatRedact.redact(long, keepUUIDs: true), long, "other long runs stay masked")
+        XCTAssertEqual(FloatMobileText.redact(resume, scrub: { $0 }, keepUUIDs: true).text, resume)
+
+        let scrub = { (text: String) in FloatRedact.redact(text, keepUUIDs: true) }
+        let args: [String: Any] = ["command": resume, "folder": "/a/b", "profileID": "work"]
+        XCTAssertNil(FloatAPIOwnerAsk.cannotShow(tool: "pane_open", args: args, scrub: scrub), "no longer always 413")
+        let open = try XCTUnwrap(FloatAPIOwnerAsk.summary(app: Self.app, tool: Self.tool("pane_open"), args: args, scrub: scrub))
+        XCTAssertTrue(open.contains("명령: " + resume))
+        let launch = try XCTUnwrap(FloatAPIOwnerAsk.summary(
+            app: Self.app, tool: Self.tool("preset_launch"), args: ["preset": "Night"],
+            preset: .init(name: "Night", command: resume, folder: "~/w", profileID: Self.uuid), scrub: scrub))
+        XCTAssertTrue(launch.contains("명령: " + resume))
+        XCTAssertTrue(launch.contains("계정(profileID): " + Self.uuid))
+    }
+
+    // Giving a pane an assistant role says the pane becomes an assistant pane.
+    func testAssistantRoleSummaryWarns() throws {
+        for role in ["assistant", "assistant-3", "Assistant_mail"] {
+            let text = try XCTUnwrap(FloatAPIOwnerAsk.summary(app: Self.app, tool: Self.tool("pane_set_role"),
+                                                              args: ["paneID": Self.paneID, "role": role]))
+            XCTAssertTrue(text.contains("비서 칸이 돼"), role)
+        }
+        for role in ["reviewer", "assistantx", "  "] {
+            let text = try XCTUnwrap(FloatAPIOwnerAsk.summary(app: Self.app, tool: Self.tool("pane_set_role"),
+                                                              args: ["paneID": Self.paneID, "role": role]))
+            XCTAssertFalse(text.contains("비서 칸"), role)
+        }
+    }
+
+    // The shared invisible list reaches the question.
+    func testInvisibleScalarsAreHidden() {
+        for value: UInt32 in FloatAPIR2Chars.listed {
+            let scalar = Unicode.Scalar(value)!
+            XCTAssertTrue(FloatAPIOwnerAsk.hides("a" + String(Character(scalar)) + "b"), String(value, radix: 16))
+            XCTAssertEqual(FloatAPIOwnerAsk.cannotShow(tool: "peer_send", args: ["body": "x" + String(Character(scalar))]), "body",
+                           String(value, radix: 16))
+        }
+        XCTAssertFalse(FloatAPIOwnerAsk.hides("plain 한글 text\n"))
+    }
+}
+
+/// Known hidden characters (and the rest of the shared list's fillers).
+enum FloatAPIR2Chars {
+    static let listed: [UInt32] = [0xFE00, 0xFE0E, 0xFE0F, 0xE0100, 0xE0150, 0xE01EF, 0x3164, 0x2800, 0x115F, 0x034F,
+                                   0x1160, 0xFFA0, 0x17B4, 0x17B5]
+}
+
+final class FloatAPIInvisibleScalarsTests: XCTestCase {
+    // One list, used by the pane gate, the question, proxy cards and the peer rule; none got weaker.
+    func testEveryCallerRefusesEachListedScalar() {
+        for value in FloatAPIR2Chars.listed {
+            let scalar = Unicode.Scalar(value)!
+            let hex = String(value, radix: 16)
+            XCTAssertTrue(FloatInvisibleScalars.contains(scalar), hex)
+            XCTAssertTrue(FloatNudgeGate.isUnsafe(scalar), hex)
+            XCTAssertNotNil(FloatNudgeGate.validate("ls" + String(Character(scalar))), hex)
+            XCTAssertTrue(FloatProxyDecision.isUnsafe(scalar), hex)
+            XCTAssertNotNil(FloatPeerGuard.characterRule("hi" + String(Character(scalar))), hex)
+        }
+        // Earlier entries stay.
+        for value: UInt32 in [0x200B, 0x202E, 0x2066, 0xFEFF, 0xE0041, 0x1B] {
+            XCTAssertTrue(FloatNudgeGate.isUnsafe(Unicode.Scalar(value)!), String(value, radix: 16))
+        }
+        XCTAssertTrue(FloatProxyDecision.isUnsafe(Unicode.Scalar(0x00A0)!))
+        XCTAssertTrue(FloatProxyDecision.isUnsafe(Unicode.Scalar(0x3000)!))
+        XCTAssertEqual(FloatPeerGuard.characterRule("a\u{FE0F}"), "char_variation")
+        XCTAssertEqual(FloatPeerGuard.characterRule("a\u{3164}"), "char_invisible")
+        XCTAssertEqual(FloatPeerGuard.characterRule("a\u{202E}"), "char_bidi")
+        XCTAssertNil(FloatNudgeGate.validate("plain 한글 text"))
+        XCTAssertFalse(FloatNudgeGate.isUnsafe("a"))
+    }
+}
+
+/// U+FE0F right after an emoji base (❤️, ✔️) passes every caller of the shared list; every other
+/// variation selector, and U+FE0F anywhere else, stays refused.
+final class FloatAPIEmojiPresentationTests: XCTestCase {
+    static let allowed = ["❤️", "👍🏻", "✔️", "좋아 ❤️ 고마워", "\u{2764}\u{FE0F}", "👍"]
+    static let refused = ["a\u{FE0F}", "\u{FE0F}", "❤\u{FE0F}\u{FE0F}", "삭\u{FE0F}제", "❤\u{FE0E}", "❤\u{FE00}",
+                          "1\u{FE0F}\u{20E3}", "#\u{FE0F}", " \u{FE0F}", "\u{3164}\u{FE0F}", "❤\u{E0100}"]
+
+    func testEmojiWithVS16PassesEveryGate() {
+        for text in Self.allowed {
+            XCTAssertNil(FloatNudgeGate.validate(text), text.debugDescription)
+            XCTAssertFalse(FloatNudgeGate.hasUnsafe(text), text.debugDescription)
+            XCTAssertFalse(FloatAPIOwnerAsk.hides(text), text.debugDescription)
+            XCTAssertNil(FloatAPIOwnerAsk.cannotShow(tool: "pane_send_text", args: ["text": text]), text.debugDescription)
+            XCTAssertFalse(FloatPaneResume.hasControlCharacters(text), text.debugDescription)
+            XCTAssertEqual(FloatTodoDelivery.sanitize(text), text, text.debugDescription)
+            XCTAssertEqual(FloatPreNotice.sanitized(text), text, text.debugDescription)
+            XCTAssertEqual(FloatProxyDecision.clean(text, keepNewlines: false), text.trimmingCharacters(in: .whitespaces),
+                           text.debugDescription)
+        }
+    }
+
+    func testOtherVariationSelectorsStayRefused() {
+        for text in Self.refused {
+            XCTAssertNotNil(FloatNudgeGate.validate(text), text.debugDescription)
+            XCTAssertTrue(FloatNudgeGate.hasUnsafe(text), text.debugDescription)
+            XCTAssertTrue(FloatAPIOwnerAsk.hides(text), text.debugDescription)
+            XCTAssertNotNil(FloatAPIOwnerAsk.cannotShow(tool: "pane_send_text", args: ["text": text]), text.debugDescription)
+            XCTAssertTrue(FloatPaneResume.hasControlCharacters(text), text.debugDescription)
+        }
+        // The scalar alone (no context) still counts as hidden.
+        XCTAssertTrue(FloatInvisibleScalars.contains("\u{FE0F}"))
+        XCTAssertTrue(FloatNudgeGate.isUnsafe("\u{FE0F}"))
+        XCTAssertFalse(FloatNudgeGate.isUnsafe("\u{FE0F}", after: "\u{2764}"))
+        XCTAssertTrue(FloatNudgeGate.isUnsafe("\u{FE0F}", after: "a"))
+        XCTAssertTrue(FloatNudgeGate.isUnsafe("\u{FE0F}", after: "1"), "ASCII keycap bases do not count")
+        XCTAssertTrue(FloatNudgeGate.isUnsafe("\u{FE0F}", after: "\u{FE0F}"))
+        XCTAssertTrue(FloatNudgeGate.isUnsafe("\u{FE0E}", after: "\u{2764}"))
+        XCTAssertTrue(FloatNudgeGate.isUnsafe("\u{FE0F}", after: nil))
+        // Stripping: a refused selector is dropped (cards, notices) or turned into a space (to-do lines).
+        XCTAssertEqual(FloatTodoDelivery.sanitize("a\u{FE0F}b"), "a b")
+        XCTAssertEqual(FloatTodoDelivery.sanitize("❤\u{FE0F}\u{FE0F}"), "❤\u{FE0F} ")
+        XCTAssertEqual(FloatPreNotice.sanitized("삭\u{FE0F}제"), "삭제")
+        XCTAssertEqual(FloatProxyDecision.clean("삭\u{FE0F}제 ❤\u{FE0F}\u{FE0F}", keepNewlines: false), "삭제 ❤\u{FE0F}")
+    }
+
+    // The proxy-decision guard still sees through a selector hidden inside a keyword.
+    func testProxyGuardStillCatchesSelectorDodges() throws {
+        for q in ["결\u{FE0F}제 진행", "삭\u{FE0F}제", "결\u{FE0E}제", "❤\u{FE0F}결\u{FE0F}제", "de\u{FE0F}lete it"] {
+            let plain = FloatProxyDecision.guardText([q])
+            XCTAssertFalse(plain.unicodeScalars.contains { FloatInvisibleScalars.isVariationSelector($0.value) }, q.debugDescription)
+            let request = try FloatProxyDecision.parse(["question": q, "options": ["a", "b"], "pick": "a", "reason": "r",
+                                                        "cites": [12, 34], "category": "ops"]).get()
+            XCTAssertNotNil(FloatProxyDecision.guardHit(request, settings: .init()), q.debugDescription)
+        }
+    }
+
+    // The peer allow-list is unchanged: it refuses every variation selector, U+FE0F after an emoji included
+    // (it mirrors peer_check.py, and used to refuse U+FE0F).
+    func testPeerRuleUnchanged() {
+        XCTAssertEqual(FloatPeerGuard.characterRule("❤\u{FE0F}"), "char_variation")
+        XCTAssertEqual(FloatPeerGuard.characterRule("a\u{FE0F}"), "char_variation")
+        XCTAssertNil(FloatPeerGuard.characterRule("❤ 👍🏻"))
+    }
+}
+
+extension FloatAPIPaneGuardTests {
+    // An app never starts the controller's or an assistant pane's session again elsewhere.
+    func testProtectedSessionsCannotBeResumed() {
+        let controllerSession = "11111111-2222-4333-8444-555555555555"
+        let assistantSession = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+        let workerSession = "99999999-8888-4777-8666-555555555555"
+        let controllerPane = "C0000000-0000-0000-0000-000000000001"
+        let roles = ["A0000000-0000-0000-0000-000000000002": "assistant-2", "B0000000-0000-0000-0000-000000000003": "worker"]
+        let protected = FloatAPIDispatch.protectedSessions(
+            controllerSessionID: nil, controllerPaneID: controllerPane,
+            panes: [(controllerPane, [controllerSession]),
+                    ("A0000000-0000-0000-0000-000000000002", ["claude --resume " + assistantSession]),
+                    ("B0000000-0000-0000-0000-000000000003", [workerSession])],
+            roleOf: { roles[$0.uppercased()] })
+        XCTAssertEqual(protected, [controllerSession, assistantSession.lowercased()])
+        for command in ["claude --resume " + controllerSession, "claude --resume " + controllerSession.uppercased(),
+                        "claude -r " + assistantSession, "claude --resume=" + assistantSession.lowercased(),
+                        "cd x; claude --resume " + controllerSession] {
+            XCTAssertNotNil(FloatAPIDispatch.protectedSessionRefusal(command: command, protected: protected), command)
+        }
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude --resume " + workerSession, protected: protected))
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude", protected: protected))
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: nil, protected: protected))
+        // The remembered controller session counts even before its pane reports it.
+        let remembered = FloatAPIDispatch.protectedSessions(controllerSessionID: controllerSession, controllerPaneID: nil,
+                                                            panes: [], roleOf: { _ in nil })
+        XCTAssertNotNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude --resume " + controllerSession, protected: remembered))
+        XCTAssertEqual(FloatAPIDispatch.commandTools, ["pane_open", "preset_create", "preset_launch"])
+    }
+
+    // A resume command can't assemble an id in the shell, and continue can't reach a protected folder.
+    func testResumeCommandsRefuseShellAssemblyAndProtectedContinue() {
+        let controllerSession = "11111111-2222-4333-8444-555555555555"
+        let protected: Set<String> = [controllerSession]
+        let head = String(controllerSession.prefix(13)), tail = String(controllerSession.dropFirst(13))
+        for command in ["claude -r \"\(head)\"\"\(tail)\"", "claude --resume '\(head)''\(tail)'",
+                        "claude --resume \(head)\\\(tail)", "claude -r $(printf %s \(head)\(tail))",
+                        "claude --resume $S", "claude \"-r\" `cat f`", "claude --resume=x;y", "claude -c | cat",
+                        "claude --continue && x", "claude -rc $X", "claude --resume x\ny"] {
+            XCTAssertNotNil(FloatAPIDispatch.protectedSessionRefusal(command: command, protected: protected), command)
+        }
+        // Shell characters without a resume flag are not this rule's business (pane_open has its own).
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude --model \"x\"", protected: protected))
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude --resume 99999999-8888-4777-8666-555555555555",
+                                                              protected: protected))
+
+        let home = "/Users/u"
+        let folders: Set<String> = ["~/ctl"]
+        XCTAssertEqual(FloatAPIDispatch.folderKey("/Users/u/ctl/", home: home), "~/ctl")
+        for command in ["claude -c", "claude --continue", "claude -C", "claude --model x -c"] {
+            XCTAssertNotNil(FloatAPIDispatch.protectedSessionRefusal(command: command, protected: [], folder: "~/ctl",
+                                                                     protectedFolders: folders), command)
+            XCTAssertNotNil(FloatAPIDispatch.protectedSessionRefusal(command: command, protected: [], folder: nil,
+                                                                     protectedFolders: folders), "no folder: \(command)")
+            XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: command, protected: [], folder: "~/work",
+                                                                  protectedFolders: folders), "other folder: \(command)")
+        }
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude", protected: [], folder: "~/ctl",
+                                                              protectedFolders: folders), "a fresh session is fine")
+        XCTAssertNil(FloatAPIDispatch.protectedSessionRefusal(command: "claude -c", protected: [], folder: nil,
+                                                              protectedFolders: []))
+        XCTAssertEqual(FloatAPIDispatch.resumeFlags(in: "claude --model m").resumes, false)
+        XCTAssertEqual(FloatAPIDispatch.resumeFlags(in: "claude -r x").continues, false)
+    }
+}
+
+extension FloatAPILimitsTests {
+    // Without 127.0.0.1 nothing listens on TCP, ::1 included, and api.json has no port.
+    func testNoTCPListenerWithoutIPv4() throws {
+        var calls: [Bool] = []
+        let refused = FloatAPIServer.bindTCP(bound: [], port: 1) { ipv6, _ in calls.append(ipv6); return ipv6 ? 7 : nil }
+        XCTAssertTrue(refused.added.isEmpty)
+        XCTAssertEqual(refused.failed.map { $0.ipv6 }, [false])
+        XCTAssertEqual(calls, [false], "::1 is not even tried")
+
+        let both = FloatAPIServer.bindTCP(bound: [], port: 1) { ipv6, _ in ipv6 ? 8 : 7 }
+        XCTAssertEqual(both.added.map { $0.ipv6 }, [false, true])
+        let v4Only = FloatAPIServer.bindTCP(bound: [], port: 1) { ipv6, _ in ipv6 ? nil : 7 }
+        XCTAssertEqual(v4Only.added.map { $0.ipv6 }, [false])
+        XCTAssertEqual(v4Only.failed.map { $0.ipv6 }, [true])
+        let retry = FloatAPIServer.bindTCP(bound: [false], port: 1) { ipv6, _ in ipv6 ? 8 : nil }
+        XCTAssertEqual(retry.added.map { $0.ipv6 }, [true], "with 127.0.0.1 held, only ::1 is retried")
+
+        XCTAssertTrue(FloatAPIServer.discovery(families: [], socket: "/s")["port"] is NSNull)
+        XCTAssertTrue(FloatAPIServer.discovery(families: [true], socket: nil)["port"] is NSNull, "never a port for ::1 alone")
+        XCTAssertEqual(FloatAPIServer.discovery(families: [false], socket: nil)["port"] as? Int, Int(FloatAPIRegistry.port))
+        XCTAssertEqual(FloatAPIServer.discovery(families: [false, true], socket: "/s")["socket"] as? String, "/s")
+        // The pid lets a client tell a file left by a crashed Floaterm.
+        XCTAssertEqual(FloatAPIServer.discovery(families: [false], socket: nil, pid: 4242)["pid"] as? Int, 4242)
+        XCTAssertEqual(FloatAPIServer.discovery(families: [], socket: nil)["pid"] as? Int,
+                       Int(ProcessInfo.processInfo.processIdentifier))
+    }
+
+    // Real sockets: another program holds 127.0.0.1:port, so ::1:port stays free too.
+    func testTakenIPv4OpensNothing() throws {
+        let squatter = try XCTUnwrap(FloatAPIServer.bindLoopback(ipv6: false, port: 0))
+        defer { close(squatter) }
+        var addr = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(squatter, $0, &length) }
+        }
+        XCTAssertEqual(named, 0)
+        let port = UInt16(bigEndian: addr.sin_port)
+        let plan = FloatAPIServer.bindTCP(bound: [], port: port)
+        plan.added.forEach { close($0.fd) }
+        XCTAssertTrue(plan.added.isEmpty)
+        XCTAssertEqual(plan.failed.map { $0.ipv6 }, [false])
+        let v6 = FloatAPIServer.bindLoopback(ipv6: true, port: port)
+        if let v6 { close(v6) }
+        XCTAssertNotNil(v6, "Floaterm left [::1]:port alone")
+    }
+
+    // A write that cannot send every byte reports it.
+    func testWriteAllReportsFailure() throws {
+        var pair: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        defer { close(pair[0]) }
+        var on: Int32 = 1
+        setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        XCTAssertTrue(FloatPeerListener.write(all: Data("hi".utf8), to: pair[0], deadline: Date().addingTimeInterval(1)))
+        close(pair[1])
+        XCTAssertFalse(FloatPeerListener.write(all: Data("hi".utf8), to: pair[0], deadline: Date().addingTimeInterval(1)))
+        XCTAssertFalse(FloatPeerListener.write(all: Data("hi".utf8), to: pair[0], deadline: Date().addingTimeInterval(-1)))
+    }
+
+    // A system error's text (which can name files) is not passed to the caller.
+    func testClientJobErrorsUseFixedText() {
+        struct PathError: LocalizedError { var errorDescription: String? { "/private/secret/place" } }
+        let jobs = FloatClientJobs(executable: { nil }, browseDirectory: { throw PathError() })
+        let result = FloatClientExecTools.run(tool: "client_exec_start",
+                                              args: ["client": "codex", "prompt": "look", "kind": "browse"], jobs: jobs)
+        guard case .failure(let error) = result else { return XCTFail("started") }
+        XCTAssertEqual(error.message, "Could not start or read the job")
+        let invalid = FloatClientExecTools.run(tool: "client_exec_status", args: ["job_id": "nope"], jobs: jobs)
+        guard case .failure(let refusal) = invalid else { return XCTFail("found") }
+        XCTAssertEqual(refusal.message, "Unknown job_id", "our own refusals keep their text")
     }
 }

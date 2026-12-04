@@ -351,22 +351,24 @@ enum FloatProxyDecision {
     /// Scalars hidden or misleading on a card: the pane gate's set (controls, bidi, zero-width, tags) plus Hangul
     /// fillers, braille blank, variation selectors and non-breaking / ideographic spaces.
     static func isUnsafe(_ scalar: Unicode.Scalar) -> Bool {
-        if FloatNudgeGate.isUnsafe(scalar) { return true }
+        // The pane gate's set already includes FloatInvisibleScalars (fillers, blanks, variation selectors).
+        if FloatNudgeGate.isUnsafe(scalar) || FloatInvisibleScalars.contains(scalar) { return true }
         switch scalar.value {
         case 0x00A0, 0x3000: return true
-        case 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800: return true
-        case 0xFE00...0xFE0F, 0xE0100...0xE01EF: return true
         default: return false
         }
     }
 
     /// Unsafe spaces and line breaks become spaces (newlines kept only when asked); every other unsafe scalar
-    /// (zero-width, bidi, fillers, controls) is removed, so it cannot split a word. Trimmed.
+    /// (zero-width, bidi, fillers, controls) is removed, so it cannot split a word. U+FE0F right after an emoji
+    /// base stays (FloatInvisibleScalars.isEmojiPresentation). Trimmed.
     static func clean(_ text: String, keepNewlines: Bool) -> String {
         var out = String.UnicodeScalarView()
-        for scalar in text.unicodeScalars {
+        for (previous, scalar) in FloatInvisibleScalars.withPrevious(text) {
             if keepNewlines, scalar == "\n" {
                 out.append(scalar)
+            } else if FloatInvisibleScalars.isEmojiPresentation(scalar, after: previous) {
+                out.append(scalar) // ❤️ keeps its emoji look; the base right before it was kept
             } else if isUnsafe(scalar) {
                 if scalar.properties.isWhitespace { out.append(" ") }
             } else {

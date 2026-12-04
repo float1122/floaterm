@@ -220,14 +220,13 @@ final class FloatMobileConnection {
         lock.unlock()
     }
 
-    /// Writes all bytes (serialized with other writers), or false when closed.
+    /// Writes all bytes (serialized with other writers); false when closed or not every byte went out in time.
     @discardableResult
     func write(_ data: Data, timeout: TimeInterval = 10) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return false }
-        FloatPeerListener.write(all: data, to: fd, deadline: Date().addingTimeInterval(timeout))
-        return true
+        return FloatPeerListener.write(all: data, to: fd, deadline: Date().addingTimeInterval(timeout))
     }
 
     /// Wakes any reader and stops further writes. The serving thread closes the descriptor.
@@ -1809,12 +1808,14 @@ final class FloatMobileListener {
                     switch frame.opcode {
                     case .binary where frame.fin:
                         switch server.wsMessage(frame.payload, session: session) {
-                        case .reply(let payload): connection.write(FloatMobileWebSocket.encode(.binary, payload))
+                        case .reply(let payload):
+                            // A frame cut short leaves the stream unreadable: stop.
+                            guard connection.write(FloatMobileWebSocket.encode(.binary, payload)) else { return }
                         case .none: break
                         case .close(let code): return close(code)
                         }
                     case .ping:
-                        connection.write(FloatMobileWebSocket.encode(.pong, frame.payload))
+                        guard connection.write(FloatMobileWebSocket.encode(.pong, frame.payload)) else { return }
                     case .pong:
                         break
                     case .close:
@@ -1833,7 +1834,7 @@ final class FloatMobileListener {
             let now = Date()
             if now.timeIntervalSince(lastFrame) >= idleLimit { return close(1001) }
             if now.timeIntervalSince(lastPing) >= pingEvery {
-                connection.write(FloatMobileWebSocket.encode(.ping, Data()))
+                guard connection.write(FloatMobileWebSocket.encode(.ping, Data())) else { return }
                 lastPing = now
             }
             var poller = pollfd(fd: connection.fd, events: Int16(POLLIN), revents: 0)

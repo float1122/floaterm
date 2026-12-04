@@ -404,19 +404,22 @@ final class FloatPeerListener {
         return nil
     }
 
-    static func write(all data: Data, to fd: Int32, deadline: Date) {
+    /// True only when every byte went out before the deadline.
+    @discardableResult
+    static func write(all data: Data, to fd: Int32, deadline: Date) -> Bool {
         data.withUnsafeBytes { raw in
             var offset = 0
             while offset < raw.count {
                 let wait = remaining(deadline)
-                guard wait > 0 else { return }
+                guard wait > 0 else { return false }
                 var poller = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                guard poll(&poller, 1, wait) > 0 else { return }
+                guard poll(&poller, 1, wait) > 0 else { return false }
                 let sent = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
                 if sent < 0, errno == EAGAIN || errno == EINTR { continue }
-                guard sent > 0 else { return }
+                guard sent > 0 else { return false }
                 offset += sent
             }
+            return true
         }
     }
 }
