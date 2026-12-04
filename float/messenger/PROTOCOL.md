@@ -764,6 +764,14 @@ only as keyed hashes inside rate counters and dropped within 48 h. A rejected re
   origin other than the relay's (e.g. a static host or CDN), and **that**
   origin — the iframe's, not the embedding page's — is the one to put in the
   site's allow-list.
+- The embedding page chooses the relay URL it hands to the panel, and any
+  page can frame the panel. A widget panel MUST therefore only talk to relay
+  origins fixed when it was built (exact origin match, `https` only) and refuse
+  any other, so a stored thread token is never sent to a foreign server. Its
+  CSP `connect-src` SHOULD list just those origins (`https://` and `wss://`
+  of each). The reference widget pins them with `FM_ALLOWED_RELAYS` at build
+  time and fails the build when none is given; local origins are allowed only
+  in demo/test builds (widget/README.md, "Hosting").
 - Hub (§10, §11) and site-server (§9) routes never send CORS headers and reject
   requests that carry `Origin` or `Sec-Fetch-Site`.
 - `Origin` is a browser guard, not authentication. Non-browser clients can send

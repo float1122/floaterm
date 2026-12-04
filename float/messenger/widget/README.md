@@ -88,6 +88,37 @@ app.get("/me/messenger-token", requireLogin, (req, res) => {
 Build output in `dist/`: `widget.js` (loader), `panel.html`, `panel.js`, `panel.css` — serve all
 four from the same folder.
 
+### Pin your relay at build time
+
+The panel is a public page that any site can frame, and the embedding page chooses `data-relay`.
+So each build is pinned to the relay(s) you run, and the panel refuses any other:
+
+```sh
+FM_ALLOWED_RELAYS="https://relay.example.com" npm run build
+# several relays: FM_ALLOWED_RELAYS="https://relay.example.com,https://relay2.example.com"
+```
+
+- Entries are bare `https` origins (`scheme://host[:port]`, no path). The comparison is on the exact
+  origin, so `data-relay` may still carry a path prefix (`https://relay.example.com/fm`).
+- A build without `FM_ALLOWED_RELAYS` **fails**; it never falls back to "any relay". `http`,
+  `localhost` and `127.0.0.1` entries also fail a normal build.
+- The same origins become the panel's CSP `connect-src` (`https://…` and `wss://…` of each host,
+  nothing else).
+- `node build.mjs --demo` (used by `npm run demo` and `npm run test:e2e`) additionally allows
+  `localhost`/`127.0.0.1` on any port. Never upload a `--demo` build.
+
+### Upload only a clean rebuild
+
+From `float/messenger/`:
+
+```sh
+FM_ALLOWED_RELAYS="https://relay.example.com" npm run build:widget:clean   # same as predeploy:widget
+```
+
+This removes `sdk/dist` and `widget/dist`, rebuilds both from source, and prints the versioned path
+(`widget/<version>/…`) and the `sha384-…` SRI hash of every file. Upload exactly those files to that
+versioned folder; never upload a `dist/` that was left over from an earlier build.
+
 - **Serve them from an origin other than the relay's API origin**, and add that origin to the
   site's allowed origins on the relay. The panel calls the relay from the widget origin; browsers
   send no `Origin` header on same-origin `GET`s, and the relay requires one (PROTOCOL §6, §14).
@@ -95,7 +126,7 @@ four from the same folder.
   origins = your site + `https://cdn.example.com`.
 - `panel.html` must be frameable by the sites that embed it (no `X-Frame-Options: DENY`, and a
   `frame-ancestors` that allows them if you set one).
-- Optional: pin a version with Subresource Integrity:
+- Optional: pin a version with Subresource Integrity (hash printed by `build:widget:clean`):
   `<script src="https://cdn.example.com/widget/0.1.0/widget.js" integrity="sha384-…" crossorigin="anonymous" …>`.
 
 ### Your site's CSP
@@ -123,7 +154,7 @@ window and its exact origin. The panel never sends message text to your page: on
 
 ```sh
 npm install
-npm run demo
+npm run demo        # builds with --demo (local relays allowed); not for upload
 # demo page  http://127.0.0.1:5173/
 # fake relay http://localhost:8787   (in-memory, for trying the UI only)
 # widget     http://localhost:8788/widget/widget.js
@@ -133,7 +164,7 @@ curl -X POST http://localhost:8787/__test/reply -H 'Content-Type: application/js
 ## Tests
 
 ```sh
-npm test          # vitest: origin checks, escaping, i18n, theme, loader, panel
+npm test          # vitest: origin checks, relay pin + build CSP, escaping, i18n, theme, loader, panel
 npm run test:e2e  # Playwright + axe against the fake relay (needs Playwright's Chromium)
 ```
 

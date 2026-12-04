@@ -12,6 +12,9 @@ What the relay does:
 
 - Messages are plain text only. Attachments are off.
 - Message text, display names and identities are encrypted at rest with a per-site key (AES-256-GCM). That key is wrapped by a master key you keep as a Worker secret.
+
+  > Messages are encrypted at rest on the relay (per-site AES-256-GCM key wrapped by MASTER_KEY). This is **not** end-to-end encryption: whoever runs the relay and holds MASTER_KEY can read conversations. Traffic is protected in transit by HTTPS/WSS.
+
 - A conversation is deleted 90 days after its last message. You can change this with `RETENTION_DAYS`.
 - A visitor can ask to get an email when a reply arrives. The email says only that a reply arrived, never what it says (PROTOCOL.md §16).
 - It has rate limits per IP, per visitor and per site. Turnstile is optional per site.

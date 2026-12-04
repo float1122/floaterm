@@ -21,7 +21,7 @@ import {
 import { type IdentityKey, verifyIdentityToken, type VerifiedIdentity } from "./jwt";
 import { createNotifier } from "./notifier";
 import { DAY, MINUTE, RateLimiter } from "./ratelimit";
-import { audit, getSite, type SiteRecord, updateSiteDek } from "./registry";
+import { audit, getSite, getSiteFromDb, type SiteRecord, updateSiteDek } from "./registry";
 import { mailboxKey } from "./text";
 import {
   type Author,
@@ -1026,9 +1026,11 @@ export class SiteDO extends DurableObject<Env> {
       return;
     }
     const siteId = this.siteId();
-    const site = siteId ? await getSite(this.env.DB, siteId, true) : null;
+    // Read D1 directly: getSite() can return null when the per-isolate miss budget refuses the lookup,
+    // and that must never be taken as "site deleted" here.
+    const site = siteId ? await getSiteFromDb(this.env.DB, siteId) : null;
     if (!site) {
-      // Site was removed from the registry: nothing here may outlive it.
+      // Site row is really gone from the registry: nothing here may outlive it.
       await this.ctx.storage.deleteAll();
       return;
     }

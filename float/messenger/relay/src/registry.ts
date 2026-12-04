@@ -78,6 +78,19 @@ export async function getSite(db: D1Database, siteId: string, fresh = false): Pr
   return rec;
 }
 
+/**
+ * Authoritative lookup for irreversible decisions (the retention alarm wipes a site's whole store once its
+ * row is gone). Always reads D1, ignoring the cache and the unknown-id budget, so a lookup refused by the
+ * budget can never be mistaken for a deleted site. D1 errors propagate to the caller.
+ */
+export async function getSiteFromDb(db: D1Database, siteId: string): Promise<SiteRecord | null> {
+  if (!SITE_ID.test(siteId)) return null;
+  const row = await db.prepare("SELECT * FROM sites WHERE site_id = ?").bind(siteId).first<SiteRow>();
+  const rec = row ? rowToSite(row) : null;
+  siteCache.set(siteId, { at: Date.now(), rec });
+  return rec;
+}
+
 /** Site key format: fms_pk_<site_id>_<random>. */
 export function siteIdFromKey(key: string, kind: "pk" | "sk"): string | null {
   const m = new RegExp(`^fms_${kind}_([a-z0-9]{8,32})_[A-Za-z0-9_-]{16,128}$`).exec(key);

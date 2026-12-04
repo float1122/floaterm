@@ -528,6 +528,49 @@ describe("L9 unknown site ids are budgeted", () => {
   });
 });
 
+describe("MED-1 retention alarm trusts only D1 for site deletion", () => {
+  const forceDailyPass = (site: Site) =>
+    runInDurableObject(siteStub(site), async (_o: SiteDO, state) => {
+      state.storage.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('retention_due', '0')");
+    });
+  const storeState = (site: Site) =>
+    runInDurableObject(siteStub(site), async (_o: SiteDO, state) => {
+      // deleteAll() drops the tables too, so a purged store has no threads/meta tables at all.
+      const tables = state.storage.sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('threads', 'meta')")
+        .toArray();
+      if (tables.length < 2) return { threads: 0, siteId: null };
+      return {
+        threads: state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM threads").one().n,
+        siteId: state.storage.sql.exec<{ v: string }>("SELECT v FROM meta WHERE k = 'site_id'").toArray()[0]?.v ?? null,
+      };
+    });
+
+  it("keeps the data when the miss budget refuses the lookup", async () => {
+    const { site } = await setup();
+    await createThread(site, "keep me");
+    await forceDailyPass(site);
+    MISS_BUDGET.max = 0;
+    resetMissBudget();
+    invalidateSite(site.siteId);
+    // Precondition: the budgeted lookup now answers null for a live site.
+    expect(await getSite(env.DB, site.siteId, true)).toBeNull();
+    invalidateSite(site.siteId);
+    expect(await runDurableObjectAlarm(siteStub(site))).toBe(true);
+    expect(await storeState(site)).toEqual({ threads: 1, siteId: site.siteId });
+  });
+
+  it("still purges the store when the site row is really gone", async () => {
+    const { site } = await setup();
+    await createThread(site, "bye");
+    await forceDailyPass(site);
+    await env.DB.prepare("DELETE FROM sites WHERE site_id = ?").bind(site.siteId).run();
+    invalidateSite(site.siteId);
+    expect(await runDurableObjectAlarm(siteStub(site))).toBe(true);
+    expect(await storeState(site)).toEqual({ threads: 0, siteId: null });
+  });
+});
+
 describe("L10 hub revoke and key rotation", () => {
   it("revoke disables the hub and closes its socket", async () => {
     const { hub } = await setup();

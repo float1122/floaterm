@@ -12,9 +12,9 @@
   "scripts": {
     "build": "node build.mjs",
     "test": "vitest run",
-    "test:e2e": "node build.mjs && playwright test",
+    "test:e2e": "node build.mjs --demo && playwright test",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "demo": "node build.mjs && node demo/server.mjs"
+    "demo": "node build.mjs --demo && node demo/server.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.10.0",

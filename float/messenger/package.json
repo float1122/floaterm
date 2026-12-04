@@ -22,6 +22,8 @@
     "test:widget": "npm --prefix widget test",
     "test:widget:e2e": "npm --prefix widget run test:e2e",
     "build:clients": "npm --prefix sdk run build && npm --prefix widget run build",
+    "build:widget:clean": "node scripts/build-widget-clean.mjs",
+    "predeploy:widget": "npm run build:widget:clean",
     "rewrap": "node relay/scripts/rewrap.mjs"
   },
   "devDependencies": {
