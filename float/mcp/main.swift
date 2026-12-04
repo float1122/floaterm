@@ -168,6 +168,7 @@ let tools: [[String: Any]] = [
      "inputSchema": schema([
         "paneID": ["type": "string", "description": "Target pane ID (panes_list)"],
         "text": ["type": "string", "description": "Line to send (Enter auto)"],
+        "force": ["type": "boolean", "description": "Codex panes only: send although state is running (its turn never reported done, e.g. error or Esc). Ignored for all other panes."],
      ], required: ["paneID", "text"])],
     ["name": "pane_resume", "description": "[controller only] Relaunch a dead or crashed pane's Claude session in the same pane via claude --resume <sessionID>. Runs with the same account·same folder. Conditions: pane shell at a prompt, no Claude running in that pane, session ID known, and no other pane running the same session — else refused. Pick targets via claude_exited events or panes_list crashed·claude_running. Result status: resumed(with pid, new process confirmed) | launched(input sent but not confirmed) | refused(with reason).",
      "inputSchema": schema([
@@ -440,14 +441,40 @@ func handle(_ message: [String: Any]) {
 
 // Lifecycle mode never exposes a public MCP tool or forwards response text.
 let lifecycleArguments = Array(CommandLine.arguments.dropFirst())
+
+/// Replaces this process with `arguments` (PATH lookup like the shell); returns only on failure.
+func execArguments(_ arguments: [String]) {
+    let strings = arguments.map { strdup($0) }
+    var argv = strings + [nil]
+    arguments[0].withCString { path in _ = execvp(path, &argv) }
+}
+
+// Codex notify program: `<helper> --client-notify <user notify JSON> <payload>`.
+// Report the completed turn (digests of its inputs only, never text or payload IDs), then hand
+// the payload to the user's own notifier. The app authorizes this process by kernel peer PID,
+// exact helper path and descent from this pane's live supervised Codex; the payload is never trusted.
+if lifecycleArguments.first == FloatCodexNotify.flag {
+    guard lifecycleArguments.count >= 2 else { exit(0) }
+    // No payload argument: nothing to report, but the user's notifier still runs.
+    let payload = lifecycleArguments.count >= 3 ? lifecycleArguments.last : nil
+    if !paneID.isEmpty, let payload, let digests = FloatCodexNotify.turnDigests(payload: payload) {
+        _ = callFloatTerm(tool: "_client_lifecycle", args: ["event": "turn_complete", "inputs": digests])
+    }
+    // Malformed chain data runs nothing rather than guessing. Nothing is printed.
+    if let chained = try? FloatCodexNotify.chainedArguments(encoded: lifecycleArguments[1], payload: payload),
+       !chained.isEmpty {
+        execArguments(chained)
+        exit(127)
+    }
+    exit(0)
+}
+
 if lifecycleArguments.first == "--client-run" {
-    let command = Array(lifecycleArguments.dropFirst())
+    var command = Array(lifecycleArguments.dropFirst())
     guard !command.isEmpty else { exit(1) }
     if paneID.isEmpty {
         // No pane identity: run the client unsupervised rather than refusing to launch it.
-        let strings = command.map { strdup($0) }
-        var argv = strings + [nil]
-        command[0].withCString { path in _ = execvp(path, &argv) }
+        execArguments(command)
         exit(127)
     }
     // Root capture can trail the first shell command by one poll. Retry only that
@@ -456,6 +483,20 @@ if lifecycleArguments.first == "--client-run" {
         let registration = callFloatTerm(tool: "_client_lifecycle", args: ["event": "launch"])
         if registration["retry"] as? Bool != true { break }
         Thread.sleep(forTimeInterval: 0.05)
+    }
+    // Codex only: chain Floaterm's turn-complete notifier in front of the user's own, read from
+    // their config right now (read-only, never printed). The app verified the argv above before this
+    // rewrite, and the typed command line never contains the user's notifier. If their notifier cannot
+    // be read exactly, nothing is added: their notify keeps working and this pane has no `done` state.
+    var notifyInstalled: Bool?
+    if URL(fileURLWithPath: command[0]).lastPathComponent == "codex" {
+        let helper = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        if let rewritten = FloatCodexNotify.supervisedArguments(Array(command.dropFirst()), helper: helper) {
+            command = [command[0]] + rewritten
+            notifyInstalled = true
+        } else {
+            notifyInstalled = false
+        }
     }
     // Keep the pane's foreground process group and inherited terminal descriptors.
     // Signals the supervisor ignores or forwards are reset to default in the client.
@@ -501,7 +542,9 @@ if lifecycleArguments.first == "--client-run" {
     forwardChild = pid
     if forwardPending != 0 { kill(pid, forwardPending) }
     forwardLock.unlock()
-    _ = callFloatTerm(tool: "_client_lifecycle", args: ["event": "started", "pid": pid])
+    var started: [String: Any] = ["event": "started", "pid": pid]
+    if let notifyInstalled { started["notify"] = notifyInstalled }
+    _ = callFloatTerm(tool: "_client_lifecycle", args: started)
     var status: Int32 = 0
     while true {
         let waited = waitpid(pid, &status, WUNTRACED)

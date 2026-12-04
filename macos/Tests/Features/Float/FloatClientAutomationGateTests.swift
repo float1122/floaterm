@@ -542,6 +542,8 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         FloatControllerTools.automationPanes = nil
         FloatControllerTools.automationResumeFacts = nil
         FloatControllerTools.automationSubmit = nil
+        FloatControllerTools.automationCandidates = nil
+        FloatClientState.shared.forget(paneID: id)
         FloatAccountSwitcher.automationInput = nil
         FloatAccountSwitcher.automationSwitchBegan = nil
         FloatEvents.automationRecord = nil
@@ -559,7 +561,7 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
     }
 
     @MainActor
-    private func fixture(_ client: FloatClient?, screen: String = "") -> Ghostty.SurfaceView {
+    private func fixture(_ client: FloatClient?, screen: String = "", command: String? = nil) -> Ghostty.SurfaceView {
         // Lazy initialization of the live profile store otherwise refreshes/persists real account data.
         FloatProfileStore.automationRefreshAccounts = {}
         if !capturedMonitor {
@@ -573,7 +575,8 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         events = []
         writes = []
         let pane = Ghostty.SurfaceView(automationFixture: UUID(uuidString: id)!,
-            launch: FloatLaunch(presetName: "runtime-fixture", command: client == .codex ? "codex" : "claude --resume \(session)",
+            launch: FloatLaunch(presetName: "runtime-fixture",
+                                command: command ?? (client == .codex ? "codex" : "claude --resume \(session)"),
                                 profileID: FloatProfile.defaultID, client: client), screen: screen)
         XCTAssertNil(pane.surfaceModel)
         XCTAssertNil(pane.surface)
@@ -1137,6 +1140,79 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
             // Gating for text input is unchanged by pane_close.
             XCTAssertEqual(FloatControllerTools.liveNudgeRefusal(paneID: id), "readiness_unavailable")
         }
+    }
+
+    /// pane_send_text: a supervised Codex pane takes text only in verified `done`, then becomes `running`.
+    /// agy names its missing completion signal. Other automation keeps `readiness_unavailable`.
+    @MainActor
+    func testRuntimeSendTextCodexOnlyWhenDoneAndAgyNamesMissingSignal() throws {
+        func reply(_ text: String, force: Bool? = nil) throws -> [String: Any] {
+            var args: [String: Any] = ["paneID": id, "text": text]
+            if let force { args["force"] = force }
+            let output = try FloatControllerTools.sendText(args).get()
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.text.utf8)) as? [String: Any])
+        }
+        _ = fixture(.gemini, command: "agy")
+        XCTAssertEqual(try reply("hello")["reason"] as? String, FloatClientState.agySendRefusal)
+        XCTAssertEqual(try reply("hello", force: true)["reason"] as? String, FloatClientState.agySendRefusal)
+        XCTAssertEqual(input, [])
+        XCTAssertEqual(events, ["nudge_refused", "nudge_refused"])
+
+        // Claude and custom panes ignore force: same refusal as without it.
+        for client: FloatClient? in [.claude, .custom] {
+            _ = fixture(client)
+            let plain = try reply("hello")["reason"] as? String
+            XCTAssertNotNil(plain)
+            XCTAssertEqual(try reply("hello", force: true)["reason"] as? String, plain)
+            XCTAssertEqual(input, [])
+        }
+
+        _ = fixture(.codex)
+        XCTAssertEqual(try reply("hello")["reason"] as? String, FloatClientState.codexNotReady("unknown"))
+        XCTAssertEqual(try reply("hello", force: true)["reason"] as? String, FloatClientState.codexNotReady("unknown"))
+        XCTAssertEqual(input, [])
+
+        // Seed a verified Codex lifecycle: supervisor 20 → Codex 30 → notifier 40 in the pane's shell tree.
+        let helper = "/fixture/Float.app/Contents/MacOS/floatterm-mcp"
+        func row(_ pid: Int32, _ parent: Int32, _ path: String, _ argv: [String], _ start: Int64) -> FloatProcessCandidate {
+            .init(pid: pid, parentPID: parent,
+                  args: .init(execPath: path, argv: argv, environment: ["FLOATTERM_PANE_ID=" + id]), startTime: start)
+        }
+        let mcp = FloatClientAdapters.LaunchAdapter.mcpArguments(program: "codex", paneID: id, helper: helper)
+        let rows = [row(10, 1, "/bin/zsh", ["zsh"], 100),
+                    row(20, 10, helper, [helper, "--client-run", "/fixture/bin/codex"] + mcp, 200),
+                    row(30, 20, "/fixture/bin/codex", ["codex"], 300),
+                    row(40, 30, helper, [helper, FloatCodexNotify.flag, "[]", "{}"], 400)]
+        FloatControllerTools.automationCandidates = { rows }
+        let state = FloatClientState.shared
+        func lifecycle(_ peer: Int32, _ args: [String: Any]) -> Bool {
+            state.receive(paneID: id, client: .codex, command: "codex", peerPID: peer, args: args,
+                          candidates: rows, helper: helper, clientDirectory: { _ in "/fixture/bin" })
+        }
+        XCTAssertTrue(lifecycle(20, ["event": "launch"]))
+        XCTAssertTrue(lifecycle(20, ["event": "started", "pid": 30, "notify": true]))
+        XCTAssertTrue(lifecycle(40, ["event": "turn_complete", "inputs": [String]()]))
+        events = []
+        XCTAssertEqual(try reply("next task")["status"] as? String, "sent")
+        XCTAssertEqual(input, ["next task", "enter"])
+        XCTAssertEqual(events, ["controller_nudge"])
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
+        input = []
+        XCTAssertEqual(try reply("again")["reason"] as? String, FloatClientState.codexNotReady("running"))
+        XCTAssertEqual(input, [])
+        // Codex-only escape from a running turn that never completes.
+        events = []
+        XCTAssertEqual(try reply("again", force: true)["status"] as? String, "sent")
+        XCTAssertEqual(input, ["again", "enter"])
+        XCTAssertEqual(events, ["controller_nudge"])
+        // The event seam carries only the type; the recorded fields come from this function.
+        XCTAssertEqual(FloatControllerTools.nudgeFields(length: 5, forced: true) as NSDictionary,
+                       ["length": 5, "forced": true] as NSDictionary)
+        XCTAssertEqual(FloatControllerTools.nudgeFields(length: 5, forced: false) as NSDictionary,
+                       ["length": 5] as NSDictionary)
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
+        // Unrelated automation gates are not opened by `done`.
+        XCTAssertEqual(FloatControllerTools.liveNudgeRefusal(paneID: id), "readiness_unavailable")
     }
 }
 #endif

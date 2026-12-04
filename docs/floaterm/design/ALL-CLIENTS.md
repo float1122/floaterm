@@ -245,7 +245,8 @@ Only launch repair and process-exit infrastructure are implemented in this diff.
 - An independent review rejected the initial notify candidate: completion of
   turn A can arrive after the user has already entered/queued turn B. A helper
   spawn timestamp newer than the input does not prove B completed or that the
-  TUI is resting. There is no enabled notification adapter and no `turn_done`
+  TUI is resting. (Superseded for Codex `pane_send_text` by "Codex turn completion
+  (2026-12-04)" below, which correlates by input digest.) There is no enabled notification adapter and no `turn_done`
   event for new clients. Both new clients continue refusing send with
   `readiness_unavailable` (`FloatClientAdapters.readinessRefusal(for:)`).
   The hook-review dialog is never inferred from text and remains `unknown`.
@@ -261,6 +262,7 @@ Only launch repair and process-exit infrastructure are implemented in this diff.
   agy adds no MCP/settings/hook options. Client arguments remain individually
   shell-quoted, including resume commands. Standalone gemini remains direct.
   No submit-key adaptation is enabled because neither client is eligible for send.
+  (Codex send: see "Codex turn completion (2026-12-04)" below; same text path as Claude.)
 - The supervisor uses `posix_spawnp` with inherited terminal descriptors and
   process group, then `waitpid` for the actual child. It registers before spawn
   so immediate exec failures can be reported too. Private lifecycle requests use
@@ -297,7 +299,8 @@ socket/root capture timing (registration is synchronous with a 3-second
 response timeout per `_client_lifecycle` request, launch retried up to 20 times only on `noRecordedShell`; rejected/timed-out registration can leave exit observation
 unknown); agy per-session MCP/hooks support (if any). The
 requested launch → running → done-ready → send → running test is not claimed:
-that feature is intentionally still unavailable.
+that feature is intentionally still unavailable. (For Codex, superseded by "Codex turn completion and send
+readiness (2026-12-04)" below; agy remains unavailable.)
 
 ### Pane state follow-up: scope consolidation and pane_close (2026-12-04)
 
@@ -410,6 +413,194 @@ Tests added/changed: `FloatClientStateTests/testRelaunchAfterOffStartsFreshRecor
 `FloatClientAutomationRuntimeTests/testRuntimeMobileAnswerPromptAndSwitchAccountRefuseBeforeEffects`.
 Only `xcrun swiftc -parse` (all changed Swift files) and helper `-typecheck` were run.
 
+### Codex turn completion and send readiness (2026-12-04)
+
+Goal: a supervised Codex pane reports turn completion through Codex's `notify`
+program and becomes `done`; controller `pane_send_text` works only in verified
+`done`, after which the pane is `running`. agy has no completion signal.
+
+**Launch (runtime, not the typed line).** The app-typed command is unchanged
+(`'<helper>' '--client-run' '<codex>' --no-daemon -c 'mcp_servers.…'` …), so the
+`_client_lifecycle` launch check and existing goldens are unaffected and the user's
+notifier never appears in the terminal. Just before `posix_spawnp`, the supervisor
+(only when the client basename is `codex`) rewrites the child argv to
+`codex -c 'notify=["<helper>","--client-notify","<user notify argv as JSON>"]' <original argv>`
+(`FloatCodexNotify.supervisedArguments`). The user notifier is the last of: root
+`notify` in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), root `notify`
+in `$CODEX_HOME/<profile>.config.toml` for `-p/--profile`, an explicit `-c/--config notify=…`
+in the user's argv (removed and chained instead). These files are read-only and never
+printed or logged; no auth file is opened. `started` carries `notify: true|false`.
+If any of these cannot be parsed exactly (non-string array, duplicate key, dotted
+quoted key, unreadable file, bad profile name), **nothing is added**: the user's notify
+keeps working natively, and the pane has no `done` (send refusal
+`codex_notify_unavailable`). This is the chosen reading of "don't chain": never risk
+silently replacing the user's notifier. The same refusal (no override, `notify: false`)
+applies when a layer could hold a notifier we do not read:
+- `CODEX_HOME` empty is treated as unset (`~/.codex`); a relative `CODEX_HOME` is refused
+  (it would resolve against the pane's folder, which the repository controls).
+- The base config sets a root `profile` key (legacy `[profiles.<name>]` selection) and the
+  argv has no `-p/--profile`, or the argv sets `-c profile=…`.
+- A `.codex/config.toml` exists in the start folder (`-C/--cd` if given, else the pane's
+  folder) or any ancestor up to `/` (existence check only, never parsed; the `.codex` that is
+  `$CODEX_HOME` itself is skipped).
+- Option values are read in every form Codex accepts: `-p work`, `-p=work`, `-pwork`,
+  `--profile work`, `--profile=work`, and the same for `-c/--config` and `-C/--cd`; an attached
+  empty value (`-p=`) is refused. Everything after `--` is kept verbatim and not inspected.
+  Retained arguments keep their exact original bytes and order.
+
+**Notify mode.** Codex runs `<helper> --client-notify <user JSON> <payload>`. The helper
+sends `_client_lifecycle {event: turn_complete, inputs: [sha256 hex of each trimmed
+input-message, at most 64]}` only for `type == "agent-turn-complete"`; no text, thread-id,
+turn-id or cwd leaves it. Then it `execvp`s the user's notifier with its original argv
+plus the payload as last argument (Codex's own contract), without a shell; nothing if
+there is none or the chain JSON is malformed. Without a payload argument it reports nothing
+but still exec's the user's notifier with its original argv. MCP mode still rejects `_*`
+tool names.
+
+**Authorization** (`FloatClientState.turnComplete`), on top of the unchanged socket
+verdict (kernel peer PID, exact bundled helper path, claimed pane = peer environment,
+bounded ancestry to the recorded shell, app-owned client = `.codex`): a live record that
+is not `off`, `notify == true`, `started` recorded (supervised Codex PID/start time), both
+supervisor and Codex alive, peer argv[1] = `--client-notify`, peer started after Codex,
+and the peer's ancestry reaches the supervisor **through that exact Codex process**
+(`FloatPeerAuth.ancestry(of:reachingRoot: supervisor)`). Each notifier process reports
+once. Payload pane/thread IDs are never read.
+
+**State.** `launch`/`started` → `unknown` (the TUI may be loading or showing its own
+dialog). Verified completion with nothing pending → `done` (covers the initial-prompt
+turn and human-typed turns). `pane_send_text` in `done` types through the unchanged
+`typeAndSubmit` (Ghostty bracketed paste when mode 2004 is on, then one Enter) and sets
+`running` with the digest of the sent text. A completion whose inputs contain that digest
+→ `done`; any other completion (an earlier or human-typed turn) leaves `running` and emits
+`client_turn_unmatched` (`client`, `state: running`; no text, no digest) so the controller
+can see it. Exit → `off`. Each transition to `done` emits `client_turn_done` (`client`,
+`state`, `matched_send`) — a sibling of `turn_done`, so the Claude-only mobile push consumer
+is not triggered. `panes_list.state` shows these phases for supervised panes.
+
+`done` is a hint, not a guarantee: any descendant process of that pane's Codex can fake a
+completion (see Known limits); the effect is scoped to that pane.
+
+**Force escape.** A Floaterm turn that never reports a matching completion (usage limit,
+Esc, error, or human-typed text appended to our paste) would otherwise leave the pane
+`running` forever. `pane_send_text` takes an optional `force: true`, honoured only for a
+supervised Codex pane whose state is `running` (with a chained notifier); it sends,
+keeps `running` with the new pending digest, and records `controller_nudge` with
+`forced: true`. `force` changes nothing for `unknown`/`off`/notify-unavailable Codex panes,
+agy (same `completion_signal_unavailable`), custom, unknown and Claude panes.
+
+**Gates.** Only `pane_send_text` (`FloatControllerTools.sendText`) uses the new gate for
+supervised panes (`FloatClientAdapters.supervisedProgram`). Refusals:
+`codex_not_ready: … (state: unknown|running|off)`, `codex_notify_unavailable: …`, and
+for agy `completion_signal_unavailable: agy 패널은 Floaterm이 확인할 수 있는 턴 완료 신호가
+없어서 안 보냈어`. `liveNudgeRefusal` and every other automation gate (to-do delivery,
+schedules, dream, mobile text, resume/update nudges, …) still return
+`readiness_unavailable` for Codex. Claude/legacy/custom/standalone gemini panes take
+the unchanged `liveNudgeRefusal` branch; Claude bytes, events and gating are unchanged.
+The `pane_send_text` input schema gained the optional `force` boolean (described as
+Codex-only, ignored for all other panes); its description text and `panes_list` were not
+edited. `controller_nudge` carries `forced` only when a forced send happened.
+
+**CLI facts.**
+- VERIFIED locally (codex-cli 0.173.0): `codex --help` documents `-c, --config <key=value>`
+  with the value parsed as TOML (example `-c 'sandbox_permissions=["disk-full-read-access"]'`)
+  and `-p, --profile` = "Layer $CODEX_HOME/<name>.config.toml on top of the base user config".
+  With a disposable `CODEX_HOME`, `codex debug prompt-input -c '<value>'` accepted the exact
+  nested form `notify=["/h","--client-notify","[\"/n o\",\"it's\"]"]` (exit 0) and rejected
+  `notify=42` ("invalid type: integer `42`, expected a sequence in `notify`") and
+  `notify=["a",1]` ("expected a string"): the loader type-checks `notify` as an array of strings.
+- VERIFIED (pty probes, no keys sent in the first two): the TUI enables bracketed paste
+  (`ESC[?2004h`) and pushes kitty keyboard flags 5 (`ESC[>5u`), under which Enter is still CR.
+  With user hooks enabled, a "Hooks need review" dialog
+  (1 Review / 2 Trust all and continue / 3 Continue without trusting) appeared before the
+  initial prompt ran; no notify fired while it was shown. With hooks disabled for the probe
+  only, the initial-prompt turn ended in an error and no notify fired. A third probe that
+  sent paste + CR to a
+  freshly started TUI hit an "Update available" dialog whose default choice is "Update now":
+  the CR started `npm install -g @openai/codex`. Floaterm therefore never sends in `unknown`.
+- INFERRED / UNVERIFIED: that notify fires for a successful first (initial-prompt) turn
+  (the probe could not complete a turn); that `input-messages` contains the
+  submitted text verbatim modulo surrounding whitespace (a large paste could be summarized;
+  then the turn stays `running`); that Codex launches notify with the inherited environment
+  (`FLOATTERM_PANE_ID`) as a descendant of the native Codex process (npm `codex.js` → native
+  binary → notifier); that paste + one Enter submits the composer (Claude path reused unchanged,
+  no per-client submit); whether a dialog can appear after a completed turn while the pane
+  reads `done`.
+
+**Known limits.** `done` is "the last verified turn finished and Floaterm sent nothing
+since"; a human typing into the pane afterwards is not observed (no prompt-submit signal
+without hooks), so a send can then queue behind the human's turn. A Floaterm turn that ends
+without notify (error, interrupted, dialog left open) leaves `running` until a completion
+containing that text arrives, the client exits, or the controller sends with `force: true`;
+there is no timeout. Records are in memory (app restart → `unknown`). Project-scoped Codex
+config layers and legacy `[profiles.<name>]` tables are not parsed; when either may apply
+(see Launch) no notifier is chained, so the pane has no `done`. Codex's argv (visible to same-user `ps`) contains the user's notifier argv, as their
+config file already does. Same-user processes inside that pane's Codex tree (including
+model-run shell commands) can run the bundled helper in notify mode and are indistinguishable
+from Codex's own notify spawn (shells/sandbox-exec exec in place; argv and environment are
+readable by the same user, so no per-launch secret is possible). Effect: a premature `done`
+for that pane only, so a later controller send may queue behind its own running turn; other
+panes are unaffected (claimed pane, shell ancestry and the exact Codex PID/start time must
+match). Tests are authored; XCTest not run.
+
+Tests: `FloatCodexNotifyTests` (`testArgvGoldenWithoutUserNotifier`,
+`testArgvGoldenWithUserNotifierAndQuoting`, `testTOMLCommentsQuotedKeyMultilineCRLFAndTableScopes`,
+`testProfileAndExplicitNotifyOverrideAreChainedRatherThanLost`,
+`testUnreadableOrMalformedNotifierAddsNoOverride`, `testTurnDigestsCarryNoTextOrPayloadIdentity`,
+`testEmptyCodexHomeIsUnsetAndRelativeIsRefused`, `testRootProfileKeyWithoutProfileFlagAddsNoOverride`,
+`testProjectCodexConfigInCwdOrAncestorAddsNoOverride`, `testAttachedShortOptionForms`,
+`testDoubleDashKeepsLaterArgumentsVerbatim`, `testChainWithoutPayloadStillRunsUserNotifier`);
+`FloatClientStateTests` (`testCodexLaunchStartedDoneSendRunningDone` (asserts
+`client_turn_unmatched`), `testCodexNotifySpoofsAreRefused`,
+`testCodexWithoutChainedNotifierNeverBecomesDone`, `testAgySendRefusalNamesMissingCompletionSignal`,
+`testTurnCompleteStateGuardsBehindPeerAuth` (older notifier, dead supervisor, dead Codex,
+65 inputs, non-string and mixed input elements, non-array, non-digest),
+`testForcedSendOnlyFromRunningCodex`);
+`FloatClientAutomationRuntimeTests/testRuntimeSendTextCodexOnlyWhenDoneAndAgyNamesMissingSignal`
+(now also: `force` refused for agy, ignored for Claude/custom, refused for Codex `unknown`,
+sends from Codex `running` with `forced` in `controller_nudge`).
+Validation here: `xcrun swiftc -parse` on every changed Swift file; helper `-typecheck` and
+build with `FloatCodexNotify.swift` (added to `float/build.sh`); the production state/client/
+process-table/notify sources compiled with minimal stubs and the two new XCTest files ran
+under a small XCTest shim (27/27 test methods, both suites, passed); the built helper's
+`--client-notify` mode exec'd a fake user notifier with exact argv + payload. Real XCTest,
+full app build and a live Codex pane round trip remain maintainer checks.
+
+### agy MCP (1.5.23): no per-session mechanism
+
+Question: can Floaterm attach its pane MCP server to one interactive `agy` pane without
+writing user or project files? Evidence from `~/.local/bin/agy` 1.5.23 (single arm64 Mach-O):
+`--help` output and the documentation embedded in the binary only. No agy session was started,
+`agy mcp add` was not run and no credential file was read.
+
+- `agy --help` has no MCP flag. `--settings` is "Settings for this session only, never saved:
+  JSON object of settings.json keys", but `mcpServers` is not a settings key: it is rejected
+  with `Error: --settings: unknown setting "mcpServers"` (format string `unknown setting %q`
+  in the binary).
+- Embedded "MCP Servers (mcp_config.json)" doc: "Global Configuration:
+  ~/.gemini/config/mcp_config.json (applies to all sessions)." and "Plugin Configuration:
+  plugins/<plugin_name>/mcp_config.json (active when the plugin is enabled)."
+- Embedded plugins doc: "A plugin must be contained within a subdirectory of a plugins/
+  folder in a customization root (e.g., .agents/plugins/)." `plugins.json` lives in a
+  customization root ("`.agents/` in your project, or ~/.gemini/config/ globally") and is
+  honoured in every `.agents/` folder between the working folder and the project root.
+- Embedded IDE doc: agy "automatically discovers ... <project-root>/.agents/ folder, loading
+  project-specific rules, custom skills, and plugins."
+- `agy mcp add` (flags `-e/--env`, `-H/--header`, `-t/--type`) writes the global config.
+- `agy acp` (not listed in the main help) takes `--gemini-dir`, `--app-data-dir`,
+  `--cli_dir_name`, `--ide-mcp-port`, `--process-per-session`; the binary contains the ACP
+  server symbols `sessionMCPSpecs`, `clientMCPSpecs` and `preloadMCPServers`.
+
+Options:
+
+| Option | Scope | Decision |
+| --- | --- | --- |
+| Global `~/.gemini/config/mcp_config.json` (what `agy mcp add` edits) | Every agy session of the user | Rejected: writes user global config and affects sessions outside Floaterm |
+| Project `.agents/plugins.json` / `.agents/plugins/<name>/mcp_config.json` | Every session in that project | Rejected: writes into the user's project folder |
+| `agy acp` with per-session `mcpServers` from the ACP client | One ACP session | ACP client mode, not the TUI pane; UNVERIFIED (needs a live ACP handshake); future work |
+
+Conclusion: agy MCP stays off. agy panes get no Floaterm pane MCP tools, and nothing is
+written to global or project agy configuration.
+
 ## Incremental implementation plan
 
 Each step is a separate reviewable change; no step requires completing later adapters. All tests use synthetic/sanitized fixtures and temporary roots. Future macOS tests run through `float/xctest.sh -only-testing:GhosttyTests/<Suite>`; no tests or builds were run for this document.
@@ -417,7 +608,7 @@ Each step is a separate reviewable change; no step requires completing later ada
 | Step | Small deliverable | Independent acceptance / tests to add |
 |---|---|---|
 | 1 | Optional client discriminator and capabilities, no behavior changes | New FloatClientTests: old preset/layout decoding, exact legacy round-trip commands, unknown client preservation; existing FloatLayoutTests |
-| 2 | Original adapter dispatch retained. Pane-state follow-up PARTIAL: supervisor/process exit implemented; verified completion/readiness/send NOT IMPLEMENTED | Golden launch/environment bytes across default/designated/token/resume cases; FloatTests, FloatPaneOpenTests, FloatResumePlanTests; confirm legacy arbitrary presets unchanged |
+| 2 | Original adapter dispatch retained. Pane-state follow-up: supervisor/process exit implemented; Codex turn completion via chained `notify` and `pane_send_text` in verified `done` implemented (live round trip UNVERIFIED); agy completion/send NOT AVAILABLE | Golden launch/environment bytes across default/designated/token/resume cases; FloatTests, FloatPaneOpenTests, FloatResumePlanTests; confirm legacy arbitrary presets unchanged |
 | 3 | Explicit Codex/Gemini/custom launch configuration; preset/default-client and onboarding UI | Arg quoting, missing executable, inherited-env isolation, per-pane persistence; UI render, onboarding without Claude, and layout restore checks; Gemini options remain disabled until help verified |
 | 3b | Gemini adapter via the installed Antigravity CLI (`agy`): interactive pane launch, and `agy -p --output-format json` headless jobs. Gemini CLI (`gemini`) stays UNVERIFIED until installed | Help/version recorded first; argv quoting; no Claude env; headless result decoding from fake fixtures; shell tool denial reported as blocked, never bypassed (no `--dangerously-skip-permissions`) |
 | 4 | Implemented: bounded controller-only Codex exec jobs without pane MCP; macOS XCTest run pending. Local help: codex-cli 0.173.0; event schema UNVERIFIED, decoded defensively | Fake executable/event fixtures: stdin, output cap, split/malformed JSONL, stderr, nonzero exit, deadline/cancel, concurrency and no duplicate retries; caller authorization and cwd validation |
@@ -588,7 +779,7 @@ re-resolves the role and checks the actual pane before consuming the slot.
 | Automation entry point | Audit result | Evidence (file:line) | To open for Codex/Gemini |
 |---|---|---|---|
 | MCP dispatch (including browser/controller tools) | Verified peer binding required; blanket Codex/agy refusal superseded by 2026-12-04 pane MCP implementation | `F/Browser/FloatControlServer.swift`; `F/FloatProcessTable.swift` | Live transport validation; individual readiness-dependent tools still refuse |
-| Controller send / idle nudges / panes_list state | Already gated | `F/FloatController.swift:755`; `F/FloatController.swift:366` | — |
+| Controller send / idle nudges / panes_list state | Controller send: supervised Codex only in verified `done` (2026-12-04), agy refused with `completion_signal_unavailable`; other idle nudges still gated | `F/FloatController.swift` `sendText`; `F/FloatClientState.swift` `sendRefusal` | Live Codex round trip |
 | Close, including force; automatic close | Controller pane_close: process-state rule since 2026-12-04 follow-up (unknown/running need force). Automatic close: still gated | `F/FloatPaneClose.swift`; `F/FloatPaneAutoClose.swift:132` | — |
 | Unattended update, including forced/quiet/scheduled apply | Already gated | `F/FloatUpdater.swift:130` | — |
 | schedule_add: caller, explicit pane and current role holder; refusal precedes store.add/event | Gated now | `F/FloatSchedule.swift:219` | Verified readiness and role-to-pane launch binding at registration and delivery. |

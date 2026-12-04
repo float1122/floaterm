@@ -156,7 +156,8 @@ xcrun swiftc -O -target arm64-apple-macos13.0 \
   "$ROOT/macos/Sources/Features/Float/FloatContribute.swift" \
   "$ROOT/macos/Sources/Features/Float/FloatAssistant.swift" \
   "$ROOT/macos/Sources/Features/Float/FloatPeerPaths.swift" \
-  "$ROOT/macos/Sources/Features/Float/FloatAltEngine.swift"
+  "$ROOT/macos/Sources/Features/Float/FloatAltEngine.swift" \
+  "$ROOT/macos/Sources/Features/Float/FloatCodexNotify.swift"
 
 echo "==> llama-server (memory tagger runtime, llama.cpp pinned; the model downloads from Hugging Face)"
 "$ROOT/float/llama/build-llama-server.sh" "$APP/Contents/MacOS/llama-server"

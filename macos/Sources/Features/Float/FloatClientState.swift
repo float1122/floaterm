@@ -2,6 +2,11 @@ import Foundation
 
 /// Verified lifecycle evidence for explicit pane clients. Main-thread owned.
 /// Nothing here interprets terminal output or changes Claude's hook state.
+///
+/// Phases: `unknown` (launched, or nothing verified yet: the TUI may be starting, showing its own
+/// dialog such as the hooks review or an update prompt, or working), `done` (a Codex turn-complete
+/// notify was verified and no Floaterm input was sent since), `running` (Floaterm sent text and its
+/// turn has not been seen completing), `off` (the supervised client exited).
 final class FloatClientState {
     static let shared = FloatClientState()
 
@@ -10,6 +15,18 @@ final class FloatClientState {
         let supervisor: FloatPaneRoot
         var process: FloatPaneRoot?
         var phase = "unknown"
+        /// Codex only: whether the supervisor chained Floaterm's notifier (nil = not reported).
+        var notify: Bool?
+        /// Digest of the text Floaterm last sent while `running`.
+        var pending: String?
+        /// Notifier processes already accepted (one report per notify process).
+        var notifiers: [FloatPaneRoot] = []
+    }
+
+    static let agySendRefusal = "completion_signal_unavailable: agy 패널은 Floaterm이 확인할 수 있는 턴 완료 신호가 없어서 안 보냈어"
+    static let notifyUnavailableRefusal = "codex_notify_unavailable: 이 Codex 실행은 사용자 notify 설정을 정확히 읽지 못해 Floaterm 완료 신호 없이 떴어. 안 보냈어"
+    static func codexNotReady(_ phase: String) -> String {
+        "codex_not_ready: Codex 턴 완료(notify)를 확인한 상태가 아니라서 안 보냈어 (state: \(phase))"
     }
 
     private let emit: (String, String, [String: Any]) -> Void
@@ -47,9 +64,35 @@ final class FloatClientState {
         return record.phase
     }
 
+    /// pane_send_text gate for supervised panes (Claude panes never come here). nil = may send now.
+    /// `force` is the Codex-only escape from a `running` that will never complete (usage limit, Esc,
+    /// error, unmatched input): allowed only while the live supervised Codex reads `running`.
+    /// It never opens `unknown`/`off`, a missing notifier, or agy.
+    func sendRefusal(paneID: String, client: FloatClient?, program: String,
+                     candidates: [FloatProcessCandidate], force: Bool = false) -> String? {
+        guard program == "codex", client == .codex else { return Self.agySendRefusal }
+        if let record = records[paneID.uppercased()], record.client == client,
+           record.phase != "off", record.notify == false {
+            return Self.notifyUnavailableRefusal
+        }
+        let phase = phase(paneID: paneID, client: client, candidates: candidates)
+        if phase == "done" || (force && phase == "running") { return nil }
+        return Self.codexNotReady(phase)
+    }
+
+    /// After Floaterm typed `text` into a `done` (or, forced, `running`) Codex pane: `running` until a
+    /// completion whose inputs include this text is verified. A forced send replaces the pending text.
+    func noteSent(paneID: String, text: String, forced: Bool = false) {
+        let key = paneID.uppercased()
+        guard var record = records[key], record.phase == "done" || (forced && record.phase == "running") else { return }
+        record.phase = "running"
+        record.pending = FloatCodexNotify.digest(text)
+        records[key] = record
+    }
+
     /// The socket has already authenticated this exact bundled helper in the pane tree.
     /// Lifecycle adds mode, launch argv, supervisor generation and child ancestry checks.
-    /// Process lifecycle only: no turn completion or readiness is inferred here.
+    /// Turn completion is accepted only from a notifier descending from the live supervised Codex.
     func receive(paneID: String, client: FloatClient?, command: String, peerPID: Int32?,
                  args: [String: Any], candidates: [FloatProcessCandidate], helper: String,
                  clientDirectory: (String) -> String? = FloatShell.clientDirectory) -> Bool {
@@ -70,6 +113,10 @@ final class FloatClientState {
             records[key] = Record(client: client, supervisor: .init(pid: peer.pid, startTime: peerStart))
             return true
         }
+        if event == "turn_complete" {
+            return turnComplete(key: key, paneID: paneID, client: client, peer: peer, peerStart: peerStart,
+                                args: args, candidates: candidates)
+        }
         guard var record = records[key], record.client == client, record.phase != "off",
               record.supervisor == FloatPaneRoot(pid: peer.pid, startTime: peerStart) else { return false }
         if event == "started" {
@@ -77,6 +124,7 @@ final class FloatClientState {
                   let child = candidates.first(where: { $0.pid == pid }), child.parentPID == peer.pid,
                   let childStart = child.startTime, childStart >= peerStart, !child.isZombie else { return false }
             record.process = .init(pid: pid, startTime: childStart)
+            if client == .codex { record.notify = Self.bool(args["notify"]) }
             records[key] = record
             return true
         }
@@ -93,5 +141,44 @@ final class FloatClientState {
             return true
         }
         return false
+    }
+
+    /// The peer is the `--client-notify` helper Codex ran. Payload thread/turn IDs are never used;
+    /// the pane is the socket's verified pane, and the process must descend from that pane's
+    /// live supervised Codex (the exact PID/start time the supervisor reported as `started`).
+    private func turnComplete(key: String, paneID: String, client: FloatClient, peer: FloatProcessCandidate,
+                              peerStart: Int64, args: [String: Any], candidates: [FloatProcessCandidate]) -> Bool {
+        guard client == .codex, var record = records[key], record.client == client, record.phase != "off",
+              record.notify == true, let process = record.process,
+              Self.alive(record.supervisor, in: candidates), Self.alive(process, in: candidates),
+              peer.args.argv.dropFirst().first == FloatCodexNotify.flag, peerStart >= process.startTime,
+              let chain = FloatPeerAuth.ancestry(of: peer, reachingRoot: record.supervisor, in: candidates),
+              chain.contains(where: { $0.pid == process.pid && $0.startTime == process.startTime }),
+              let inputs = args["inputs"] as? [String], inputs.count <= FloatCodexNotify.maxInputs,
+              inputs.allSatisfy(FloatCodexNotify.isDigest) else { return false }
+        let notifier = FloatPaneRoot(pid: peer.pid, startTime: peerStart)
+        guard !record.notifiers.contains(notifier) else { return false }
+        record.notifiers = Array((record.notifiers + [notifier]).suffix(256))
+        // A completion that does not include Floaterm's pending text belongs to an earlier or
+        // human-typed turn; Floaterm's own turn is still in flight.
+        let matched = record.pending.map { inputs.contains($0) }
+        if matched != false {
+            record.phase = "done"
+            record.pending = nil
+        }
+        records[key] = record
+        if matched != false {
+            emit("client_turn_done", paneID, ["client": client.rawValue, "state": "done",
+                                              "matched_send": matched == true])
+        } else {
+            // Visible to the controller (which may force a send); carries no text or digest.
+            emit("client_turn_unmatched", paneID, ["client": client.rawValue, "state": "running"])
+        }
+        return true
+    }
+
+    private static func bool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 }

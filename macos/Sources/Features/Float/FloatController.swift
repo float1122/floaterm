@@ -750,7 +750,9 @@ enum FloatControllerTools {
         }
     }
 
-    /// Types one line + Enter into a pane whose Claude is verifiably idle. Logs only the length.
+    /// Types one line + Enter into a pane whose Claude is verifiably idle (or whose supervised Codex
+    /// is verified `done`, or `running` with `force: true`; it becomes `running`). agy panes are refused.
+    /// `force` is ignored for every other pane. Logs only the length.
     static func sendText(_ args: [String: Any], callerPaneID: String? = nil) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         guard let paneID = args["paneID"] as? String, let pane = surface(paneID) else {
             return .failure(.init(message: "패널을 찾을 수 없어 (paneID 확인)"))
@@ -759,20 +761,46 @@ enum FloatControllerTools {
         if let problem = FloatNudgeGate.validate(text) {
             return .success(.init(text: verdict("refused", problem)))
         }
-        if let refusal = liveNudgeRefusal(paneID: paneID) {
+        // Supervised Codex/agy panes use their own verified lifecycle; every other pane
+        // (Claude, legacy, custom, standalone gemini) keeps the unchanged live nudge gate.
+        let supervised = FloatClientAdapters.supervisedProgram(pane.floatLaunch)
+        // `force` only means something for supervised Codex in `running`; everywhere else it is ignored.
+        var forced = false
+        let refusal: String?
+        if let program = supervised {
+            let state = FloatClientState.shared
+            let client = pane.floatLaunch?.client
+            let candidates = clientCandidates()
+            let plain = state.sendRefusal(paneID: paneID, client: client, program: program, candidates: candidates)
+            forced = plain != nil && (args["force"] as? Bool) == true
+                && state.sendRefusal(paneID: paneID, client: client, program: program,
+                                     candidates: candidates, force: true) == nil
+            refusal = forced ? nil : plain
+        } else {
+            refusal = liveNudgeRefusal(paneID: paneID)
+        }
+        if let refusal {
             FloatEvents.record("nudge_refused", paneID: paneID,
                                fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": refusal]) { $1 })
             return .success(.init(text: verdict("refused", refusal)))
         }
+        // Same text path as Claude panes: Codex 0.173.0 enables bracketed paste (mode 2004), then Enter.
         guard typeAndSubmit(text, to: pane) else {
             FloatEvents.record("nudge_failed", paneID: paneID, fields: ["kind": "no_surface", "length": text.count])
             return .success(.init(text: verdict("failed", "패널에 입력할 터미널이 없어서 못 보냈어. 텍스트는 안 들어갔어")))
         }
-        FloatEvents.record("controller_nudge", paneID: paneID, fields: ["length": text.count])
+        if supervised != nil { FloatClientState.shared.noteSent(paneID: paneID, text: text, forced: forced) }
+        FloatEvents.record("controller_nudge", paneID: paneID, fields: nudgeFields(length: text.count, forced: forced))
         if let callerPaneID {
             MainActor.assumeIsolated { FloatMemory.shared.recordPeer(fromPaneID: callerPaneID, toPaneID: paneID, text: text) }
         }
         return .success(.init(text: verdict("sent")))
+    }
+
+    /// `controller_nudge` fields: the length only (unchanged for unforced sends), plus `forced` for a
+    /// Codex send forced out of `running`.
+    static func nudgeFields(length: Int, forced: Bool) -> [String: Any] {
+        forced ? ["length": length, "forced": true] : ["length": length]
     }
 
     /// The live gate every nudge passes (pane_send_text and the update resume nudge). Main thread only.
@@ -829,7 +857,16 @@ enum FloatControllerTools {
 
     // MARK: Helpers
 
+    /// Process table for supervised client state (a test seam in DEBUG).
+    static func clientCandidates() -> [FloatProcessCandidate] {
+        #if DEBUG
+        if let automationCandidates { return automationCandidates() }
+        #endif
+        return FloatProcessTable.candidates()
+    }
+
     #if DEBUG
+    static var automationCandidates: (() -> [FloatProcessCandidate])?
     /// Scoped by the test fixture; nil preserves the live resolver.
     static var automationResumeFacts: ((FloatPaneResume.Request) -> FloatPaneResume.Facts)?
     static var automationSubmit: ((String, Ghostty.SurfaceView) -> Bool)?
