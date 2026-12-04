@@ -58,15 +58,16 @@ def cold_call(argv: List[str]) -> Optional[str]:
     return _remote(t, argv) if t else None
 
 
-def cold_search(query: str, scope: Optional[str] = None, k: int = 20) -> Optional[list]:
-    """[] when no cold tier is configured; None when it is configured but unreachable (cold-tier host off)."""
+def cold_search(query: str, scope: Optional[str] = None, k: int = 20, timeout: int = CALL_TIMEOUT) -> Optional[list]:
+    """[] when no cold tier is configured; None when it is configured but unreachable (cold-tier host off)
+    or slower than `timeout` seconds (the prompt hook passes a short one)."""
     t = cold_tier()
     if not t:
         return []
     argv = ["search", query, "--json", "--hot-only", "--k", str(max(1, k))]
     if scope:
         argv += ["--scope", scope]
-    out = _remote(t, argv)
+    out = _remote(t, argv, timeout=timeout)
     if out is None:
         return None
     try:

@@ -1,5 +1,6 @@
 """Context total (context_total_pct): rhythm memory fills a session only up to this share of its context window."""
 import io
+import os
 import json
 
 import pytest
@@ -132,6 +133,9 @@ def _recall(capsys, monkeypatch, db, *extra, hook=None):
 
 
 def _topic(capsys, monkeypatch, db, *extra, session="S1"):
+    """Budget checks compare repeated calls: start each with no per-session state (shown ids would be skipped)."""
+    import shutil
+    shutil.rmtree(os.path.join(os.path.dirname(db), "topic-state"), ignore_errors=True)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": session, "prompt": PROMPT})))
     return run(capsys, "--db", db, "topic", "--hook-json", "--scope", "appa", *extra)
 

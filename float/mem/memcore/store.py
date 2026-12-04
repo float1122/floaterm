@@ -106,14 +106,14 @@ CREATE TABLE IF NOT EXISTS notes (
 """
 
 
-def connect(path: str = DEFAULT_DB) -> sqlite3.Connection:
+def connect(path: str = DEFAULT_DB, timeout: float = 10) -> sqlite3.Connection:
     if path != ":memory:":
         d = os.path.dirname(path)
         os.makedirs(d, mode=0o700, exist_ok=True)
         if not os.path.exists(path):
             os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
         os.chmod(path, 0o600)
-    conn = sqlite3.connect(path, timeout=10)
+    conn = sqlite3.connect(path, timeout=timeout)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
@@ -542,20 +542,37 @@ def recent_tags(conn, scopes: List[str], limit: int = TREE_CONTEXT_TAG_LIMIT) ->
 def recall(conn, scope: str, query: str = "", k: int = 20, label: Callable[[str], str] = str,
            budget: int = RECALL_TOKEN_BUDGET, query_tags: Optional[List[str]] = None, order: str = "recent",
            tree_max: int = TREE_MAX_ENTRIES, max_age_days: Optional[float] = RECALL_MAX_AGE_DAYS,
-           now: Optional[float] = None) -> str:
+           now: Optional[float] = None, ranked: bool = False, info: Optional[dict] = None) -> str:
     """Prompt block for a session: its role + owner-wide memories, top-k by tag relevance.
 
     No query (session start): the query tags are the role's own recent tag tree.
+    ranked (after a compaction, query = the owner's last prompts): rows on the query's words come first,
+    ranked like topic memory (rank_topic); the role's recent-tag rows fill what is left of k.
+    info (out): "ids" of the memories shown.
     """
+    info = info if info is not None else {}
+    info["ids"] = []
     if budget <= 0:
         return ""
     scopes = recall_scopes(scope)
     tree_tags = recent_tags(conn, scopes)
     tree = tg.render_tree(tree_tags, max_entries=tree_max)
-    if query_tags is None and not query:
-        query_tags = [b for b in dict.fromkeys(tg.base_of(t) for t in tree_tags) if b][:tree_max]
-    hits = search(conn, query, scopes=scopes, k=k, query_tags=query_tags, order=order,
-                  max_age_days=max_age_days, now=now)
+    tree_bases = [b for b in dict.fromkeys(tg.base_of(t) for t in tree_tags) if b][:tree_max]
+    shown_words: Optional[List[str]] = None
+    if ranked and query:
+        chosen = topic_terms(conn, query, scopes, query_tags=query_tags)
+        hits = [dict(r, tags=json.loads(r["tags"] or "[]")) for r in
+                rank_topic(conn, chosen, scopes, now=now, max_age_days=max_age_days)][:k]
+        shown_words = [t.word for t in chosen]
+        if len(hits) < k:
+            have = {h["id"] for h in hits}
+            hits += [h for h in search(conn, "", scopes=scopes, k=k, query_tags=tree_bases, order=order,
+                                       max_age_days=max_age_days, now=now) if h["id"] not in have][:k - len(hits)]
+    else:
+        if query_tags is None and not query:
+            query_tags = tree_bases
+        hits = search(conn, query, scopes=scopes, k=k, query_tags=query_tags, order=order,
+                      max_age_days=max_age_days, now=now)
     # dreamed topic memories (큰 전제 + 타임라인) come before the raw rows they summarise
     topics = topic_memories(conn, scopes, (query_tags or []) + _terms(query), now=now, max_age_days=max_age_days)
     topic_ids = {t["id"] for t in topics}
@@ -578,7 +595,8 @@ def recall(conn, scope: str, query: str = "", k: int = 20, label: Callable[[str]
             extra = ([""] if lines else []) + ["[주제 기억 — 꿈으로 정리된 큰 전제 + 최근 타임라인]"] + extra
         topic_head = fits(extra) or topic_head
     if hits:
-        shown = (query_tags if query_tags is not None else _terms(query))[:tree_max]
+        shown = (shown_words if shown_words is not None else
+                 query_tags if query_tags is not None else _terms(query))[:tree_max]
         head = "[관련 과거 요약 — 태그: %s]" % ", ".join(shown) if shown else "[관련 과거 요약]"
         if not fits(([""] if lines else []) + [head]):
             hits = []
@@ -598,6 +616,7 @@ def recall(conn, scope: str, query: str = "", k: int = 20, label: Callable[[str]
         if used + cost > budget:
             continue  # skip only this one; smaller memories after it still fit
         blocks.append(block)
+        info["ids"].append(h["id"])
         used += cost
     if blocks:
         lines.append("\n\n".join(blocks))
@@ -719,18 +738,41 @@ def expand(conn, mid: int, depth: int = 1, max_chars: int = 8000) -> str:
 
 
 # ---- topic recall (질문 시점) -----------------------------------------------------
-# The prompt's rarest words (few live rows mention them) are the topic; the newest rows that mention
-# them are injected before the session answers. Nothing is injected for short prompts or common words.
-TOPIC_MAX_CHARS = 1200
-TOPIC_K = 5
-TOPIC_TERMS = 3
-TOPIC_RARE_MAX = 80        # a word in more live rows than this is too common to be a topic
+# The prompt's rare words (and the tag model's tags for it) are the topic; rows are ranked by relevance
+# (BM25 over those words + tag overlap, mild recency decay) and injected before the session answers.
+# Rows under a relevance floor stay out: the budget is a ceiling, not a quota. Nothing is injected for
+# common words; short follow-ups (「그거 마저 해줘」) reuse the previous prompt's words (cli passes prev_terms).
+TOPIC_MAX_CHARS = 1200     # fixed limit (context_total_pct 0 or no status line), and the floor of the scaled budget
+TOPIC_K = 12
+TOPIC_TERMS = 6
+TOPIC_RARE_ALWAYS = 80     # a word in this many live rows or fewer always counts (the old hard cut)
+TOPIC_RARE_MAX = 10000     # above this a word never counts; in between only by its idf (TOPIC_MIN_IDF / _WEAK_IDF)
+TOPIC_MAX_CANDIDATES = 3000  # rows scored per prompt: the ones on the most (and rarest) words
+TOPIC_MIN_IDF = 2.5        # BM25 idf; 2.5 = the word is in under ~8% of the reader's live rows: a topic word
+TOPIC_WEAK_IDF = 1.2       # under ~30%: a supporting word (e.g. 결제, 배포) that only adds to rows found by a topic word
 TOPIC_MIN_PROMPT = 6
 TOPIC_TIMELINE_LINES = 3
+TOPIC_SNIPPET_CHARS = 400
+TOPIC_MIN_SNIPPET = 80     # a line cut shorter than this to fit the budget is left out instead
+TOPIC_MIN_REL_PCT = 40     # rows under this % of the best row's relevance are left out
+TOPIC_TAG_WEIGHT = 0.7     # a tag-model tag counts a bit less than a word the owner typed
+TOPIC_PREV_WEIGHT = 0.8    # previous prompt's words when this prompt has none of its own
+TOPIC_MERGE_WEIGHT = 0.5   # previous prompt's words next to this prompt's own, when it points back (그거, 아까)
+TOPIC_HALF_LIFE_DAYS = 7.0  # mild: a 7-day-old row keeps 75% of its relevance, a very old one 50%
+TOPIC_MIN_FILL = 3         # fewer in-window rows than this: older rows, then the cold tier, top up to this many
+TOPIC_OLD_MIN_STRONG = 2   # an older / cold row must name this many strong words of the prompt
+BM25_K1, BM25_B = 1.2, 0.5
+_FOLLOWUP = ("그거", "그걸", "그건", "그것", "이거", "이걸", "이건", "저거", "저걸", "아까", "마저", "방금", "계속",
+             "위에", "그대로", "같이")
 _JOSA = ("에서는", "으로는", "에서", "으로", "한테", "에게", "까지", "부터", "처럼", "보다", "이랑", "랑", "은", "는",
          "이", "가", "을", "를", "의", "에", "도", "로", "만", "과", "와", "야", "아")
 _STOP = {"그거", "이거", "저거", "지금", "오늘", "어제", "내일", "근데", "그리고", "그래서", "있어", "없어", "해줘", "했어",
          "하는", "하고", "해서", "같은", "그냥", "이제", "다시", "우리", "너가", "내가", "니가", "뭐야", "어떻게", "확인",
+         # pointing back, not a topic (follow-ups reuse the previous prompt's words instead)
+         "그걸", "그건", "그것", "이걸", "이건", "이것", "저걸", "저것", "아까", "마저", "방금", "계속", "그대로", "부탁",
+         # everyday adverbs
+         "많이", "조금", "너무", "진짜", "정말", "제대로", "빨리", "바로", "먼저", "나중", "전부", "모두", "혹시", "아직",
+         "일단", "얼마나", "어디까지", "언제", "왜",
          "this", "that", "the", "and", "for", "with",
          # everyday English that rides in on notices (acct, delivered, notification pulled 3~4-day-old rows)
          "notification", "notifications", "delivered", "deliver", "event", "events", "monitor", "monitors",
@@ -743,6 +785,8 @@ _STOP = {"그거", "이거", "저거", "지금", "오늘", "어제", "내일", "
 # Spoken verb/ending fragments are not topics (「고칠껀」, 「재시작하게」, 「기억나」 pulled unrelated
 # 2~40-day-old rows). A word with a digit or latin letter (653문단, waivers, 3a88ba8) always counts.
 _VERBISH_END = ("껀", "건", "게", "줘", "해", "했", "함", "할", "하자", "하고", "해서", "돼", "된", "될", "지", "야", "요",
+                "쳐", "져", "켜", "혀", "꿔", "춰", "둬", "놔", "뤄",  # 고쳐, 꺼져, 켜, 바꿔, 맞춰, 놔둬
+
                 "다", "까", "냐", "래", "네", "니", "고", "면", "며", "서", "데", "라", "자", "던", "나", "냥", "음", "잖아",
                 "자나", "어", "써", "봐", "와", "워")
 TOPIC_MAX_AGE_DAYS = 14
@@ -805,74 +849,326 @@ def is_auto_prompt(prompt: str) -> bool:
     return bool(_AUTO_PROMPT.search(prompt or ""))
 
 
-def topic(conn, prompt: str, scopes: Optional[List[str]] = None, k: int = TOPIC_K,
-          max_chars: int = TOPIC_MAX_CHARS, now: Optional[float] = None) -> str:
-    prompt = (prompt or "").strip()
-    if max_chars <= 0 or len(prompt) < TOPIC_MIN_PROMPT or is_auto_prompt(prompt):
-        return ""
-    where, params = _live_where(scopes)
-    cands = {}
-    live: Optional[set] = None
+def topic_words(prompt: str) -> List[str]:
+    """Candidate topic words of a prompt (stemmed, stopwords / spoken endings / bare numbers dropped)."""
+    out: List[str] = []
     for t in _terms(prompt):
         st = _stem(t)
         if st in _STOP or t in _STOP or st.isdigit() or not _is_topic_word(t):
             continue
-        if st in cands:
-            continue
-        if live is None:
-            live = _live_ids(conn, where, params)
-        ids = _term_ids(conn, st, where, params, live)
-        if 0 < len(ids) <= TOPIC_RARE_MAX:
-            cands[st] = ids
-    if not cands:
-        return ""
-    chosen = sorted(cands, key=lambda t: len(cands[t]))[:TOPIC_TERMS]
-    score: dict = {}
+        if st not in out:
+            out.append(st)
+    return out
+
+
+def points_back(prompt: str) -> bool:
+    """「그거 해줘」, 「아까 그거 마저」: a word of the prompt (or its stem) is exactly a pointing-back word."""
+    return any(t in _FOLLOWUP or _stem(t) in _FOLLOWUP for t in _terms(prompt))
+
+
+def _idf(n: int, total: int) -> float:
+    return math.log(1.0 + (total - n + 0.5) / (n + 0.5))
+
+
+def _usable(n: int, idf: float, rare_max: int, min_idf: float = TOPIC_MIN_IDF) -> bool:
+    if n <= 0:
+        return False
+    if n <= min(TOPIC_RARE_ALWAYS, rare_max):
+        return True
+    return n <= rare_max and idf >= min_idf
+
+
+def _tag_ids(conn, base: str) -> set:
+    """Rows carrying tag `base` (stored as "base/N" in the JSON tags column), via the FTS tags column."""
+    if not base:
+        return set()
+    q = "tags : (%s OR %s)" % (_fts_quote('"' + base + '/'), _fts_quote('"' + base + '"'))
+    try:
+        return {r[0] for r in conn.execute("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", (q,))}
+    except sqlite3.OperationalError:
+        return set()
+
+
+@dataclass
+class TopicTerm:
+    word: str
+    ids: set
+    idf: float
+    weight: float
+    is_tag: bool = False
+    strong: bool = True  # a topic word; weak ones (common in the db) only add to rows a strong one found
+
+
+def is_follow_up(prompt: str) -> bool:
+    """No topic word of its own and short (「ㄱㄱ」) or pointing back (「그거 마저 해줘」)."""
+    prompt = (prompt or "").strip()
+    return not topic_words(prompt) and (len(prompt) < TOPIC_MIN_PROMPT or points_back(prompt))
+
+
+def topic_terms(conn, prompt: str, scopes: Optional[List[str]] = None, *, terms: int = TOPIC_TERMS,
+                rare_max: int = TOPIC_RARE_MAX, query_tags: Optional[List[str]] = None,
+                prev_terms: Optional[List[str]] = None, prev_tags: Optional[List[str]] = None,
+                live: Optional[set] = None) -> List[TopicTerm]:
+    """The words (and tags) a prompt is about, rarest first, each with its rows and BM25 idf.
+
+    The prompt's own words weigh 1, the tag model's tags TOPIC_TAG_WEIGHT. A follow-up (is_follow_up) uses the
+    previous prompt's words and tags instead (TOPIC_PREV_WEIGHT); a prompt with words of its own that points
+    back (그거, 아까) gets them next to its own (TOPIC_MERGE_WEIGHT).
+    """
+    where, params = _live_where(scopes)
+    if live is None:
+        live = _live_ids(conn, where, params)
+    total = max(1, len(live))
+    seen: set = set()
+
+    def pick(words: List[str], weight: float, is_tag: bool = False) -> List[TopicTerm]:
+        got = []
+        for w in words:
+            if not w or (w, is_tag) in seen:
+                continue
+            seen.add((w, is_tag))
+            ids = (_tag_ids(conn, w) & live) if is_tag else _term_ids(conn, w, where, params, live)
+            idf = _idf(len(ids), total)
+            if _usable(len(ids), idf, rare_max, TOPIC_WEAK_IDF):
+                got.append(TopicTerm(w, ids, idf, weight, is_tag, _usable(len(ids), idf, rare_max)))
+        return got
+
+    def best(found: List[TopicTerm]) -> List[TopicTerm]:
+        return sorted(found, key=lambda t: t.idf * t.weight, reverse=True)[:terms]
+
+    def done(words: List[TopicTerm], tags: List[TopicTerm]) -> List[TopicTerm]:
+        out = words + tags
+        return out if any(t.strong for t in out) else []  # common words alone are no topic
+
+    def tag_bases(tags: Optional[List[str]], skip: set) -> List[str]:
+        return [b for b in dict.fromkeys(tg.base_of(t) or t for t in (tags or [])) if b and b not in skip]
+
+    if is_follow_up(prompt):
+        words = best(pick(list(prev_terms or []), TOPIC_PREV_WEIGHT))
+        tags = best(pick(tag_bases(prev_tags, {t.word for t in words}), TOPIC_TAG_WEIGHT * TOPIC_PREV_WEIGHT, True))
+        return done(words, tags)
+    words = pick(topic_words(prompt), 1.0)
+    if words and points_back(prompt):
+        words += pick([w for w in (prev_terms or []) if w not in {t.word for t in words}], TOPIC_MERGE_WEIGHT)
+    words = best(words)
+    tags = best(pick(tag_bases(query_tags, {t.word for t in words}), TOPIC_TAG_WEIGHT, True))
+    return done(words, tags)
+
+
+def _recency(ts: Optional[str], now: Optional[float]) -> float:
+    return 0.5 + 0.5 * 0.5 ** (age_days(ts, now) / TOPIC_HALF_LIFE_DAYS)
+
+
+def _relevance(text: str, row_tags: List[str], chosen: List[TopicTerm], avg_len: float) -> float:
+    """BM25 over the chosen words (term frequency from the row text, length-normalised) plus tag matches."""
+    return _relevance_n(text, row_tags, chosen, avg_len)[0]
+
+
+def _relevance_n(text: str, row_tags: List[str], chosen: List[TopicTerm], avg_len: float) -> tuple:
+    """(relevance, number of strong words/tags the row matches)."""
+    flat = (text or "").lower()
+    norm = 1.0 - BM25_B + BM25_B * (len(flat) / avg_len if avg_len else 1.0)
+    score, covered, mass, strong = 0.0, 0.0, 0.0, 0
+    bases = None
     for t in chosen:
-        for i in cands[t]:
-            score[i] = score.get(i, 0) + 1
-    rows = [r for r in _rows(conn, set(score), where, params) if not (r["source"] or "").startswith("dream-topic:")
-            and age_days(r["ts"], now) <= TOPIC_MAX_AGE_DAYS]  # older ones: mem search / cold tier on demand
-    if not rows and not lines_top_probe(conn, chosen, scopes):
+        mass += t.idf * t.weight
+        if t.is_tag:
+            if bases is None:
+                bases = {tg.base_of(x) for x in row_tags}
+            if t.word in bases:
+                score += t.idf * t.weight
+                covered += t.idf * t.weight
+                strong += t.strong
+            continue
+        tf = flat.count(t.word.lower())
+        if tf:
+            score += t.idf * t.weight * tf * (BM25_K1 + 1) / (tf + BM25_K1 * norm)
+            covered += t.idf * t.weight
+            strong += t.strong
+    # coord: a row naming more of the prompt's (rare) words beats one that repeats a single word
+    return (score * math.sqrt(covered / mass) if mass else 0.0), strong
+
+
+def rank_topic(conn, chosen: List[TopicTerm], scopes: Optional[List[str]] = None, *, now: Optional[float] = None,
+               max_age_days: Optional[float] = TOPIC_MAX_AGE_DAYS, min_rel_pct: int = TOPIC_MIN_REL_PCT,
+               exclude_ids: Iterable[int] = (), limit: int = 200) -> List[dict]:
+    """Rows on the chosen words, best first: relevance x mild recency, under the floor left out.
+
+    Rows inside max_age_days come first. Older rows only top the list up to TOPIC_MIN_FILL when fewer made it,
+    and only when they name at least TOPIC_OLD_MIN_STRONG strong words (one shared word drifts to old subjects).
+    Each dict is the row plus "rel" (relevance before recency), "score" and "old" (outside the window).
+    """
+    if not chosen:
+        return []
+    where, params = _live_where(scopes)
+    skip = set(exclude_ids or ())
+    pre: dict = {}  # idf sum per row from the id sets alone: which rows are worth reading
+    # rows already shown stay in the scoring (the floor is relative to the best row on the topic, seen or not)
+    # and are dropped after it
+    anchor = set().union(*(t.ids for t in chosen if t.strong))
+    for t in chosen:
+        for i in (t.ids & anchor):
+            pre[i] = pre.get(i, 0.0) + t.idf * t.weight
+    ids = set(sorted(pre, key=lambda i: (pre[i], i), reverse=True)[:TOPIC_MAX_CANDIDATES])
+    rows = [r for r in _rows(conn, ids, where, params) if not (r["source"] or "").startswith("dream-topic:")]
+    if not rows:
+        return []
+    avg_len = sum(len(r["text"] or "") for r in rows) / len(rows)
+    scored = []
+    for r in rows:
+        try:
+            row_tags = json.loads(r["tags"] or "[]")
+        except (TypeError, ValueError):
+            row_tags = []
+        rel, strong = _relevance_n(r["text"], row_tags, chosen, avg_len)
+        if rel <= 0:
+            continue
+        d = dict(r)
+        d["rel"], d["score"], d["strong"] = rel, rel * _recency(r["ts"], now), strong
+        d["old"] = bool(max_age_days) and age_days(r["ts"], now) > max_age_days
+        scored.append(d)
+    if not scored:
+        return []
+    best = max(d["rel"] for d in scored)
+    floor = best * min_rel_pct / 100.0  # relative only: usable words are rare already (_usable)
+    kept = [d for d in scored if d["rel"] >= floor and d["id"] not in skip]
+    kept.sort(key=lambda d: (d["score"], ts_epoch(d["ts"]), d["id"]), reverse=True)
+    fresh = [d for d in kept if not d["old"]]
+    if len(fresh) >= TOPIC_MIN_FILL:
+        return fresh[:limit]
+    old = [d for d in kept if d["old"] and d["strong"] >= TOPIC_OLD_MIN_STRONG]
+    return (fresh + old[:TOPIC_MIN_FILL - len(fresh)])[:limit]  # top up, not flood
+
+
+def _snippet(flat: str, words: List[str], width: int) -> str:
+    low = flat.lower()
+    pos = min((low.find(w.lower()) for w in words if low.find(w.lower()) >= 0), default=0)
+    start = max(0, pos - width // 4)
+    return ("…" if start else "") + flat[start:start + width] + ("…" if start + width < len(flat) else "")
+
+
+def _cold_rows(cold: Callable[[str, int], Optional[list]], query: str, k: int, chosen: List[TopicTerm],
+               now: Optional[float], need: int, have_hashes: set) -> List[dict]:
+    """Cold-tier rows that look like rows (int id, hash, scope, ts, text) and name enough strong words; anything
+    odd from the remote side is skipped, and a failing cold tier never costs the hot rows."""
+    try:
+        found = cold(query, k) or []
+    except Exception as exc:  # noqa: BLE001 - the remote tier must not break the prompt hook
+        sys.stderr.write("mem: cold tier skipped (%s)\n" % type(exc).__name__)
+        return []
+    out: List[dict] = []
+    for h in found if isinstance(found, list) else []:
+        if len(out) >= need:
+            break
+        if not isinstance(h, dict) or not isinstance(h.get("id"), int) or isinstance(h.get("id"), bool):
+            continue
+        if not all(isinstance(h.get(f), str) and h.get(f) for f in ("hash", "scope", "ts")):
+            continue
+        if h["hash"] in have_hashes:
+            continue
+        tags = h.get("tags") if isinstance(h.get("tags"), list) else []
+        text = h.get("text") if isinstance(h.get("text"), str) else ""
+        rel, strong = _relevance_n(text, [t for t in tags if isinstance(t, str)], chosen, len(text) or 1.0)
+        if rel <= 0 or strong < TOPIC_OLD_MIN_STRONG:
+            continue
+        have_hashes.add(h["hash"])
+        out.append(dict(h, text=text, rel=rel, score=rel * _recency(h["ts"], now), old=True, tier="cold"))
+    return out
+
+
+def topic(conn, prompt: str, scopes: Optional[List[str]] = None, k: int = TOPIC_K,
+          max_chars: int = TOPIC_MAX_CHARS, now: Optional[float] = None, *, terms: int = TOPIC_TERMS,
+          rare_max: int = TOPIC_RARE_MAX, snippet_chars: int = TOPIC_SNIPPET_CHARS,
+          max_age_days: Optional[float] = TOPIC_MAX_AGE_DAYS, min_rel_pct: int = TOPIC_MIN_REL_PCT,
+          query_tags: Optional[List[str]] = None, prev_terms: Optional[List[str]] = None,
+          prev_tags: Optional[List[str]] = None, exclude_ids: Iterable[int] = (),
+          exclude_hashes: Iterable[str] = (), cold: Optional[Callable[[str, int], Optional[list]]] = None,
+          info: Optional[dict] = None) -> str:
+    """The [주제 기억] block for one owner prompt, or "".
+
+    exclude_ids / exclude_hashes: rows (cold rows: by hash) this session was already shown (cli keeps them per
+    pane). cold(query, need): rows from the cold tier when hot rows are few. info (out): "ids" shown;
+    "terms" / "tags" = this prompt's own words and tags (what the next follow-up reuses; empty for a follow-up);
+    "chosen" = the words used; "cold" = hashes of cold rows shown; "follow" / "analyzed" = whether it was a
+    follow-up / looked at at all.
+    """
+    prompt = (prompt or "").strip()
+    info = info if info is not None else {}
+    info.setdefault("ids", [])
+    info.setdefault("terms", [])
+    info.setdefault("tags", [])
+    info.setdefault("chosen", [])
+    info.setdefault("cold", [])
+    if max_chars <= 0 or not prompt or is_auto_prompt(prompt):
         return ""
-    # newest first: a later memory on the topic must beat an older one that happens to share more words
-    # rows naming two or more topic words first (one shared word drifts to other subjects), each group newest first
-    rows.sort(key=lambda r: (min(score[r["id"]], 2), ts_epoch(r["ts"]), r["id"]), reverse=True)
-    head = "[주제 기억 — 키워드: %s · 최신순. 로컬 파일·옛 메모와 다르면 이 최신 기억과 라이브 원본을 먼저 믿어. 더: mem expand <id>]" % ", ".join(chosen)
+    follow = is_follow_up(prompt)
+    info["follow"] = follow
+    info["analyzed"] = True  # cli: a prompt that is not a follow-up replaces (or clears) the remembered topic
+    if follow and not (prev_terms or prev_tags):
+        return ""
+    chosen = topic_terms(conn, prompt, scopes, terms=terms, rare_max=rare_max, query_tags=query_tags,
+                         prev_terms=prev_terms, prev_tags=prev_tags)
+    words = [t.word for t in chosen if not t.is_tag]
+    if not follow:  # what the next follow-up reuses: this prompt's own words and tags
+        info["terms"] = [t.word for t in chosen if not t.is_tag and t.weight >= 1.0]
+        info["tags"] = [t.word for t in chosen if t.is_tag]
+    info["chosen"] = [t.word for t in chosen]
+    if not chosen:
+        return ""
+    seen = set(exclude_ids or ())
+    rows = rank_topic(conn, chosen, scopes, now=now, max_age_days=max_age_days, min_rel_pct=min_rel_pct,
+                      exclude_ids=seen)
+    if len(rows) < TOPIC_MIN_FILL and cold is not None and words:
+        rows += _cold_rows(cold, " ".join(words[:3]), k, chosen, now, TOPIC_MIN_FILL - len(rows),
+                           {r["hash"] for r in rows} | set(exclude_hashes or ()))
+    dreams = [r for r in (_topic_memory(conn, w, scopes) for w in words) if r and r["id"] not in seen]
+    if not rows and not dreams:
+        return ""
+    back = " (앞 발화 이어서)" if follow else ""
+    head = ("[주제 기억 — 키워드: %s%s · 관련순. 로컬 파일·옛 메모와 다르면 이 최신 기억과 라이브 원본을 먼저 믿어. "
+            "더: mem expand <id>]" % (", ".join(info["chosen"]), back))
     if len(head) + 1 > max_chars:
         return ""
-    lines, used, seen_hash = [head], len(head) + 1, set()
-    lines_top = []
-    for t in chosen:  # a dreamed topic memory (전제 + 타임라인) goes first: premise + its latest timeline lines
-        r = _topic_memory(conn, t, scopes)
-        if r:
-            block = topic_block(dict(r), TOPIC_TIMELINE_LINES)
-            if used + len(block) + 1 <= max_chars:  # dream blocks count toward max_chars like the row lines
-                lines_top.append(block)
-                used += len(block) + 1
-    lines += lines_top
+    lines, used, seen_hash, shown, shown_cold = [head], len(head) + 1, set(), [], []
+    n_top = 0
+    for r in dreams:  # a dreamed topic memory (전제 + 타임라인) goes first: premise + its latest timeline lines
+        block = topic_block(dict(r), TOPIC_TIMELINE_LINES)
+        if used + len(block) + 1 <= max_chars:  # dream blocks count toward max_chars like the row lines
+            lines.append(block)
+            used += len(block) + 1
+            shown.append(r["id"])
+            n_top += 1
     from . import stale  # 옛 상태 labels (stale imports store)
-    olds = stale.marks_for(conn, [r["id"] for r in rows])
+    olds = stale.marks_for(conn, [r["id"] for r in rows if r.get("tier") != "cold"])
     newest = max((ts_epoch(r["ts"]) for r in rows), default=0.0)
+    count = 0
     for r in rows:
+        if count >= k:
+            break
         if r["hash"] in seen_hash:
             continue
         seen_hash.add(r["hash"])
-        flat = " ".join(r["text"].split())
-        pos = min((flat.find(t) for t in chosen if flat.find(t) >= 0), default=0)
-        start = max(0, pos - 60)
-        snippet = ("…" if start else "") + flat[start:start + 200] + ("…" if start + 200 < len(flat) else "")
-        line = "- #%d %s · %s · %s: %s" % (r["id"], r["ts"][:16].replace("T", " "), age_label(r["ts"], now),
-                                          r["scope"], snippet)
-        if r["id"] in olds:  # a dream judged it stale
-            line += " " + stale.label(olds[r["id"]])
+        snippet = _snippet(" ".join((r["text"] or "").split()), words or info["chosen"], snippet_chars)
+        prefix = "- #%d %s · %s · %s: " % (r["id"], (r["ts"] or "")[:16].replace("T", " "), age_label(r["ts"], now),
+                                          r["scope"])
+        suffix = " [cold]" if r.get("tier") == "cold" else ""
+        if r["id"] in olds and r.get("tier") != "cold":  # a dream judged it stale
+            suffix += " " + stale.label(olds[r["id"]])
         elif stale.looks_state(snippet) and age_days(r["ts"], now) >= stale.GUARD_DAYS \
                 and newest > ts_epoch(r["ts"]):  # not judged yet: a state line with newer lines on the topic
-            line += " (옛 상태일 수 있음)"
-        if used + len(line) + 1 > max_chars:
-            break
+            suffix += " (옛 상태일 수 있음)"
+        room = max_chars - used - 1 - len(prefix) - len(suffix)
+        if len(snippet) > room:  # the last line that fits gets a shorter snippet instead of being dropped
+            if room < TOPIC_MIN_SNIPPET:
+                continue  # a shorter line further down may still fit
+            snippet = snippet[:room - 1] + "…"
+        line = prefix + snippet + suffix
         lines.append(line)
         used += len(line) + 1
-        if len(lines) > k + len(lines_top):
-            break
+        count += 1
+        if r.get("tier") == "cold":
+            shown_cold.append(r["hash"])
+        else:
+            shown.append(r["id"])
+    info["ids"], info["cold"] = shown, shown_cold
     return "\n".join(lines) if len(lines) > 1 else ""

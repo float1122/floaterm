@@ -83,7 +83,8 @@ def test_topic_ignores_spoken_verbs_and_stale_only_hits():
     store.add(c, scope="controller", source="v4", text="꼬리별 옛 기록", ts="2026-10-01T00:00:00+09:00")
     assert store.topic(c, "응 일단 너도 고칠껀 고쳐.", scopes=None, now=NOW) == ""
     assert store.topic(c, "다 나오면 한번에 재시작하게.", scopes=None, now=NOW) == ""
-    assert store.topic(c, "꼬리별 어떻게 됐지?", scopes=None, now=NOW) == ""        # only >14-day-old hits
+    # only >14-day-old hits on one word: older rows need 2 strong words, so nothing (as before)
+    assert store.topic(c, "꼬리별 어떻게 됐지?", scopes=None, now=NOW) == ""
     assert "653문단" in store.topic(c, "653문단 waivers 어디까지 했어", scopes=None, now=NOW)
 
 

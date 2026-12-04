@@ -784,8 +784,8 @@ enum FloatMemoryBridge {
     static func hookScriptURL(at location: FloatClaudeBridge.Location) -> URL {
         location.supportDirectory.appendingPathComponent("claude-mem-hook.sh")
     }
-    // UserPromptSubmit: newest memories on the prompt's rare words (mem topic, <=1,200 chars, less when the
-    // owner's context total leaves less room: --usage hands mem this pane's status line).
+    // UserPromptSubmit: memories ranked by relevance to the prompt (mem topic), sized by the room left before the
+    // owner's context line up to topic_max_chars (--usage hands mem this pane's status line).
     static let events: [(event: String, timeout: Int)] = [("SessionStart", 10), ("UserPromptSubmit", 8), ("Stop", 5)]
 
     /// Silent except SessionStart's recall block; always exits 0 so it never blocks Claude.

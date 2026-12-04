@@ -13,6 +13,7 @@ import re
 import stat
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Callable, Dict, Iterable, List, Optional
 
@@ -99,9 +100,33 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+def host_allowed(url: str, remote_ok: Iterable[str] = ()) -> bool:
+    """May a prompt be sent to this tag host? Loopback (http or https) always; another host only over https
+    and only when its hostname is exactly in `remote_ok` (the topic_tag_remote_ok config list)."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host or parts.scheme not in ("http", "https"):
+        return False
+    if host in LOOPBACK_HOSTS:
+        return True
+    return parts.scheme == "https" and host in {h.strip().lower() for h in remote_ok}
+
+
+def allowed_urls(remote_ok: Iterable[str] = (), urls: Optional[List[str]] = None) -> List[str]:
+    """The configured tag hosts (MEM_TAGGER_URL order) a prompt may go to."""
+    ok = list(remote_ok)
+    return [u for u in (DEFAULT_URLS if urls is None else urls) if host_allowed(u, ok)]
+
+
 class RemoteTagger:
     def __init__(self, url: Optional[str] = None, key_file: str = DEFAULT_KEY_FILE,
-                 urls: Optional[List[str]] = None):
+                 urls: Optional[List[str]] = None, timeout: float = TIMEOUT):
         hosts = urls or ([url] if url else DEFAULT_URLS)
         if not hosts or any(not _allowed_url(u) for u in hosts):
             raise TaggerUnavailable("tagger URL must be https (or http on loopback)")
@@ -109,6 +134,7 @@ class RemoteTagger:
         self.url = self.urls[0]
         self.key_file = key_file
         self._key: Optional[str] = None
+        self.timeout = timeout  # per request; the prompt hook passes a short one
 
     def _complete(self, prompt: str) -> str:
         if self._key is None:
@@ -122,7 +148,7 @@ class RemoteTagger:
                          "User-Agent": "float-mem/0.1"})
             with _SEM:
                 try:
-                    with _OPENER.open(req, timeout=TIMEOUT) as resp:
+                    with _OPENER.open(req, timeout=self.timeout) as resp:
                         data = json.load(resp)
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                     last = type(exc).__name__

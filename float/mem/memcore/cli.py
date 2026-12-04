@@ -5,12 +5,15 @@ import logging
 import os
 import re
 import sys
+import threading
 from typing import List, Optional
 
 from . import budget as context_budget, config, ingest, live, notes as notes_mod, roles as roles_mod, store, tier
+from . import topic_state
+from .redact import redact
 from .bundle import bundle_all
 from .clean import parse_screen, transcript_events
-from .tagger import RemoteTagger, TaggerUnavailable, parse_output
+from .tagger import RemoteTagger, TaggerUnavailable, allowed_urls, parse_output
 
 log = logging.getLogger("mem")
 
@@ -222,15 +225,67 @@ def cmd_recall(args, conn, roles):
     k = args.k or cfg["recall_k"]
     query = args.query or ""
     budget = args.budget
+    hook = _hook_input(sys.stdin.read()) if args.usage and not sys.stdin.isatty() else {}
     if budget is None:
-        hook = _hook_input(sys.stdin.read()) if args.usage and not sys.stdin.isatty() else {}
         left = context_budget.remaining_tokens(cfg["context_total_pct"], args.usage, hook)
         budget = store.RECALL_TOKEN_BUDGET if left is None else left
     if budget <= 0:
         return  # the session's context total is reached: no recall block at all
-    _out(store.recall(conn, scope, query, k=k, label=roles.label, budget=budget,
-                      query_tags=_query_tags(args, query), order=args.order,
-                      tree_max=cfg["tree_max_entries"], max_age_days=args.max_age or cfg["recall_max_age_days"]))
+    # SessionStart (hook JSON with a source): this session's topic state starts over on startup / clear / compact
+    state_path = topic_state.path_for(args.db, hook) if hook.get("source") else None
+    st = topic_state.load(state_path)
+    ranked = False
+    if not query and hook.get("source") == "compact":
+        # after a compaction recall follows what the owner was just saying, not the role's fixed tag tree
+        query = " ".join(st["prompts"]) or " ".join(_transcript_prompts(hook.get("transcript_path")))
+        query = redact(query)
+        ranked = bool(query.strip())
+    if ranked:
+        tags = _bounded_tags(query, cfg["topic_tag_ms"], cfg["topic_tag_remote_ok"])
+    else:
+        tags = _query_tags(args, query)
+    info: dict = {}
+    text = store.recall(conn, scope, query, k=k, label=roles.label, budget=budget, query_tags=tags,
+                        order=args.order, tree_max=cfg["tree_max_entries"],
+                        max_age_days=args.max_age or cfg["recall_max_age_days"], ranked=ranked, info=info)
+    if state_path:
+        got = context_budget.read_usage(args.usage, hook)
+        topic_state.begin(st, hook, got[1] if got else None)
+        topic_state.remember(st, info.get("ids") or [])  # topic memory will not repeat these
+        topic_state.save(state_path, st)
+    _out(text)
+
+
+TRANSCRIPT_TAIL_BYTES = 512 * 1024
+
+
+def _transcript_prompts(path, n: int = topic_state.MAX_PROMPTS) -> List[str]:
+    """The last `n` prompts a person typed, from the tail of a Claude Code transcript (.jsonl); [] on any problem."""
+    from .clean import _is_automated, _user_text
+    if not isinstance(path, str) or not path.endswith(".jsonl") or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            start = max(0, f.tell() - TRANSCRIPT_TAIL_BYTES)
+            f.seek(start)
+            tail = f.read().decode("utf-8", "replace").splitlines()
+            if start:
+                tail = tail[1:]  # the first line was cut in the middle
+    except OSError:
+        return []
+    out: List[str] = []
+    for line in tail:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("type") != "user" or e.get("isSidechain") or e.get("isMeta"):
+            continue
+        text = _user_text((e.get("message") or {}).get("content"))
+        if text and not _is_automated(e, text) and not store.is_auto_prompt(text):
+            out.append(text.strip()[:topic_state.PROMPT_CHARS])
+    return out[-n:]
 
 
 def _hook_input(raw: str) -> dict:
@@ -248,25 +303,94 @@ def _topic_scopes(scope: str) -> Optional[List[str]]:
     return None if "owner" in scopes else scopes
 
 
+def _bounded_tags(text: str, ms: int, remote_ok: Optional[List[str]] = None) -> Optional[List[str]]:
+    """Tags for a prompt within `ms` milliseconds, or None (offline, no tagger, slow, failed): word search only.
+    Only loopback tag hosts, or https hosts listed in topic_tag_remote_ok, ever see the (redacted) prompt.
+    The request runs in a daemon thread, so a host that hangs past the deadline never holds the hook."""
+    if not text or ms <= 0 or os.environ.get("MEM_OFFLINE") == "1":
+        return None
+    urls = allowed_urls(remote_ok or [])
+    if not urls:
+        return None  # no allowed tag host: words only, silently
+    try:
+        tagger = RemoteTagger(urls=urls, timeout=ms / 1000.0)
+    except TaggerUnavailable:
+        return None
+    box: dict = {}
+
+    def work():
+        try:
+            box["tags"] = parse_output(tagger(redact(text)))  # secrets never leave for the tag host
+        except Exception as exc:  # noqa: BLE001 - any tagger failure means words only
+            box["error"] = type(exc).__name__
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    th.join(ms / 1000.0)
+    return box.get("tags") or None
+
+
+def _cold_finder(scope: Optional[str], timeout: int):
+    def find(query: str, need: int):
+        return tier.cold_search(query, scope=scope, k=need, timeout=timeout)
+    return find
+
+
+TOPIC_COLD_TIMEOUT = 2
+TOPIC_DB_TIMEOUT = 3  # seconds; the prompt hook has 8
+
+
+def _topic_budget(cfg: dict, args, hook: dict) -> int:
+    if args.max_chars is not None:
+        return args.max_chars
+    scaled = context_budget.scaled_topic_chars(cfg["context_total_pct"], args.usage, hook, store.TOPIC_MAX_CHARS,
+                                               cfg["topic_max_chars"], cfg["topic_share_pct"])
+    return store.TOPIC_MAX_CHARS if scaled is None else scaled
+
+
 def cmd_topic(args, conn, roles):
-    """UserPromptSubmit: newest memories on the prompt's rare words, or nothing. Prompt JSON (hook input) or text on stdin."""
+    """UserPromptSubmit: memories on the prompt's words (relevance-ranked), or nothing. Prompt JSON (hook input) or
+    text on stdin. Per session (pane) it skips rows already shown and lets short follow-ups reuse the last words."""
     caller = caller_role(roles)
     scope = caller if caller and caller != "peer" else _role(roles, args.scope)
     if not scope:
         return
     raw = sys.stdin.read()
     prompt = raw
+    hook: dict = {}
     if args.hook_json:
         try:
             prompt = json.loads(raw or "{}").get("prompt", "")
         except (json.JSONDecodeError, AttributeError):
             return
-    max_chars = args.max_chars
-    if max_chars is None:
-        hook = _hook_input(raw) if args.hook_json else {}
-        left = context_budget.remaining_tokens(config.load()["context_total_pct"], args.usage, hook)
-        max_chars = store.TOPIC_MAX_CHARS if left is None else context_budget.topic_chars(left, store.TOPIC_MAX_CHARS)
-    text = store.topic(conn, prompt, scopes=_topic_scopes(scope), max_chars=max_chars)
+        hook = _hook_input(raw)
+    if not isinstance(prompt, str) or store.is_auto_prompt(prompt):
+        return
+    prompt = redact(prompt)  # nothing below (tagger, cold-tier ssh argv, state file) sees a raw secret
+    cfg = config.load()
+    max_chars = _topic_budget(cfg, args, hook)
+    state_path = topic_state.path_for(args.db, hook)
+    st = topic_state.load(state_path)
+    got = context_budget.read_usage(args.usage, hook) if args.usage else None
+    topic_state.begin(st, hook, got[1] if got else None)
+    scopes = _topic_scopes(scope)
+    tags = None
+    if max_chars > 0 and not store.is_follow_up(prompt):
+        tags = _bounded_tags(prompt, cfg["topic_tag_ms"], cfg["topic_tag_remote_ok"])
+    info: dict = {}
+    text = store.topic(conn, prompt, scopes=scopes, k=cfg["topic_k"], max_chars=max_chars,
+                       terms=cfg["topic_terms"], rare_max=cfg["topic_rare_max"],
+                       snippet_chars=cfg["topic_snippet_chars"], max_age_days=cfg["topic_max_age_days"],
+                       min_rel_pct=cfg["topic_min_rel_pct"], query_tags=tags, prev_terms=st["terms"],
+                       prev_tags=st["tags"], exclude_ids=st["ids"], exclude_hashes=st["cold"], info=info,
+                       cold=_cold_finder(None if scopes is None else scope, TOPIC_COLD_TIMEOUT)
+                       if cfg["topic_cold"] else None)
+    # a follow-up keeps the last topic; a fresh prompt replaces it (no topic words: cleared); not analyzed: kept
+    topic = None
+    if info.get("analyzed") and not info.get("follow"):
+        topic = (info.get("terms") or [], info.get("tags") or [])
+    topic_state.remember(st, info.get("ids") or [], prompt, topic=topic, cold=info.get("cold") or [])
+    topic_state.save(state_path, st)
     if text:
         _out(text)
 
@@ -409,9 +533,13 @@ def cmd_config(args, conn, roles):
     for key in ("recall_max_age_days", "hot_days", "dream_idle_min", "dream_min_new", "dream_scope_daily_cents",
                 "dream_auto", "dream_daily_cents", "dream_subagent", "dream_every_min", "dream_packet_chars",
                 "dream_api", "dream_packet_rows", "dream_stamina_rows", "dream_stamina_packets", "dream_max_load",
-                "context_total_pct"):
+                "context_total_pct", "topic_max_chars", "topic_share_pct", "topic_k", "topic_snippet_chars",
+                "topic_terms", "topic_rare_max", "topic_min_rel_pct", "topic_max_age_days", "topic_tag_ms",
+                "topic_cold"):
         if getattr(args, key) is not None:
             updates[key] = getattr(args, key)
+    if args.topic_tag_remote_ok is not None:
+        updates["topic_tag_remote_ok"] = [h.strip() for h in args.topic_tag_remote_ok.split(",") if h.strip()]
     guarded = [k for k in updates if k not in TOKENLESS_CONFIG_KEYS]
     if guarded and not (caller_role(roles) is None and owner_token_ok()):
         raise SystemExit("mem config: %s 바꾸기는 Floaterm(오너 토큰)만 돼. 꿈 조정 키는 토큰 없이 돼. 읽기는 mem config 로"
@@ -667,11 +795,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="recent: tag overlap weighted by age (default); relevance: relevance first; newest: newest first")
     r.add_argument("--max-age", type=float, help="days to look back (default: config recall_max_age_days)")
 
-    tp = sub.add_parser("topic", help="UserPromptSubmit: newest memories on the prompt's rare words")
+    tp = sub.add_parser("topic", help="UserPromptSubmit: memories on the prompt's words, most relevant first")
     tp.add_argument("--scope")
     tp.add_argument("--hook-json", action="store_true", help="stdin is the hook JSON ({prompt})")
-    tp.add_argument("--max-chars", type=int, help="default: %d, or less by --usage" % store.TOPIC_MAX_CHARS)
-    tp.add_argument("--usage", help="the pane's status line JSON: caps topic memory by config context_total_pct")
+    tp.add_argument("--max-chars", type=int, help="default: %d, or by --usage: up to config topic_max_chars while the "
+                                                  "session has room" % store.TOPIC_MAX_CHARS)
+    tp.add_argument("--usage", help="the pane's status line JSON: sizes topic memory by config context_total_pct")
 
     ln = sub.add_parser("link", help="connect two memories: 이어짐(follows) | 대체함(replaces: src is newer)")
     ln.add_argument("src", type=int)
@@ -737,6 +866,18 @@ def build_parser() -> argparse.ArgumentParser:
                                                        "(0: CPU cores x 0.8)")
     cf.add_argument("--context-total-pct", type=int, help="memory stops once the session's context use reaches this "
                                                           "%% of its window (0: fixed limits)")
+    cf.add_argument("--topic-max-chars", type=int, help="per-prompt memory ceiling while the session has room")
+    cf.add_argument("--topic-share-pct", type=int, help="per-prompt memory at the start: this %% of the context line")
+    cf.add_argument("--topic-k", type=int, help="rows per prompt at most")
+    cf.add_argument("--topic-snippet-chars", type=int, help="characters shown per row")
+    cf.add_argument("--topic-terms", type=int, help="prompt words searched (rarest first)")
+    cf.add_argument("--topic-rare-max", type=int, help="a word in more live rows never counts")
+    cf.add_argument("--topic-min-rel-pct", type=int, help="rows under this %% of the best row's relevance stay out")
+    cf.add_argument("--topic-max-age-days", type=int, help="older rows only fill in when recent ones are few")
+    cf.add_argument("--topic-tag-ms", type=int, help="time for the tag model per prompt (0: words only)")
+    cf.add_argument("--topic-cold", type=int, help="1: ask the cold tier when hot rows are few")
+    cf.add_argument("--topic-tag-remote-ok", dest="topic_tag_remote_ok",
+                    help="comma-separated https tag hosts the prompt may be sent to ('' clears; loopback always ok)")
 
     b = sub.add_parser("bundle")
     b.add_argument("file")
@@ -815,7 +956,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "secret-check":  # never opens the memory database
         return cmd_secret_check(sys.stdin.read())
     roles = roles_mod.load()
-    conn = store.connect(args.db)
+    # the per-prompt hook must not sit behind a long write lock: it waits 3 s at most, then gives nothing
+    conn = store.connect(args.db, timeout=TOPIC_DB_TIMEOUT if args.cmd == "topic" else 10)
     try:
         {"init": cmd_init, "add": cmd_add, "search": cmd_search, "recall": cmd_recall, "supersede": cmd_supersede,
          "ingest": cmd_ingest, "bundle": cmd_bundle,
