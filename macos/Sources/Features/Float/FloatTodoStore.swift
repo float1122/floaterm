@@ -128,6 +128,8 @@ struct FloatTodo: Codable, Equatable, Identifiable {
     /// True when an app of the local API made it: `createdBy` is stored as "peer" for older builds and read back
     /// as `app` (see FloatTodoActor).
     var fromApp: Bool? = nil
+    /// The local-API app that made it (its id): only that app may change, delete or restore it.
+    var appID: String? = nil
 }
 
 extension FloatTodo {
@@ -151,6 +153,7 @@ extension FloatTodo {
         ownerReply = try c.decodeIfPresent(String.self, forKey: .ownerReply)
         deliveredAt = try c.decodeIfPresent(Date.self, forKey: .deliveredAt)
         history = try c.decode([FloatTodoChange].self, forKey: .history)
+        appID = try c.decodeIfPresent(String.self, forKey: .appID)
     }
 }
 

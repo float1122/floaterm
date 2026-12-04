@@ -81,19 +81,25 @@ final class FloatAPIAppStore {
     private let random: (Int) -> Data
     private let macKeySource: () -> SymmetricKey?
     private var macKey: SymmetricKey??
+    private let generationStore: FloatAPIAppsGeneration
+    /// The generation read with the file (kept outside it); the next save writes one more.
+    private var generation: FloatAPIAppsGeneration.Read?
     private var cache: [FloatAPIApp]?
     private var observers: [() -> Void] = []
     private var reportedDrop = false
     private static let logger = Logger(subsystem: "do.float.term", category: "api")
 
     /// `macKey`: the integrity key (FloatAPIAppsKey: a self-only Keychain item). Nil = no key: nothing loads and
-    /// nothing saves (fails closed). Read once, on first use.
+    /// nothing saves (fails closed). Read once, on first use. `generation`: the save counter kept outside the file
+    /// (a self-only Keychain item), so an older copy of the file put back is refused.
     init(file: URL, now: @escaping () -> Date = Date.init, random: @escaping (Int) -> Data = FloatAPIAppStore.secureRandom,
-         macKey: @escaping () -> SymmetricKey? = { FloatAPIAppsKey.loadOrCreate() }) {
+         macKey: @escaping () -> SymmetricKey? = { FloatAPIAppsKey.loadOrCreate() },
+         generation: FloatAPIAppsGeneration = .keychain) {
         self.file = file
         self.now = now
         self.random = random
         self.macKeySource = macKey
+        self.generationStore = generation
     }
 
     static func secureRandom(_ count: Int) -> Data {
@@ -301,9 +307,14 @@ final class FloatAPIAppStore {
 
     // MARK: File
 
-    private struct FileBody: Codable {
-        var version = 1
+    /// Version 2: the whole file carries one MAC (`mac`, over the body without it) and the save `generation`,
+    /// which must equal the one kept in the Keychain. Version 1 (one MAC per entry, no generation) is read only
+    /// before the first version-2 save.
+    struct FileBody: Codable {
+        var version = 2
+        var generation: UInt64?
         var apps: [FloatAPIApp]
+        var mac: String?
     }
 
     private func keyLocked() -> SymmetricKey? {
@@ -311,6 +322,13 @@ final class FloatAPIAppStore {
         let key = macKeySource()
         macKey = .some(key)
         return key
+    }
+
+    private func generationLocked() -> FloatAPIAppsGeneration.Read {
+        if let generation { return generation }
+        let read = generationStore.read()
+        generation = read
+        return read
     }
 
     private func loadLocked() -> [FloatAPIApp] {
@@ -321,31 +339,64 @@ final class FloatAPIAppStore {
             chmod(file.path, 0o600)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            let decoded = (try? decoder.decode(FileBody.self, from: data))?.apps.filter { Self.isHex8($0.id) } ?? []
-            let key = keyLocked()
-            list = decoded.filter { app in key.map { Self.verify(app, key: $0) } ?? false }
-            if list.count != decoded.count, !reportedDrop {
-                reportedDrop = true
-                // Counts only: never names, ids or hashes.
-                Self.logger.error("api-apps.json: \(decoded.count - list.count, privacy: .public) entries failed the integrity check and were ignored")
+            if let body = try? decoder.decode(FileBody.self, from: data) {
+                list = Self.trusted(body, key: keyLocked(), generation: generationLocked())
+                if list.count != body.apps.count, !reportedDrop {
+                    reportedDrop = true
+                    // Counts only: never names, ids or hashes.
+                    Self.logger.error("api-apps.json: \(body.apps.count - list.count, privacy: .public) entries failed the integrity check and were ignored")
+                }
             }
         }
         cache = list
         return list
     }
 
+    /// Pure: the apps a file body may be trusted with. No key or an unreadable generation: none. Version 2:
+    /// all or none — the file MAC must match and its generation must be the stored one (an older copy put back
+    /// to restore a revoked app or an old secret has a lower one). Version 1: only while no generation was ever
+    /// stored, entries whose own MAC matches.
+    static func trusted(_ body: FileBody, key: SymmetricKey?, generation: FloatAPIAppsGeneration.Read) -> [FloatAPIApp] {
+        guard let key else { return [] }
+        let apps = body.apps.filter { isHex8($0.id) }
+        switch generation {
+        case .failed:
+            return []
+        case .missing:
+            return body.version == 1 ? apps.filter { verify($0, key: key) } : []
+        case .value(let stored):
+            guard body.version >= 2, body.generation == stored, verify(body, key: key) else { return [] }
+            return apps
+        }
+    }
+
     private func saveLocked(_ list: [FloatAPIApp]) -> Bool {
         guard let key = keyLocked() else { return false }
+        let next: UInt64
+        switch generationLocked() {
+        case .failed: return false
+        case .missing: next = 1
+        case .value(let stored): next = stored &+ 1
+        }
         let sealed = list.map { app -> FloatAPIApp in
             var copy = app
             copy.mac = Self.mac(of: app, key: key)
             return copy
         }
+        var body = FileBody(generation: next, apps: sealed)
+        body.mac = Self.mac(of: body, key: key)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(FileBody(apps: sealed)),
+        guard let data = try? encoder.encode(body),
               (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else { return false }
+        guard generationStore.write(next) else {
+            // The file is now ahead of the stored generation: a reload trusts nothing, so neither does the cache.
+            generation = nil
+            cache = []
+            return false
+        }
+        generation = .value(next)
         // The cache holds what a reload would give (dates at whole seconds, like the file).
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -359,20 +410,41 @@ final class FloatAPIAppStore {
     static func canonical(_ app: FloatAPIApp) -> Data {
         var copy = app
         copy.mac = nil
+        return encodeCanonical(copy)
+    }
+
+    /// The bytes the file MAC covers: the body without `mac`, same encoding.
+    static func canonical(_ body: FileBody) -> Data {
+        var copy = body
+        copy.mac = nil
+        return encodeCanonical(copy)
+    }
+
+    private static func encodeCanonical<T: Encodable>(_ value: T) -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        return (try? encoder.encode(copy)) ?? Data()
+        return (try? encoder.encode(value)) ?? Data()
     }
 
     static func mac(of app: FloatAPIApp, key: SymmetricKey) -> String {
         hex(Data(HMAC<SHA256>.authenticationCode(for: canonical(app), using: key)))
     }
 
+    static func mac(of body: FileBody, key: SymmetricKey) -> String {
+        hex(Data(HMAC<SHA256>.authenticationCode(for: canonical(body), using: key)))
+    }
+
     /// Constant-time check of the entry's MAC.
     static func verify(_ app: FloatAPIApp, key: SymmetricKey) -> Bool {
         guard let stored = app.mac.flatMap(unhex), stored.count == 32 else { return false }
         return HMAC<SHA256>.isValidAuthenticationCode(stored, authenticating: canonical(app), using: key)
+    }
+
+    /// Constant-time check of the file MAC.
+    static func verify(_ body: FileBody, key: SymmetricKey) -> Bool {
+        guard let stored = body.mac.flatMap(unhex), stored.count == 32 else { return false }
+        return HMAC<SHA256>.isValidAuthenticationCode(stored, authenticating: canonical(body), using: key)
     }
 
     /// Called with the lock held; observers run after it is released.
@@ -402,5 +474,40 @@ enum FloatAPIAppsKey {
         case .failed:
             return nil
         }
+    }
+}
+
+/// The api-apps.json save counter, kept outside the file in a self-only login Keychain item (8 bytes, big
+/// endian). Every save writes one more; a file whose generation differs is refused.
+struct FloatAPIAppsGeneration {
+    enum Read: Equatable {
+        case value(UInt64)
+        case missing
+        case failed
+    }
+
+    var read: () -> Read
+    var write: (UInt64) -> Bool
+
+    static var keychain: FloatAPIAppsGeneration {
+        stored(in: FloatKeychainSecretStore(service: FloatAPIAppsKey.service, account: "generation",
+                                            label: "Floaterm connected apps generation"))
+    }
+
+    static func stored(in store: FloatSecretStore) -> FloatAPIAppsGeneration {
+        FloatAPIAppsGeneration(
+            read: {
+                switch store.trustedRead() {
+                case .found(let data):
+                    guard data.count == 8 else { return .failed }
+                    return .value(data.reduce(UInt64(0)) { $0 << 8 | UInt64($1) })
+                case .missing: return .missing
+                case .failed: return .failed
+                }
+            },
+            write: { value in
+                let bytes = Data((0..<8).reversed().map { UInt8(truncatingIfNeeded: value >> (UInt64($0) * 8)) })
+                return store.replace(with: bytes) == .added
+            })
     }
 }

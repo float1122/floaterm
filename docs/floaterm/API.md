@@ -25,7 +25,7 @@ Floaterm listens only while at least one app is connected.
 
 | Transport | Address |
 |---|---|
-| TCP | `http://127.0.0.1:47823` (loopback only, never another interface) |
+| TCP | `http://127.0.0.1:47823`, also held on `[::1]:47823` (loopback only, never another interface) |
 | Unix socket | `~/Library/Application Support/FloatTerm/api.sock` (mode 600) |
 
 `~/Library/Application Support/FloatTerm/api.json` (mode 600) gives `{apiVersion, port, socket}` while
@@ -36,6 +36,10 @@ live process. The TCP port is a fixed number on loopback: if Floaterm is not run
 listen on 47823 first and receive the token your app sends. Clients that use TCP should first check that
 `api.json` exists and names the port. Treat a refused or odd answer as "Floaterm is not there", and never
 resend the token in a loop.
+
+**Connect to `127.0.0.1` (or the socket), never to `localhost`.** Many clients (Node 17+ `fetch`, for one)
+resolve `localhost` to `::1` first. Floaterm holds `[::1]:47823` too, so no other program can listen there
+while it runs, but a literal `127.0.0.1` never depends on that.
 
 ## Requests
 
@@ -78,7 +82,7 @@ Errors other than a tool's own refusal are `{"error": {"code", "message", "scope
 | 404 | `not_found` | No such route, or a tool that is not available over the API |
 | 405 | `method_not_allowed` | |
 | 413 | `too_large` | Head over 8 KB or body over 1 MB |
-| 413 | `too_long_to_confirm` | A call that asks the owner carries text to type, run or send (`text`, `prompt`, `msg`, `command`) over 1000 characters, or with control, invisible or bidi characters, or with parts the secret mask would hide. The question shows that text whole and as is, so anything it cannot show faithfully is refused before asking |
+| 413 | `too_long_to_confirm` | A call that asks the owner carries an argument (any of them, names included) over 1000 characters, or with control, invisible, bidi or separator characters, or with parts the secret mask would hide. The question shows every argument whole and as is, so anything it cannot show faithfully is refused before asking. The same answer comes when the question cannot show what it describes: a pane title, preset or permission dialog that is not plain or too long, or a `pane_answer_prompt` whose dialog or option is not there any more |
 | 415 | `unsupported_media_type` | Body without `Content-Type: application/json` |
 | 429 | `rate_limited` | Too many requests |
 | 501 | `not_available` | A reserved tool (`messenger_*`) that is not built yet |
@@ -92,15 +96,16 @@ Limits:
   valid token is never delayed.
 - How long a connection waits for a tool's answer is fixed per tool (30 s by default, up to 2 minutes for
   remote calls), plus 2 minutes when the call asks the owner. `timeout_ms` in a body does not extend it.
-- Connections without a valid token share a small pool. Requests with a valid token move to a separate,
-  reserved pool, so a flood of bad connections cannot crowd out a real app.
+- TCP and the Unix socket each have their own connection pools, and the socket takes only processes of
+  your own user. Connections without a valid token share a small pool; when it is full, its oldest
+  connection is cut to make room. Requests with a valid token move to a separate, reserved pool.
 
 ## Scopes
 
 | Scope | Tools |
 |---|---|
 | `read` | panes_list, events_since, presets_list, todo_list, todo_done_list, lists_all, list_get, schedule_list, hosts_list, peers_list, practice_summary, avatar_list, avatar_get |
-| `todo:write` | todo_add, todo_update, todo_restore |
+| `todo:write` | todo_add, todo_update, todo_restore (an app changes, deletes and restores only the to-dos it made) |
 | `todo:delete` ⚠︎ | todo_delete |
 | `chat` | chat_send |
 | `pane:input` ⚠︎ | pane_send_text, pane_answer_prompt |
@@ -122,6 +127,10 @@ Some tools are never available over the API, under any scope:
 - anything touching the Keychain, login files or memory settings.
 
 Tools bound to the calling pane (`todo_mine_*`, `schedule_add`, `practice_add`, …) are MCP-only.
+
+To-dos an app makes are untrusted data: the title is shown under a fixed `[앱 <name> · 믿지 않음]` head, the
+detail and the notes an app writes are stored under that head and escaped, and an app can hand a to-do only
+to the controller (`"controller"` or empty) or the owner (`"owner"`), never to a session.
 
 Changes made through the API carry the app's name. To-dos it adds get the source `app:<name>`, and their
 events carry `"app": "<id>"` and `"by": "app"`. Their titles are shown wrapped as untrusted, they are never
@@ -265,21 +274,28 @@ A browser page can call the API only from an origin listed for its app. Never sh
 ## Security notes
 
 - Only processes on this Mac can connect. The socket file and the token store are owner-only (600).
-- Every entry in the token store carries an HMAC-SHA256. Its key is a Keychain item that only Floaterm can
-  read. An entry another program edited, for example to widen its own scopes, fails the check and is
-  ignored. Floaterm logs only how many entries were ignored.
+- The token store carries one HMAC-SHA256 over the whole file and a save counter. The HMAC key and the
+  counter are Keychain items that only Floaterm can read. A file another program edited (for example to
+  widen its own scopes), or an older copy put back (to restore a revoked app or a replaced token), fails the
+  check and nothing in it is trusted. Floaterm logs only how many entries were ignored.
 - Dangerous scopes reach far. `pane:input` types into other panes, `exec` runs coding jobs, and
   `pane:manage` can open a pane with a command. `remote` and `peer` reach other Macs and their browsers. Grant
   them only to programs you trust as much as your own shell.
 - Tokens are compared in constant time against a salted hash. They are never logged, and never written to
   `api.json` or the event feed.
 - Dangerous scopes cannot be granted from the API itself. Granting them needs the Settings confirmation.
-  - A per-call question is answered in Floaterm, on the paired phone, or through the owner bot. It shows:
-    - the target pane's title and role;
-    - the first 120 characters of the text, scrubbed;
-    - for a job: the folder name, kind and the head of the prompt;
-    - for a peer message: the peer and title;
-    - for a remote call: the host.
+  - A per-call question is answered in Floaterm, on the paired phone, or through the owner bot. It shows
+    every argument with its value, whole and on one line (line breaks as ⏎, paths in full), including:
+    - the target pane's id, title and role;
+    - the text it types, runs or sends;
+    - for a job: the folder, kind, client and prompt;
+    - for a peer message: the peer, title and body;
+    - for a remote call: the host;
+    - for `pane_set_role`: the new role, or that the role is cleared;
+    - for `preset_launch`: the preset and its command, folder and account;
+    - for `pane_open` / `preset_create`: command, folder, name, account, savePreset and target;
+    - for `pane_answer_prompt`: the dialog's command (masked) and the chosen option;
+    - `force`, where a tool takes it.
   - A yes from the external link inbox never counts, because any local program can write it.
 - Calls run on the same handlers as the controller's MCP tools. A stalled main thread answers busy instead
   of running a call late.

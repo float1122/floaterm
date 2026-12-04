@@ -24,7 +24,7 @@ struct FloatAPIError: Error, Equatable {
     static let tooLarge = FloatAPIError(status: 413, code: "too_large", message: "request too large")
     static let badPaneID = FloatAPIError(status: 400, code: "bad_pane_id", message: "pane must be a pane UUID from panes_list, exactly")
     static let tooLongToConfirm = FloatAPIError(status: 413, code: "too_long_to_confirm",
-                                                message: "text the owner must approve must be plain and at most 1000 characters (no control, invisible or masked parts)")
+                                                message: "everything the owner must approve must show as is: plain, at most 1000 characters per value, no control, invisible or masked parts")
     static let unsupportedMedia = FloatAPIError(status: 415, code: "unsupported_media_type", message: "send Content-Type: application/json")
     static let rateLimited = FloatAPIError(status: 429, code: "rate_limited", message: "too many requests")
     static let notAvailable = FloatAPIError(status: 501, code: "not_available", message: "this tool is reserved and not available yet")
@@ -125,8 +125,9 @@ final class FloatAPIService {
         /// Runs one tool for the app; calls back once, on any thread.
         var execute: (FloatAPITool, [String: Any], FloatAPIApp, @escaping (ToolResult) -> Void) -> Void
         /// Asks the owner before a call of a scope that asks every time (FloatAPIRegistry.mustAsk); gets the call's
-        /// arguments so the question can say what it will do. true = allowed.
-        var ask: (FloatAPIApp, FloatAPITool, [String: Any], @escaping (Bool) -> Void) -> Void
+        /// arguments so the question can say what it will do. `.cannotShow`: the question could not show
+        /// everything faithfully (FloatAPIOwnerAsk.summary), so the owner was never asked.
+        var ask: (FloatAPIApp, FloatAPITool, [String: Any], @escaping (FloatAPIOwnerAsk.Verdict) -> Void) -> Void
         /// One event-feed record (type, fields). Never request arguments or tool output.
         var audit: (String, [String: Any]) -> Void
         /// Secret registry scrub + text redaction for everything a tool returns.
@@ -407,13 +408,19 @@ final class FloatAPIService {
             }
         }
         guard asks else { return run() }
-        deps.ask(app, tool, args) { [self] allowed in
-            guard allowed else {
+        deps.ask(app, tool, args) { [self] verdict in
+            switch verdict {
+            case .allowed:
+                run()
+            case .denied:
                 deps.limiter.leave(app: app.id)
                 audit(app: app, tool: tool.name, outcome: "owner_denied", reason: nil)
-                return reply(FloatAPIError.ownerDenied.response)
+                reply(FloatAPIError.ownerDenied.response)
+            case .cannotShow:
+                deps.limiter.leave(app: app.id)
+                audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
+                reply(FloatAPIError.tooLongToConfirm.response)
             }
-            run()
         }
     }
 

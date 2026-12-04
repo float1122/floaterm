@@ -136,16 +136,24 @@ final class FloatAPIAuthThrottle {
     }
 }
 
-/// Connection slots of the API listener: a small pool for connections not yet authenticated (which may be
-/// tarpitted) and a reserved pool that only requests with a valid token move into. A flood of bad or slow
-/// connections fills the first pool, never the second. Thread-safe.
+/// Connection slots of one API transport (TCP and api.sock each have their own): a small pool for connections
+/// not yet authenticated (which may be tarpitted) and a reserved pool that only requests with a valid token move
+/// into. When the first pool is full, its oldest connection is cut to make room, so connections held open
+/// without a request cannot lock a real app out. Thread-safe.
 final class FloatAPIConnectionSlots {
     static let preAuth = 16
     static let authenticated = 16
 
+    /// One admitted connection.
+    struct Ticket: Hashable {
+        fileprivate let id: UInt64
+    }
+
     private let lock = NSLock()
-    private var open = 0
-    private var trusted = 0
+    private var next: UInt64 = 0
+    /// Pre-auth connections, oldest first, each with how to cut it.
+    private var waiting: [(id: UInt64, cut: () -> Void)] = []
+    private var trusted: Set<UInt64> = []
     let preAuthLimit: Int
     let authenticatedLimit: Int
 
@@ -154,36 +162,41 @@ final class FloatAPIConnectionSlots {
         authenticatedLimit = authenticated
     }
 
-    /// A new connection; false = refuse it.
-    func enter() -> Bool {
+    /// A new connection, always admitted: when the pre-auth pool is full, the oldest pre-auth connection is cut
+    /// (`cut` runs under the lock, so its socket is still open: the listener closes a socket only after `leave`).
+    func enter(cut: @escaping () -> Void) -> Ticket {
         lock.lock()
         defer { lock.unlock() }
-        guard open < preAuthLimit else { return false }
-        open += 1
-        return true
+        while waiting.count >= max(1, preAuthLimit) {
+            waiting.removeFirst().cut()
+        }
+        next += 1
+        waiting.append((next, cut))
+        return Ticket(id: next)
     }
 
     /// The connection's request carries a valid token: it leaves the pre-auth pool for the reserved one.
-    /// False when the reserved pool is full (the connection keeps its pre-auth slot).
-    func promote() -> Bool {
+    /// False when the reserved pool is full (the connection keeps its pre-auth slot) or it was already cut.
+    func promote(_ ticket: Ticket) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard trusted < authenticatedLimit else { return false }
-        open -= 1
-        trusted += 1
+        guard trusted.count < authenticatedLimit, let index = waiting.firstIndex(where: { $0.id == ticket.id }) else { return false }
+        waiting.remove(at: index)
+        trusted.insert(ticket.id)
         return true
     }
 
-    func leave(promoted: Bool) {
+    /// The connection is done (call before closing its socket).
+    func leave(_ ticket: Ticket) {
         lock.lock()
         defer { lock.unlock() }
-        if promoted { trusted = max(0, trusted - 1) } else { open = max(0, open - 1) }
+        if trusted.remove(ticket.id) == nil { waiting.removeAll { $0.id == ticket.id } }
     }
 
     var counts: (preAuth: Int, authenticated: Int) {
         lock.lock()
         defer { lock.unlock() }
-        return (open, trusted)
+        return (waiting.count, trusted.count)
     }
 }
 
