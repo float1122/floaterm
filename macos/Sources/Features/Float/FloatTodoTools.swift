@@ -64,15 +64,35 @@ enum FloatTodoTools {
         case invalid
     }
 
+    /// Who made a change through these tools: the controller pane, or an app of the local API (actor `app`, kept
+    /// as untrusted as a peer's; `source` "app:<name>" on new to-dos and `app` = its id in the event feed).
+    struct Caller: Equatable {
+        var by: FloatTodoActor = .controller
+        var appID: String? = nil
+        var appName: String? = nil
+
+        static let controller = Caller()
+
+        static func app(id: String, name: String) -> Caller { Caller(by: .app, appID: id, appName: name) }
+
+        /// The source a new to-do gets: an app's name in front of what the caller gave, at most 100 characters.
+        func source(_ given: String?) -> String? {
+            guard let appName else { return given.flatMap { String($0.prefix(100)) } }
+            let tag = "app:" + appName
+            return String((given.map { $0.isEmpty ? tag : tag + " · " + $0 } ?? tag).prefix(100))
+        }
+    }
+
     static func run(tool: String, args: [String: Any], store: FloatTodoStore = .shared,
-                    live: [FloatLiveSession] = FloatTodoSessions.live(), now: Date = Date()) -> Result<String, FloatBrowserControl.ControlError> {
+                    live: [FloatLiveSession] = FloatTodoSessions.live(), now: Date = Date(),
+                    caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         switch tool {
         case "todo_list": return list(args, store: store, live: live)
         case "todo_done_list": return doneList(args, store: store, live: live)
-        case "todo_add": return add(args, store: store, live: live, now: now)
-        case "todo_update": return update(args, store: store, live: live, now: now)
-        case "todo_delete": return delete(args, store: store, live: live, now: now)
-        case "todo_restore": return restore(args, store: store, live: live, now: now)
+        case "todo_add": return add(args, store: store, live: live, now: now, caller: caller)
+        case "todo_update": return update(args, store: store, live: live, now: now, caller: caller)
+        case "todo_delete": return delete(args, store: store, live: live, now: now, caller: caller)
+        case "todo_restore": return restore(args, store: store, live: live, now: now, caller: caller)
         default: return refuse("알 수 없는 to-do 도구: \(tool)")
         }
     }
@@ -133,7 +153,7 @@ enum FloatTodoTools {
         return format.date(from: raw)
     }
 
-    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, mobileClientID: String? = nil, recorder: Recorder = FloatTodoTools.recordEvent, receipt: ((FloatTodo) -> Data?)? = nil) -> Result<String, FloatBrowserControl.ControlError> {
+    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, mobileClientID: String? = nil, recorder: Recorder = FloatTodoTools.recordEvent, receipt: ((FloatTodo) -> Data?)? = nil, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         guard let title = FloatTodoRules.validTitle(args["title"] as? String ?? "") else {
             return refuse("title 이 비었거나 \(FloatTodoRules.maxTitle)자를 넘어")
         }
@@ -151,8 +171,8 @@ enum FloatTodoTools {
         guard let note = FloatTodoRules.validText(mobile ? args["note"] as? String ?? "" : "", limit: FloatTodoRules.maxNote) else {
             return refuse("note 가 너무 길어")
         }
-        let source = (args["source"] as? String).flatMap { String($0.prefix(100)) }
-        var todo = FloatTodoRules.make(title: title, detail: detail, assignee: assignee, source: source, by: mobile ? .owner : .controller, now: now)
+        let source = caller.source(args["source"] as? String)
+        var todo = FloatTodoRules.make(title: title, detail: detail, assignee: assignee, source: source, by: mobile ? .owner : caller.by, now: now)
         todo.note = note
         todo.mobileClientID = mobileClientID
         if let receipt {
@@ -163,61 +183,61 @@ enum FloatTodoTools {
         if mobile {
             ownerAdded(todo, store: store, live: live, now: now, recorder: recorder)
         } else {
-            recordEvents(old: nil, new: todo, by: .controller, live: live, now: now, recorder: recorder)
+            recordEvents(old: nil, new: todo, by: caller.by, appID: caller.appID, live: live, now: now, recorder: recorder)
         }
         return .success(json(["ok": true, "todo": row(todo, live: live)]))
     }
 
-    static func update(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+    static func update(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         guard let id = args["id"] as? String, let current = store.todo(id: id) else {
             return refuse("그 id 의 to-do 가 없어 (todo_list 로 확인)")
         }
         var next = current
         if let raw = args["status"] as? String, !raw.isEmpty {
             guard let status = FloatTodoStatus(rawValue: raw) else { return refuse("status 는 todo, assigned, in_progress, blocked, done 중 하나야") }
-            next = FloatTodoRules.setStatus(next, to: status, by: .controller, now: now)
+            next = FloatTodoRules.setStatus(next, to: status, by: caller.by, now: now)
         }
         switch assigneeArg(args, live: live) {
         case .absent: break
-        case .set(let value): next = FloatTodoRules.setAssignee(next, to: value, by: .controller, now: now)
+        case .set(let value): next = FloatTodoRules.setAssignee(next, to: value, by: caller.by, now: now)
         case .invalid: return refuse("assigneeSessionID 를 찾을 수 없어 (panes_list 의 sessionID, \"controller\", 또는 \"owner\")")
         }
         if let raw = args["note"] as? String {
             guard let note = FloatTodoRules.validText(raw, limit: FloatTodoRules.maxNote) else {
                 return refuse("note 가 \(FloatTodoRules.maxNote)자를 넘어")
             }
-            next = FloatTodoRules.setNote(next, to: note, by: .controller, now: now)
+            next = FloatTodoRules.setNote(next, to: note, by: caller.by, now: now)
         }
         guard next != current else { return .success(json(["ok": true, "todo": row(current, live: live)])) }
         guard store.replace(next) else { return refuse("to-do 목록을 저장하지 못했어") }
-        recordEvents(old: current, new: next, by: .controller, live: live, now: now)
+        recordEvents(old: current, new: next, by: caller.by, appID: caller.appID, live: live, now: now)
         return .success(json(["ok": true, "todo": row(next, live: live)]))
     }
 
     /// Soft delete: the to-do leaves the list and stays in the history until restored.
-    static func delete(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+    static func delete(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         guard let id = args["id"] as? String, let current = store.todo(id: id) else {
             return refuse("그 id 의 to-do 가 없어 (todo_list 로 확인)")
         }
         guard store.delete(id: id) else { return refuse("to-do 목록을 저장하지 못했어") }
-        recordLifecycle("todo_deleted", todo: current, by: .controller, live: live, now: now)
+        recordLifecycle("todo_deleted", todo: current, by: caller.by, appID: caller.appID, live: live, now: now)
         return .success(json(["ok": true, "id": id]))
     }
 
     /// Brings a soft-deleted to-do back to the top of the list, or reopens an archived one (status back to its
     /// assignee's flow).
-    static func restore(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+    static func restore(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         if let id = args["id"] as? String, let finished = store.archivedTodo(id: id) {
-            let reopened = FloatTodoRules.setStatus(finished, to: FloatTodoRules.flowStatus(for: finished.assignee), by: .controller, now: now)
+            let reopened = FloatTodoRules.setStatus(finished, to: FloatTodoRules.flowStatus(for: finished.assignee), by: caller.by, now: now)
             guard store.replace(reopened) else { return refuse("to-do 목록을 저장하지 못했어") }
-            recordLifecycle("todo_restored", todo: reopened, by: .controller, live: live, now: now)
+            recordLifecycle("todo_restored", todo: reopened, by: caller.by, appID: caller.appID, live: live, now: now)
             return .success(json(["ok": true, "todo": row(reopened, live: live)]))
         }
         guard let id = args["id"] as? String, let back = store.deletedTodo(id: id) else {
             return refuse("삭제 기록에도 완료 보관함에도 그 id 가 없어")
         }
         guard store.restore(id: id) else { return refuse("to-do 목록을 저장하지 못했어") }
-        recordLifecycle("todo_restored", todo: back, by: .controller, live: live, now: now)
+        recordLifecycle("todo_restored", todo: back, by: caller.by, appID: caller.appID, live: live, now: now)
         return .success(json(["ok": true, "todo": row(back, live: live)]))
     }
 
@@ -240,7 +260,7 @@ enum FloatTodoTools {
         if case .session(let id) = todo.assignee { sessionID = id } else { sessionID = NSNull() }
         return [
             "id": todo.id,
-            "title": todo.createdBy == .peer ? FloatPeerWrap.listedTitle(todo.title, source: todo.source) : todo.title,
+            "title": todo.createdBy.isUntrusted ? FloatPeerWrap.listedTitle(todo.title, source: todo.source) : todo.title,
             "detail": todo.detail,
             "status": todo.status.rawValue,
             "assignee": todo.assignee?.stored ?? NSNull(),
@@ -260,32 +280,32 @@ enum FloatTodoTools {
     /// Event-feed lines for one change: todo_added (new), todo_assigned (assignee moved),
     /// todo_updated (status, title, detail or note changed). `sessionID` is set when a session
     /// made the change, so the feed shows the actor as that session.
-    static func recordEvents(old: FloatTodo?, new: FloatTodo, by: FloatTodoActor, sessionID: String? = nil,
+    static func recordEvents(old: FloatTodo?, new: FloatTodo, by: FloatTodoActor, sessionID: String? = nil, appID: String? = nil,
                              live: [FloatLiveSession], now: Date, recorder: Recorder = FloatTodoTools.recordEvent) {
         let paneID = FloatTodoSessions.paneID(for: new.assignee, live: live)
         guard let old else {
             recorder("todo_added", paneID,
-                               actorFields(["id": new.id, "status": new.status.rawValue, "assignee": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
+                               actorFields(["id": new.id, "status": new.status.rawValue, "assignee": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID, appID: appID),
                                now)
             return
         }
         if old.assignee != new.assignee {
             recorder("todo_assigned", paneID,
-                               actorFields(["id": new.id, "from": old.assignee?.stored ?? NSNull(), "to": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID),
+                               actorFields(["id": new.id, "from": old.assignee?.stored ?? NSNull(), "to": new.assignee?.stored ?? NSNull()], by: by, sessionID: sessionID, appID: appID),
                                now)
         }
         if old.status != new.status || old.note != new.note || old.title != new.title || old.detail != new.detail {
             recorder("todo_updated", paneID,
-                               actorFields(["id": new.id, "status": new.status.rawValue, "note": new.note], by: by, sessionID: sessionID),
+                               actorFields(["id": new.id, "status": new.status.rawValue, "note": new.note], by: by, sessionID: sessionID, appID: appID),
                                now)
         }
     }
 
     /// todo_deleted / todo_restored: the to-do's id and who did it.
-    static func recordLifecycle(_ type: String, todo: FloatTodo, by: FloatTodoActor, sessionID: String? = nil,
+    static func recordLifecycle(_ type: String, todo: FloatTodo, by: FloatTodoActor, sessionID: String? = nil, appID: String? = nil,
                                 live: [FloatLiveSession], now: Date) {
         FloatEvents.record(type, paneID: FloatTodoSessions.paneID(for: todo.assignee, live: live),
-                           fields: actorFields(["id": todo.id], by: by, sessionID: sessionID), now: now)
+                           fields: actorFields(["id": todo.id], by: by, sessionID: sessionID, appID: appID), now: now)
     }
 
     /// todo_owner_reply {id, reply}: the owner's answer, for the controller to pick up through events_since.
@@ -294,10 +314,11 @@ enum FloatTodoTools {
                            fields: ["id": todo.id, "reply": todo.ownerReply ?? ""], now: now)
     }
 
-    private static func actorFields(_ fields: [String: Any], by: FloatTodoActor, sessionID: String?) -> [String: Any] {
+    static func actorFields(_ fields: [String: Any], by: FloatTodoActor, sessionID: String?, appID: String? = nil) -> [String: Any] {
         var out = fields
         out["by"] = by.rawValue
         if let sessionID { out["sessionID"] = sessionID }
+        if let appID { out["app"] = appID }
         return out
     }
 

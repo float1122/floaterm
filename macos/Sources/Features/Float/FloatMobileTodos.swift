@@ -36,7 +36,9 @@ final class FloatMobileTodos {
         case .owner: holder = "owner"
         case .controller, nil: holder = "controller"
         }
-        return ["id": todo.id, "title": text(todo.title), "holder": text(holder), "owner": todo.createdBy.rawValue,
+        // An app's to-do title is untrusted text: shown wrapped, as tools show it.
+        let title = todo.createdBy == .app ? FloatPeerWrap.listedTitle(todo.title, source: todo.source) : todo.title
+        return ["id": todo.id, "title": text(title), "holder": text(holder), "owner": todo.createdBy.rawValue,
                 "status": todo.status == .done ? "done" : todo.status == .blocked ? "blocked" : "open",
                 "createdAt": FloatMobileProtocol.timestamp(todo.createdAt), "updatedAt": FloatMobileProtocol.timestamp(todo.updatedAt),
                 "note": todo.note.isEmpty ? NSNull() : text(todo.note) as Any,

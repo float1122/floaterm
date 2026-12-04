@@ -11,6 +11,8 @@ enum FloatPromptAnswer {
     enum Answerer: String {
         case controller
         case owner
+        /// An app of the local API (pane:input). Held to the controller's rules.
+        case app
     }
 
     /// Commands the controller may not approve by itself, whatever its own rules say; only the
@@ -526,13 +528,13 @@ enum FloatPromptAnswer {
         guard let option = current.options.first(where: { $0.number == choice }) else {
             return "그 창에 \(choice)번 선택지가 없어"
         }
-        if by == .controller, approves(option), !current.complete {
+        if by != .owner, approves(option), !current.complete {
             return "창 위쪽까지 다 읽지 못해서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
-        if by == .controller, approves(option), widens(option) {
+        if by != .owner, approves(option), widens(option) {
             return "「다시 묻지 않기」처럼 앞으로도 허용하는 선택지는 오너만 고를 수 있어. 1번(이번만) 또는 pane_prompt_ask_owner"
         }
-        if by == .controller, approves(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath,
+        if by != .owner, approves(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath,
                                                                           toolCall: toolCall, cwd: cwd) {
             return "\(reason) 명령은 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
@@ -561,7 +563,7 @@ enum FloatPromptAnswer {
     }
 
     /// Presses `choice` on the pane's dialog named `hash`. Returns the tool text.
-    static func answer(paneID: String, choice: Int, hash: String, by: Answerer) -> Result<String, FloatBrowserControl.ControlError> {
+    static func answer(paneID: String, choice: Int, hash: String, by: Answerer, appID: String? = nil) -> Result<String, FloatBrowserControl.ControlError> {
         if let reason = FloatClientAdapters.readinessRefusal(for: FloatControllerTools.surface(paneID)?.floatLaunch?.client) {
             return .failure(.init(message: reason))
         }
@@ -569,7 +571,7 @@ enum FloatPromptAnswer {
         if let refusal = refusal(current: current, hash: hash, choice: choice, by: by,
                                  toolInput: pendingToolInput(paneID: paneID), toolFilePath: pendingToolFilePath(paneID: paneID),
                                  toolCall: pendingToolCall(paneID: paneID), cwd: FloatUsageMonitor.shared.byPane[paneID]?.cwd) {
-            record(paneID: paneID, prompt: current, choice: choice, by: by, outcome: "refused")
+            record(paneID: paneID, prompt: current, choice: choice, by: by, appID: appID, outcome: "refused")
             return .failure(.init(message: refusal))
         }
         guard let pane = FloatControllerTools.surface(paneID), let prompt = current else {
@@ -581,13 +583,15 @@ enum FloatPromptAnswer {
             guard FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client) == nil else { return }
             if FloatPermissionWatch.current(paneID: paneID)?.hash == hash { FloatAccountSwitcher.pressEnter(to: pane) }
         }
-        record(paneID: paneID, prompt: prompt, choice: choice, by: by, outcome: "pressed")
+        record(paneID: paneID, prompt: prompt, choice: choice, by: by, appID: appID, outcome: "pressed")
         let label = prompt.options.first { $0.number == choice }?.label ?? ""
         return .success("\(choice). \(FloatRedact.redact(label)) 을 눌렀어 (\(by.rawValue))")
     }
 
-    private static func record(paneID: String, prompt: FloatPermissionPrompt?, choice: Int, by: Answerer, outcome: String) {
+    private static func record(paneID: String, prompt: FloatPermissionPrompt?, choice: Int, by: Answerer, appID: String? = nil,
+                               outcome: String) {
         var fields: [String: Any] = ["choice": choice, "by": by.rawValue, "outcome": outcome]
+        if let appID { fields["app"] = appID }
         if let prompt {
             let shown = prompt.eventFields()
             fields["hash"] = prompt.hash

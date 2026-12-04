@@ -90,6 +90,8 @@ final class FloatMobileChat {
             out["replyTo"] = replyTo ?? NSNull()
             if let attachment { out["attachment"] = attachment.json } else { out["attachment"] = NSNull() }
             if let clientID { out["clientID"] = clientID }
+            // An app message names its app ("app:<name>") so the phone can label it.
+            if from == "app", let source { out["source"] = source }
             return out
         }
     }
@@ -309,7 +311,7 @@ final class FloatMobileChat {
             guard newline != nil else { break }
             if let object = (try? JSONSerialization.jsonObject(with: data[start..<stop])) as? [String: Any],
                let id = object["id"] as? String, isValidID(id),
-               let from = object["from"] as? String, from == "owner" || from == "controller",
+               let from = object["from"] as? String, from == "owner" || from == "controller" || from == "app",
                let ts = object["ts"] as? String, let text = object["text"] as? String {
                 out.append(Message(id: id, from: from, ts: ts, text: text,
                                    replyTo: (object["replyTo"] as? String).flatMap { isValidID($0) ? $0 : nil },
@@ -329,6 +331,8 @@ final class FloatMobileChat {
         for index in list.indices.reversed() {
             if list[index].from == "controller" {
                 seenController = true
+            } else if list[index].from == "app" {
+                out[index] = "sent"
             } else {
                 out[index] = seenController ? "read" : "delivered"
             }
@@ -434,17 +438,28 @@ final class FloatMobileChat {
 
     /// A controller message (the `chat_send` tool, or another program writing the same line shape).
     func postController(text raw: String, replyTo: String?) -> [String: Any]? {
+        post(from: "controller", text: raw, replyTo: replyTo, source: nil)
+    }
+
+    /// A message from an app of the local API (`chat_send` over the API): `"from":"app"`, `"source":"app:<name>"`,
+    /// so neither the phone nor the Mac ever shows it as the controller's.
+    func postApp(text raw: String, replyTo: String?, appName: String) -> [String: Any]? {
+        post(from: "app", text: raw, replyTo: replyTo, source: "app:" + appName)
+    }
+
+    private func post(from: String, text raw: String, replyTo: String?, source: String?) -> [String: Any]? {
         guard let text = Self.cleanText(raw) else { return nil }
         if let replyTo, !Self.isValidID(replyTo) { return nil }
         lock.lock()
         defer { lock.unlock() }
         let stamp = now()
         let id = "c\(Int(stamp.timeIntervalSince1970 * 1000))\(random())"
-        var record: [String: Any] = ["id": id, "from": "controller", "ts": FloatMobileProtocol.timestamp(stamp), "text": text]
+        var record: [String: Any] = ["id": id, "from": from, "ts": FloatMobileProtocol.timestamp(stamp), "text": text]
         if let replyTo { record["replyTo"] = replyTo }
+        if let source { record["source"] = source }
         guard Self.appendLine(record, to: config.chat) else { return nil }
-        return Message(id: id, from: "controller", ts: record["ts"] as! String, text: text, replyTo: replyTo, clientID: nil,
-                       source: nil, end: 0).json(state: "sent")
+        return Message(id: id, from: from, ts: record["ts"] as! String, text: text, replyTo: replyTo, clientID: nil,
+                       source: source, end: 0).json(state: "sent")
     }
 
     /// `POST /v1/chat/ack`: the phone has shown everything up to `upTo`. Only moves forward.
@@ -626,11 +641,14 @@ enum FloatChatTools {
     static func handles(_ tool: String) -> Bool { tool == "chat_send" }
 
     /// Pure apart from the chat files.
-    static func reply(args: [String: Any], isController: Bool, chat: FloatMobileChat) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+    /// `appName` set: an app of the local API posts it (`"from":"app"`), never as the controller.
+    static func reply(args: [String: Any], isController: Bool, chat: FloatMobileChat, appName: String? = nil) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         guard isController else { return .failure(.init(message: "chat_send 는 컨트롤러 패널만 쓸 수 있어")) }
         guard let text = args["text"] as? String else { return .failure(.init(message: "text 가 필요해")) }
         let replyTo = args["reply_to"] as? String
-        guard let message = chat.postController(text: text, replyTo: replyTo) else {
+        let posted = appName.map { chat.postApp(text: text, replyTo: replyTo, appName: $0) }
+            ?? chat.postController(text: text, replyTo: replyTo)
+        guard let message = posted else {
             return .failure(.init(message: "보내지 못했어 (빈 글, \(FloatMobileChat.maxText)자 초과, 잘못된 reply_to 또는 파일 오류)"))
         }
         return .success(.init(text: "보냈어: \(message["id"] as? String ?? "")"))

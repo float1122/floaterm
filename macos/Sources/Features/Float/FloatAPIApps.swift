@@ -1,0 +1,406 @@
+import CryptoKit
+import Foundation
+import OSLog
+
+/// One app the owner connected in Settings ▸ 연결된 앱. Only a salted SHA-256 of its token secret is kept.
+struct FloatAPIApp: Codable, Equatable, Identifiable {
+    struct Secret: Codable, Equatable {
+        /// Base64 of 16 random bytes.
+        var salt: String
+        /// Hex SHA-256 of salt bytes + the token secret (UTF-8).
+        var hash: String
+        /// Set on the previous secret after a rotation: it keeps working until then.
+        var validUntil: Date?
+    }
+
+    /// 8 lowercase hex characters; also the middle part of the token.
+    var id: String
+    var name: String
+    var scopes: [String]
+    /// Dangerous scopes whose every call asks the owner first.
+    var askScopes: [String]
+    /// Origins (scheme://host[:port]) a browser page may call from. Empty: any request with an Origin is refused.
+    var allowedOrigins: [String]
+    var createdAt: Date
+    var expiresAt: Date?
+    var secret: Secret
+    var previous: Secret?
+    var lastUsedAt: Date?
+    /// Hex HMAC-SHA256 of this entry (encoded with `mac` nil), keyed by a Keychain secret. An entry whose MAC does
+    /// not match — edited by another program of this user — is dropped on load.
+    var mac: String?
+
+    var id8: String { id }
+
+    func isExpired(now: Date) -> Bool { expiresAt.map { $0 <= now } ?? false }
+}
+
+extension FloatAPIRegistry {
+    /// True when a call of this scope must be confirmed by the owner first (forced, or chosen in Settings).
+    static func mustAsk(scope: String, app: FloatAPIApp) -> Bool {
+        forcedAsk.contains(scope) || app.askScopes.contains(scope)
+    }
+}
+
+/// api-apps.json (mode 600) in ~/.config/floaterm. Thread-safe.
+final class FloatAPIAppStore {
+    static let shared = FloatAPIAppStore(file: FloatPeerPaths.configDirectory.appendingPathComponent("api-apps.json"))
+
+    static let tokenPrefix = "ftk_"
+    static let maxApps = 32
+    static let maxName = 60
+    static let maxOrigins = 8
+    /// After a rotation the old token keeps working this long, so the app can switch without downtime.
+    static let rotationGrace: TimeInterval = 10 * 60
+    /// lastUsedAt is written at most this often per app.
+    static let touchEvery: TimeInterval = 60
+
+    enum Problem: Error, Equatable {
+        case badName
+        case unknownScope(String)
+        case noScopes
+        case dangerNotConfirmed([String])
+        case badOrigin(String)
+        case tooMany
+        case notFound
+        case saveFailed
+    }
+
+    enum Auth: Equatable {
+        /// `secretHash`: the stored hash of the secret that matched (current or previous), so a stream can end
+        /// when that secret stops working.
+        case ok(FloatAPIApp, secretHash: String)
+        case malformed
+        case unknown(id8: String)
+        case expired(id8: String)
+    }
+
+    let file: URL
+    private let lock = NSLock()
+    private let now: () -> Date
+    private let random: (Int) -> Data
+    private let macKeySource: () -> SymmetricKey?
+    private var macKey: SymmetricKey??
+    private var cache: [FloatAPIApp]?
+    private var observers: [() -> Void] = []
+    private var reportedDrop = false
+    private static let logger = Logger(subsystem: "do.float.term", category: "api")
+
+    /// `macKey`: the integrity key (FloatAPIAppsKey: a self-only Keychain item). Nil = no key: nothing loads and
+    /// nothing saves (fails closed). Read once, on first use.
+    init(file: URL, now: @escaping () -> Date = Date.init, random: @escaping (Int) -> Data = FloatAPIAppStore.secureRandom,
+         macKey: @escaping () -> SymmetricKey? = { FloatAPIAppsKey.loadOrCreate() }) {
+        self.file = file
+        self.now = now
+        self.random = random
+        self.macKeySource = macKey
+    }
+
+    static func secureRandom(_ count: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        precondition(status == errSecSuccess, "no secure random bytes")
+        return Data(bytes)
+    }
+
+    /// Runs on the main thread after every change.
+    func observe(_ block: @escaping () -> Void) {
+        lock.lock()
+        observers.append(block)
+        lock.unlock()
+    }
+
+    var apps: [FloatAPIApp] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    func app(id: String) -> FloatAPIApp? { apps.first { $0.id == id } }
+
+    // MARK: Owner actions (Settings only)
+
+    /// Creates an app and returns it with its token, shown once. Dangerous scopes need `confirmedDangerous`
+    /// (the Settings confirmation): there is no other way to grant them.
+    func create(name rawName: String, scopes: [String], askScopes: [String] = [], allowedOrigins: [String] = [],
+                expiresAt: Date? = nil, registry: FloatAPIRegistry, confirmedDangerous: Bool) -> Result<(app: FloatAPIApp, token: String), Problem> {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= Self.maxName, !name.contains(where: { $0.isNewline }) else { return .failure(.badName) }
+        let wanted = Array(Set(scopes)).sorted()
+        guard !wanted.isEmpty else { return .failure(.noScopes) }
+        if let unknown = wanted.first(where: { registry.scope(named: $0) == nil }) { return .failure(.unknownScope(unknown)) }
+        let dangerous = wanted.filter { registry.isDangerous(scope: $0) }
+        guard dangerous.isEmpty || confirmedDangerous else { return .failure(.dangerNotConfirmed(dangerous)) }
+        let origins: [String]
+        switch Self.normalizedOrigins(allowedOrigins) {
+        case .failure(let problem): return .failure(problem)
+        case .success(let list): origins = list
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        var list = loadLocked()
+        guard list.count < Self.maxApps else { return .failure(.tooMany) }
+        var id = Self.hex(random(4))
+        while list.contains(where: { $0.id == id }) { id = Self.hex(random(4)) }
+        let secret = Self.makeSecret(random(32))
+        let app = FloatAPIApp(id: id, name: name, scopes: wanted,
+                              // Forced-ask scopes always ask (FloatAPIRegistry.forcedAsk); shown so in Settings.
+                              askScopes: Array(Set(askScopes).union(FloatAPIRegistry.forcedAsk))
+                                  .filter { dangerous.contains($0) }.sorted(),
+                              allowedOrigins: origins, createdAt: now(), expiresAt: expiresAt,
+                              secret: hashed(secret), previous: nil, lastUsedAt: nil, mac: nil)
+        list.append(app)
+        guard saveLocked(list) else { return .failure(.saveFailed) }
+        notify()
+        return .success((app, Self.token(id: id, secret: secret)))
+    }
+
+    /// Removes the app: its tokens stop working at once.
+    @discardableResult
+    func revoke(id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var list = loadLocked()
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return false }
+        list.remove(at: index)
+        guard saveLocked(list) else { return false }
+        notify()
+        return true
+    }
+
+    /// A new token for the app; the old one keeps working for `rotationGrace`.
+    func rotate(id: String) -> Result<String, Problem> {
+        lock.lock()
+        defer { lock.unlock() }
+        var list = loadLocked()
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return .failure(.notFound) }
+        let secret = Self.makeSecret(random(32))
+        var old = list[index].secret
+        old.validUntil = now().addingTimeInterval(Self.rotationGrace)
+        list[index].previous = old
+        list[index].secret = hashed(secret)
+        guard saveLocked(list) else { return .failure(.saveFailed) }
+        notify()
+        return .success(Self.token(id: id, secret: secret))
+    }
+
+    // MARK: Requests
+
+    /// Checks a bearer token. Never logs or keeps the token.
+    func authenticate(_ token: String) -> Auth {
+        guard let parts = Self.parse(token) else { return .malformed }
+        let at = now()
+        lock.lock()
+        defer { lock.unlock() }
+        let list = loadLocked()
+        guard let app = list.first(where: { $0.id == parts.id }) else { return .unknown(id8: parts.id) }
+        let current = Self.matches(parts.secret, app.secret)
+        let previous = app.previous.map { old in Self.matches(parts.secret, old) && (old.validUntil.map { at < $0 } ?? false) } ?? false
+        guard current || previous else { return .unknown(id8: parts.id) }
+        guard !app.isExpired(now: at) else { return .expired(id8: parts.id) }
+        return .ok(app, secretHash: current ? app.secret.hash : app.previous?.hash ?? "")
+    }
+
+    /// True while the secret with this stored hash still opens the app (current, or previous within its grace).
+    func isSecretLive(appID: String, secretHash: String) -> Bool {
+        let at = now()
+        guard let app = app(id: appID), !app.isExpired(now: at), !secretHash.isEmpty else { return false }
+        if app.secret.hash == secretHash { return true }
+        guard let old = app.previous, old.hash == secretHash, let until = old.validUntil else { return false }
+        return at < until
+    }
+
+    /// Records the last use (at most once a minute per app, so requests do not keep rewriting the file).
+    func touch(id: String) {
+        let at = now()
+        lock.lock()
+        defer { lock.unlock() }
+        var list = loadLocked()
+        guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+        if let last = list[index].lastUsedAt, at.timeIntervalSince(last) < Self.touchEvery { return }
+        list[index].lastUsedAt = at
+        // Expired rotation leftovers go at the same time.
+        if let until = list[index].previous?.validUntil, until <= at { list[index].previous = nil }
+        _ = saveLocked(list)
+    }
+
+    // MARK: Pure helpers
+
+    static func token(id: String, secret: String) -> String { tokenPrefix + id + "_" + secret }
+
+    /// `ftk_<8 hex>_<43 base64url>` → its parts; nil for anything else.
+    static func parse(_ token: String) -> (id: String, secret: String)? {
+        guard token.hasPrefix(tokenPrefix), token.utf8.count == tokenPrefix.utf8.count + 8 + 1 + 43 else { return nil }
+        let body = token.dropFirst(tokenPrefix.count)
+        let id = String(body.prefix(8))
+        let rest = body.dropFirst(8)
+        guard rest.first == "_", isHex8(id) else { return nil }
+        let secret = String(rest.dropFirst())
+        guard secret.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
+        return (id, secret)
+    }
+
+    static func isHex8(_ text: String) -> Bool {
+        text.count == 8 && text.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    static func makeSecret(_ bytes: Data) -> String {
+        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func digest(salt: Data, secret: String) -> Data {
+        Data(SHA256.hash(data: salt + Data(secret.utf8)))
+    }
+
+    private func hashed(_ secret: String) -> FloatAPIApp.Secret {
+        let salt = random(16)
+        return .init(salt: salt.base64EncodedString(), hash: Self.hex(Self.digest(salt: salt, secret: secret)), validUntil: nil)
+    }
+
+    /// Constant-time comparison of the stored hash with the presented secret's.
+    static func matches(_ secret: String, _ stored: FloatAPIApp.Secret) -> Bool {
+        guard let salt = Data(base64Encoded: stored.salt), let expected = unhex(stored.hash), expected.count == 32 else { return false }
+        let actual = digest(salt: salt, secret: secret)
+        var difference: UInt8 = 0
+        for (a, b) in zip(actual, expected) { difference |= a ^ b }
+        return difference == 0
+    }
+
+    static func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+
+    static func unhex(_ text: String) -> Data? {
+        guard text.count % 2 == 0 else { return nil }
+        var out = Data()
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(index, offsetBy: 2)
+            guard let byte = UInt8(text[index..<next], radix: 16) else { return nil }
+            out.append(byte)
+            index = next
+        }
+        return out
+    }
+
+    /// `scheme://host[:port]`, lowercased, http(s) only; "null" and paths are refused.
+    static func normalizedOrigins(_ raw: [String]) -> Result<[String], Problem> {
+        var out: [String] = []
+        for entry in raw {
+            let text = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !text.isEmpty else { continue }
+            guard let url = URL(string: text), let scheme = url.scheme, scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty, url.path.isEmpty, url.query == nil, url.fragment == nil,
+                  url.user == nil, url.password == nil else { return .failure(.badOrigin(entry)) }
+            let origin = "\(scheme)://\(host)" + (url.port.map { ":\($0)" } ?? "")
+            guard origin == text else { return .failure(.badOrigin(entry)) }
+            if !out.contains(origin) { out.append(origin) }
+        }
+        guard out.count <= maxOrigins else { return .failure(.badOrigin("too many")) }
+        return .success(out)
+    }
+
+    // MARK: File
+
+    private struct FileBody: Codable {
+        var version = 1
+        var apps: [FloatAPIApp]
+    }
+
+    private func keyLocked() -> SymmetricKey? {
+        if let macKey { return macKey }
+        let key = macKeySource()
+        macKey = .some(key)
+        return key
+    }
+
+    private func loadLocked() -> [FloatAPIApp] {
+        if let cache { return cache }
+        var list: [FloatAPIApp] = []
+        if let data = try? Data(contentsOf: file) {
+            // Owner-only, whatever happened to the file in between.
+            chmod(file.path, 0o600)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let decoded = (try? decoder.decode(FileBody.self, from: data))?.apps.filter { Self.isHex8($0.id) } ?? []
+            let key = keyLocked()
+            list = decoded.filter { app in key.map { Self.verify(app, key: $0) } ?? false }
+            if list.count != decoded.count, !reportedDrop {
+                reportedDrop = true
+                // Counts only: never names, ids or hashes.
+                Self.logger.error("api-apps.json: \(decoded.count - list.count, privacy: .public) entries failed the integrity check and were ignored")
+            }
+        }
+        cache = list
+        return list
+    }
+
+    private func saveLocked(_ list: [FloatAPIApp]) -> Bool {
+        guard let key = keyLocked() else { return false }
+        let sealed = list.map { app -> FloatAPIApp in
+            var copy = app
+            copy.mac = Self.mac(of: app, key: key)
+            return copy
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(FileBody(apps: sealed)),
+              (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else { return false }
+        // The cache holds what a reload would give (dates at whole seconds, like the file).
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        cache = (try? decoder.decode(FileBody.self, from: data))?.apps ?? sealed
+        return true
+    }
+
+    // MARK: Integrity
+
+    /// The bytes an entry's MAC covers: the entry without `mac`, sorted keys, ISO-8601 dates (as in the file).
+    static func canonical(_ app: FloatAPIApp) -> Data {
+        var copy = app
+        copy.mac = nil
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(copy)) ?? Data()
+    }
+
+    static func mac(of app: FloatAPIApp, key: SymmetricKey) -> String {
+        hex(Data(HMAC<SHA256>.authenticationCode(for: canonical(app), using: key)))
+    }
+
+    /// Constant-time check of the entry's MAC.
+    static func verify(_ app: FloatAPIApp, key: SymmetricKey) -> Bool {
+        guard let stored = app.mac.flatMap(unhex), stored.count == 32 else { return false }
+        return HMAC<SHA256>.isValidAuthenticationCode(stored, authenticating: canonical(app), using: key)
+    }
+
+    /// Called with the lock held; observers run after it is released.
+    private func notify() {
+        let blocks = observers
+        DispatchQueue.main.async { blocks.forEach { $0() } }
+    }
+}
+
+/// The api-apps.json integrity key: 32 random bytes in a self-only login Keychain item (like the peer and mobile
+/// keys), created on first use. Nil when the Keychain refuses or holds an item another program made; the store
+/// then loads and saves nothing.
+enum FloatAPIAppsKey {
+    static var service: String { (Bundle.main.bundleIdentifier ?? "do.float.term") + ".api-apps" }
+
+    static func store() -> FloatSecretStore {
+        FloatKeychainSecretStore(service: service, account: "hmac", label: "Floaterm connected apps integrity key")
+    }
+
+    static func loadOrCreate(store: FloatSecretStore = store()) -> SymmetricKey? {
+        switch store.trustedRead() {
+        case .found(let data):
+            return data.count == 32 ? SymmetricKey(data: data) : nil
+        case .missing:
+            let bytes = FloatAPIAppStore.secureRandom(32)
+            return store.replace(with: bytes) == .added ? SymmetricKey(data: bytes) : nil
+        case .failed:
+            return nil
+        }
+    }
+}

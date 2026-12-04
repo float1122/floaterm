@@ -150,6 +150,15 @@ if find "$LEGAL_DEST" \( -name __pycache__ -o -name '*.pyc' \) | grep -q .; then
   exit 1
 fi
 
+echo "==> float/api (tool table, embedded registry and OpenAPI match float/api/tools.json)"
+"$ROOT/float/api/generate.sh" --check
+# Private builds only: the overlay the app merges at launch (never part of the public export).
+if [ -f "$ROOT/float/api/tools.private.json" ]; then
+  cp "$ROOT/float/api/tools.private.json" "$APP/Contents/Resources/tools.private.json"
+else
+  rm -f "$APP/Contents/Resources/tools.private.json"
+fi
+
 echo "==> floatterm-mcp (pane browser tools for Claude Code)"
 xcrun swiftc -O -target arm64-apple-macos13.0 \
   -o "$APP/Contents/MacOS/floatterm-mcp" "$ROOT/float/mcp/main.swift" \

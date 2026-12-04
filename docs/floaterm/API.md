@@ -1,0 +1,288 @@
+# Floaterm local API
+
+Other programs on the same Mac can call Floaterm over HTTP: read panes, events and to-dos, add to-dos,
+post to the phone chat, and (with the owner's explicit grant) drive panes. It is the same tool set the
+controller pane uses through MCP, behind per-app tokens and scopes.
+
+- Machine-readable description: [`api/openapi.json`](api/openapi.json) (OpenAPI 3.1, generated).
+- Source of every tool name, description, schema and scope: `float/api/tools.json`.
+
+## Turning it on
+
+Floaterm listens only while at least one app is connected.
+
+1. Open **Settings ▸ 연결된 앱**.
+2. Name the app, tick its scopes and choose an expiry. Scopes marked ⚠︎ are dangerous. Floaterm asks you
+   to confirm them, and you can tick **매번 나한테 묻기** so that every call of that scope asks you first.
+   `pane:input`, `pane:manage`, `exec` and `remote` always ask before every call; that cannot be turned off.
+3. Press **연결하고 토큰 만들기**. The token (`ftk_<id>_<secret>`) is shown **once**. Store it in your app,
+   for example in its Keychain item. Floaterm keeps only a salted SHA-256 of it. **복사** marks the copy as
+   concealed, so clipboard managers skip it, and clears the clipboard after 60 seconds.
+
+**새 토큰** issues a new token; the old one keeps working for 10 minutes. **끊기** revokes the app at once.
+
+## Where it listens
+
+| Transport | Address |
+|---|---|
+| TCP | `http://127.0.0.1:47823` (loopback only, never another interface) |
+| Unix socket | `~/Library/Application Support/FloatTerm/api.sock` (mode 600) |
+
+`~/Library/Application Support/FloatTerm/api.json` (mode 600) gives `{apiVersion, port, socket}` while
+Floaterm is listening. It holds no token.
+
+**Prefer the Unix socket.** Only your user can open it, and Floaterm refuses to take it over from another
+live process. The TCP port is a fixed number on loopback: if Floaterm is not running, any local program can
+listen on 47823 first and receive the token your app sends. Clients that use TCP should first check that
+`api.json` exists and names the port. Treat a refused or odd answer as "Floaterm is not there", and never
+resend the token in a loop.
+
+## Requests
+
+- `Host` must be `127.0.0.1:47823` or `localhost:47823`. Over the Unix socket, `localhost` without a port
+  is also accepted. Anything else gets 403 `bad_host`, which blocks DNS rebinding.
+- Requests carrying an `Origin` header are refused (403 `origin_refused`) unless that exact origin is in
+  the app's allowed origins, set in Settings. The browser page must also send that app's token.
+  Non-browser clients send no `Origin` and need nothing here.
+- `Authorization: Bearer ftk_…` on every request.
+- Each connection carries one request and gets one response (`Connection: close`).
+  - Request bodies must be JSON objects with `Content-Type: application/json`, at most 1 MB.
+  - `Transfer-Encoding` is not accepted.
+- Every response carries `X-Floaterm-API: 1`. Within v1, changes only add things.
+
+### Routes
+
+| Method & path | What |
+|---|---|
+| `GET /v1/meta` | API version, Floaterm version, this token's app id, name, scopes and expiry |
+| `GET /v1/tools` | The tools this token may call, with input schemas |
+| `POST /v1/tools/{name}` | Run a tool; the body is its arguments (may be empty) |
+| `GET /v1/events` | Server-sent events (see below) |
+
+A tool call answers 200 with `{"ok": true, "text": "…"}`, or `{"ok": false, "error": "…"}` when the tool
+itself refused. Some tools add `"image"`, a base64 PNG. Tool text is passed through Floaterm's secret
+scrubber and redaction before it leaves the app.
+
+### Errors
+
+Errors other than a tool's own refusal are `{"error": {"code", "message", "scope"?}}`:
+
+| Status | code | When |
+|---|---|---|
+| 400 | `bad_request`, `bad_json` | Malformed HTTP, body not a JSON object, bad cursor |
+| 401 | `unauthorized`, `token_expired` | Missing, unknown, revoked or expired token |
+| 403 | `bad_host`, `origin_refused` | Host or Origin not allowed |
+| 403 | `scope_required` | The token lacks `scope` |
+| 403 | `owner_denied` | The owner said no, or did not answer in 2 minutes (per-call ask) |
+| 404 | `not_found` | No such route, or a tool that is not available over the API |
+| 405 | `method_not_allowed` | |
+| 413 | `too_large` | Head over 8 KB or body over 1 MB |
+| 415 | `unsupported_media_type` | Body without `Content-Type: application/json` |
+| 429 | `rate_limited` | Too many requests |
+| 501 | `not_available` | A reserved tool (`messenger_*`) that is not built yet |
+| 504 | `timed_out` | No answer in time; the call may still finish |
+
+Limits:
+- Per app: 20 requests/s (burst 40), 4 calls in flight and 2 open event streams.
+- Dangerous scopes: additionally 2 calls/s (burst 4).
+- Failed tokens are answered slowly: each failure waits 0.25 s more per recent failure for the same app
+  id (at most 5 s), plus a little more when many fail overall (at most 3 s). Nothing is ever locked, and a
+  valid token is never delayed.
+- How long a connection waits for a tool's answer is fixed per tool (30 s by default, up to 2 minutes for
+  remote calls), plus 2 minutes when the call asks the owner. `timeout_ms` in a body does not extend it.
+- Connections without a valid token share a small pool. Requests with a valid token move to a separate,
+  reserved pool, so a flood of bad connections cannot crowd out a real app.
+
+## Scopes
+
+| Scope | Tools |
+|---|---|
+| `read` | panes_list, events_since, presets_list, todo_list, todo_done_list, lists_all, list_get, schedule_list, hosts_list, peers_list, practice_summary, avatar_list, avatar_get |
+| `todo:write` | todo_add, todo_update, todo_restore |
+| `todo:delete` ⚠︎ | todo_delete |
+| `chat` | chat_send |
+| `pane:input` ⚠︎ | pane_send_text, pane_answer_prompt |
+| `pane:manage` ⚠︎ | preset_launch, pane_open, pane_close, pane_resume, pane_set_role, sessions_restore_all, preset_create, presets_reload |
+| `exec` ⚠︎ | client_exec_start, client_exec_status, client_exec_cancel |
+| `remote` ⚠︎ | remote_send, remote_replies, remote_cdp |
+| `peer` ⚠︎ | peer_invite, peer_join, peer_confirm, peer_remove, peer_send, peer_presets, peer_inbox, peer_reply |
+| `app:update` ⚠︎ | app_apply_update |
+| `messenger:read` | messenger_sites_list, messenger_threads_list, messenger_thread_get (reserved: 501) |
+| `messenger:reply` | messenger_draft_reply, messenger_thread_set_status (reserved: 501) |
+| `messenger:admin` ⚠︎ | messenger_site_create, messenger_site_update, messenger_visitor_delete (reserved: 501) |
+
+Some tools are never available over the API, under any scope:
+- every `browser_*` tool, including secret filling;
+- pane notes;
+- owner questions and assistant confirmations;
+- list definitions and approvals;
+- preset saving from a session;
+- anything touching the Keychain, login files or memory settings.
+
+Tools bound to the calling pane (`todo_mine_*`, `schedule_add`, `practice_add`, …) are MCP-only.
+
+Changes made through the API carry the app's name. To-dos it adds get the source `app:<name>`, and their
+events carry `"app": "<id>"` and `"by": "app"`. Their titles are shown wrapped as untrusted, they are never
+typed into a pane, and they are never kept in memory. Chat messages it posts are recorded as
+`"from": "app"` with `"source": "app:<name>"`, and the phone shows them as the app's, not the controller's.
+
+What an app sees and reaches is narrower than the controller:
+- `panes_list` rows have no account email or profile name, and `cwd` is only the folder name.
+- `lists_all` and `list_get` read as an ordinary caller, so controller-only lists stay hidden.
+- `hosts_list` does not probe the hosts unless the call sets `"check": true`.
+- Tools that act on a pane (`pane_send_text`, `pane_answer_prompt`, `pane_close`, `pane_set_role`,
+  `pane_resume`) refuse the controller pane and assistant panes.
+- A prompt an app answers is recorded as answered by the app (`"by": "app"` with its id), and follows the
+  same rules as the controller's answers.
+
+## Events (SSE)
+
+`GET /v1/events` needs `read` or `messenger:read`. It streams the same feed as `events_since`, and
+`events_since` over the API applies the same filter line by line:
+
+```
+id: 48213
+event: todo_added
+data: {"id":"…","paneID":"…","ts":"…","type":"todo_added",…}
+```
+
+- `id` is the byte cursor. Reconnect with `Last-Event-ID: <id>` (or `?cursor=<id>`) to continue where you
+  stopped. Without either, the stream starts at the current end of the feed and shows new events only.
+- `event: rotated` (id 0) means the feed file rotated and reading restarted from its beginning.
+- A `: keepalive <cursor>` comment comes every 15 s when nothing happens.
+- Filtering by scope:
+  - `messenger.*` events need `messenger:read`.
+  - Other events need `read`.
+  - `api_*` audit events reach only the app they are about.
+- Fields an app never gets, at any depth: `email`, `profileName`. A `cwd` is reduced to its folder name.
+- The stream closes after an hour, or when the app is revoked or expires. It also closes when the token that
+  opened it stops working, for example 10 minutes after **새 토큰**. Reconnect with the last id.
+
+Every call is recorded as `api_call {app, tool, outcome}`. Requests refused before a token is known are
+recorded as `api_denied {reason}`. Arguments and output are never recorded.
+
+## Examples
+
+### curl
+
+```sh
+TOKEN=ftk_…   # from Settings ▸ 연결된 앱
+curl -s http://127.0.0.1:47823/v1/meta -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:47823/v1/tools/todo_list -X POST -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:47823/v1/tools/todo_add -X POST \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"title": "Check the nightly build", "assigneeSessionID": "controller"}'
+# Event stream
+curl -N http://127.0.0.1:47823/v1/events -H "Authorization: Bearer $TOKEN"
+# Over the Unix socket
+curl -s --unix-socket "$HOME/Library/Application Support/FloatTerm/api.sock" \
+  http://localhost/v1/meta -H "Authorization: Bearer $TOKEN"
+```
+
+### Python (standard library)
+
+```python
+import json, os, urllib.request
+
+BASE = "http://127.0.0.1:47823"
+TOKEN = os.environ["FLOATERM_TOKEN"]
+
+def call(tool, **args):
+    req = urllib.request.Request(
+        f"{BASE}/v1/tools/{tool}", method="POST",
+        data=json.dumps(args).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.load(resp)
+
+print(call("panes_list")["text"])
+
+def events(cursor=None):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    if cursor is not None:
+        headers["Last-Event-ID"] = str(cursor)
+    req = urllib.request.Request(f"{BASE}/v1/events", headers=headers)
+    with urllib.request.urlopen(req) as resp:
+        event = {}
+        for raw in resp:
+            line = raw.decode().rstrip("\n")
+            if not line:
+                if "data" in event:
+                    yield event
+                event = {}
+            elif not line.startswith(":"):
+                key, _, value = line.partition(": ")
+                event[key] = value
+
+for e in events():
+    print(e["id"], e["event"], json.loads(e["data"]))
+```
+
+### TypeScript (Node 18+)
+
+```ts
+const BASE = "http://127.0.0.1:47823";
+const TOKEN = process.env.FLOATERM_TOKEN!;
+
+async function call(tool: string, args: Record<string, unknown> = {}) {
+  const res = await fetch(`${BASE}/v1/tools/${tool}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify(args),
+  });
+  if (!res.ok) throw new Error(`${res.status} ${JSON.stringify(await res.json())}`);
+  return (await res.json()) as { ok: boolean; text?: string; error?: string };
+}
+
+console.log(await call("todo_list"));
+
+// Event stream with a resumable cursor
+async function follow(cursor?: string) {
+  const headers: Record<string, string> = { Authorization: `Bearer ${TOKEN}` };
+  if (cursor) headers["Last-Event-ID"] = cursor;
+  const res = await fetch(`${BASE}/v1/events`, { headers });
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const chunk of res.body!) {
+    buffer += decoder.decode(chunk as Uint8Array, { stream: true });
+    let end;
+    while ((end = buffer.indexOf("\n\n")) >= 0) {
+      const block = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const fields = Object.fromEntries(
+        block.split("\n").filter((l) => !l.startsWith(":")).map((l) => [l.slice(0, l.indexOf(": ")), l.slice(l.indexOf(": ") + 2)]));
+      if (fields.data) console.log(fields.id, fields.event, JSON.parse(fields.data));
+    }
+  }
+}
+follow();
+```
+
+A browser page can call the API only from an origin listed for its app. Never ship a token inside a public page.
+
+## Security notes
+
+- Only processes on this Mac can connect. The socket file and the token store are owner-only (600).
+- Every entry in the token store carries an HMAC-SHA256. Its key is a Keychain item that only Floaterm can
+  read. An entry another program edited, for example to widen its own scopes, fails the check and is
+  ignored. Floaterm logs only how many entries were ignored.
+- Dangerous scopes reach far. `pane:input` types into other panes, `exec` runs coding jobs, and
+  `pane:manage` can open a pane with a command. `remote` and `peer` reach other Macs and their browsers. Grant
+  them only to programs you trust as much as your own shell.
+- Tokens are compared in constant time against a salted hash. They are never logged, and never written to
+  `api.json` or the event feed.
+- Dangerous scopes cannot be granted from the API itself. Granting them needs the Settings confirmation.
+  - A per-call question is answered in Floaterm, on the paired phone, or through the owner bot. It shows:
+    - the target pane's title and role;
+    - the first 120 characters of the text, scrubbed;
+    - for a job: the folder name, kind and the head of the prompt;
+    - for a peer message: the peer and title;
+    - for a remote call: the host.
+  - A yes from the external link inbox never counts, because any local program can write it.
+- Calls run on the same handlers as the controller's MCP tools. A stalled main thread answers busy instead
+  of running a call late.
+
+## Private overlay
+
+A build may add `float/api/tools.private.json` (same format as `tools.json`). Floaterm merges it at launch
+and the MCP helper lists its tools. The public OpenAPI file is generated from `tools.json` only.

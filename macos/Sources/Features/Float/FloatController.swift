@@ -273,6 +273,12 @@ enum FloatControllerTools {
             FloatEvents.record("controller_denied", paneID: callerPaneID, fields: ["tool": tool, "reason": "not_controller"])
             return completion(.failure(.init(message: FloatController.notDesignated)))
         }
+        perform(tool: tool, callerPaneID: callerPaneID, args: args, completion: completion)
+    }
+
+    /// The tools themselves, without the controller check. Reached only through `run` (controller pane) and the
+    /// local API (FloatAPIDispatch), which checks the app's scope instead; `callerPaneID` is then `api:<id>`.
+    static func perform(tool: String, callerPaneID: String, args: [String: Any], completion: @escaping FloatBrowserControl.Completion) {
         switch tool {
         case _ where FloatClientJobs.names.contains(tool):
             completion(FloatClientExecTools.run(tool: tool, args: args))
@@ -299,21 +305,7 @@ enum FloatControllerTools {
         case "pane_resume":
             resumePane(args, completion: completion)
         case "pane_answer_prompt", "pane_prompt_ask_owner":
-            guard let paneID = args["paneID"] as? String, let hash = args["hash"] as? String, !hash.isEmpty else {
-                return completion(.failure(.init(message: "paneID 와 hash (permission_prompt 이벤트의 값) 가 필요해")))
-            }
-            // Never the controller's own dialog, and only a pane Claude Code says is asking.
-            guard paneID.caseInsensitiveCompare(callerPaneID) != .orderedSame else {
-                return completion(.failure(.init(message: "컨트롤러 자기 패널의 권한 창은 대신 답할 수 없어")))
-            }
-            guard let state = FloatUsageMonitor.shared.states[paneID], FloatPermissionWatch.isPermissionWait(state) else {
-                return completion(.failure(.init(message: "그 패널은 지금 권한 확인을 기다리는 상태가 아니야")))
-            }
-            if tool == "pane_prompt_ask_owner" {
-                return FloatPromptAnswer.askOwner(paneID: paneID, hash: hash, note: args["note"] as? String, completion: completion)
-            }
-            guard let choice = (args["choice"] as? NSNumber)?.intValue else { return completion(.failure(.init(message: "choice (번호) 필요"))) }
-            completion(FloatPromptAnswer.answer(paneID: paneID, choice: choice, hash: hash, by: .controller).map { .init(text: $0) })
+            answerPrompt(tool: tool, callerPaneID: callerPaneID, args: args, by: .controller, appID: nil, completion: completion)
         case "app_apply_update":
             completion(.success(.init(text: applyUpdate(callerPaneID: callerPaneID, args: args))))
         case "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore":
@@ -328,6 +320,27 @@ enum FloatControllerTools {
     }
 
     // MARK: Tools
+
+    /// pane_answer_prompt / pane_prompt_ask_owner. `by` is .controller for the controller pane and .app (with the
+    /// app's id, recorded in permission_answered) for the local API.
+    static func answerPrompt(tool: String, callerPaneID: String, args: [String: Any], by: FloatPromptAnswer.Answerer,
+                             appID: String?, completion: @escaping FloatBrowserControl.Completion) {
+        guard let paneID = args["paneID"] as? String, let hash = args["hash"] as? String, !hash.isEmpty else {
+            return completion(.failure(.init(message: "paneID 와 hash (permission_prompt 이벤트의 값) 가 필요해")))
+        }
+        // Never the controller's own dialog, and only a pane Claude Code says is asking.
+        guard paneID.caseInsensitiveCompare(callerPaneID) != .orderedSame else {
+            return completion(.failure(.init(message: "컨트롤러 자기 패널의 권한 창은 대신 답할 수 없어")))
+        }
+        guard let state = FloatUsageMonitor.shared.states[paneID], FloatPermissionWatch.isPermissionWait(state) else {
+            return completion(.failure(.init(message: "그 패널은 지금 권한 확인을 기다리는 상태가 아니야")))
+        }
+        if tool == "pane_prompt_ask_owner" {
+            return FloatPromptAnswer.askOwner(paneID: paneID, hash: hash, note: args["note"] as? String, completion: completion)
+        }
+        guard let choice = (args["choice"] as? NSNumber)?.intValue else { return completion(.failure(.init(message: "choice (번호) 필요"))) }
+        completion(FloatPromptAnswer.answer(paneID: paneID, choice: choice, hash: hash, by: by, appID: appID).map { .init(text: $0) })
+    }
 
     static func panesList(now: Date = Date()) -> [[String: Any]] {
         let monitor = FloatUsageMonitor.shared
@@ -791,7 +804,8 @@ enum FloatControllerTools {
         }
         if supervised != nil { FloatClientState.shared.noteSent(paneID: paneID, text: text, forced: forced) }
         FloatEvents.record("controller_nudge", paneID: paneID, fields: nudgeFields(length: text.count, forced: forced))
-        if let callerPaneID {
+        // Text from a local-API app (caller "api:<id>") is not a pane's words: it stays out of memory.
+        if let callerPaneID, !FloatAPIDispatch.isAPICaller(callerPaneID) {
             MainActor.assumeIsolated { FloatMemory.shared.recordPeer(fromPaneID: callerPaneID, toPaneID: paneID, text: text) }
         }
         return .success(.init(text: verdict("sent")))

@@ -74,6 +74,25 @@ enum FloatTodoActor: String, Codable, Equatable {
     case session
     /// Made from a request another (paired) Floaterm sent. Untrusted: never typed into a pane, never kept in memory.
     case peer
+    /// Made by an app of the local API. Untrusted like `peer`: shown wrapped, never typed into a pane, never kept
+    /// in memory.
+    case app
+
+    /// Untrusted makers: their text is shown wrapped and never reaches a pane or memory.
+    var isUntrusted: Bool { self == .peer || self == .app }
+
+    /// Older builds know only the first four values and drop the whole to-do file on an unknown one, so `app` is
+    /// stored as "peer" (which they already treat as untrusted); FloatTodo keeps `fromApp` next to it to restore it.
+    /// An unknown stored value reads as `peer`, the untrusted fallback.
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = FloatTodoActor(rawValue: raw) ?? .peer
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(self == .app ? FloatTodoActor.peer.rawValue : rawValue)
+    }
 }
 
 /// One entry of a to-do's history: what changed, from what, to what, by whom.
@@ -106,6 +125,33 @@ struct FloatTodo: Codable, Equatable, Identifiable {
     /// When the controller last got a line about this to-do from an owner edit. Nil until delivered.
     var deliveredAt: Date? = nil
     var history: [FloatTodoChange]
+    /// True when an app of the local API made it: `createdBy` is stored as "peer" for older builds and read back
+    /// as `app` (see FloatTodoActor).
+    var fromApp: Bool? = nil
+}
+
+extension FloatTodo {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        detail = try c.decode(String.self, forKey: .detail)
+        status = try c.decode(FloatTodoStatus.self, forKey: .status)
+        assignee = try c.decodeIfPresent(FloatTodoAssignee.self, forKey: .assignee)
+        fromApp = try c.decodeIfPresent(Bool.self, forKey: .fromApp)
+        let actor = try c.decode(FloatTodoActor.self, forKey: .createdBy)
+        createdBy = actor == .peer && fromApp == true ? .app : actor
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        doneAt = try c.decodeIfPresent(Date.self, forKey: .doneAt)
+        note = try c.decode(String.self, forKey: .note)
+        mobileClientID = try c.decodeIfPresent(String.self, forKey: .mobileClientID)
+        mobileReceipt = try c.decodeIfPresent(Data.self, forKey: .mobileReceipt)
+        ownerReply = try c.decodeIfPresent(String.self, forKey: .ownerReply)
+        deliveredAt = try c.decodeIfPresent(Date.self, forKey: .deliveredAt)
+        history = try c.decode([FloatTodoChange].self, forKey: .history)
+    }
 }
 
 /// One owner edit waiting to be typed into a pane. Edits to the same to-do are merged (the latest text wins).
@@ -261,7 +307,7 @@ enum FloatTodoRules {
             id: id, title: title, detail: detail,
             status: flowStatus(for: who),
             assignee: who, createdBy: by, source: source,
-            createdAt: now, updatedAt: now, doneAt: nil, note: "", history: [])
+            createdAt: now, updatedAt: now, doneAt: nil, note: "", history: [], fromApp: by == .app ? true : nil)
     }
 
     /// Moves a to-do to `status`. Entering `done` stamps doneAt; leaving it clears doneAt.
@@ -485,7 +531,7 @@ final class FloatTodoStore {
     @discardableResult
     func enqueue(target: String, todoID: String, text: String, now: Date) -> Bool {
         // Peer to-dos hold another Floaterm's text: they are never typed into a pane (peer_inbox is the only way in).
-        if todo(id: todoID)?.createdBy == .peer { return true }
+        if todo(id: todoID)?.createdBy.isUntrusted == true { return true }
         var next = pending
         let item = FloatTodoPendingItem(todoID: todoID, text: text, at: now)
         if let index = next.firstIndex(where: { $0.target == target }) {

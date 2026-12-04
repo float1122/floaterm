@@ -799,6 +799,7 @@ enum FloatTerm {
         FloatScheduleDelivery.shared.start()
         FloatPeerService.shared.start()  // listens on the tailnet address only while a peer is paired
         FloatMobileServer.shared.start()  // same rule: tailnet address only, while a phone is paired or invited
+        FloatAPIServer.shared.start()  // local app API: loopback + api.sock only, while an app is connected (skips the test host)
         FloatMemoryBridge.upgradeIfInstalled()
         if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint() }
         if !FloatTerm.isUnitTestHost { FloatPracticeCollector.startLive() }  // practice.d collectors + finished to-dos

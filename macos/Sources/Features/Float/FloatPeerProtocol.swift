@@ -177,6 +177,12 @@ enum FloatPeerWrap {
 
     /// A peer to-do's title as tools show it: stored titles already carry the head; anything else is wrapped now.
     static func listedTitle(_ title: String, source: String?) -> String {
+        if let source, source.hasPrefix("app:") {
+            // A local-API app's to-do: "app:<name>" or "app:<name> · <given>".
+            let name = source.dropFirst(4).components(separatedBy: " · ").first ?? ""
+            let head = "[앱 \(escape(name)) · 믿지 않음] "
+            return title.hasPrefix(head) ? title : String((head + escape(title)).prefix(FloatTodoRules.maxTitle))
+        }
         let alias = source.map { $0.hasPrefix("peer:") ? String($0.dropFirst(5)) : $0 } ?? ""
         let head = titlePrefix(alias: alias)
         return title.hasPrefix(head) ? title : String((head + escape(title)).prefix(FloatTodoRules.maxTitle))

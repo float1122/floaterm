@@ -223,7 +223,7 @@ enum FloatMemoryText {
             line["channel"] = "todo-owner"
         case .controller:
             line["from"] = "controller"
-        case .session, .peer:
+        case .session, .peer, .app:
             break
         }
         return line
@@ -709,7 +709,7 @@ final class FloatMemory {
         // Archived (done) ones too, so finishing a to-do still reaches memory.
         for todo in store.todos + store.archived {
             // Another Floaterm's text stays out of memory.
-            guard todo.createdBy != .peer else { continue }
+            guard !todo.createdBy.isUntrusted else { continue }
             let signature = FloatMemoryText.todoSignature(todo)
             next[todo.id] = signature
             guard todoSnapshot[todo.id] != signature else { continue }

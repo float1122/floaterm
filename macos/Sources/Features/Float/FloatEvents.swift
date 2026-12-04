@@ -103,6 +103,11 @@ final class FloatEventLog {
         queue.sync { readLocked(since: cursor, limit: limit) }
     }
 
+    /// The byte offset just past the last line written so far: a cursor that sees only newer events.
+    func endOffset() -> UInt64 {
+        queue.sync { fileSize() ?? 0 }
+    }
+
     private func write(_ line: Data) {
         let fm = FileManager.default
         if let size = fileSize(), size + UInt64(line.count) > maxBytes {
