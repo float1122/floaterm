@@ -40,6 +40,17 @@ enum FloatAPIDispatch {
         "pane_resume": "pane",
     ]
 
+    /// Pure: the call's arguments with the pane it names in canonical form (uppercase UUID string), or nil when
+    /// that argument is not exactly a UUID. Guards, the owner question and handlers then all see one spelling:
+    /// handlers trim and uppercase on their own, so a padded or odd spelling must never reach them.
+    static func canonicalPaneArgs(tool: String, args: [String: Any]) -> [String: Any]? {
+        guard let key = paneTargets[tool], let value = args[key] else { return args }
+        guard let text = value as? String, let uuid = UUID(uuidString: text), text.count == 36 else { return nil }
+        var out = args
+        out[key] = uuid.uuidString
+        return out
+    }
+
     /// Pure: why an app may not act on the pane this call names, or nil. Never the controller pane, never an
     /// assistant pane (which holds the owner's logins and errands): either would let an app drive everything
     /// else through it.
@@ -52,7 +63,7 @@ enum FloatAPIDispatch {
         }
         // Role lookups are by the stored (uppercase) UUID string; try both spellings.
         let role = roleOf(target) ?? roleOf(target.uppercased())
-        if role == FloatAssistant.role { return "연결된 앱은 비서 패널을 건드릴 수 없어" }
+        if FloatAssistant.isAssistantRole(role) { return "연결된 앱은 비서 패널을 건드릴 수 없어" }
         return nil
     }
 

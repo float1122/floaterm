@@ -70,6 +70,7 @@ Errors other than a tool's own refusal are `{"error": {"code", "message", "scope
 | Status | code | When |
 |---|---|---|
 | 400 | `bad_request`, `bad_json` | Malformed HTTP, body not a JSON object, bad cursor |
+| 400 | `bad_pane_id` | A pane argument (`paneID`, `pane`) that is not exactly a pane UUID from `panes_list` (no spaces or other spellings) |
 | 401 | `unauthorized`, `token_expired` | Missing, unknown, revoked or expired token |
 | 403 | `bad_host`, `origin_refused` | Host or Origin not allowed |
 | 403 | `scope_required` | The token lacks `scope` |

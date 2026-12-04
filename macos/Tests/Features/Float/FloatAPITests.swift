@@ -1084,11 +1084,49 @@ final class FloatAPIPaneGuardTests: XCTestCase {
     private let controller = "AAAAAAAA-0000-0000-0000-000000000001"
     private let assistant = "BBBBBBBB-0000-0000-0000-000000000002"
     private let worker = "CCCCCCCC-0000-0000-0000-000000000003"
+    private let assistant2 = "DDDDDDDD-0000-0000-0000-000000000004"
 
     private func refusal(_ tool: String, _ args: [String: Any]) -> String? {
-        let assistant = assistant
+        let assistant = assistant, assistant2 = assistant2
         return FloatAPIDispatch.protectedPaneRefusal(tool: tool, args: args, controllerPaneID: controller) { id in
-            id == assistant ? FloatAssistant.role : (id.hasPrefix("CCCC") ? "worker" : nil)
+            if id == assistant { return FloatAssistant.role }
+            if id == assistant2 { return FloatAssistant.role + "-2" }
+            return id.hasPrefix("CCCC") ? "worker" : nil
+        }
+    }
+
+    // H1 (security review): a padded or odd pane spelling never reaches the guard or the handler.
+    func testPaneArgumentsMustBeExactUUIDsAndAreCanonicalized() throws {
+        for bad in [" " + controller, controller + " ", "\u{00A0}" + controller, "\u{3000}" + controller,
+                    controller + "\n", "{" + controller + "}", "controller", ""] {
+            XCTAssertNil(FloatAPIDispatch.canonicalPaneArgs(tool: "pane_close", args: ["paneID": bad]), bad.debugDescription)
+        }
+        XCTAssertNil(FloatAPIDispatch.canonicalPaneArgs(tool: "pane_resume", args: ["pane": 42]))
+        let lower = try XCTUnwrap(FloatAPIDispatch.canonicalPaneArgs(tool: "pane_set_role",
+                                                                      args: ["paneID": controller.lowercased(), "role": ""]))
+        XCTAssertEqual(lower["paneID"] as? String, controller)
+        XCTAssertEqual(lower["role"] as? String, "")
+        XCTAssertNotNil(refusal("pane_set_role", lower))
+        XCTAssertNotNil(FloatAPIDispatch.canonicalPaneArgs(tool: "todo_add", args: ["paneID": " x"]), "not a pane tool")
+        XCTAssertNotNil(FloatAPIDispatch.canonicalPaneArgs(tool: "pane_send_text", args: [:]), "a missing pane is the tool's to refuse")
+    }
+
+    func testPaddedPaneIDIsRefusedOverHTTPBeforeAsking() throws {
+        let f = try FloatAPIFixture()
+        let (_, token) = try f.app(["pane:manage"])
+        f.askAnswer = true
+        let reply = try XCTUnwrap(f.reply(FloatAPIFixture.request("POST", "/v1/tools/pane_close", token: token,
+                                                    json: ["paneID": " " + controller, "force": true])))
+        XCTAssertEqual(reply.status, 400)
+        XCTAssertEqual(reply.code, "bad_pane_id")
+        XCTAssertTrue(f.asked.isEmpty)
+        XCTAssertTrue(f.executed.isEmpty)
+    }
+
+    // M1 (security review): numbered assistant panes (assistant-2, ...) are protected too.
+    func testNumberedAssistantPanesAreProtected() {
+        for tool in ["pane_send_text", "pane_answer_prompt", "pane_close", "pane_set_role"] {
+            XCTAssertNotNil(refusal(tool, ["paneID": assistant2]), tool)
         }
     }
 

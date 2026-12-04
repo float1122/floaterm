@@ -22,6 +22,7 @@ struct FloatAPIError: Error, Equatable {
     static let notFound = FloatAPIError(status: 404, code: "not_found", message: "no such route or tool")
     static let methodNotAllowed = FloatAPIError(status: 405, code: "method_not_allowed", message: "method not allowed")
     static let tooLarge = FloatAPIError(status: 413, code: "too_large", message: "request too large")
+    static let badPaneID = FloatAPIError(status: 400, code: "bad_pane_id", message: "pane must be a pane UUID from panes_list, exactly")
     static let tooLongToConfirm = FloatAPIError(status: 413, code: "too_long_to_confirm",
                                                 message: "text the owner must approve must be plain and at most 1000 characters (no control, invisible or masked parts)")
     static let unsupportedMedia = FloatAPIError(status: 415, code: "unsupported_media_type", message: "send Content-Type: application/json")
@@ -367,6 +368,11 @@ final class FloatAPIService {
             }
             args = object
         }
+        guard let canonical = FloatAPIDispatch.canonicalPaneArgs(tool: tool.name, args: args) else {
+            audit(app: app, tool: tool.name, outcome: "denied", reason: "bad_pane_id")
+            return reply(FloatAPIError.badPaneID.response)
+        }
+        args = canonical
         let dangerous = registry.isDangerous(scope: tool.scope)
         guard deps.limiter.take(app: app.id, dangerous: dangerous, now: deps.now()) else {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "rate")
