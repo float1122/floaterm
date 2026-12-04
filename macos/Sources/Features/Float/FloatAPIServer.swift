@@ -381,10 +381,24 @@ enum FloatAPIOwnerAsk {
     }
 
     static let textHead = 120
+    /// Longest text that will run or be typed which the owner can still read in full before allowing it.
+    static let shownLimit = 1000
+    /// Arguments that are typed, run or sent as is: shown whole, never cut, so the owner allows exactly what runs.
+    static let actedOn: [String: String] = [
+        "pane_send_text": "text", "client_exec_start": "prompt", "remote_send": "msg",
+        "pane_open": "command", "preset_create": "command",
+    ]
+
+    /// Pure: the acted-on argument too long to show whole in the question, if any. Such calls are refused
+    /// before the owner is asked, so nothing can hide past what the question shows.
+    static func tooLongToShow(tool: String, args: [String: Any]) -> String? {
+        guard let key = actedOn[tool], let raw = args[key] as? String, raw.count > shownLimit else { return nil }
+        return key
+    }
 
     /// Pure: what the owner sees before allowing the call — who, which tool, and what it will do: the target
-    /// pane's title and role, the head of any text it types or sends (scrubbed), the folder, kind and prompt of a
-    /// job, the peer and title of a peer message, the host of a remote call. Never a whole argument.
+    /// pane's title and role, the whole text it types, runs or sends (scrubbed; tooLongToShow keeps it short),
+    /// the folder and kind of a job, the peer and title of a peer message, the host of a remote call.
     static func summary(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any] = [:], pane: PaneInfo? = nil,
                         scrub: (String) -> String = { $0 }) -> String {
         var lines = ["\(app.name) (\(app.id)) → \(tool.name) [\(tool.scope)]"]
@@ -392,6 +406,7 @@ enum FloatAPIOwnerAsk {
         func head(_ key: String) -> String? {
             guard let raw = args[key] as? String, !raw.isEmpty else { return nil }
             let flat = scrub(raw).replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ⏎ ")
+            if actedOn[tool.name] == key { return flat }
             return flat.count > textHead ? String(flat.prefix(textHead)) + "…" : flat
         }
         func plain(_ key: String) -> String? {

@@ -651,6 +651,24 @@ final class FloatAPIServiceTests: XCTestCase {
         XCTAssertEqual(f.askedArgs.first?["text"] as? String, "ls", "the question gets the call's arguments")
     }
 
+    // Text that runs or is typed must fit in the question whole; longer calls are refused before asking.
+    func testActedOnTextTooLongToShowIsRefusedBeforeAsking() throws {
+        let f = try FloatAPIFixture()
+        let (_, token) = try f.app(["pane:input", "exec"])
+        f.askAnswer = true
+        let long = String(repeating: "a", count: 120) + String(repeating: "b", count: FloatAPIOwnerAsk.shownLimit)
+        let typed = try XCTUnwrap(f.reply(R.request("POST", "/v1/tools/pane_send_text", token: token, json: ["pane": "x", "text": long])))
+        XCTAssertEqual(typed.status, 413)
+        XCTAssertEqual(typed.code, "too_long_to_confirm")
+        XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/client_exec_start", token: token, json: ["prompt": long]))?.code,
+                       "too_long_to_confirm")
+        XCTAssertTrue(f.asked.isEmpty)
+        XCTAssertTrue(f.executed.isEmpty)
+        let fits = String(repeating: "c", count: FloatAPIOwnerAsk.shownLimit)
+        XCTAssertEqual(f.reply(R.request("POST", "/v1/tools/pane_send_text", token: token, json: ["pane": "x", "text": fits]))?.status, 200)
+        XCTAssertEqual(f.asked, ["pane_send_text"])
+    }
+
     // H1: exec and remote (remote_cdp included) ask before every call.
     func testForcedAskScopesAskEvenWithoutTheSetting() throws {
         let f = try FloatAPIFixture()
@@ -714,7 +732,7 @@ final class FloatAPIOwnerAskTests: XCTestCase {
         XCTAssertTrue(text.contains("입력: make build [masked] ⏎ x"))
         XCTAssertFalse(text.contains("hunter2"))
         let input = try XCTUnwrap(text.split(separator: "\n").first { $0.hasPrefix("입력: ") })
-        XCTAssertLessThanOrEqual(input.count, "입력: ".count + FloatAPIOwnerAsk.textHead + 1)
+        XCTAssertTrue(input.hasSuffix(String(repeating: "x", count: 300)), "typed text is shown whole, never cut")
         let unknown = FloatAPIOwnerAsk.summary(app: Self.app, tool: tool, args: ["paneID": "nope", "text": "a"])
         XCTAssertTrue(unknown.contains("(없는 패널)"))
     }

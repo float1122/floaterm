@@ -22,6 +22,8 @@ struct FloatAPIError: Error, Equatable {
     static let notFound = FloatAPIError(status: 404, code: "not_found", message: "no such route or tool")
     static let methodNotAllowed = FloatAPIError(status: 405, code: "method_not_allowed", message: "method not allowed")
     static let tooLarge = FloatAPIError(status: 413, code: "too_large", message: "request too large")
+    static let tooLongToConfirm = FloatAPIError(status: 413, code: "too_long_to_confirm",
+                                                message: "text the owner must approve is longer than 1000 characters")
     static let unsupportedMedia = FloatAPIError(status: 415, code: "unsupported_media_type", message: "send Content-Type: application/json")
     static let rateLimited = FloatAPIError(status: 429, code: "rate_limited", message: "too many requests")
     static let notAvailable = FloatAPIError(status: 501, code: "not_available", message: "this tool is reserved and not available yet")
@@ -374,6 +376,11 @@ final class FloatAPIService {
             audit(app: app, tool: tool.name, outcome: "not_available", reason: nil)
             return reply(FloatAPIError.notAvailable.response)
         }
+        let asks = dangerous && FloatAPIRegistry.mustAsk(scope: tool.scope, app: app)
+        if asks, FloatAPIOwnerAsk.tooLongToShow(tool: tool.name, args: args) != nil {
+            audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
+            return reply(FloatAPIError.tooLongToConfirm.response)
+        }
         guard deps.limiter.enter(app: app.id) else {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "concurrency")
             return reply(FloatAPIError.rateLimited.response)
@@ -393,7 +400,7 @@ final class FloatAPIService {
                 }
             }
         }
-        guard dangerous, FloatAPIRegistry.mustAsk(scope: tool.scope, app: app) else { return run() }
+        guard asks else { return run() }
         deps.ask(app, tool, args) { [self] allowed in
             guard allowed else {
                 deps.limiter.leave(app: app.id)
