@@ -61,6 +61,19 @@ enum FloatBrowserControl {
         if FloatChoiceTools.handles(tool) {
             return FloatChoiceTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
+        if tool == "alt_engine_info" {
+            let engines = FloatAltEngine.load()
+            let wantsStatus = args["status"] as? Bool == true
+            DispatchQueue.global(qos: .utility).async {
+                let text = FloatAltEngine.info(engines: engines, status: wantsStatus) { command in
+                    FloatAltEngine.statusOutput(command: command) {
+                        FloatMobileText.redact($0, scrub: { FloatSecretRegistry.shared.scrub($0) }).text
+                    }
+                }
+                DispatchQueue.main.async { rawCompletion(.success(.init(text: text))) }
+            }
+            return
+        }
         if FloatAssistantTools.handles(tool) {
             return FloatAssistantTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }

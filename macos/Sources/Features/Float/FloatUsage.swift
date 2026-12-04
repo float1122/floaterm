@@ -322,6 +322,7 @@ final class FloatUsageMonitor: ObservableObject {
             nextAccounts[status.configDirectory] = status
         }
         if nextAccounts != accounts { accounts = nextAccounts }
+        FloatAltEngineMonitor.evaluate(statuses: result.byPane)
 
         defer { hasScanned = true }
         guard hasScanned else { return }

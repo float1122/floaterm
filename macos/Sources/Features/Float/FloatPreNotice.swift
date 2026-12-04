@@ -8,6 +8,7 @@ import OSLog
 enum FloatPreNotice {
     enum Kind: String {
         case update
+        case altEngine
     }
 
     /// Keys kept per pane, so one event is never announced twice.
@@ -30,6 +31,9 @@ enum FloatPreNotice {
     }
 
     static func text(_ kind: Kind, at: Date, name: String, why: String? = nil, timeZone: TimeZone = .current) -> String {
+        if kind == .altEngine {
+            return sanitized("Tokens low (\(why ?? "0")% left, no other account has room). Ask the owner/controller whether to continue this work with \(name). How: call alt_engine_info.")
+        }
         let when = hhmm(at, timeZone: timeZone)
         let what = "Floaterm restarts at \(when) for an update (세션 재시작)."
         return sanitized("[Floaterm] \(what) Commit current work and write 남은 단계 into note_set(slot=task).")
@@ -81,9 +85,11 @@ enum FloatPreNotice {
             logger.error("notice write failed: \(error.localizedDescription, privacy: .public)")
             return false
         }
-        FloatEvents.record("pre_restart_notice", paneID: paneID, fields: [
-            "kind": kind.rawValue, "key": key, "delivery": typed ? "typed" : "hook",
-        ], now: now)
+        if kind == .update {
+            FloatEvents.record("pre_restart_notice", paneID: paneID, fields: [
+                "kind": kind.rawValue, "key": key, "delivery": typed ? "typed" : "hook",
+            ], now: now)
+        }
         return true
     }
 
