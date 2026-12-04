@@ -1,0 +1,194 @@
+# 대리 결정 / Proxy decisions
+
+[한국어](#한국어) · [English](#english)
+
+---
+
+## 한국어
+
+### 뭘 하나요
+
+컨트롤러 칸이 오너 대신 하나로 정하면, Floaterm이 그걸 오너 봇(텔레그램)과 폰 결정 카드에 올려요. 카드와 봇 메시지는 **고른 것과 이유를 맨 앞에** 보여주고, 그다음 질문(한 줄, 200자까지)과 근거 기억의 앞부분(100자쯤)을 보여줘요.
+
+오너 답에 따라 이렇게 돼요:
+
+- **OK**: 그대로 해요.
+- **바꿔**: 멈추고 바꿀 내용을 기다려요.
+- 다른 내용: 그 답대로 가요.
+- 정한 시간(기본 5분) 동안 답이 없으면: 그대로 실행해요.
+
+**기본은 꺼져 있어요.** 설정 ▸ 오너 봇 ▸ 대리 결정에서 켜고 저장해요.
+
+- 설정 파일은 이 창이 서명해서 저장해요.
+- 서명이 없거나 맞지 않으면(손으로 고쳤거나 다른 프로그램이 썼으면) 꺼진 걸로 읽어요.
+- 그때는 설정 창에 안내가 떠요. 다시 켜고 저장하면 돼요.
+
+### 도구 (컨트롤러 칸 전용)
+
+- `owner_decide{question, options[2..6], pick, reason (140자까지), cites:[기억 id], category, topic?, context?, timeout_min?, replace?}`
+  - 바로 돌아와요: `{id, mode, deadline, confidence, cites, dropped_cites, hold_reason?}`.
+- `owner_decide_status{id}`
+  - 결과 줄이 오면, 또는 앱을 다시 켠 뒤에 써요. 폴링하지 마요.
+  - 돌려주는 것: `{state, action, pick, question, cites, deadline, hold_reason, answer, late, by, delivered}`.
+- 두 도구 모두 이름에 `owner`가 있어서 로컬 API never-list에 걸려요.
+  - 연결된 앱은 어떤 권한으로도 못 불러요.
+  - 핸들러도 컨트롤러 칸인지 다시 확인해요.
+
+결과가 나오면 컨트롤러 칸이 쉬고 있을 때 **id만 담은 알림 한 줄**이 들어가요. 앱을 다시 켜도 한 번만 들어가고, 6시간 안에 못 넣으면 버려요.
+
+- `[Floaterm 결정 <id>] 결과 도착 — owner_decide_status로 확인`
+- `[Floaterm 결정 <id>] 실행 뒤 오너 답 도착 — owner_decide_status로 확인`
+
+줄만 믿지 말고 `owner_decide_status`로 확인한 뒤 `action`대로 해요:
+
+- `run_pick`: pick을 실행해요.
+- `follow_owner_answer`: answer대로 해요.
+- `do_not_run`: 만료됐거나 대체됐어요. 하지 마요.
+- `owner_cancelled_after_run`: 실행 뒤에 오너가 취소했어요. 되돌려요.
+- `owner_answered_after_run`: 실행 뒤에 오너가 답했어요. 답대로 다시 해요.
+- `wait`: 아직 기다려요.
+
+그 전엔 그 결정에 대해 아무것도 하지 마요.
+
+### 근거
+
+`cites`는 기억(mem)의 id예요. Floaterm이 `mem cites --query-stdin`으로 직접 읽어요.
+
+- **남기는 근거:** 확인된 오너 말(`오너`, `오너결정논리`)이나 이전 대리 결정 기록만요.
+- **빼는 근거:** 나머지(`오너언급`만 있는 것, 대체된 것, 없는 것)는 빼고 `dropped_cites`로 돌려줘요.
+- 남긴 근거만 카드·기록·기억에 남아요.
+- 근거마다 앞부분(100자쯤, 한 줄)과, 질문+고른 것과 겹치는 낱말 수도 같이 읽어요.
+
+점수 = Σ 무게 × 최근성 (반감기 90일)
+
+- 무게: `오너결정논리` 3, `오너` 2, 이전 확인된 대리 결정 2, 이전 자동 실행 0.7, 이전에 바뀐 결정 −2
+- 확신: high ≥ 3, medium ≥ 1.5, 그 밖은 low
+
+### 자동 실행 안 하는 것 (hold)
+
+다음 중 하나라도 해당하면 시간이 지나도 실행 안 하고 답을 기다려요. 24시간 지나면 만료되고 아무것도 안 해요.
+
+- 꺼져 있음
+- `category`가 없거나, 자동 가능 목록(`general`, `ops`, `release`, `design`, `schedule`, `content`, `research`, `code`, `other`)에 없음
+- 자동 실행 안 하는 종류에 걸림 (자세한 건 아래)
+- 확신이 low
+- `오너결정논리` 근거가 없거나, 그 근거가 질문과 겹치는 낱말이 2개 미만
+- 같은 topic에서 오너가 전에 결정을 바꾼 적 있음
+- 알릴 채널이 없음 (봇도, 짝지은 폰도 없음)
+  - 봇 전송이 실패했는데 폰도 없을 때도 멈춰요.
+  - 봇 질문이 끊겼을 때도 멈춰요.
+  - 외부 연결은 `owner_chat_id`가 설정돼 있을 때만 채널로 쳐요.
+
+자동 실행 안 하는 종류는 이렇게 판단해요:
+
+- `money`, `delete_data`, `credentials`, `bulk_send`, `legal`은 항상 걸려요. 설정의 추가 단어와 개인 설정 파일의 추가 종류도 걸려요.
+- 질문·선택지·고른 것·이유·참고·topic의 낱말을 모두 봐요.
+- NFKC로 바꾸고 보이지 않는 글자를 지운 뒤 찾아요. 그래서 전각 글자나 숨은 글자로는 못 피해요.
+- 영어는 낱말 변화(deleted, payments …)까지 잡아요. `stem*`은 그 낱말로 시작하는 말 전부예요.
+
+시간이 돼도 바로 실행하지 않고, 설정·종류·근거를 그 자리에서 다시 확인해요. 하나라도 걸리면 실행 대신 멈춰요.
+
+### 그 밖의 규칙
+
+- **기다리는 시간:** 호출한 쪽의 `timeout_min`은 늘리기만 해요. 설정보다 짧게는 못 해요.
+- **재시작·깨어남:** 앱을 다시 켜거나 Mac이 깨어나도 바로 실행하지 않아요.
+  - 열린 auto 카드는 다시 기다리는 시간을 받고, 봇 질문도 다시 보내요.
+  - 처음 정한 시간에서 6시간 넘게 지난 auto 카드는 만료돼요.
+- **topic:** topic 하나에 열린 결정은 하나만 있어요.
+  - 같은 topic으로 또 부르면 거절하고 기존 id를 알려줘요.
+  - `replace:true`면 이전 카드는 같은 쓰기에서 `superseded`가 돼요.
+- **개수 제한:** 열린 것 5, 시간당 12, 하루 60 (설정에서 바꿀 수 있어요).
+- **조용한 시간:** 봇 메시지는 알림 없이 가고, 폰 푸시는 urgent 대신 normal로 가요. auto 카드는 그대로 시간 되면 실행해요.
+- **무결성:** 폰 결정 카드 파일(`decisions.jsonl`)은 본인 소유 0600이어야 해요.
+  - 대리 결정 줄은 줄마다 키체인 키로 서명해요.
+  - 서명이 없거나 맞지 않는 줄은 무시해요.
+  - 키를 못 읽으면 아무것도 올리지 않고 실행하지도 않아요.
+- **감사 기록:** 그 파일에 카드와 결과 줄을 덧붙이기만 해요.
+  - 이벤트(`decision_posted`, `decision_confirmed`, `decision_overridden`, `decision_auto_executed`, `decision_overridden_late`, `decision_expired`, `decision_superseded`)에는 id·종류만 있고 질문 내용은 없어요.
+  - 답한 곳은 `by`로 남아요: `telegram`, `link`, `mobile`, `timer`, `app`.
+- **기억:** 결과마다 `mem decide-record`로 결정 기록을 남겨요.
+  - 기록에는 `대리결정/<확인|자동|변경|만료>` 태그가 붙고, 근거 기억에 이어 붙여요.
+  - 실행 뒤에 바뀌면(`변경`) 그 결정의 `자동` 기록을 대체해요.
+  - 이 source(`owner-decide:`)는 Floaterm만 쓸 수 있어요.
+
+### 설정 파일 `~/.config/floaterm/owner-decide.json`
+
+설정 창이 서명해서 써요. 본인 소유가 아니거나 권한이 0600이 아니면 기본값(꺼짐)으로 읽어요.
+
+직접 추가할 수 있는 개인 항목은 아래와 같아요. 추가한 뒤 설정 창에서 한 번 저장해야 켜져요.
+
+```json
+{
+  "enabled": true,
+  "timeoutMinutes": 5,
+  "keywords": ["출시", "launch*"],
+  "extraCategories": {"hiring": ["채용", "offer letter"]},
+  "quietStart": 0,
+  "quietEnd": 480,
+  "maxPending": 5,
+  "maxPerHour": 12,
+  "maxPerDay": 60
+}
+```
+
+---
+
+## English
+
+The controller pane makes a decision for the owner. Floaterm posts it to the owner bot and the phone decision card. The pick and the reason come first, then the question (one line) and short excerpts of the cited owner memories.
+
+How the owner can answer:
+
+- **OK**: the pick runs.
+- **바꿔 (change)**: it stops and waits for the new text.
+- Any other reply: Floaterm follows it as written.
+- No answer: it runs after the timeout. The default is 5 minutes; `timeout_min` can only make it longer.
+
+**Off by default.** Only a save in Settings ▸ 오너 봇 ▸ 대리 결정 turns it on, because the settings file is signed there.
+
+**Tools (controller pane only):** `owner_decide`, `owner_decide_status`.
+
+- Their names contain `owner`, so the local API never-list refuses them under every scope.
+- The handler also checks that the caller is the controller pane.
+
+**Results:** `owner_decide` returns at once. When there is a result, Floaterm types only this line into the controller pane: `[Floaterm 결정 <id>] 결과 도착 — owner_decide_status로 확인`.
+
+- Don't act on that line alone. Call `owner_decide_status` and follow its `action`.
+- The actions are `run_pick`, `follow_owner_answer`, `do_not_run`, `owner_cancelled_after_run`, `owner_answered_after_run` and `wait`.
+
+**Cites:** these are memory ids. Floaterm reads them itself with `mem cites --query-stdin`.
+
+- Only verified owner words (`오너`, `오너결정논리`) and prior proxy records are kept and stored.
+- The rest is dropped and listed back in `dropped_cites`.
+- Score = Σ weight × recency (90-day half-life). High is ≥ 3, medium ≥ 1.5, anything else is low.
+
+**Never auto-run:** in these cases the card waits for a reply and expires after 24 h.
+
+- The feature is off.
+- The category is missing or not on the plain list.
+- It touches money, data deletion, credentials, bulk sends or legal matters.
+  - These always hold. Words are checked in every field after NFKC, with invisible characters removed and English inflections included.
+  - Extra words and categories from settings hold too.
+- Confidence is low.
+- There is no `오너결정논리` cite, or the cite shares fewer than 2 words with the question.
+- The owner changed a decision on the same topic before.
+- No channel can reach the owner.
+  - An external link counts only when `owner_chat_id` is set.
+  - A lost bot question also holds the card.
+
+Settings, guards and cites are checked again right before the timer runs a card.
+
+**Restart and wake:** nothing runs right away.
+
+- Open auto cards get a fresh wait, and the bot question is sent again.
+- Auto cards more than 6 h past their first deadline expire.
+
+**Integrity and other rules:**
+
+- `decisions.jsonl` must be a 0600 file owned by this user.
+- Every proxy line is HMAC-signed with a Keychain key. Unsigned or altered lines are ignored.
+- There is one open decision per topic. `replace:true` supersedes the old one in the same write.
+- Rate limits apply.
+- During quiet hours, the bot message is silent and the phone push is normal instead of urgent.
+- Events carry ids and categories only.
+- Each outcome is stored in memory as a `대리결정/<outcome>` decision linked to its cites. A later `변경` replaces the `자동` row.

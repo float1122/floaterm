@@ -46,9 +46,10 @@ struct FloatTelegramBotClient {
         call(FloatTelegramRequest.make(token: token, method: "getMe", fields: [:], timeout: 20), done)
     }
 
-    func sendMessage(chatID: Int64, text: String, replyTo: Int? = nil,
+    func sendMessage(chatID: Int64, text: String, replyTo: Int? = nil, silent: Bool = false,
                      _ done: @escaping (Result<FloatTelegram.Sent, FloatOwnerBotError>) -> Void) {
         var fields: [String: Any] = ["chat_id": chatID, "text": String(text.prefix(4000))]
+        if silent { fields["disable_notification"] = true }
         if let replyTo { fields["reply_parameters"] = ["message_id": replyTo, "allow_sending_without_reply": true] }
         call(FloatTelegramRequest.make(token: token, method: "sendMessage", fields: fields, timeout: 30), done)
     }
@@ -272,7 +273,7 @@ final class FloatOwnerBot: ObservableObject {
     /// `retry` keeps the question open and tells the owner why. `lost(reason)` runs when the open
     /// question is dropped without an answer (reconnect, disconnect, link change), so the asker
     /// can fail or ask again instead of waiting in silence.
-    func askReply(text: String, photo: Data?, timeout: TimeInterval,
+    func askReply(text: String, photo: Data?, timeout: TimeInterval, silent: Bool = false,
                   check: ((String) -> FloatOwnerReplyCheck)? = nil,
                   sent: @escaping (Result<Void, FloatOwnerBotError>) -> Void,
                   reply: @escaping (FloatOwnerReply) -> Void,
@@ -316,7 +317,7 @@ final class FloatOwnerBot: ObservableObject {
         if let photo {
             client(config.token).sendPhoto(chatID: config.chat, caption: text, png: photo, done)
         } else {
-            client(config.token).sendMessage(chatID: config.chat, text: text, done)
+            client(config.token).sendMessage(chatID: config.chat, text: text, silent: silent, done)
         }
         return id
     }

@@ -165,7 +165,8 @@ def is_reserved_source(source: str) -> bool:
 
 # Sources that mark trusted provenance (owner tg bundles, memory files read by ingest). Through the CLI only the
 # owner channel may use them, so a session cannot pass its text off as the owner's (dream protection, 오너).
-INGEST_SOURCE_PREFIXES = ("tg:", "memory-file:", "owner-facts", "owner-persona")
+# owner-decide: Floaterm's own proxy-decision records (their outcome weighs later decisions).
+INGEST_SOURCE_PREFIXES = ("tg:", "memory-file:", "owner-facts", "owner-persona", "owner-decide:")
 
 
 def is_ingest_source(source: str) -> bool:

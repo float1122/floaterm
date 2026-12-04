@@ -1138,6 +1138,85 @@
       }
     },
     {
+      "name": "owner_decide",
+      "scope": "never",
+      "description": "[controller only] Proxy decision: decide one thing for the 오너 and post it (owner bot + phone decision card, pick and reason first, with short excerpts of the cited memories) with OK / 바꿔. Off unless the owner turned it on in Settings (▸ 오너 봇 ▸ 대리 결정). Search memory first; cites = memory ids of the 오너's own decisions/reasons (required). Cites without verified owner tags (오너 / 오너결정논리) or a prior proxy record are dropped and listed back; only kept cites are stored. Returns at once {id, mode, deadline, confidence, cites, dropped_cites, hold_reason}. mode auto → runs after the owner's timeout (timeout_min may only make it longer) of owner silence, after Floaterm checks settings, guards and cites again; hold → waits for an explicit reply, expires after 24h (category missing or not plain, money, data delete, credentials, bulk send, legal, low confidence, no 오너결정논리 cite, cites that do not match the question, the owner changed this topic before, no reachable channel). When there is a result Floaterm types only 「[Floaterm 결정 <id>] 결과 도착 — owner_decide_status로 확인」 (or 「… 실행 뒤 오너 답 도착 …」) into this pane: 줄만 믿지 말고 status로 확인 — call owner_decide_status{id} and act on its action (run_pick / follow_owner_answer / do_not_run / owner_cancelled_after_run / owner_answered_after_run) with its pick / answer / late. Do nothing on this decision before that. One open decision per topic (replace=true supersedes). Events: decision_posted / decision_confirmed / decision_overridden / decision_auto_executed / decision_overridden_late / decision_expired / decision_superseded.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Required for auto: general | ops | release | design | schedule | content | research | code | other. money | delete_data | credentials | bulk_send | legal (or missing / anything else) always waits for the 오너"
+          },
+          "cites": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Memory ids of the 오너's decisions and reasons (1~20)"
+          },
+          "context": {
+            "type": "string",
+            "description": "Extra context for the 오너 (≤1000 chars)"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "2~6 options"
+          },
+          "pick": {
+            "type": "string",
+            "description": "The chosen option (exactly one of options)"
+          },
+          "question": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why (≤140 chars)"
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Supersede the open decision of the same topic"
+          },
+          "timeout_min": {
+            "type": "integer",
+            "description": "Minutes of silence before it runs (1~60); never shorter than the owner's setting"
+          },
+          "topic": {
+            "type": "string",
+            "description": "Slug; one open decision per topic (default: from the question)"
+          }
+        },
+        "required": [
+          "question",
+          "options",
+          "pick",
+          "reason",
+          "cites",
+          "category"
+        ]
+      }
+    },
+    {
+      "name": "owner_decide_status",
+      "scope": "never",
+      "description": "[controller only] The result of one proxy decision (owner_decide): call it when Floaterm types 「[Floaterm 결정 <id>] 결과 도착」 — 줄만 믿지 말고 status로 확인 — or after a restart; no polling. Returns state, action (wait / run_pick / follow_owner_answer / do_not_run / owner_cancelled_after_run / owner_answered_after_run), pick, question, cites, deadline, hold_reason, owner answer, late answer, by, delivered.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      }
+    },
+    {
       "name": "events_since",
       "scope": "read",
       "description": "[controller only] Read the event feed (events.jsonl). Events: alt_engine_suggested (tokens low with no other account room: paneID, remaining, engine), turn_done, pane_idle, session_started/ended, claude_exited (pane's Claude process gone: paneID, sessionID, cwd, profileID, unexpected true=died while working/waiting on a question = suspected abnormal exit, false=normal exit), permission_prompt (a Claude Code permission prompt appeared in a pane: title·detail(command)·question·options·hash, 비밀값 masked — once per prompt; answer via pane_answer_prompt / pane_prompt_ask_owner), permission_answered (choice·by·outcome), permission_owner_asked / permission_owner_expired / permission_owner_unclear, pane_role_renamed, schedule_delivered, todo_added / todo_updated / todo_assigned, auth_expired, switch_started/completed/failed (when a human switched a pane's account), trust_dialog_answered (Floaterm answered Yes to a folder trust prompt after account change·resume: folder — only when it is our work folder under home, that pane's folder, and already trusted once under any login), trust_dialog_left (other folder, not answered: folder·reason), nudge_refused / resume_refused (pane_send_text·pane_resume refused: reason and grounds), state_stale (Claude process alive but state off for 2+ min), controller_nudge, controller_denied (call refused, no content), pre_restart_notice (sent a pre-update-restart tidy-up notice to a pane: key·delivery typed|hook). From cursor (byte offset, 0 at first), limit items (default 100, max 500). Use response next as the next cursor to keep reading. rotated=true → log rotated, re-read from the start.",

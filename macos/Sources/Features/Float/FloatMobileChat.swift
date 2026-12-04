@@ -556,6 +556,10 @@ enum FloatMobileDecisions {
         var createdAt: String
         var answer: String?
         var source: String? = nil
+        /// "proxy" for a proxy decision card (FloatProxyDecision); its answers go to FloatProxyDecisionCenter.
+        var kind: String? = nil
+        /// Posted during the owner's quiet hours: pushed at normal level, not urgent.
+        var quiet = false
 
         static func == (a: Card, b: Card) -> Bool {
             a.id == b.id && a.title == b.title && a.answer == b.answer && a.options.map(\.id) == b.options.map(\.id)
@@ -594,7 +598,8 @@ enum FloatMobileDecisions {
             guard (1...8).contains(options.count), !cards.contains(where: { $0.id == id }) else { continue }
             cards.append(Card(id: id, title: String(title.prefix(500)), from: String((object["from"] as? String ?? "").prefix(80)),
                               options: options, recommend: object["recommend"] as? String,
-                              createdAt: object["createdAt"] as? String ?? "", source: object["source"] as? String))
+                              createdAt: object["createdAt"] as? String ?? "", source: object["source"] as? String,
+                              kind: object["kind"] as? String, quiet: object["quiet"] as? Bool ?? false))
         }
         return cards.map { card in
             var card = card
@@ -614,11 +619,18 @@ enum FloatMobileDecisions {
         case failed
     }
 
+    /// Answers to proxy decision cards (`kind: proxy`): set by FloatProxyDecisionCenter.start (file, id, option,
+    /// note). Unset, such a card takes no answer here.
+    nonisolated(unsafe) static var proxyAnswer: ((URL, String, String, String?) -> AnswerResult)?
+
     /// Records the owner's choice and hands it to the controller as a chat message.
     static func answer(id: String, option: String, note: String?, file: URL, chat: FloatMobileChat) -> AnswerResult {
         guard isValidID(id), isValidID(option) else { return .invalid }
         let cleanNote = note.flatMap { FloatMobileChat.cleanText($0) }.map { String($0.prefix(1000)) }
         if let note, !note.isEmpty, cleanNote == nil { return .invalid }
+        if cards(file: file).first(where: { $0.id == id })?.kind == "proxy" {
+            return proxyAnswer?(file, id, option, cleanNote) ?? .notFound
+        }
         return chat.withLock {
             guard let card = cards(file: file).first(where: { $0.id == id }), card.answer == nil else { return .notFound }
             guard let picked = card.options.first(where: { $0.id == option }) else { return .invalid }

@@ -42,6 +42,8 @@ struct FloatOwnerBotSettingsView: View {
             } else {
                 builtinSections
             }
+
+            FloatProxyDecisionSettingsSection()
         }
         .formStyle(.grouped)
         .onAppear {

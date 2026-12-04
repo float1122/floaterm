@@ -428,6 +428,85 @@ def cmd_link(args, conn, roles):
                     ensure_ascii=False))
 
 
+# Proxy decisions (docs/floaterm/PROXY-DECISION.md). The outcome becomes a base tag 대리결정/<outcome>.
+PROXY_OUTCOMES = ("확인", "자동", "변경", "만료")
+PROXY_SOURCE = "owner-decide:"
+_PROXY_ID = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+_EXCERPT_MAX = 100
+_UNSAFE_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u00a0\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e"
+                           "\u2060-\u206f\u2800\u3000\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
+                           "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
+
+
+def _excerpt(text):
+    """First ~100 characters on one line: controls, invisible and bidi characters become spaces."""
+    flat = " ".join(_UNSAFE_CHARS.sub(" ", text or "").split())
+    return flat if len(flat) <= _EXCERPT_MAX else flat[:_EXCERPT_MAX - 1] + "…"
+
+
+def _relevance_terms(text):
+    """Words for the cite relevance check: ASCII words (3+ letters, first 6 as a crude stem), Hangul/CJK as bigrams."""
+    out = set()
+    for term in store._TERM.findall((text or "").lower()):
+        if term.isascii():
+            if len(term) >= 3 and not term.isdigit():
+                out.add(term[:6])
+        else:
+            out.update(term[i:i + 2] for i in range(len(term) - 1))
+    return out
+
+
+def cmd_cites(args, conn, roles):
+    """Provenance of cited memories: found, superseded, owner tags, proxy outcome, a one-line excerpt (~100 chars)
+    and, with --query-stdin, how many words each memory shares with the query (the proxy question + pick)."""
+    from . import owner_tag
+    from . import tagger as tg
+    query = _relevance_terms(sys.stdin.read()[:4000]) if args.query_stdin else set()
+    out = []
+    for mid in args.ids[:20]:
+        r = conn.execute("SELECT id, ts, source, text, tags, superseded_by FROM memories WHERE id=?", (mid,)).fetchone()
+        if not r:
+            out.append({"id": mid, "found": False})
+            continue
+        bases = [tg.base_of(t) for t in json.loads(r["tags"])]
+        proxy = None
+        if (r["source"] or "").startswith(PROXY_SOURCE):
+            proxy = next((b.split("/", 1)[1] for b in bases if b.startswith("대리결정/")
+                          and b.split("/", 1)[1] in PROXY_OUTCOMES), None)
+        out.append({"id": r["id"], "found": True, "superseded": r["superseded_by"] is not None, "ts": r["ts"],
+                    "owner": owner_tag.OWNER_TAG in bases, "logic": owner_tag.LOGIC_TAG in bases,
+                    "mention": owner_tag.MENTION_TAG in bases, "proxy": proxy, "excerpt": _excerpt(r["text"]),
+                    "overlap": len(query & _relevance_terms(r["text"]))})
+    _out(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_decide_record(args, conn, roles):
+    """stdin {id, outcome, text, cites}: one decision row (FloatTerm only, owner token), linked to each cite."""
+    if caller_role(roles) is not None or not owner_token_ok():
+        raise SystemExit("mem decide-record: FloatTerm only")
+    try:
+        item = json.loads(sys.stdin.read() or "{}")
+        pid, outcome, text = item["id"], item["outcome"], item["text"]
+        cites = [int(c) for c in item.get("cites") or []][:20]
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit("mem decide-record: bad input")
+    if not isinstance(pid, str) or not _PROXY_ID.match(pid) or outcome not in PROXY_OUTCOMES \
+            or not isinstance(text, str) or not text.strip():
+        raise SystemExit("mem decide-record: bad input")
+    # 변경 (owner changed it, also after it ran) replaces this decision's earlier row (e.g. 자동).
+    res = store.add(conn, scope="controller", source=PROXY_SOURCE + pid, text=text[:2000], kind="decision",
+                    base_tags=["대리결정/" + outcome], replace_source=outcome == "변경")
+    links = 0
+    for cite in cites:
+        if cite == res.id or not conn.execute("SELECT 1 FROM memories WHERE id=?", (cite,)).fetchone():
+            continue
+        store.link(conn, res.id, cite, "follows")
+        links += 1
+    _out(json.dumps({"id": res.id, "created": res.created, "links": links}))
+
+
 def cmd_expand(args, conn, roles):
     text = store.expand(conn, args.id, depth=args.depth, max_chars=args.max_chars)
     if text.startswith("기억 #") and text.endswith("없음"):
@@ -807,6 +886,11 @@ def build_parser() -> argparse.ArgumentParser:
     ln.add_argument("dst", type=int)
     ln.add_argument("--rel", default="follows", choices=sorted(store.REL_ALIASES))
 
+    ci = sub.add_parser("cites", help="provenance of memory ids (JSON, 100-char excerpt): proxy-decision cite check")
+    ci.add_argument("ids", type=int, nargs="+")
+    ci.add_argument("--query-stdin", action="store_true", help="count words each memory shares with stdin")
+    sub.add_parser("decide-record", help="FloatTerm: store a resolved proxy decision (JSON on stdin)")
+
     ex = sub.add_parser("expand", help="a memory in full plus its linked memories")
     ex.add_argument("id", type=int)
     ex.add_argument("--depth", type=int, default=1)
@@ -962,7 +1046,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         {"init": cmd_init, "add": cmd_add, "search": cmd_search, "recall": cmd_recall, "supersede": cmd_supersede,
          "ingest": cmd_ingest, "bundle": cmd_bundle,
          "feed": cmd_feed, "add-many": cmd_add_many, "config": cmd_config, "flush": cmd_flush, "feed-transcript": cmd_feed_transcript, "retire": cmd_retire, "note": cmd_note,
-         "topic": cmd_topic, "link": cmd_link, "expand": cmd_expand, "tier": cmd_tier, "dream": cmd_dream}[args.cmd](args, conn, roles)
+         "topic": cmd_topic, "link": cmd_link, "expand": cmd_expand, "cites": cmd_cites,
+         "decide-record": cmd_decide_record, "tier": cmd_tier, "dream": cmd_dream}[args.cmd](args, conn, roles)
     finally:
         conn.close()
     return 0

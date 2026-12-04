@@ -77,6 +77,9 @@ enum FloatBrowserControl {
         if FloatAssistantTools.handles(tool) {
             return FloatAssistantTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }
+        if FloatProxyDecisionTools.handles(tool) {
+            return FloatProxyDecisionTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
+        }
         if FloatControllerTools.handles(tool) {
             return FloatControllerTools.run(tool: tool, callerPaneID: paneID, args: args, completion: rawCompletion)
         }

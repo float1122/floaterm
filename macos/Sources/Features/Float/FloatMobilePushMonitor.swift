@@ -45,7 +45,8 @@ final class FloatMobilePushMonitor {
         let newDecisionIDs = Set(decisions.map(\.id))
         if let previous = decisionIDs {
             for card in decisions where !previous.contains(card.id) && card.answer == nil && card.source != "app" {
-                sender.enqueue(.init(kind: "decision", id: card.id, level: .urgent, preview: card.title), devices: devices)
+                sender.enqueue(.init(kind: "decision", id: card.id, level: card.quiet ? .normal : .urgent, preview: card.title),
+                               devices: devices)
             }
         }
         decisionIDs = newDecisionIDs

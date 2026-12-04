@@ -20,6 +20,7 @@ final class FloatAPIDriftTests: XCTestCase {
             .union(FloatTodoMineTools.names)
             .union(FloatChoiceTools.names)
             .union(FloatAssistantTools.names)
+            .union(FloatProxyDecisionTools.names)
             .union(["chat_send", "alt_engine_info"])
     }
 
