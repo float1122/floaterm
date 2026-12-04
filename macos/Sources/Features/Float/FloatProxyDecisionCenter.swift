@@ -15,19 +15,21 @@ protocol FloatProxyChannel: AnyObject {
 }
 
 /// The owner bot as a proxy-decision channel. Questions stay open up to the hold expiry, so a reply after
-/// the timer ran it still arrives (decision_overridden_late). Over the external link, replies count only when the
-/// link pins the owner's chat (owner_chat_id); without it the link is not a proxy channel at all.
+/// the timer ran it still arrives (decision_overridden_late). Only the built-in bot counts (it checks the owner's
+/// chat id and sender id); the external link's inbox carries no sender proof, so it is never a proxy channel and
+/// its replies never count. The phone card (paired device) is the other way to answer.
 final class FloatProxyBotChannel: FloatProxyChannel {
     let bot: FloatOwnerBot
 
     init(bot: FloatOwnerBot = .shared) { self.bot = bot }
 
-    private var linkPinsOwner: Bool { !(bot.link?.config?.ownerChatID ?? "").isEmpty }
+    static func reachable(usesLink: Bool, configured: Bool) -> Bool { !usesLink && configured }
+
+    static func accepts(viaLink: Bool) -> Bool { !viaLink }
 
     var isReachable: Bool {
         if FloatTerm.isUnitTestHost && bot === FloatOwnerBot.shared { return false }
-        if bot.usesLink { return linkPinsOwner }
-        return bot.isConfigured
+        return Self.reachable(usesLink: bot.usesLink, configured: bot.isConfigured)
     }
 
     func ask(text: String, silent: Bool, sent: @escaping (Bool) -> Void, reply: @escaping (String, String) -> Void,
@@ -35,9 +37,9 @@ final class FloatProxyBotChannel: FloatProxyChannel {
         guard isReachable else { return nil }
         return bot.askReply(text: text, photo: nil, timeout: FloatProxyDecision.holdExpiry, silent: silent,
                             sent: { if case .success = $0 { sent(true) } else { sent(false) } },
-                            reply: { [weak self] answer in
-                                if answer.viaLink, self?.linkPinsOwner != true { return }
-                                reply(answer.text, answer.viaLink ? "link" : "telegram")
+                            reply: { answer in
+                                guard Self.accepts(viaLink: answer.viaLink) else { return }
+                                reply(answer.text, "telegram")
                             },
                             lost: { _ in lost() })
     }
@@ -56,11 +58,13 @@ final class FloatProxyDecisionCenter {
         var file: () -> URL
         var settings: () -> P.Settings
         var now: () -> Date
+        /// Seconds of awake time (stops while the Mac sleeps): a wall-clock jump beyond it means the Mac slept.
+        var uptime: () -> TimeInterval
         var channel: FloatProxyChannel
         var phonePaired: () -> Bool
-        /// `mem cites --query-stdin`: cites by id (with excerpt and overlap against the query), nil when memory
-        /// cannot be read. `done` on the main thread.
-        var cites: ([Int], String, @escaping ([Int: P.Cite]?) -> Void) -> Void
+        /// `mem cites --query-stdin --tag-terms`: cites by id (excerpt, overlap, query size, tag matches), nil when
+        /// memory cannot be read. `done` on the main thread.
+        var cites: ([Int], P.CiteQuery, @escaping ([Int: P.Cite]?) -> Void) -> Void
         /// `mem decide-record` stdin.
         var memory: (String) -> Void
         /// Types one line into the controller pane when it is idle; false = not now.
@@ -90,6 +94,9 @@ final class FloatProxyDecisionCenter {
     /// Result lines typed (or given up) in this run, by "id" / "id+late", even when the delivered line failed to write.
     private var typedLines: Set<String> = []
     private var attempts: [String: Int] = [:]
+    /// Auto cards waiting out quiet hours: when they end, a fresh window and the question again (not silent).
+    private var quietPaused: Set<String> = []
+    private var lastTick: (wall: Date, uptime: TimeInterval)?
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
 
@@ -104,6 +111,7 @@ final class FloatProxyDecisionCenter {
             guard let self, file.standardizedFileURL == self.deps.file().standardizedFileURL else { return .notFound }
             return self.phoneAnswer(id: id, option: option, note: note)
         }
+        FloatMobileDecisions.proxyState = { [weak self] file, id in self?.cardState(file: file, id: id) ?? .unknown }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.didWake() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in self?.tick() }
@@ -118,6 +126,16 @@ final class FloatProxyDecisionCenter {
 
     func record(_ id: String) -> P.Record? {
         locked { current().first { $0.id == id } }
+    }
+
+    /// How the phone list shows a proxy card: from the signed state only, never from unsigned answer lines.
+    /// A card this center does not know (unsigned or forged) shows as answered, so it is never offered as open.
+    func cardState(file: URL, id: String) -> FloatMobileDecisions.ProxyCardState {
+        guard file.standardizedFileURL == deps.file().standardizedFileURL else { return .unknown }
+        guard let r = record(id) else { return .answered("unverified") }
+        if r.state.isOpen { return .open }
+        return .answered(P.resolutionLine(id: id, state: r.state, text: nil, by: "", now: r.createdAt)["option"] as? String
+                         ?? r.state.rawValue)
     }
 
     /// Rebuilds the records when the file changed name (settings) or on first use. Under `lock`.
@@ -171,7 +189,8 @@ final class FloatProxyDecisionCenter {
         guard deps.macKey() != nil else {
             return completion(.failure(.init(message: "대리 결정 무결성 키를 키체인에서 못 읽었어")))
         }
-        deps.cites(request.cites, P.relevanceQuery(question: request.question, pick: request.pick)) { [self] known in
+        let query = P.citeQuery(question: request.question, pick: request.pick, category: request.category)
+        deps.cites(request.cites, query) { [self] known in
             completion(post(request, known: known, settings: settings))
         }
     }
@@ -193,8 +212,10 @@ final class FloatProxyDecisionCenter {
                 replaced = open
             }
             if let limit = P.rateRefusal(all, replacing: replaced?.id, now: now, settings: settings) { return limit }
+            // A held card replaced (same topic) or reworded (new topic) holds too.
             let a = P.assess(request, known: known, settings: settings, channels: channels,
-                             changedBefore: P.changedBefore(topic: topic, in: all), now: now)
+                             changedBefore: P.changedBefore(topic: topic, in: all),
+                             similarToHeld: P.similarToHeld(request, topic: topic, in: all, now: now), now: now)
             var excerpts: [Int: String] = [:]
             for cite in a.kept { excerpts[cite.id] = cite.excerpt }
             let record = P.Record(id: deps.makeID(), question: request.question, choices: request.options,
@@ -247,6 +268,8 @@ final class FloatProxyDecisionCenter {
             guard let self, !ok, !self.deps.phonePaired() else { return }
             self.hold(id, by: "app", reason: "no_channel")
         }, reply: { [weak self] reply, by in
+            // Only the built-in bot proves the sender; a reply relayed over the external link never counts.
+            guard by != "link" else { return }
             self?.apply(P.input(reply: reply), to: id, by: by)
         }, lost: { [weak self] in
             guard let self else { return }
@@ -378,32 +401,94 @@ final class FloatProxyDecisionCenter {
 
     /// Main thread: after a restart or wake, restarts the silence windows; expires what is due; runs due auto cards
     /// only after reading their cites again; then types at most one waiting result notice.
+    /// Quiet hours pause auto cards (no run, no stale expiry) and ask again out loud when they end. A wall-clock
+    /// jump the uptime clock did not see means the Mac slept: handled as a wake before any timer runs, so a tick
+    /// that beats the wake notification never runs a card the owner may have answered meanwhile.
     func tick() {
-        resumeIfNeeded()
+        detectSleep()
         let now = deps.now()
-        let open = locked { current().filter(\.state.isOpen).map(\.id) }
+        let quiet = P.isQuiet(now, settings: deps.settings())
+        if quiet {
+            pauseForQuiet(now: now)
+        } else {
+            resumeAfterQuiet(now: now)
+            resumeIfNeeded()
+        }
+        let open = locked { current().filter { $0.state.isOpen && !quietPaused.contains($0.id) }.map(\.id) }
         for id in open { apply(.expire, to: id, by: "timer") }
-        let due: [P.Record] = locked {
-            current().filter { r in
-                r.state == .pending && r.mode == .auto && (r.deadline.map { now >= $0 } ?? false) && !verifying.contains(r.id)
+        if !quiet {
+            let due: [P.Record] = locked {
+                current().filter { r in
+                    r.state == .pending && r.mode == .auto && (r.deadline.map { now >= $0 } ?? false)
+                        && !verifying.contains(r.id)
+                }
+            }
+            for r in due { runIfStillAllowed(r) }
+        }
+        deliverNext(now: now)
+    }
+
+    private func detectSleep() {
+        let wall = deps.now()
+        let up = deps.uptime()
+        let slept: Bool = locked {
+            defer { lastTick = (wall, up) }
+            guard let last = lastTick else { return false }
+            return wall.timeIntervalSince(last.wall) - (up - last.uptime) > Self.tickInterval * 3
+        }
+        if slept { didWake() }
+    }
+
+    /// Open auto cards not already stale wait out the quiet hours.
+    private func pauseForQuiet(now: Date) {
+        locked {
+            for r in current() where r.state == .pending && r.mode == .auto && !quietPaused.contains(r.id) {
+                guard let last = r.deadline ?? r.firstDeadline, now.timeIntervalSince(last) < P.staleAutoExpiry else { continue }
+                quietPaused.insert(r.id)
             }
         }
-        for r in due { runIfStillAllowed(r) }
-        deliverNext(now: now)
+    }
+
+    /// Quiet hours ended: each paused card gets a fresh window and the question again, not silent.
+    private func resumeAfterQuiet(now: Date) {
+        let settings = deps.settings()
+        let ask: [P.Record] = locked {
+            guard !quietPaused.isEmpty else { return [] }
+            let ids = quietPaused
+            quietPaused = []
+            resumeIDs.subtract(ids)
+            var out: [P.Record] = []
+            for i in records.indices where ids.contains(records[i].id) && records[i].state == .pending {
+                let window = TimeInterval(max(settings.timeoutMinutes, P.minutes(records[i]))) * 60
+                records[i].deadline = now.addingTimeInterval(window)
+                records[i].quiet = false
+                out.append(records[i])
+            }
+            return out
+        }
+        for r in ask {
+            let left = r.deadline.map { max(1, Int(($0.timeIntervalSince(now) / 60).rounded(.up))) } ?? 0
+            sendQuestion(r, text: P.botText(r, minutesLeft: left))
+        }
     }
 
     /// Reads the cites again and runs the whole check with the current settings; anything that would hold it now
     /// holds it instead of running.
     private func runIfStillAllowed(_ r: P.Record) {
         locked { _ = verifying.insert(r.id) }
-        deps.cites(r.cites, P.relevanceQuery(question: r.question, pick: r.pick)) { [weak self] known in
+        deps.cites(r.cites, P.citeQuery(question: r.question, pick: r.pick, category: r.category)) { [weak self] known in
             guard let self else { return }
-            let changed = self.locked { () -> Bool in
+            let now = self.deps.now()
+            let settings = self.deps.settings()
+            let history = self.locked { () -> (changed: Bool, similar: Bool) in
                 self.verifying.remove(r.id)
-                return P.changedBefore(topic: r.topic, in: self.records, except: r.id)
+                return (P.changedBefore(topic: r.topic, in: self.records, except: r.id),
+                        P.similarToHeld(P.request(of: r), topic: r.topic, in: self.records, except: r.id, now: now))
             }
-            let a = P.assess(P.request(of: r), known: known, settings: self.deps.settings(), channels: true,
-                             changedBefore: changed, now: self.deps.now())
+            // Quiet hours began while the cites were read: the next tick pauses it.
+            if P.isQuiet(now, settings: settings) { return }
+            let a = P.assess(P.request(of: r), known: known, settings: settings, channels: true,
+                             changedBefore: history.changed, similarToHeld: history.similar, now: now)
             if let reason = a.reason {
                 self.hold(r.id, by: "timer", reason: reason)
             } else {
@@ -426,8 +511,8 @@ final class FloatProxyDecisionCenter {
             var ask: [P.Record] = []
             for i in records.indices where records[i].state.isOpen && ids.contains(records[i].id) {
                 let r = records[i]
-                if r.state == .pending, r.mode == .auto, let first = r.firstDeadline ?? r.deadline {
-                    if now.timeIntervalSince(first) >= P.staleAutoExpiry {
+                if r.state == .pending, r.mode == .auto, let last = r.deadline ?? r.firstDeadline {
+                    if now.timeIntervalSince(last) >= P.staleAutoExpiry {
                         stale.append(r.id)
                         continue
                     }
@@ -456,9 +541,14 @@ final class FloatProxyDecisionCenter {
                 }
                 return true
             }
+            // A result the controller already read with owner_decide_status gets no notice.
             for r in current() {
-                if !r.delivered, let line = P.paneLine(r), usable(r.id, since: r.resolvedAt) { return (r.id, line, false) }
-                if !r.lateDelivered, let line = P.lateLine(r), usable(r.id + "+late", since: r.lateAt) { return (r.id, line, true) }
+                if !r.delivered, !r.reported, let line = P.paneLine(r), usable(r.id, since: r.resolvedAt) {
+                    return (r.id, line, false)
+                }
+                if !r.lateDelivered, !r.lateReported, let line = P.lateLine(r), usable(r.id + "+late", since: r.lateAt) {
+                    return (r.id, line, true)
+                }
             }
             return nil
         }
@@ -481,18 +571,33 @@ final class FloatProxyDecisionCenter {
 
     /// The authoritative result: the controller acts on `action` and `pick` / `answer` / `late` from here,
     /// never on the typed notice.
+    /// A run or an owner answer is handed out once (a signed proxyReported line, kept across restarts); later calls
+    /// say already_reported with the action that was handed out, so a repeated notice never runs it twice.
     func status(args: [String: Any]) -> Result<String, P.Refusal> {
-        guard let id = args["id"] as? String, let r = record(id) else {
-            return .failure(.init(message: "그 id 의 대리 결정이 없어"))
+        guard let id = args["id"] as? String else { return .failure(.init(message: "그 id 의 대리 결정이 없어")) }
+        let now = deps.now()
+        let found: (record: P.Record, action: String)? = locked {
+            guard let i = current().firstIndex(where: { $0.id == id }) else { return nil }
+            let action = P.action(records[i])
+            if P.isReportable(action) {
+                let late = records[i].lateText != nil
+                _ = append(P.reportedLine(id: id, late: late, action: action, now: now))
+                if late { records[i].lateReported = true } else { records[i].reported = true }
+            }
+            return (records[i], action)
         }
+        guard let found else { return .failure(.init(message: "그 id 의 대리 결정이 없어")) }
+        let r = found.record
+        let action = found.action
         func optional(_ value: Any?) -> Any { value ?? NSNull() }
-        let out: [String: Any] = [
-            "id": r.id, "state": r.state.rawValue, "action": P.action(r), "mode": r.mode.rawValue, "pick": r.pick,
+        var out: [String: Any] = [
+            "id": r.id, "state": r.state.rawValue, "action": action, "mode": r.mode.rawValue, "pick": r.pick,
             "question": r.question, "cites": r.cites,
             "deadline": optional(r.deadline.map(P.timestamp)), "hold_reason": optional(r.holdReason),
             "answer": optional(r.answerText), "late": optional(r.lateText), "by": optional(r.by),
-            "delivered": r.delivered,
+            "delivered": r.delivered, "quiet_paused": locked { quietPaused.contains(id) },
         ]
+        if action == "already_reported" { out["reported_action"] = P.freshAction(r) }
         return .success(FloatControllerTools.json(out))
     }
 }
@@ -504,13 +609,15 @@ extension FloatProxyDecisionCenter.Deps {
             file: { FloatMobileChatConfig.load().decisions },
             settings: { FloatProxyDecision.Settings.load() },
             now: Date.init,
+            uptime: { ProcessInfo.processInfo.systemUptime },
             channel: FloatProxyBotChannel(),
             phonePaired: {
                 let now = Date()
                 return FloatMobileDeviceFile.load(FloatMobilePaths.devicesFile).devices.contains { !$0.isExpired(now: now) }
             },
             cites: { ids, query, done in
-                FloatMemoryCLI.run(["cites", "--query-stdin"] + ids.map(String.init), stdin: query) { status, data in
+                FloatMemoryCLI.run(["cites", "--query-stdin", "--tag-terms", query.tagTerms] + ids.map(String.init),
+                                   stdin: query.text) { status, data in
                     done(status == 0 ? FloatProxyDecision.parseCites(data) : nil)
                 }
             },

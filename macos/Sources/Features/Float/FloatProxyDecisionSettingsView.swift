@@ -51,6 +51,17 @@ struct FloatProxyDecisionSettingsSection: View {
             }
             Stepper("답 없으면 \(draft.settings.timeoutMinutes)분 뒤 실행 / Run after \(draft.settings.timeoutMinutes) min of silence",
                     value: $draft.settings.timeoutMinutes, in: 1...60)
+            Text("답 없으면 실행해도 되는 종류 (고른 것만) / Kinds that may run on silence (only those picked)")
+                .font(.caption)
+            ForEach(FloatProxyDecision.plainCategories.sorted(), id: \.self) { category in
+                Toggle(category, isOn: Binding(
+                    get: { draft.settings.autoCategories.contains(category) },
+                    set: { on in
+                        var list = Set(draft.settings.autoCategories)
+                        if on { list.insert(category) } else { list.remove(category) }
+                        draft.settings.autoCategories = list.sorted()
+                    }))
+            }
             Text("자동 실행 안 함 (항상) / Never auto-run: " + FloatProxyDecision.defaultCategories.joined(separator: ", "))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -77,7 +88,7 @@ struct FloatProxyDecisionSettingsSection: View {
         } header: {
             Text("대리 결정 / Proxy decisions")
         } footer: {
-            Text("컨트롤러가 오너 대신 정한 걸 근거와 함께 봇·폰에 올리고, 답이 없으면 정한 시간 뒤 실행해요. 돈·삭제·키·단체 발송·법은 답이 올 때까지 기다려요. / The controller posts a decision it made for you with its reasons; it runs after the timeout unless you answer. Money, deletion, keys, bulk sends and legal matters wait for your answer.")
+            Text("컨트롤러가 오너 대신 정한 걸 근거와 함께 봇·폰에 올려요. 위에서 고른 종류만 답이 없으면 정한 시간 뒤 실행하고, 나머지와 돈·삭제·키·단체 발송·법·서비스 멈춤·질문 잠금은 답이 올 때까지 기다려요. 조용한 시간에는 실행하지 않고 끝나면 다시 물어요. / The controller posts a decision it made for you with its reasons. Only the kinds picked above run after the timeout unless you answer; everything else, and money, deletion, keys, bulk sends, legal matters, downtime and question-locked work, waits for your answer. Nothing runs during quiet hours; it asks again when they end.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

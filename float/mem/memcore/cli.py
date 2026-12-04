@@ -446,8 +446,17 @@ def _excerpt(text):
     return flat if len(flat) <= _EXCERPT_MAX else flat[:_EXCERPT_MAX - 1] + "…"
 
 
+# Words that say nothing about what a decision is about; they never count as shared.
+_RELEVANCE_STOP = frozenset((
+    "지금 오너 결정 하자 할까 해야 하면 하는 하고 해서 해줘 해도 우리 그냥 바로 이거 그거 저거 이번 정도 까요 할지 있어 없어"
+    " 에서 으로 이유 왜냐 냐면 때문 니까 니깐 거든 같아 같은 그래 근데 그럼 어떻 어떤 무엇 뭐로 대로 하기 했어 한다 된다"
+    " the and for this that with should which what when then than from into have has not are was were will would"
+    " could can our you your its it's now just let decide decisi owner").split())
+
+
 def _relevance_terms(text):
-    """Words for the cite relevance check: ASCII words (3+ letters, first 6 as a crude stem), Hangul/CJK as bigrams."""
+    """Words for the cite relevance check: ASCII words (3+ letters, first 6 as a crude stem), Hangul/CJK as bigrams;
+    common words (_RELEVANCE_STOP) left out."""
     out = set()
     for term in store._TERM.findall((text or "").lower()):
         if term.isascii():
@@ -455,15 +464,28 @@ def _relevance_terms(text):
                 out.add(term[:6])
         else:
             out.update(term[i:i + 2] for i in range(len(term) - 1))
+    return out - _RELEVANCE_STOP
+
+
+def _topic_tag_terms(bases):
+    """Relevance terms of a memory's topic tags (owner and proxy-decision tags are provenance, not topics)."""
+    from . import owner_tag
+    out = set()
+    for base in bases:
+        if base in owner_tag.RESERVED_TAGS or base.startswith("대리결정/"):
+            continue
+        out |= _relevance_terms(base)
     return out
 
 
 def cmd_cites(args, conn, roles):
     """Provenance of cited memories: found, superseded, owner tags, proxy outcome, a one-line excerpt (~100 chars)
-    and, with --query-stdin, how many words each memory shares with the query (the proxy question + pick)."""
+    and, with --query-stdin, how many words each memory shares with the query (the proxy question + pick), the
+    query's size, and how many of its topic tags match the query or --tag-terms (the card category's words)."""
     from . import owner_tag
     from . import tagger as tg
     query = _relevance_terms(sys.stdin.read()[:4000]) if args.query_stdin else set()
+    topic = query | _relevance_terms((args.tag_terms or "")[:1000])
     out = []
     for mid in args.ids[:20]:
         r = conn.execute("SELECT id, ts, source, text, tags, superseded_by FROM memories WHERE id=?", (mid,)).fetchone()
@@ -478,7 +500,8 @@ def cmd_cites(args, conn, roles):
         out.append({"id": r["id"], "found": True, "superseded": r["superseded_by"] is not None, "ts": r["ts"],
                     "owner": owner_tag.OWNER_TAG in bases, "logic": owner_tag.LOGIC_TAG in bases,
                     "mention": owner_tag.MENTION_TAG in bases, "proxy": proxy, "excerpt": _excerpt(r["text"]),
-                    "overlap": len(query & _relevance_terms(r["text"]))})
+                    "overlap": len(query & _relevance_terms(r["text"])), "query_terms": len(query),
+                    "tag_overlap": len(topic & _topic_tag_terms(bases))})
     _out(json.dumps(out, ensure_ascii=False))
 
 
@@ -647,6 +670,9 @@ def cmd_ingest(args, conn, roles):
 def cmd_bundle(args, conn, roles):
     """Turn a transcript JSONL or a pasted screen into bundle memories (backfill path)."""
     caller = caller_role(roles)
+    if args.source and (store.is_reserved_source(args.source) or store.is_ingest_source(args.source)):
+        # Bundles are session rows: never under a trusted (owner / ingest / proxy-decision) or dream source.
+        raise SystemExit("mem bundle: source prefix %s is not for bundles" % args.source.split(":")[0])
     speaker, user = _transcript_roles(roles, caller, args.speaker or "controller")
     scope = caller or _role(roles, args.scope) or speaker
     if scope == "owner":
@@ -889,6 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
     ci = sub.add_parser("cites", help="provenance of memory ids (JSON, 100-char excerpt): proxy-decision cite check")
     ci.add_argument("ids", type=int, nargs="+")
     ci.add_argument("--query-stdin", action="store_true", help="count words each memory shares with stdin")
+    ci.add_argument("--tag-terms", help="words a memory's topic tags may match besides the query (card category)")
     sub.add_parser("decide-record", help="FloatTerm: store a resolved proxy decision (JSON on stdin)")
 
     ex = sub.add_parser("expand", help="a memory in full plus its linked memories")

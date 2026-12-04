@@ -604,9 +604,27 @@ enum FloatMobileDecisions {
         return cards.map { card in
             var card = card
             card.answer = answers[card.id]
+            // Proxy cards: answered or open from the proxy center's signed state, never from an unsigned answer line.
+            if card.kind == "proxy", let state = proxyState?(file, card.id) {
+                switch state {
+                case .unknown: break
+                case .open: card.answer = nil
+                case .answered(let option): card.answer = option
+                }
+            }
             return card
         }
     }
+
+    enum ProxyCardState: Equatable {
+        /// The center does not handle this file: the answer line counts as for any card.
+        case unknown
+        case open
+        case answered(String)
+    }
+
+    /// Set by FloatProxyDecisionCenter.start: how a proxy card (file, id) shows in the phone list.
+    nonisolated(unsafe) static var proxyState: ((URL, String) -> ProxyCardState)?
 
     static func list(file: URL, includeAnswered: Bool) -> [[String: Any]] {
         Array(cards(file: file).filter { includeAnswered || $0.answer == nil }.suffix(maxCards)).map { $0.json() }

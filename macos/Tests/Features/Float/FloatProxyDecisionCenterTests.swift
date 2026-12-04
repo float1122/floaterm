@@ -43,6 +43,9 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
     var events: [(String, [String: Any])] = []
     var counter = 0
     var key: SymmetricKey? = SymmetricKey(size: .bits256)
+    /// Seconds the Mac slept: the uptime clock follows `clock` minus this.
+    var slept: TimeInterval = 0
+    var tagTerms: [String] = []
 
     static let notice = "결과 도착 — owner_decide_status로 확인"
 
@@ -51,6 +54,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("decisions.jsonl")
         settings.enabled = true
+        settings.autoCategories = ["release", "design"]
         known = [12: logicCite(12), 34: P.Cite(id: 34, found: true, superseded: false, owner: false, logic: false,
                                               mention: true, proxy: nil, ts: clock, excerpt: "mention only", overlap: 5)]
     }
@@ -61,7 +65,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
 
     func logicCite(_ id: Int, overlap: Int = 3, superseded: Bool = false) -> P.Cite {
         P.Cite(id: id, found: true, superseded: superseded, owner: true, logic: true, mention: false, proxy: nil, ts: clock,
-               excerpt: "Ship on Monday, never on Friday", overlap: overlap)
+               excerpt: "Ship on Monday, never on Friday", overlap: overlap, queryTerms: 4, tagOverlap: 1)
     }
 
     func center() -> FloatProxyDecisionCenter {
@@ -69,10 +73,12 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
             file: { [unowned self] in self.file },
             settings: { [unowned self] in self.settings },
             now: { [unowned self] in self.clock },
+            uptime: { [unowned self] in self.clock.timeIntervalSince1970 - self.slept },
             channel: channel,
             phonePaired: { [unowned self] in self.phonePaired },
             cites: { [unowned self] _, query, done in
-                self.queries.append(query)
+                self.queries.append(query.text)
+                self.tagTerms.append(query.tagTerms)
                 done(self.known)
             },
             memory: { [unowned self] in self.memory.append($0) },
@@ -194,10 +200,12 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(channel.cancelled, [channel.asks[0].id])
 
         _ = try decide(c, ["topic": "other"])
-        channel.reply(1, "Friday, not Monday", by: "link")
+        channel.reply(1, "OK", by: "link")
+        XCTAssertEqual(c.record("pd-2")?.state, .pending, "a reply over the external link never counts")
+        channel.reply(1, "Friday, not Monday")
         c.tick()
         XCTAssertEqual(c.record("pd-2")?.state, .overridden)
-        XCTAssertEqual(c.record("pd-2")?.by, "link", "bot and external-link answers are told apart")
+        XCTAssertEqual(c.record("pd-2")?.by, "telegram")
         XCTAssertEqual(typed.last, "[Floaterm 결정 pd-2] " + Self.notice)
         let s = try status(c, "pd-2")
         XCTAssertEqual(s["action"] as? String, "follow_owner_answer")
@@ -255,7 +263,8 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
 
         // Phone 바꿔 without a note after the run counts too.
         phonePaired = true
-        _ = try decide(c, ["topic": "other"])
+        _ = try decide(c, ["topic": "other", "question": "Icon color for the settings page?", "options": ["Blue", "Green"],
+                           "pick": "Blue", "category": "design"])
         clock = clock.addingTimeInterval(300)
         c.tick()
         XCTAssertEqual(c.record("pd-3")?.state, .autoExecuted)
@@ -359,9 +368,12 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-2")?.holdReason, "category:custom")
 
         // The cited owner memory was superseded before the deadline.
+        // (Another question: the same one as the card just held would hold at once as similar_to_held.)
         settings.keywords = []
         c = center()
-        _ = try decide(c, ["topic": "c"])
+        let out = try decide(c, ["topic": "c", "question": "Icon color for the settings page?", "options": ["Blue", "Green"],
+                                 "pick": "Blue", "category": "design"])
+        XCTAssertEqual(out["mode"] as? String, "auto")
         known?[12] = logicCite(12, superseded: true)
         clock = clock.addingTimeInterval(300)
         c.tick()
@@ -608,6 +620,121 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(object["action"] as? String, "wait")
         XCTAssertEqual(object["pick"] as? String, "Monday")
         XCTAssertNotNil(center().status(args: ["id": "nope"]).failureMessage)
+    }
+
+    // MARK: Review 2
+
+    func testServiceStoppingAndMoneyQuestionsWaitForTheOwner() throws {
+        settings.autoCategories = ["ops", "content", "release"]
+        let c = center()
+        let restart = try decide(c, ["topic": "a", "category": "ops", "question": "서버 지금 재시작할까",
+                                     "options": ["지금", "새벽 4시"], "pick": "지금"])
+        XCTAssertEqual(restart["hold_reason"] as? String, "category:downtime")
+        let budget = try decide(c, ["topic": "b", "category": "content", "question": "광고 하루 얼마로 할까",
+                                    "options": ["30만", "10만"], "pick": "30만"])
+        XCTAssertEqual(budget["hold_reason"] as? String, "category:money")
+        clock = clock.addingTimeInterval(3600)
+        c.tick()
+        XCTAssertFalse(eventTypes().contains("decision_auto_executed"))
+        XCTAssertTrue(typed.isEmpty)
+    }
+
+    func testACategoryTheOwnerDidNotAllowWaits() throws {
+        settings.autoCategories = []
+        XCTAssertEqual(try decide(center())["hold_reason"] as? String, "not_auto:release")
+        XCTAssertEqual(tagTerms.last?.contains("배포"), true, "the card category's words go to the cite check")
+    }
+
+    func testAHeldCardReplacedOrRewordedStillWaits() throws {
+        let c = center()
+        _ = try decide(c, ["topic": "boxes", "category": "money", "question": "Which supplier for the boxes?",
+                           "options": ["North", "South"], "pick": "North"])
+        XCTAssertEqual(c.record("pd-1")?.state, .pending)
+        XCTAssertEqual(c.record("pd-1")?.mode, .hold)
+        // Same topic, replaced under a plain category.
+        let replaced = try decide(c, ["topic": "boxes", "replace": true, "category": "release",
+                                      "question": "Which supplier for the boxes?", "options": ["North", "South"],
+                                      "pick": "North"])
+        XCTAssertEqual(replaced["hold_reason"] as? String, "similar_to_held")
+        // A new topic with the question reworded.
+        let reworded = try decide(c, ["topic": "boxes-2", "category": "release", "question": "Which supplier for boxes?",
+                                      "options": ["N", "S"], "pick": "N"])
+        XCTAssertEqual(reworded["hold_reason"] as? String, "similar_to_held")
+    }
+
+    func testQuietHoursPauseTheTimerAndAskAgainWhenTheyEnd() throws {
+        let parts = Calendar.current.dateComponents([.hour, .minute], from: clock)
+        let minute = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+        settings.quietStart = minute
+        settings.quietEnd = (minute + 7 * 60) % 1440
+        let c = center()
+        let out = try decide(c)
+        XCTAssertEqual(out["mode"] as? String, "auto")
+        XCTAssertTrue(channel.asks[0].silent)
+        XCTAssertTrue(channel.asks[0].text.contains(P.quietWaitText))
+        clock = clock.addingTimeInterval(300)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .pending, "the timer waits during quiet hours")
+        clock = clock.addingTimeInterval(7 * 3600 - 360)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .pending, "no stale expiry while quiet")
+        XCTAssertEqual(channel.asks.count, 1)
+        clock = clock.addingTimeInterval(120)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .pending, "nothing runs the moment quiet hours end")
+        XCTAssertEqual(channel.asks.count, 2, "asked again, out loud")
+        XCTAssertFalse(channel.asks[1].silent)
+        XCTAssertTrue(channel.asks[1].text.contains("5분 뒤 실행"))
+        XCTAssertEqual(channel.cancelled, [channel.asks[0].id])
+        XCTAssertEqual(c.record("pd-1")?.deadline, clock.addingTimeInterval(300))
+        clock = clock.addingTimeInterval(300)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .autoExecuted)
+    }
+
+    func testASleepSeenByTheClockGivesAFreshWindowBeforeTheTimerRuns() throws {
+        let c = center()
+        _ = try decide(c)
+        c.tick()
+        // The Mac slept through the deadline and no wake notification came first.
+        slept += 1000
+        clock = clock.addingTimeInterval(1000)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .pending, "a wake is detected from the clock gap")
+        XCTAssertEqual(c.record("pd-1")?.deadline, clock.addingTimeInterval(300))
+        channel.reply(0, "아니")
+        XCTAssertEqual(c.record("pd-1")?.state, .held, "the owner's answer sent during sleep still wins")
+    }
+
+    func testStatusHandsOutARunOnlyOnceAndThenNoNotice() throws {
+        let c = center()
+        _ = try decide(c)
+        channel.reply(0, "OK")
+        XCTAssertEqual(try status(c, "pd-1")["action"] as? String, "run_pick")
+        let again = try status(c, "pd-1")
+        XCTAssertEqual(again["action"] as? String, "already_reported")
+        XCTAssertEqual(again["reported_action"] as? String, "run_pick")
+        XCTAssertEqual(try status(center(), "pd-1")["action"] as? String, "already_reported", "kept after a restart")
+        c.tick()
+        XCTAssertTrue(typed.isEmpty, "no notice for a result the controller already read")
+    }
+
+    func testThePhoneListTakesProxyAnswersFromSignedStateOnly() throws {
+        let c = center()
+        _ = try decide(c)
+        try appendRaw(["answer": "pd-1", "option": "ok", "by": "mobile"])
+        var forged = P.cardLine(P.Record(id: "pd-x", question: "Q", choices: ["a", "b"], pick: "a", reason: "r", cites: [1],
+                                         context: nil, confidence: .high, mode: .auto, holdReason: nil, category: "general",
+                                         topic: "t", createdAt: clock, deadline: clock, quiet: false, state: .pending))
+        forged["title"] = "forged"
+        try appendRaw(forged)
+        FloatMobileDecisions.proxyState = { url, id in c.cardState(file: url, id: id) }
+        defer { FloatMobileDecisions.proxyState = nil }
+        let cards = FloatMobileDecisions.cards(file: file)
+        XCTAssertNil(cards.first { $0.id == "pd-1" }?.answer, "an unsigned answer line does not hide the card")
+        XCTAssertNotNil(cards.first { $0.id == "pd-x" }?.answer, "a card the center does not know is not shown as open")
+        channel.reply(0, "OK")
+        XCTAssertEqual(FloatMobileDecisions.cards(file: file).first { $0.id == "pd-1" }?.answer, "ok")
     }
 
     func testAResultNoticeNotTypedWithinItsTimeIsDropped() throws {

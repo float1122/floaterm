@@ -25,12 +25,14 @@ def run(capsys, *argv):
 
 def seed(db):
     conn = store.connect(db)
-    owner = store.add(conn, scope="controller", source="tg:1", text="배포는 금요일 말고 월요일로 하자 주말엔 못 보니깐",
-                      owner_words=["배포는 금요일 말고 월요일로 하자 주말엔 못 보니깐"]).id
-    plain = store.add(conn, scope="controller", source="peer:1", text="세션 메모: 배포 준비 끝").id
-    mention = store.add(conn, scope="controller", source="peer:2", text="[오너] 아마 월요일이 좋을 듯").id
-    old = store.add(conn, scope="controller", source="tg:2", text="화요일로 해", owner_words=["화요일로 해"]).id
-    new = store.add(conn, scope="controller", source="tg:3", text="수요일로 해", owner_words=["수요일로 해"]).id
+    # Synthetic sample sentences (not anyone's real words).
+    rule = "샘플 규칙: 출시는 A안으로 정했다. 이유: B안은 검증이 덜 끝남"
+    owner = store.add(conn, scope="controller", source="tg:1", text=rule, owner_words=[rule],
+                      base_tags=["출시"]).id
+    plain = store.add(conn, scope="controller", source="peer:1", text="샘플 메모: 출시 준비 완료").id
+    mention = store.add(conn, scope="controller", source="peer:2", text="[오너] 샘플: A안 후보").id
+    old = store.add(conn, scope="controller", source="tg:2", text="샘플: C안으로 정함", owner_words=["샘플: C안으로 정함"]).id
+    new = store.add(conn, scope="controller", source="tg:3", text="샘플: D안으로 정함", owner_words=["샘플: D안으로 정함"]).id
     store.supersede(conn, old, new)
     conn.close()
     return owner, plain, mention, old
@@ -107,11 +109,11 @@ def test_cites_show_a_short_clean_excerpt_and_word_overlap_with_the_query(tmp_pa
     long_id = store.add(conn, scope="controller", source="tg:9", text="줄\n바꿈​숨김 " + "가" * 300,
                         owner_words=["줄 바꿈 " + "가" * 300]).id
     conn.close()
-    monkeypatch.setattr("sys.stdin", io.StringIO("배포는 무슨 요일에 할까?\n월요일"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("출시는 어느 안으로 할까?\nA안"))
     rows = {r["id"]: r for r in json.loads(run(capsys, "--db", db, "cites", "--query-stdin", str(owner), str(plain),
                                                str(long_id)))}
-    assert rows[owner]["excerpt"].startswith("배포는 금요일 말고")
-    assert rows[owner]["overlap"] >= 2
+    assert rows[owner]["excerpt"].startswith("샘플 규칙: 출시는 A안으로")
+    assert rows[owner]["overlap"] >= 3
     assert rows[plain]["overlap"] >= 1
     excerpt = rows[long_id]["excerpt"]
     assert len(excerpt) <= 100 and "\n" not in excerpt and "​" not in excerpt and excerpt.endswith("…")
@@ -136,3 +138,37 @@ def test_a_change_after_the_run_replaces_the_auto_row(tmp_path, capsys, monkeypa
     conn.close()
     assert auto["superseded_by"] == ids[1]
     assert change["superseded_by"] is None
+
+
+def test_cites_skip_common_words_report_query_size_and_tag_matches(tmp_path, capsys, monkeypatch):
+    db = str(tmp_path / "m.db")
+    owner, plain, *_ = seed(db)
+    conn = store.connect(db)
+    vague = store.add(conn, scope="controller", source="tg:8", text="샘플: 지금 오너 결정 하자 왜냐면 그냥",
+                      owner_words=["샘플: 지금 오너 결정 하자 왜냐면 그냥"], base_tags=["잡담"]).id
+    conn.close()
+    monkeypatch.setattr("sys.stdin", io.StringIO("지금 오너 결정 출시 어느 안으로 할까?\nA안"))
+    rows = {r["id"]: r for r in json.loads(run(capsys, "--db", db, "cites", "--query-stdin", "--tag-terms", "출시 배포",
+                                               str(owner), str(vague)))}
+    # Common words (지금 / 오너 / 결정) never count as shared words.
+    assert rows[vague]["overlap"] == 0
+    assert rows[owner]["query_terms"] == rows[vague]["query_terms"] > 0
+    # A memory tagged with the card's category words (or the question's) matches; an unrelated tag does not.
+    assert rows[owner]["tag_overlap"] == 1
+    assert rows[vague]["tag_overlap"] == 0
+    # Owner tags themselves never count as a topic match.
+    monkeypatch.setattr("sys.stdin", io.StringIO("오너결정논리 오너"))
+    rows = json.loads(run(capsys, "--db", db, "cites", "--query-stdin", "--tag-terms", "오너", str(owner)))
+    assert rows[0]["tag_overlap"] == 0
+
+
+def test_bundle_refuses_trusted_and_reserved_sources(tmp_path, capsys):
+    db = str(tmp_path / "m.db")
+    screen = tmp_path / "screen.txt"
+    screen.write_text("> sample line\nsample answer\n", encoding="utf-8")
+    for source in ("owner-decide:pd-fake", "tg:1", "memory-file:x", "owner-facts", "dream:x"):
+        with pytest.raises(SystemExit):
+            main(["--db", db, "--no-tag", "bundle", str(screen), "--source", source])
+    conn = store.connect(db)
+    assert conn.execute("SELECT count(*) FROM memories").fetchone()[0] == 0
+    conn.close()
