@@ -647,6 +647,11 @@ stored with complete file protection (encrypted while the phone is locked) and s
 reconnects. Each item carries a `clientID` (UUID made once, when the owner presses send). The Mac drops a
 repeated `clientID` (above), so a resend never makes a second copy. Queued items older than 24 hours are not sent
 on their own: the phone shows text messages for the owner to resend (same `clientID`) or drop.
+A send attempt with no answer within 60 s plus 1 s per 100 kB of attachment (counted from when that item is
+picked, not when it was queued) marks the item failed. A failed item waits for the owner (resend or drop) and
+does not hold back the items after it, so "in order" is the order of attempts. Items that only timed out (no
+answer, broken link) are tried again on their own at the next reconnect while younger than 24 hours; items the
+Mac refused are not. An owner message that arrives from the Mac with a queued `clientID` replaces the queued copy.
 S10 attachments use the same ordered queue and biometric send, retain original image bytes (including HEIC),
 with a total decoded attachment budget of 200 MiB. The queue file uses complete file protection. Attachment
 bytes are removed from the queue after success or 24-hour expiry (at load, send and while the chat is visible);

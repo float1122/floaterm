@@ -87,6 +87,7 @@ struct LinkEditor: View {
                 Text("https 주소만 돼. http 는 Tailscale 주소와 localhost 만. 주소는 이 폰에만 저장돼.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(draft.linkID == nil ? "링크 추가" : "링크 고치기")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

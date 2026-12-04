@@ -69,6 +69,8 @@ final class AppModel: ObservableObject {
     let links: OwnerLinkStore
     var chatCursor = ""
     var sending = false
+    /// The clientID whose send request is running right now, if any (it cannot be deleted meanwhile).
+    @Published var inFlight: String?
 
     private(set) var client: RemoteClient?
     /// Removes the stored pairing and keys; replaced in tests.
@@ -107,6 +109,20 @@ final class AppModel: ObservableObject {
             devices = FakeData.devices
             #endif
             queue = ChatQueue()
+            #if DEBUG
+            // Screenshots only: `-FakeLink unpaired|unreachable|connecting` shows the composer's blocked state,
+            // `-FakeFailed YES` adds one message whose send failed.
+            switch arguments.string(forKey: "FakeLink") {
+            case "unpaired": link = .unpaired
+            case "unreachable": link = .unreachable("맥에 닿지 않아 (Tailscale 확인)")
+            case "connecting": link = .connecting
+            default: break
+            }
+            if arguments.bool(forKey: "FakeFailed") {
+                let item = queue.add(text: "앱으로 왔다. 응답", replyTo: nil, now: Date().addingTimeInterval(-ChatQueue.sendTimeout))
+                queue.fail(item.clientID, now: Date())
+            }
+            #endif
             if let pane = arguments.string(forKey: "OpenPane") {
                 openPane = pane
                 openText = FakeData.text(for: pane)

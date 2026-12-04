@@ -74,6 +74,7 @@ struct CommandBar: View {
                     .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
                     .accessibilityLabel("보내기")
             }
+            .keepsKeyboard()
             if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
         }
         .padding(.horizontal)
@@ -138,8 +139,11 @@ struct CommandConfirmSheet: View {
                         .foregroundStyle(.red)
                     if case .send(let text, _) = pending.command {
                         Button("컨트롤러에게 부탁") {
-                            model.askController(pane: pane, text: text)
-                            dismiss()
+                            if model.askController(pane: pane, text: text) {
+                                dismiss()
+                            } else {
+                                self.refusal = model.sendBlock?.hint ?? "지금은 컨트롤러에게 못 보내"
+                            }
                         }
                         .buttonStyle(.bordered)
                     }

@@ -5,6 +5,9 @@ import UniformTypeIdentifiers
 /// 대화 tab: the first screen. Top switch 「대화하기 | 화면으로 보기」.
 struct ChatTab: View {
     @EnvironmentObject private var model: AppModel
+    /// Kept here so switching to 「화면으로 보기」 and back does not lose what was typed.
+    @State private var draft = ""
+    @State private var replyTo: RemoteChatMessage?
 
     var body: some View {
         NavigationStack {
@@ -22,7 +25,7 @@ struct ChatTab: View {
                 LinkBanner()
 
                 switch model.chatMode {
-                case .talk: ConversationView()
+                case .talk: ConversationView(draft: $draft, replyTo: $replyTo)
                 case .screens: ScreensView()
                 }
             }
@@ -71,11 +74,11 @@ private extension View {
 /// avatar, a composer with dictation, search, and the offline queue.
 struct ConversationView: View {
     @EnvironmentObject private var model: AppModel
+    @Binding var draft: String
+    @Binding var replyTo: RemoteChatMessage?
     @StateObject private var dictation = Dictation()
-    @State private var draft = ""
     @State private var query = ""
     @State private var results: [RemoteChatMessage] = []
-    @State private var replyTo: RemoteChatMessage?
     /// Cards sit close to the top: the switch's 12pt bottom padding is the gap above the first one.
     static let cardInsets = EdgeInsets(top: 0, leading: 16, bottom: 10, trailing: 16)
 
@@ -104,21 +107,29 @@ struct ConversationView: View {
                                     Button("답장") { replyTo = message }.tint(.blue)
                                 }
                         }
-                        ForEach(model.queue.due(now: Date())) { item in
-                            QueuedRow(text: item.attachment.map { $0.name + " · " + $0.sizeLabel + "\n" } .map { $0 + item.text } ?? item.text, note: "보내는 중").listRowSeparator(.hidden)
-                        }
-                        ForEach(model.queue.stale(now: Date())) { item in
-                            QueuedRow(text: item.attachment.map { $0.name + " · " + $0.sizeLabel + "\n" } .map { $0 + item.text } ?? item.text, note: "하루 넘게 못 보냈어").listRowSeparator(.hidden)
-                                .swipeActions {
-                                    Button("다시 보내기") { model.resend(item.clientID) }.tint(.blue)
-                                    Button("버리기", role: .destructive) { model.drop(item.clientID) }
-                                }
+                        // In the order the owner sent them; each row is either sending or failed (재시도 / 삭제).
+                        let waiting = Set(model.queue.stale(now: Date()).map(\.clientID))
+                        ForEach(model.queue.items) { item in
+                            if waiting.contains(item.clientID) {
+                                QueuedRow(text: Self.queuedText(item), note: item.failed ? "못 보냈어" : "하루 넘게 못 보냈어",
+                                          failed: true, canRetry: model.sendBlock == nil, canDelete: model.canDrop(item.clientID),
+                                          retry: { model.resend(item.clientID) }, delete: { model.drop(item.clientID) })
+                                    .id(item.clientID)
+                                    .listRowSeparator(.hidden)
+                                    .swipeActions {
+                                        Button("재시도") { model.resend(item.clientID) }.tint(.blue).disabled(model.sendBlock != nil)
+                                        Button("삭제", role: .destructive) { model.drop(item.clientID) }.disabled(!model.canDrop(item.clientID))
+                                    }
+                            } else {
+                                QueuedRow(text: Self.queuedText(item), note: "보내는 중").id(item.clientID).listRowSeparator(.hidden)
+                            }
                         }
                     }
                 }
                 .listStyle(.plain)
                 .listTopGap()
                 .tabBarClearance()
+                .scrollDismissesKeyboard(.interactively)
                 .onAppear {
                     // Screenshots only (`-ScrollToTop YES` with fake data): stay at the top of the list.
                     if model.fakeData, UserDefaults.standard.bool(forKey: "ScrollToTop") { return }
@@ -130,6 +141,10 @@ struct ConversationView: View {
                 .onChange(of: model.asks.map(\.id) + model.decisions.map(\.id)) { _, _ in
                     _ = scrollNotification(proxy)
                 }
+                .onChange(of: model.queue.items.count) { old, new in
+                    // A message just sent shows at the bottom even with the keyboard up.
+                    if new > old, let last = model.queue.items.last { withAnimation { proxy.scrollTo(last.clientID, anchor: .bottom) } }
+                }
                 .onChange(of: model.messages.count) { _, _ in
                     if !scrollNotification(proxy), let last = model.messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
                 }
@@ -140,20 +155,34 @@ struct ConversationView: View {
                 results = await model.search(query)
             }
             Composer(draft: $draft, replyTo: $replyTo, dictation: dictation) {
-                model.send(draft, replyTo: replyTo?.id)
-                draft = ""
-                replyTo = nil
+                if model.send(draft, replyTo: replyTo?.id) {
+                    draft = ""
+                    replyTo = nil
+                }
             }
+        }
+        // Wakes when the oldest pending message would time out, so "보내는 중" turns into "못 보냈어" on time.
+        .task(id: model.queue.nextTimeout()) {
+            guard let deadline = model.queue.nextTimeout() else { return }
+            let wait = max(0, deadline.timeIntervalSinceNow)
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            model.checkSendTimeouts()
         }
         .task {
             while !Task.isCancelled {
                 model.queue.expireFiles(now: Date())
-                if !model.fakeData { model.queue.save() }
+                model.saveQueue()
+                // Backstop for the deadline task above, in case it did not restart after an early wake.
+                model.checkSendTimeouts()
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
         .onChange(of: dictation.text) { _, text in if !text.isEmpty { draft = text } }
     }
+    static func queuedText(_ item: ChatQueue.Item) -> String {
+        item.attachment.map { $0.name + " · " + $0.sizeLabel + "\n" + item.text } ?? item.text
+    }
+
     private func scrollNotification(_ proxy: ScrollViewProxy) -> Bool {
         guard let route = model.notificationRoute, route.destination != .screens else { return false }
         let present: Bool
@@ -171,19 +200,30 @@ struct ConversationView: View {
 
 }
 
-/// One bubble. Controller messages carry the avatar on the left.
+/// One bubble. Controller messages carry the avatar on the left; messages from an app connected to the Mac sit on
+/// the left too, with a puzzle badge and the app's name, so they never pass for the controller's.
 struct MessageRow: View {
     let message: RemoteChatMessage
     let avatar: RemoteAvatar?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            if message.isController {
+            if message.isApp {
+                // The caption next to it already reads 「연결된 앱」.
+                Image(systemName: "puzzlepiece.extension")
+                    .frame(width: 32, height: 32)
+                    .background(Color(.tertiarySystemBackground), in: Circle())
+                    .accessibilityHidden(true)
+            } else if message.isController {
                 AvatarBadge(avatar: avatar).frame(width: 32, height: 32)
             } else {
                 Spacer(minLength: 48)
             }
-            VStack(alignment: message.isController ? .leading : .trailing, spacing: 2) {
+            VStack(alignment: message.isIncoming ? .leading : .trailing, spacing: 2) {
+                if message.isApp {
+                    Text("연결된 앱" + (message.appName.map { " · " + $0 } ?? ""))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
                 if let attachment = message.attachment {
                     Label(attachment.name + " · " + attachment.sizeLabel, systemImage: attachment.icon)
                         .font(.subheadline).padding(10).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
@@ -191,30 +231,47 @@ struct MessageRow: View {
                 Text(message.text)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(message.isController ? Color(.secondarySystemBackground) : Color.accentColor.opacity(0.85),
+                    .background(message.isIncoming ? Color(.secondarySystemBackground) : Color.accentColor.opacity(0.85),
                                 in: RoundedRectangle(cornerRadius: 16))
-                    .foregroundStyle(message.isController ? Color.primary : Color.white)
+                    .foregroundStyle(message.isIncoming ? Color.primary : Color.white)
                     .textSelection(.enabled)
-                if !message.isController {
+                if !message.isIncoming {
                     Text(message.state == "read" ? "읽음" : "전달됨").font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            if message.isController { Spacer(minLength: 48) }
+            if message.isIncoming { Spacer(minLength: 48) }
         }
     }
 }
 
+/// An owner message still on this phone: sending, or failed with 재시도 / 삭제 (삭제 is local only).
 struct QueuedRow: View {
     let text: String
     let note: String
+    var failed = false
+    var canRetry = true
+    /// False while this message's send request is still running.
+    var canDelete = true
+    var retry: () -> Void = {}
+    var delete: () -> Void = {}
 
     var body: some View {
         HStack {
             Spacer(minLength: 48)
-            VStack(alignment: .trailing, spacing: 2) {
+            VStack(alignment: .trailing, spacing: 4) {
                 Text(text).padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Color.accentColor.opacity(0.35), in: RoundedRectangle(cornerRadius: 16))
-                Label(note, systemImage: "clock").font(.caption2).foregroundStyle(.secondary)
+                if failed {
+                    HStack(spacing: 12) {
+                        Label(note, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
+                        Button("재시도", action: retry).disabled(!canRetry).accessibilityHint("못 보낸 메시지")
+                        Button("삭제", role: .destructive, action: delete).disabled(!canDelete).accessibilityHint("못 보낸 메시지")
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                } else {
+                    Label(note, systemImage: "clock").font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -316,6 +373,36 @@ struct DecisionCard: View {
     }
 }
 
+/// Above the composer when the Mac cannot take a message: what is wrong and the one button that fixes it.
+struct SendBlockHint: View {
+    @EnvironmentObject private var model: AppModel
+    let block: AppModel.SendBlock
+    @Binding var pairing: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if block == .connecting {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            Text(block.hint).font(.footnote).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            switch block {
+            case .unpaired:
+                Button("맥 연결하기") { pairing = true }.buttonStyle(.borderedProminent).controlSize(.small)
+            case .needsRepair:
+                Button("설정 열기") { model.selectedTab = 2 }.buttonStyle(.borderedProminent).controlSize(.small)
+            case .unreachable:
+                Button("다시 연결") { model.connect() }.buttonStyle(.bordered).controlSize(.small)
+            case .connecting:
+                EmptyView()
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 /// Text field, mic (dictation) and send. The keyboard's own mic works too.
 struct Composer: View {
     @Binding var draft: String
@@ -329,9 +416,21 @@ struct Composer: View {
     @State private var pendingName = ""
     @State private var pendingType = ""
     @State private var attachmentProblem: String?
+    @State private var pairing = false
+
+    private var blocked: AppModel.SendBlock? { model.sendBlock }
 
     var body: some View {
         VStack(spacing: 4) {
+            if let blocked { SendBlockHint(block: blocked, pairing: $pairing) }
+            if let problem = model.chatProblem, blocked == nil {
+                HStack {
+                    Text(problem).font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button { model.chatProblem = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .foregroundStyle(.secondary).accessibilityLabel("닫기")
+                }
+            }
             if let pending {
                 HStack {
                     if pendingType.hasPrefix("image/"), let image = UIImage(data: pending) {
@@ -375,13 +474,15 @@ struct Composer: View {
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                 }
-                .disabled(pending == nil && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(blocked != nil || (pending == nil && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 .accessibilityLabel("보내기")
             }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
         .background(.bar)
+        .keepsKeyboard()
+        .sheet(isPresented: $pairing) { PairingView() }
         .fileImporter(isPresented: $showDocuments, allowedContentTypes: [.pdf, .plainText]) { result in
             do {
                 let url = try result.get()

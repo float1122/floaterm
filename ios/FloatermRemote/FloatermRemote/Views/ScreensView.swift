@@ -182,6 +182,7 @@ struct PaneDetailView: View {
             }
         }
         .tabBarClearance()
+        .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if let pane { CommandBar(pane: pane, pending: $pending, text: $line) }
         }

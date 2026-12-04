@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 @testable import FloatermRemote
 
 /// Stage 3 on the phone: the offline queue, the card and message models, and the avatar check.
@@ -26,7 +27,7 @@ final class ChatQueueTests: XCTestCase {
         var queue = ChatQueue()
         _ = queue.add(text: "hello", replyTo: nil, now: Date(timeIntervalSince1970: 1_800_000_000), clientID: "c1")
         queue.save(to: url)
-        XCTAssertEqual(ChatQueue.load(from: url), queue)
+        XCTAssertEqual(ChatQueue.load(from: url, now: Date(timeIntervalSince1970: 1_800_000_000)), queue)
         // Junk on disk is an empty queue, not a crash.
         try Data("nope".utf8).write(to: url)
         XCTAssertEqual(ChatQueue.load(from: url).items, [])
@@ -109,6 +110,23 @@ final class AppModelChatTests: XCTestCase {
         model.received(RemoteChatMessage(id: "c9", from: "controller", ts: "", text: "got it"), cursor: "10")
         XCTAssertTrue(model.messages.filter { !$0.isController }.allSatisfy { $0.state == "read" })
     }
+
+    func testAppMessagesParseAsAppsNotTheController() throws {
+        let message = try XCTUnwrap(RemoteChatMessage(["id": "c2", "from": "app", "text": "Build is green", "source": "app:Builder"]))
+        XCTAssertTrue(message.isApp)
+        XCTAssertFalse(message.isController)
+        XCTAssertTrue(message.isIncoming)
+        XCTAssertEqual(message.appName, "Builder")
+        XCTAssertNil(RemoteChatMessage(["id": "c3", "from": "owner", "text": "x", "source": "app:Builder"])?.source,
+                     "only app messages keep a source")
+    }
+
+    func testAppMessageDoesNotMarkOwnerMessagesRead() {
+        let model = fakeModel(screen: nil)
+        model.received(RemoteChatMessage(id: "a300", from: "owner", ts: "", text: "new"), cursor: "9")
+        model.received(RemoteChatMessage(id: "c10", from: "app", ts: "", text: "from an app"), cursor: "10")
+        XCTAssertEqual(model.messages.first { $0.id == "a300" }?.state, "sent")
+    }
 }
 
 final class RemoteAttachmentTests: XCTestCase {
@@ -163,5 +181,417 @@ extension RemoteAttachmentTests {
         XCTAssertEqual(Data(base64Encoded: try XCTUnwrap(body["data"] as? String)), original)
         XCTAssertNil(body["replyTo"])
         XCTAssertNil(body["file"])
+    }
+}
+
+/// The send state machine: pending → failed after the timeout or a send error → 재시도 / 삭제, and no sending
+/// while the Mac is not connected.
+final class ChatSendStateTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testPendingMessageFailsAfterTheTimeoutAndLeavesTheSendList() {
+        var queue = ChatQueue()
+        _ = queue.add(text: "앱으로 왔다", replyTo: nil, now: start, clientID: "c1")
+        XCTAssertNil(queue.nextTimeout(), "not picked for sending yet")
+        XCTAssertNotNil(queue.begin("c1", now: start))
+        XCTAssertEqual(queue.nextTimeout(), start.addingTimeInterval(ChatQueue.sendTimeout))
+
+        XCTAssertFalse(queue.failTimedOut(now: start.addingTimeInterval(ChatQueue.sendTimeout - 1)))
+        XCTAssertEqual(queue.due(now: start.addingTimeInterval(ChatQueue.sendTimeout - 1)).map(\.clientID), ["c1"])
+
+        let late = start.addingTimeInterval(ChatQueue.sendTimeout)
+        XCTAssertTrue(queue.failTimedOut(now: late))
+        XCTAssertTrue(queue.items[0].failed)
+        XCTAssertEqual(queue.items[0].failReason, .timeout)
+        XCTAssertEqual(queue.due(now: late), [])
+        XCTAssertEqual(queue.stale(now: late).map(\.clientID), ["c1"])
+        XCTAssertNil(queue.nextTimeout())
+        // Already failed: nothing changes on the next check.
+        XCTAssertFalse(queue.failTimedOut(now: late.addingTimeInterval(1)))
+    }
+
+    func testSendErrorFailsOnlyThatMessage() {
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        _ = queue.add(text: "b", replyTo: nil, now: start, clientID: "c2")
+        queue.fail("c1", now: start)
+        XCTAssertEqual(queue.items[0].failReason, .rejected)
+        XCTAssertEqual(queue.due(now: start).map(\.clientID), ["c2"])
+        XCTAssertEqual(queue.stale(now: start).map(\.clientID), ["c1"])
+    }
+
+    func testRetryMakesTheSameMessagePendingAgainAndDeleteIsLocal() {
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: "r1", now: start, clientID: "c1")
+        _ = queue.begin("c1", now: start)
+        let late = start.addingTimeInterval(ChatQueue.sendTimeout + 5)
+        queue.failTimedOut(now: late)
+
+        queue.renew("c1", now: late)
+        XCTAssertFalse(queue.items[0].failed)
+        XCTAssertEqual(queue.due(now: late).map(\.clientID), ["c1"], "same clientID, so the Mac keeps one copy")
+        XCTAssertEqual(queue.items[0].replyTo, "r1")
+        XCTAssertNil(queue.items[0].attemptedAt, "the timeout starts again when the retry is picked")
+        _ = queue.begin("c1", now: late)
+        XCTAssertEqual(queue.nextTimeout(), late.addingTimeInterval(ChatQueue.sendTimeout))
+
+        queue.fail("c1", now: late)
+        queue.sent("c1")
+        XCTAssertTrue(queue.items.isEmpty)
+    }
+
+    func testLoadingShowsAnInterruptedSendFailedAndKeepsUnsentOnesQueued() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("send-\(UUID().uuidString)/chat-queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        _ = queue.add(text: "b", replyTo: nil, now: start, clientID: "c2")
+        _ = queue.begin("c1", now: start)
+        queue.save(to: url)
+        let later = start.addingTimeInterval(ChatQueue.sendTimeout + 1)
+        let loaded = ChatQueue.load(from: url, now: later)
+        XCTAssertEqual(loaded.stale(now: later).map(\.clientID), ["c1"], "the app closed mid-send: not 보내는 중 again")
+        XCTAssertEqual(loaded.due(now: later).map(\.clientID), ["c2"], "never tried: still goes out on reconnect")
+    }
+
+    func testQueueSavedBeforeTheFailedFieldStillLoads() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-\(UUID().uuidString)/chat-queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let legacy = #"[{"clientID":"c1","text":"hi","createdAt":\#(start.timeIntervalSinceReferenceDate)}]"#
+        try Data(legacy.utf8).write(to: url)
+        let loaded = ChatQueue.load(from: url, now: start)
+        XCTAssertEqual(loaded.items.map(\.clientID), ["c1"])
+        XCTAssertFalse(loaded.items[0].failed)
+    }
+}
+
+/// Review fixes: the timeout runs per attempt, only the current attempt decides, and timed-out items
+/// go out again on reconnect.
+final class ChatAttemptTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testItemQueuedBehindASlowSendIsNotFailed() {
+        var queue = ChatQueue()
+        _ = queue.add(text: "slow", replyTo: nil, now: start, clientID: "c1")
+        _ = queue.add(text: "next", replyTo: nil, now: start, clientID: "c2")
+        _ = queue.begin("c1", now: start)
+        let late = start.addingTimeInterval(ChatQueue.sendTimeout + 30)
+        queue.failTimedOut(now: late)
+        XCTAssertTrue(queue.items[0].failed)
+        XCTAssertFalse(queue.items[1].failed, "never sent, so it cannot time out")
+        XCTAssertEqual(queue.due(now: late).map(\.clientID), ["c2"])
+    }
+
+    func testTimeoutCountsFromTheAttemptNotFromQueueing() {
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        let picked = start.addingTimeInterval(600)
+        _ = queue.begin("c1", now: picked)
+        XCTAssertEqual(queue.items[0].attemptedAt, picked)
+        XCTAssertFalse(queue.failTimedOut(now: picked.addingTimeInterval(ChatQueue.sendTimeout - 1)))
+        XCTAssertTrue(queue.failTimedOut(now: picked.addingTimeInterval(ChatQueue.sendTimeout)))
+    }
+
+    func testAttachmentTimeoutGrowsWithItsSize() {
+        var queue = ChatQueue()
+        let data = Data(repeating: 1, count: 5_000_000)
+        XCTAssertTrue(queue.addFile(name: "big.pdf", type: "application/pdf", data: data, text: "", now: start, clientID: "f1"))
+        _ = queue.begin("f1", now: start)
+        let limit = ChatQueue.sendTimeout + 50
+        XCTAssertEqual(ChatQueue.timeout(for: queue.items[0]), limit)
+        XCTAssertEqual(queue.nextTimeout(), start.addingTimeInterval(limit))
+        XCTAssertFalse(queue.failTimedOut(now: start.addingTimeInterval(ChatQueue.sendTimeout + 1)), "still uploading")
+        XCTAssertTrue(queue.failTimedOut(now: start.addingTimeInterval(limit)))
+    }
+
+    func testLateResultOfAnOldAttemptDoesNotChangeTheRetry() throws {
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        let first = try XCTUnwrap(queue.begin("c1", now: start))
+        let late = start.addingTimeInterval(ChatQueue.sendTimeout)
+        queue.failTimedOut(now: late)
+        queue.renew("c1", now: late)
+        let second = try XCTUnwrap(queue.begin("c1", now: late))
+        XCTAssertNotEqual(first, second)
+
+        queue.fail("c1", attempt: first, reason: .rejected, now: late.addingTimeInterval(1))
+        XCTAssertFalse(queue.items[0].failed, "the first attempt's late failure is ignored")
+        XCTAssertEqual(queue.items[0].attemptedAt, late)
+
+        queue.fail("c1", attempt: second, reason: .rejected, now: late.addingTimeInterval(2))
+        XCTAssertTrue(queue.items[0].failed)
+        XCTAssertEqual(queue.items[0].failReason, .rejected)
+    }
+
+    func testReconnectRenewsTimedOutItemsButNotRejectedOrDayOldOnes() throws {
+        var queue = ChatQueue()
+        _ = queue.add(text: "old", replyTo: nil, now: start, clientID: "c0")
+        _ = queue.begin("c0", now: start)
+        queue.failTimedOut(now: start.addingTimeInterval(ChatQueue.sendTimeout))
+        let now = start.addingTimeInterval(ChatQueue.staleAfter + 1)
+        _ = queue.add(text: "timed out", replyTo: nil, now: now, clientID: "c1")
+        _ = queue.add(text: "refused", replyTo: nil, now: now, clientID: "c2")
+        _ = queue.begin("c1", now: now)
+        let refused = try XCTUnwrap(queue.begin("c2", now: now))
+        queue.fail("c2", attempt: refused, reason: .rejected, now: now)
+        queue.failTimedOut(now: now.addingTimeInterval(ChatQueue.sendTimeout))
+        XCTAssertEqual(queue.items.map(\.failReason), [.timeout, .timeout, .rejected])
+
+        XCTAssertTrue(queue.renewTimedOut(now: now.addingTimeInterval(ChatQueue.sendTimeout + 1)))
+        XCTAssertFalse(queue.items[1].failed)
+        XCTAssertNil(queue.items[1].attemptedAt)
+        XCTAssertEqual(queue.items[1].createdAt, now, "keeps its age, so the 24 h limit still applies")
+        XCTAssertTrue(queue.items[2].failed, "the Mac refused it: waits for the owner")
+        XCTAssertTrue(queue.items[0].failed, "older than a day: waits for the owner")
+        XCTAssertFalse(queue.renewTimedOut(now: now.addingTimeInterval(ChatQueue.sendTimeout + 2)))
+    }
+
+    func testQueueSavedBeforeTheAttemptFieldsStillLoads() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("legacy2-\(UUID().uuidString)/chat-queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let t = start.timeIntervalSinceReferenceDate
+        let legacy = #"[{"clientID":"c1","text":"hi","createdAt":\#(t),"failedAt":\#(t)}]"#
+        try Data(legacy.utf8).write(to: url)
+        var loaded = ChatQueue.load(from: url, now: start)
+        XCTAssertTrue(loaded.items[0].failed)
+        XCTAssertNil(loaded.items[0].failReason)
+        XCTAssertFalse(loaded.renewTimedOut(now: start), "unknown reason: left for the owner")
+    }
+}
+
+/// Second review: which errors resend on reconnect, a late refusal, bounded attempts and saving.
+final class ChatFailureReasonTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testOnlyMaybeNotArrivedErrorsAreTimeouts() {
+        XCTAssertEqual(ChatQueue.failReason(RemoteTransportError.unreachable), .timeout)
+        XCTAssertEqual(ChatQueue.failReason(RemoteTransportError.closed), .timeout)
+        XCTAssertEqual(ChatQueue.failReason(ChatQueue.AttemptTimedOut()), .timeout)
+        XCTAssertEqual(ChatQueue.failReason(URLError(.timedOut)), .timeout)
+        XCTAssertEqual(ChatQueue.failReason(RemoteClientError.server(status: 503, code: "busy")), .timeout)
+        XCTAssertEqual(ChatQueue.failReason(RemoteClientError.malformed), .timeout)
+
+        // Face ID cancelled or failed: never re-prompt on reconnect.
+        XCTAssertEqual(ChatQueue.failReason(NSError(domain: "com.apple.LocalAuthentication", code: -2)), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(NSError(domain: "CryptoTokenKit", code: -9)), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(CancellationError()), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(RemoteClientError.server(status: 401, code: "unknown_device")), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(RemoteClientError.server(status: 400, code: "bad")), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(RemoteClientError.refused(status: 409, code: "busy", reason: "x")), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(RemoteClientError.wrongMac), .rejected)
+        XCTAssertEqual(ChatQueue.failReason(URLError(.userAuthenticationRequired)), .rejected)
+    }
+
+    func testFaceIDFailureIsNotResentOnReconnect() throws {
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        let attempt = try XCTUnwrap(queue.begin("c1", now: start))
+        let faceID = NSError(domain: "com.apple.LocalAuthentication", code: -2)
+        queue.fail("c1", attempt: attempt, reason: ChatQueue.failReason(faceID), now: start)
+        XCTAssertFalse(queue.renewTimedOut(now: start.addingTimeInterval(1)))
+        XCTAssertTrue(queue.items[0].failed)
+    }
+
+    func testLateRefusalReplacesATimeoutForTheSameAttempt() throws {
+        var queue = ChatQueue()
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        let attempt = try XCTUnwrap(queue.begin("c1", now: start))
+        let late = start.addingTimeInterval(ChatQueue.sendTimeout)
+        queue.failTimedOut(now: late)
+        XCTAssertEqual(queue.items[0].failReason, .timeout)
+
+        queue.fail("c1", attempt: attempt, reason: .timeout, now: late.addingTimeInterval(1))
+        XCTAssertEqual(queue.items[0].failedAt, late, "a late timeout changes nothing")
+        queue.fail("c1", attempt: attempt, reason: .rejected, now: late.addingTimeInterval(2))
+        XCTAssertEqual(queue.items[0].failReason, .rejected)
+        XCTAssertFalse(queue.renewTimedOut(now: late.addingTimeInterval(3)), "refused: not resent on reconnect")
+    }
+
+    func testUnknownFailReasonDoesNotBreakTheSavedQueue() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("reason-\(UUID().uuidString)/chat-queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let t = start.timeIntervalSinceReferenceDate
+        let saved = #"[{"clientID":"c1","text":"hi","createdAt":\#(t),"failedAt":\#(t),"failReason":"later"},{"clientID":"c2","text":"yo","createdAt":\#(t)}]"#
+        try Data(saved.utf8).write(to: url)
+        var loaded = ChatQueue.load(from: url, now: start)
+        XCTAssertEqual(loaded.items.map(\.clientID), ["c1", "c2"])
+        XCTAssertEqual(loaded.items[0].failReason, .unknown)
+        XCTAssertFalse(loaded.renewTimedOut(now: start))
+    }
+
+    func testBackgroundSaveWritesTheSameFile() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bg-\(UUID().uuidString)/chat-queue.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var queue = ChatQueue()
+        XCTAssertTrue(queue.addFile(name: "x.txt", type: "text/plain", data: Data("hello".utf8), text: "", now: start, clientID: "f1"))
+        _ = queue.add(text: "a", replyTo: nil, now: start, clientID: "c1")
+        let written = expectation(description: "saved")
+        queue.saveInBackground(to: url) { written.fulfill() }
+        wait(for: [written], timeout: 5)
+        XCTAssertEqual(ChatQueue.load(from: url, now: start), queue)
+    }
+}
+
+@MainActor
+final class ChatDeadlineTests: XCTestCase {
+    func testAnAttemptThatNeverEndsTimesOutAndIsAResendableFailure() async {
+        do {
+            _ = try await ChatQueue.withDeadline(0.05) { () async throws -> Int in
+                // Stands in for a Face ID prompt nobody answers: ignores cancellation.
+                await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+                return 1
+            }
+            XCTFail("should time out")
+        } catch {
+            XCTAssertTrue(error is ChatQueue.AttemptTimedOut)
+            XCTAssertEqual(ChatQueue.failReason(error), .timeout)
+        }
+    }
+
+    func testAFastAttemptReturnsItsResultOrError() async throws {
+        let value = try await ChatQueue.withDeadline(5) { 7 }
+        XCTAssertEqual(value, 7)
+        do {
+            _ = try await ChatQueue.withDeadline(5) { () async throws -> Int in throw RemoteClientError.wrongMac }
+            XCTFail("should throw")
+        } catch {
+            XCTAssertEqual(error as? RemoteClientError, .wrongMac)
+        }
+    }
+
+    func testALateSuccessStillRunsTheOperationsOwnRecording() async throws {
+        var recorded = false
+        do {
+            _ = try await ChatQueue.withDeadline(0.05) { () async throws -> Int in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                recorded = true
+                return 1
+            }
+            XCTFail("should time out")
+        } catch {
+            XCTAssertTrue(error is ChatQueue.AttemptTimedOut)
+        }
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertTrue(recorded, "the abandoned attempt finishes and records its own success")
+    }
+}
+
+@MainActor
+final class AppModelQueueReviewTests: XCTestCase {
+    private func fakeModel() -> AppModel {
+        let defaults = UserDefaults(suiteName: "queue-review-\(UUID().uuidString)")!
+        defaults.set(true, forKey: "FakeData")
+        return AppModel(arguments: defaults)
+    }
+
+    func testDeliveredOwnerMessageClearsItsQueuedCopy() throws {
+        let model = fakeModel()
+        XCTAssertTrue(model.send("hello"))
+        XCTAssertTrue(model.send("second"))
+        let id = try XCTUnwrap(model.queue.items.first?.clientID)
+        _ = model.queue.begin(id, now: Date())
+        model.checkSendTimeouts(now: Date().addingTimeInterval(ChatQueue.sendTimeout + 1))
+        XCTAssertTrue(model.queue.items[0].failed)
+
+        model.received(RemoteChatMessage(id: "c50", from: "controller", ts: "", text: "x", clientID: id), cursor: nil)
+        XCTAssertEqual(model.queue.items.count, 2, "only the owner's own message replaces the copy")
+        model.received(RemoteChatMessage(id: "a50", from: "owner", ts: "", text: "hello", clientID: id), cursor: nil)
+        XCTAssertEqual(model.queue.items.map(\.text), ["second"])
+        XCTAssertTrue(model.messages.contains { $0.id == "a50" })
+    }
+
+    func testDeliveredCopiesOnAChatPageClearTheQueue() throws {
+        let model = fakeModel()
+        XCTAssertTrue(model.send("hello"))
+        let id = try XCTUnwrap(model.queue.items.first?.clientID)
+        model.dropDelivered([RemoteChatMessage(id: "a51", from: "owner", ts: "", text: "hello", clientID: id)])
+        XCTAssertTrue(model.queue.items.isEmpty)
+    }
+
+    func testInFlightItemCannotBeDeleted() throws {
+        let model = fakeModel()
+        XCTAssertTrue(model.send("hello"))
+        let id = try XCTUnwrap(model.queue.items.first?.clientID)
+        model.inFlight = id
+        XCTAssertFalse(model.canDrop(id))
+        model.drop(id)
+        XCTAssertEqual(model.queue.items.count, 1)
+        model.inFlight = nil
+        XCTAssertTrue(model.canDrop(id))
+        model.drop(id)
+        XCTAssertTrue(model.queue.items.isEmpty)
+    }
+}
+
+@MainActor
+final class AppModelSendStateTests: XCTestCase {
+    private func fakeModel() -> AppModel {
+        let defaults = UserDefaults(suiteName: "send-test-\(UUID().uuidString)")!
+        defaults.set(true, forKey: "FakeData")
+        return AppModel(arguments: defaults)
+    }
+
+    func testSendIsBlockedWhileTheMacIsNotConnected() {
+        let model = fakeModel()
+        let blocked: [(AppModel.Link, AppModel.SendBlock)] = [
+            (.unpaired, .unpaired), (.needsRepair("x"), .needsRepair), (.connecting, .connecting), (.unreachable("x"), .unreachable),
+        ]
+        for (link, block) in blocked {
+            model.link = link
+            XCTAssertEqual(model.sendBlock, block)
+            XCTAssertFalse(block.hint.isEmpty)
+            XCTAssertFalse(model.send("hello"), "\(link)")
+            XCTAssertFalse(model.sendFile(name: "a.txt", type: "text/plain", data: Data("a".utf8), caption: ""))
+        }
+        XCTAssertTrue(model.queue.items.isEmpty, "nothing waits in sending with nowhere to go")
+
+        model.link = .connected
+        XCTAssertNil(model.sendBlock)
+        XCTAssertTrue(model.send("hello"))
+        XCTAssertEqual(model.queue.items.map(\.text), ["hello"])
+    }
+
+    func testTimeoutCheckFailsTheMessageAndRetryNeedsAConnection() throws {
+        let model = fakeModel()
+        XCTAssertTrue(model.send("hello"))
+        let id = try XCTUnwrap(model.queue.items.first?.clientID)
+        _ = model.queue.begin(id, now: Date())
+        model.checkSendTimeouts(now: Date().addingTimeInterval(ChatQueue.sendTimeout + 1))
+        XCTAssertTrue(model.queue.items[0].failed)
+
+        model.link = .unreachable("x")
+        model.resend(id)
+        XCTAssertTrue(model.queue.items[0].failed, "retry waits for a connection")
+
+        model.link = .connected
+        model.resend(id)
+        XCTAssertFalse(model.queue.items[0].failed)
+        XCTAssertEqual(model.queue.items[0].clientID, id)
+
+        model.drop(id)
+        XCTAssertTrue(model.queue.items.isEmpty)
+    }
+
+    func testTapOutsideKeepsTheKeyboardOnlyForTextInputsAndKeepZones() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 600))
+        let field = UITextField(frame: CGRect(x: 10, y: 500, width: 200, height: 40))
+        let inner = UIView(frame: field.bounds)
+        field.addSubview(inner)
+        let editor = UITextView(frame: CGRect(x: 10, y: 100, width: 200, height: 80))
+        let zone = UIView(frame: CGRect(x: 0, y: 480, width: 300, height: 120))
+        let row = UIView(frame: CGRect(x: 0, y: 200, width: 300, height: 60))
+        [zone, field, editor, row].forEach(window.addSubview)
+
+        XCTAssertTrue(KeyboardDismisser.keepsKeyboard(touched: inner, at: CGPoint(x: 20, y: 510), in: window, zones: []))
+        XCTAssertTrue(KeyboardDismisser.keepsKeyboard(touched: editor, at: CGPoint(x: 20, y: 110), in: window, zones: []))
+        XCTAssertTrue(KeyboardDismisser.keepsKeyboard(touched: zone, at: CGPoint(x: 290, y: 590), in: window, zones: [zone]),
+                      "the send button next to the field")
+        XCTAssertFalse(KeyboardDismisser.keepsKeyboard(touched: row, at: CGPoint(x: 20, y: 220), in: window, zones: [zone]))
+        XCTAssertFalse(KeyboardDismisser.keepsKeyboard(touched: nil, at: CGPoint(x: 20, y: 20), in: window, zones: [zone]))
+        zone.isHidden = true
+        XCTAssertFalse(KeyboardDismisser.keepsKeyboard(touched: zone, at: CGPoint(x: 290, y: 590), in: window, zones: [zone]))
     }
 }

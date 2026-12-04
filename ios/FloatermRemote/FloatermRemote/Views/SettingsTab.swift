@@ -105,6 +105,7 @@ struct SettingsTab: View {
                 }
             }
             .tabBarClearance()
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("설정")
             .sheet(isPresented: $pairing) { PairingView() }
             .sheet(item: $pending) { edit in

@@ -27,7 +27,9 @@ extension AppModel {
     }
 
     /// 「컨트롤러에게 부탁」 after a busy refusal: the same text goes to the controller chat instead.
-    func askController(pane: RemotePane, text: String) {
+    /// Returns false when the chat cannot send right now (nothing is queued), so the caller can say why.
+    @discardableResult
+    func askController(pane: RemotePane, text: String) -> Bool {
         send("\(pane.displayName) 패널이 바빠서 못 보냈어. 끝나면 이 글을 보내 줘: \(text)")
     }
 }
