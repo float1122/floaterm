@@ -67,8 +67,8 @@ final class FloatClientTests: XCTestCase {
         let quoted = FloatClaudeBridge.shellQuoted(program)
         let cleanup = "unset $(/usr/bin/env | /usr/bin/sed -n 's/^\\(CLAUDE_[A-Za-z0-9_]*\\)=.*/\\1/p') ANTHROPIC_API_KEY; "
         XCTAssertEqual(input, cleanup + "if command -v " + quoted
-            + " >/dev/null 2>&1; then " + FloatClientAdapters.LaunchAdapter.render(executable: program,
-                arguments: FloatClientAdapters.LaunchAdapter.mcpArguments(program: "codex", paneID: "",
+            + " >/dev/null 2>&1; then " + FloatClientAdapters.LaunchAdapter.render(executable: FloatMCPRegistration.helperURL.path,
+                arguments: ["--client-run", program] + FloatClientAdapters.LaunchAdapter.mcpArguments(program: "codex", paneID: "",
                     helper: FloatMCPRegistration.helperURL.path))
             + "; else printf '%s\\n' '실행 파일 없음: codex'; fi\n")
         XCTAssertEqual(restored.config.client, .codex)
@@ -135,7 +135,7 @@ final class FloatClientTests: XCTestCase {
             lookedUp.append(program)
             return "/fixture/bin"
         })
-        XCTAssertTrue(preferred.contains("then '/fixture/bin/agy' '--settings' "))
+        XCTAssertTrue(preferred.contains("'--client-run' '/fixture/bin/agy';"))
         XCTAssertFalse(lookedUp.contains("gemini"))
         let fallback = adapter.nonClaudeInput(command: "", clientDirectory: {
             $0 == "gemini" ? "/fixture/bin" : nil
@@ -151,15 +151,15 @@ final class FloatClientTests: XCTestCase {
         for program in ["agy", "gemini"] {
             let input = adapter.nonClaudeInput(command: program + " --model x --effort high",
                                               clientDirectory: { _ in "/fixture/bin" })
-            XCTAssertTrue(input.contains("then '/fixture/bin/" + program + "' "))
+            XCTAssertTrue(input.contains("'/fixture/bin/" + program + "' "))
             XCTAssertTrue(input.contains("'--model' 'x' '--effort' 'high';"))
-            XCTAssertEqual(input.contains("'--settings'"), program == "agy")
+            XCTAssertFalse(input.contains("'--settings'"))
             let missing = adapter.nonClaudeInput(command: program, clientDirectory: { _ in nil })
             XCTAssertTrue(missing.contains("if command -v '" + program + "'"))
         }
         let defaultInput = adapter.nonClaudeInput(command: "--model x --effort high",
                                                  clientDirectory: { _ in nil })
-        XCTAssertTrue(defaultInput.contains("then 'agy' '--settings' "))
+        XCTAssertTrue(defaultInput.contains("'--client-run' 'agy' '--model' "))
     }
 
     func testCodexMCPOverridesGoldenAndShellQuoting() throws {
@@ -170,23 +170,24 @@ final class FloatClientTests: XCTestCase {
         let input = FloatClientAdapters.LaunchAdapter.codex.nonClaudeInput(
             command: "codex resume 'session id'", clientDirectory: { _ in "/fixture/bin" },
             paneID: "PANE-X", helper: helper)
-        let line = FloatClientAdapters.LaunchAdapter.render(executable: "/fixture/bin/codex",
-                                                           arguments: args + ["resume", "session id"])
+        let line = FloatClientAdapters.LaunchAdapter.render(executable: helper,
+                                                           arguments: ["--client-run", "/fixture/bin/codex"] + args + ["resume", "session id"])
         XCTAssertTrue(input.contains("then " + line + "; else"))
         XCTAssertFalse(input.contains("CLAUDE_CONFIG_DIR="))
         XCTAssertFalse(input.contains("ANTHROPIC_API_KEY="))
         XCTAssertFalse(input.contains("mcp add"))
+        XCTAssertFalse(input.contains("notify="))
+        XCTAssertFalse(input.contains("bypass-hook-trust"))
     }
 
-    func testAgySessionSettingsGoldenAndNoPersistentRegistration() throws {
+    func testAgyRejectsAutomaticMCPSettingsAndKeepsUserHooks() throws {
         let helper = "/Applications/Float 'test'.app/Contents/MacOS/floatterm-mcp"
         let args = FloatClientAdapters.LaunchAdapter.mcpArguments(program: "agy", paneID: "PANE-Y", helper: helper)
-        XCTAssertEqual(args, ["--settings",
-            #"{"mcpServers":{"floatterm-browser":{"args":[],"command":"/Applications/Float 'test'.app/Contents/MacOS/floatterm-mcp","env":{"FLOATTERM_PANE_ID":"PANE-Y"}}}}"#])
+        XCTAssertEqual(args, [])
         let input = FloatClientAdapters.LaunchAdapter.gemini.nonClaudeInput(
             command: "agy --model 'a b'", clientDirectory: { _ in "/fixture/bin" }, paneID: "PANE-Y", helper: helper)
         XCTAssertTrue(input.contains("then " + FloatClientAdapters.LaunchAdapter.render(
-            executable: "/fixture/bin/agy", arguments: args + ["--model", "a b"]) + "; else"))
+            executable: helper, arguments: ["--client-run", "/fixture/bin/agy"] + args + ["--model", "a b"]) + "; else"))
         XCTAssertFalse(input.contains("mcp add"))
         XCTAssertFalse(input.contains(".gemini/"))
         XCTAssertFalse(input.contains("CLAUDE_CONFIG_DIR="))
@@ -200,8 +201,8 @@ final class FloatClientTests: XCTestCase {
             let restored = FloatPresetLauncher.restoration(of: launch, workingDirectory: "/tmp", autoMemoryOff: true)
             XCTAssertEqual(restored.config.clientCommand, command)
             let input = try XCTUnwrap(restored.config.initialInput(forPaneID: pane))
-            XCTAssertTrue(input.contains(pane))
-            XCTAssertTrue(input.contains("floatterm-browser-" + pane.lowercased()))
+            XCTAssertEqual(input.contains(pane), client == .codex)
+            XCTAssertEqual(input.contains("floatterm-browser-" + pane.lowercased()), client == .codex)
             XCTAssertFalse(input.contains("CLAUDE_CONFIG_DIR="))
         }
         for client: FloatClient? in [nil, .claude] {
@@ -218,7 +219,7 @@ final class FloatClientTests: XCTestCase {
         let codex = FloatClientAdapters.LaunchAdapter.mcpArguments(program: "codex", paneID: pane, helper: "/tmp/helper")
         XCTAssertTrue(codex[2].hasPrefix("mcp_servers." + name + "={"))
         let agy = FloatClientAdapters.LaunchAdapter.mcpArguments(program: "agy", paneID: pane, helper: "/tmp/helper")
-        XCTAssertTrue(agy[1].contains("\"" + name + "\":"))
+        XCTAssertEqual(agy, [])
     }
 
     func testMCPStringsEscapeBeforeShellRendering() throws {
@@ -312,5 +313,32 @@ final class FloatClientTests: XCTestCase {
             XCTAssertEqual(environment,
                            ["KEEP": "value", "CLAUDE_CODE_OAUTH_TOKEN": "", "ANTHROPIC_API_KEY": ""])
         }
+    }
+
+    func testSupervisedProgramMatchesLaunchWrapping() {
+        let agyOnly: (String) -> String? = { $0 == "agy" ? "/fixture/bin" : nil }
+        let geminiOnly: (String) -> String? = { $0 == "gemini" ? "/fixture/bin" : nil }
+        let cases: [(FloatClient?, String, (String) -> String?, String?)] = [
+            (.codex, "codex", agyOnly, "codex"),
+            (.gemini, "agy --model x", geminiOnly, "agy"),
+            (.gemini, "", agyOnly, "agy"),
+            (.gemini, "gemini --model x", agyOnly, nil),
+            (.gemini, "", geminiOnly, nil),
+            (.custom, "codex", agyOnly, nil),
+            (.unknown("future"), "codex", agyOnly, nil),
+            (.claude, "claude", agyOnly, nil),
+            (nil, "codex", agyOnly, nil),
+        ]
+        for (client, command, directory, expected) in cases {
+            let launch = FloatLaunch(presetName: "fixture", command: command, client: client)
+            XCTAssertEqual(FloatClientAdapters.supervisedProgram(launch, clientDirectory: directory), expected)
+            guard client == .codex || client == .gemini else { continue }
+            let adapter: FloatClientAdapters.LaunchAdapter = client == .codex ? .codex : .gemini
+            let input = adapter.nonClaudeInput(command: command, clientDirectory: directory,
+                                               paneID: "PANE", helper: "/fixture/helper")
+            // Exactly the panes launched under the supervisor take the lifecycle/pane_close path.
+            XCTAssertEqual(input.contains("'--client-run'"), expected != nil)
+        }
+        XCTAssertNil(FloatClientAdapters.supervisedProgram(nil))
     }
 }

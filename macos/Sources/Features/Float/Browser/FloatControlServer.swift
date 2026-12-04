@@ -170,6 +170,14 @@ final class FloatControlServer {
             let peer = FloatPeerAuth.verdict(
                 peerPID: peerPID, claimedPaneID: pane, root: root, trusted: trusted, in: candidates,
                 client: client, helperPath: FloatMCPRegistration.helperURL.path)
+            if tool == "_client_lifecycle" {
+                let accepted = peer == .allowed && FloatClientState.shared.receive(
+                    paneID: pane, client: client, command: FloatControllerTools.surface(pane)?.floatLaunch?.command ?? "",
+                    peerPID: peerPID, args: args, candidates: candidates, helper: FloatMCPRegistration.helperURL.path)
+                reply(["ok": accepted, "text": accepted ? "recorded" : "refused",
+                       "retry": peer == .noRecordedShell && args["event"] as? String == "launch"])
+                return
+            }
             FloatBrowserControl.run(tool: tool, paneID: pane, args: args, peer: peer) { result in
                 switch result {
                 case .success(let output):

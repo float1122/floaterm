@@ -11,6 +11,10 @@ enum FloatPaneCloseRules {
         var phase: FloatPaneState.Phase?
         var subagents: Int
         var backgroundBusy: Bool
+        /// Present only for app-launched supervised Codex/agy panes; never copied from Claude hook files.
+        var clientPhase: String? = nil
+        /// The pane's recorded shell is back at its prompt with no children (FloatShellRules).
+        var clientAtShell: Bool = false
     }
 
     struct Refusal: Error, Equatable {
@@ -35,6 +39,14 @@ enum FloatPaneCloseRules {
 
     /// Why the pane is busy, or nil when it may be closed without force.
     static func busyReason(_ facts: PaneFacts) -> String? {
+        if let phase = facts.clientPhase {
+            // A recorded state alone (even off) is never enough: a client may have been
+            // started again by hand. Only a shell back at its prompt closes without force.
+            if !facts.clientAtShell {
+                return "클라이언트의 안전한 종료 상태를 확인하지 못했어 (state: \(phase))"
+            }
+            return facts.backgroundBusy ? "백그라운드 작업이 돌고 있어" : nil
+        }
         if facts.claudeRunning != false, let phase = facts.phase, FloatUpdateBusyRules.isBusy(phase) {
             return phase == .question
                 ? "Claude가 답을 기다리는 중이야 (state: question)"
@@ -63,14 +75,16 @@ enum FloatPaneCloseTools {
         let paneID = rawID.trimmingCharacters(in: .whitespaces).uppercased()
         let force = (args["force"] as? Bool) ?? false
         let surface = FloatControllerTools.surface(paneID)
-        if let reason = FloatClientAdapters.readinessRefusal(for: surface?.floatLaunch?.client) {
+        let supervised = FloatClientAdapters.supervisedProgram(surface?.floatLaunch) != nil
+        // Custom/unknown clients and standalone gemini keep the old unforceable refusal.
+        if !supervised, let reason = FloatClientAdapters.readinessRefusal(for: surface?.floatLaunch?.client) {
             return .success(.init(text: FloatControllerTools.json([
                 "status": "refused", "reason": reason, "paneID": paneID, "forceable": false,
             ])))
         }
         let facts = self.facts(paneID: paneID, exists: surface != nil, now: now)
         let monitor = FloatUsageMonitor.shared
-        let sessionID = monitor.byPane[paneID]?.sessionID
+        let sessionID = supervised ? nil : monitor.byPane[paneID]?.sessionID
 
         if let refusal = FloatPaneCloseRules.refusal(paneID: paneID, callerPaneID: callerPaneID, facts: facts, force: force) {
             FloatEvents.record("controller_pane_close", paneID: callerPaneID, fields: [
@@ -91,6 +105,7 @@ enum FloatPaneCloseTools {
             "sessionID": sessionID.map { $0 as Any } ?? NSNull(),
         ], now: now)
         controller.closeSurface(surface, withConfirmation: false)
+        FloatClientState.shared.forget(paneID: paneID)
         return .success(.init(text: FloatControllerTools.json([
             "status": "closed",
             "paneID": paneID,
@@ -101,6 +116,18 @@ enum FloatPaneCloseTools {
 
     /// The same state panes_list shows: hook phase, subagents, background shells, and the last process scan.
     static func facts(paneID: String, exists: Bool, now: Date) -> FloatPaneCloseRules.PaneFacts {
+        let launch = FloatControllerTools.surface(paneID)?.floatLaunch
+        if FloatClientAdapters.supervisedProgram(launch) != nil {
+            let phase = FloatClientState.shared.phase(paneID: paneID, client: launch?.client,
+                                                     candidates: FloatProcessTable.candidates())
+            let atShell = FloatPaneRoots.shared.root(for: paneID).map {
+                FloatShellRules.refusal(FloatProcessTable.shellSnapshot(pid: $0.pid), root: $0) == nil
+            } ?? false
+            // Same source panes_list reports as busy.
+            return .init(exists: exists, claudeRunning: nil, phase: nil, subagents: 0,
+                         backgroundBusy: FloatBackgroundWork.paneHasBackgroundShells(paneID: paneID),
+                         clientPhase: phase, clientAtShell: atShell)
+        }
         let monitor = FloatUsageMonitor.shared
         let watch = FloatClaudeWatch.shared
         let key = paneID.uppercased()

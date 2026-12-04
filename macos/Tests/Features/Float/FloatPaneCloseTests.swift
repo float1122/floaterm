@@ -70,4 +70,64 @@ struct FloatPaneCloseTests {
         #expect(FloatControllerTools.handles("pane_close"))
         #expect(FloatPaneCloseTools.names == ["pane_close"])
     }
+    @Test func explicitClientStateAloneNeverClosesWithoutForce() {
+        // A stale off/idle/done record must not close a client started again by hand.
+        for phase in ["done", "idle", "off"] {
+            var value = facts()
+            value.clientPhase = phase
+            #expect(refusal(value)?.forceable == true)
+            #expect(refusal(value, force: true) == nil)
+        }
+    }
+
+    @Test func explicitClientShellAtPromptClosesWithoutForce() {
+        for phase in ["off", "unknown", "done"] {
+            var value = facts()
+            value.clientPhase = phase
+            value.clientAtShell = true
+            #expect(refusal(value) == nil)
+        }
+    }
+
+    @Test func explicitClientUnknownRunningQuestionNeedForce() {
+        for phase in ["unknown", "running", "question"] {
+            var value = facts()
+            value.clientPhase = phase
+            #expect(refusal(value)?.forceable == true)
+            #expect(refusal(value, force: true) == nil)
+            #expect(refusal(value, paneID: controller, force: true)?.forceable == false)
+            value.exists = false
+            #expect(refusal(value, force: true)?.forceable == false)
+        }
+    }
+
+    @Test func explicitClientRefusalNamesStateAndNeverReadiness() {
+        var value = facts()
+        value.clientPhase = "unknown"
+        let busy = refusal(value)
+        #expect(busy?.message.contains("state: unknown") == true)
+        #expect(busy?.message.contains("readiness_unavailable") == false)
+    }
+
+    @Test func explicitClientShellAtPromptClosesEvenWithStaleRunning() {
+        var value = facts()
+        value.clientPhase = "running"
+        value.clientAtShell = true
+        #expect(refusal(value) == nil)
+    }
+
+    @Test func explicitClientBackgroundWorkStillNeedsForce() {
+        var value = facts(background: true)
+        value.clientPhase = "off"
+        value.clientAtShell = true
+        #expect(refusal(value)?.message.contains("백그라운드") == true)
+        #expect(refusal(value)?.forceable == true)
+        #expect(refusal(value, force: true) == nil)
+    }
+
+    @Test func claudeFactsWithoutClientPhaseAreUnchanged() {
+        #expect(facts().clientPhase == nil)
+        #expect(facts().clientAtShell == false)
+        #expect(refusal(facts(running: true, phase: .running))?.message.contains("Claude가 작업 중") == true)
+    }
 }

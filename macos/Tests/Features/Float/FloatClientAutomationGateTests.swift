@@ -1057,6 +1057,18 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
                 client == .codex ? .refused("readiness_unavailable") : .ok)
             var began = 0
             FloatAccountSwitcher.automationSwitchBegan = { _ in began += 1 }
+            // cb94a60 (mobile security review) allows switch-account only on panes with a Claude
+            // session. Without one, Claude panes refuse before the switcher; Codex still refuses first
+            // on readiness.
+            XCTAssertEqual(FloatMobileLiveCommands.switchAccount(paneID: id, profileID: FloatProfile.defaultID),
+                .refused(client == .codex ? "readiness_unavailable" : "Claude 세션이 있는 패널만 계정을 바꿀 수 있어"))
+            XCTAssertEqual(began, 0)
+            // With a session (phase kept at question, not running) Claude panes reach the switcher,
+            // which refuses at the missing surface model as before.
+            FloatUsageMonitor.shared.automationSet(paneID: id,
+                state: FloatPaneState(phase: .question, at: Date(), event: "Notification", message: "permission"),
+                status: FloatClaudeStatus(paneID: id, sessionID: session, modelName: nil,
+                    contextUsedPercentage: nil, fiveHour: nil, sevenDay: nil, updatedAt: Date()))
             XCTAssertEqual(FloatMobileLiveCommands.switchAccount(paneID: id, profileID: FloatProfile.defaultID),
                 .refused(client == .codex ? "readiness_unavailable" : "패널을 준비하지 못했어"))
             XCTAssertEqual(began, client == .codex ? 0 : 1)
@@ -1092,6 +1104,39 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
                                       foregroundGroup: 42, hasChildren: false)
         XCTAssertNil(FloatSwitchTypeGate.refusal(root: root, shell: shell))
         XCTAssertEqual(FloatSwitchTypeGate.refusal(root: root, shell: nil), "no_shell")
+    }
+
+    /// Controller pane_close on supervised Codex panes is no longer refused as readiness_unavailable.
+    /// Without lifecycle evidence or a shell at its prompt the pane is refused but forceable.
+    /// Custom panes keep the old unforceable readiness refusal. No close happens here.
+    @MainActor
+    func testRuntimeNonClaudePaneCloseIsForceableNotReadinessRefused() throws {
+        for client in [FloatClient.codex, .custom] {
+            _ = fixture(client)
+            var rootReads = 0
+            FloatPaneRoots.automationRoot = { _ in rootReads += 1; return nil }
+            let output = try FloatPaneCloseTools.run(["paneID": id, "force": client == .custom],
+                callerPaneID: "CCCC0000-0000-0000-0000-000000000099").get()
+            let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.text.utf8)) as? [String: Any])
+            XCTAssertEqual(reply["status"] as? String, "refused")
+            if client == .codex {
+                XCTAssertEqual(reply["forceable"] as? Bool, true)
+                XCTAssertFalse((reply["reason"] as? String ?? "").contains("readiness_unavailable"))
+                XCTAssertTrue((reply["reason"] as? String ?? "").contains("state: unknown"))
+                XCTAssertGreaterThan(rootReads, 0)
+                XCTAssertEqual(events, ["controller_pane_close"])
+            } else {
+                // Even force=true: old behavior, decided before any shell/process read.
+                XCTAssertEqual(reply["forceable"] as? Bool, false)
+                XCTAssertEqual(reply["reason"] as? String, "readiness_unavailable")
+                XCTAssertEqual(rootReads, 0)
+                XCTAssertEqual(events, [])
+            }
+            XCTAssertEqual(input, [])
+            XCTAssertEqual(writes, [])
+            // Gating for text input is unchanged by pane_close.
+            XCTAssertEqual(FloatControllerTools.liveNudgeRefusal(paneID: id), "readiness_unavailable")
+        }
     }
 }
 #endif

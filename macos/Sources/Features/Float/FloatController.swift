@@ -334,10 +334,13 @@ enum FloatControllerTools {
         let store = FloatProfileStore.shared
         let health = FloatAuthHealthStore.shared
         let panes = allPanes()
+        // One process-table scan serves Claude liveness and supervised client state.
+        let candidates = FloatProcessTable.candidates()
         let live = FloatClaudeLiveness.livePIDs(
             FloatClaudeLiveness.roots(for: panes.map { $0.pane.id.uuidString }),
             trusted: FloatPeerAuth.trustedClaudeExecutables(),
-            candidates: FloatProcessTable.candidates())
+            candidates: candidates)
+        FloatClientState.shared.prune { surface($0) != nil }
         return panes.map { entry -> [String: Any] in
             let pane = entry.pane
             let window = entry.window
@@ -347,6 +350,7 @@ enum FloatControllerTools {
                 ?? store.profile(id: pane.floatLaunch?.profileID)
             let quota = store.quota(for: profile, paneLive: status, now: now)
             let subagents = monitor.runningSubagents(paneID: id, now: now)
+            let supervised = FloatClientAdapters.supervisedProgram(pane.floatLaunch) != nil
             var row: [String: Any] = [
                 "paneID": id,
                 "windowTitle": window.window?.title ?? "",
@@ -363,14 +367,26 @@ enum FloatControllerTools {
                 "profileName": profile.name,
                 "email": store.accounts[profile.id]?.email ?? NSNull(),
                 "quota": quota.map { FloatEvents.quotaFields($0, now: now) as Any } ?? NSNull(),
-                "state": FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client)
-                    ?? monitor.states[id]?.phase.rawValue ?? "unknown",
+                "state": supervised
+                    ? FloatClientState.shared.phase(paneID: id, client: pane.floatLaunch?.client,
+                                                    candidates: candidates)
+                    : FloatClientAdapters.readinessRefusal(for: pane.floatLaunch?.client)
+                        ?? monitor.states[id]?.phase.rawValue ?? "unknown",
                 "subagents": subagents,
                 "busy": subagents > 0 || FloatBackgroundWork.paneHasBackgroundShells(paneID: id),
                 "authFailing": health.isFailing(profileID: profile.id),
                 "tokens1h": FloatTokenBurnMonitor.shared.tokens1h[id].map { $0 as Any } ?? NSNull(),
             ]
             if FloatClientAdapters.isNonClaude(pane.floatLaunch?.client) {
+                if supervised {
+                    row["client"] = pane.floatLaunch?.client?.rawValue
+                    row["client_running"] = FloatClientState.shared.records[id.uppercased()]?.process.map {
+                        FloatClientState.alive($0, in: candidates)
+                    } ?? false
+                    row["sessionID"] = NSNull()
+                    row["session_id"] = NSNull()
+                    row["claude_running"] = false
+                }
                 // This is a Floaterm to-do assignee, never a provider conversation ID.
                 row["todoOwnerID"] = FloatTodoMineTools.ownershipID(client: pane.floatLaunch?.client,
                     paneID: id, claudeSession: nil) ?? NSNull()

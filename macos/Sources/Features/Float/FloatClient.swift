@@ -58,6 +58,19 @@ enum FloatClientAdapters {
         client != nil && client?.effectiveClient != .claude
     }
 
+    /// The program an app-owned launch runs under the `--client-run` supervisor (codex or agy);
+    /// nil for Claude, custom/unknown clients and standalone gemini, which keep their old paths.
+    static func supervisedProgram(_ launch: FloatLaunch?,
+                                  clientDirectory: (String) -> String? = FloatShell.clientDirectory) -> String? {
+        switch launch?.client {
+        case .codex?: return "codex"
+        case .gemini?:
+            let program = LaunchAdapter.geminiProgram(command: launch?.command ?? "", clientDirectory: clientDirectory)
+            return program == "agy" ? "agy" : nil
+        default: return nil
+        }
+    }
+
     /// No verified interactive lifecycle contract exists for non-Claude clients yet.
     static func readinessRefusal(for client: FloatClient?) -> String? {
         isNonClaude(client) ? "readiness_unavailable" : nil
@@ -113,14 +126,7 @@ enum FloatClientAdapters {
             let program: String
             switch self {
             case .codex: program = "codex"
-            case .gemini:
-                let first = (try? Self.arguments(command: command, program: ""))?.first
-                if let first, first == "gemini" || first == "agy" {
-                    program = first
-                } else {
-                    program = clientDirectory("agy") != nil ? "agy"
-                        : (clientDirectory("gemini") != nil ? "gemini" : "agy")
-                }
+            case .gemini: program = Self.geminiProgram(command: command, clientDirectory: clientDirectory)
             default: return cleanup + command + "\n"
             }
             let directory = clientDirectory(program)
@@ -130,10 +136,23 @@ enum FloatClientAdapters {
             }
             let mcp = Self.mcpArguments(program: program, paneID: paneID, helper: helper)
             // Global options precede resume subcommands and positional prompts.
-            let line = Self.render(executable: executable, arguments: mcp + arguments)
+            let line: String
+            if program == "codex" || program == "agy" {
+                line = Self.render(executable: helper, arguments: ["--client-run", executable] + mcp + arguments)
+            } else {
+                line = Self.render(executable: executable, arguments: mcp + arguments)
+            }
             let error = FloatClaudeBridge.shellQuoted("실행 파일 없음: " + program)
             return cleanup + "if command -v " + FloatClaudeBridge.shellQuoted(executable)
                 + " >/dev/null 2>&1; then " + line + "; else printf '%s\\n' " + error + "; fi\n"
+        }
+
+        /// Which Gemini-family executable an explicit gemini launch runs (agy preferred).
+        static func geminiProgram(command: String, clientDirectory: (String) -> String?) -> String {
+            let first = (try? arguments(command: command, program: ""))?.first
+            if let first, first == "gemini" || first == "agy" { return first }
+            return clientDirectory("agy") != nil ? "agy"
+                : (clientDirectory("gemini") != nil ? "gemini" : "agy")
         }
 
         /// JSON strings are also valid TOML basic strings. Encode before shell quoting.
@@ -152,16 +171,8 @@ enum FloatClientAdapters {
                 return ["--no-daemon", "-c", "mcp_servers." + serverName + "={command=" + json(helper)
                         + ",args=[],env={FLOATTERM_PANE_ID=" + json(paneID) + "},enabled=true}"]
             }
-            if program == "agy" {
-                struct Entry: Encodable {
-                    let command: String
-                    let args: [String]
-                    let env: [String: String]
-                }
-                return ["--settings", json(["mcpServers": [serverName:
-                    Entry(command: helper, args: [], env: ["FLOATTERM_PANE_ID": paneID])]])]
-            }
-            // Standalone Gemini CLI has no locally verified session configuration contract.
+            // agy 1.5.23 rejects mcpServers in --settings. Its documented MCP
+            // locations are global or plugin-owned; neither is per-launch.
             return []
         }
 

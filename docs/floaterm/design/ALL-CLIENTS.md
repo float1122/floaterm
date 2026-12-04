@@ -1,6 +1,6 @@
 # All AI coding clients in Floaterm
 
-Status: incremental implementation. 2026-12-04: per-launch pane MCP registration and verified-ancestry authorization implemented for Codex/Antigravity; live transport and MCP instructions visibility UNVERIFIED. Historical investigation notes below retain their original scope.
+Status: incremental implementation. 2026-12-04 follow-up: agy invalid MCP settings removed; app-owned process supervision/exit adapter authored for Codex/agy (live UNVERIFIED); controller pane_close on Codex/agy panes follows the Claude force rule (live UNVERIFIED). Codex MCP remains implemented, agy MCP unavailable. Step-2 turn completion and verified send remain NOT IMPLEMENTED; see the investigation below. Historical notes retain their original scope.
 
 ## Scope and evidence
 
@@ -115,9 +115,11 @@ Full = implemented and verified; degraded = usable with stated limits; unavailab
 |---|---|---|---|---|
 | Interactive pane / preset / layout | Full, legacy | Full after launch tests | Full after installed-help check | Full, human command |
 | Profile selection | Full | Degraded: verified CODEX_HOME only; config presets separate | Degraded: default profile until isolation verified | Explicit env only |
-| Browser/todos/notes MCP | Full | Implemented: per-launch TOML overrides + bundled-helper/pane ancestry; synthetic tests authored, live round trip UNVERIFIED | Antigravity: per-session settings + bundled-helper/pane ancestry implemented; settings consumption/topology/live round trip UNVERIFIED. Standalone gemini unsupported | Unavailable by default |
-| Cross-client controller role | Full | Existing pane designation/role checks after verified binding; runtime UNVERIFIED | Same for agy; runtime UNVERIFIED | Unavailable by default |
-| Controller task/result | Full | Degraded: exec jobs first; interactive send only with fresh readiness | Degraded: exec after verification; same readiness gate | Human input only |
+| Browser/todos/notes MCP | Full | Implemented: per-launch TOML overrides + bundled-helper/pane ancestry; synthetic tests authored, live round trip UNVERIFIED | Antigravity: unavailable; 1.5.23 rejects MCP in session settings, no documented per-session MCP path found. Standalone gemini unsupported | Unavailable by default |
+| Cross-client controller role | Full | Existing pane designation/role checks after verified binding; runtime UNVERIFIED | Unavailable: no per-session MCP registration | Unavailable by default |
+| Controller task/result | Full | Exec jobs; interactive send unavailable (no verified prompt-ready contract) | Exec jobs; interactive send unavailable (no per-session completion contract) | Human input only |
+| Pane lifecycle | Full | Process supervisor authored: live unknown / reported exit off; client_exited with status/signal. turn_done and ready send NOT IMPLEMENTED; live UNVERIFIED | Same process-only adapter; no turn completion signal | Unknown |
+| Controller pane_close | Full | Supervised launch only: pane shell back at its prompt (and no background shells) → close; otherwise refused, forceable, whatever the recorded state (a stale `off` is not enough); force=true closes. Automatic close still excluded. Live UNVERIFIED | agy launches: same as Codex. Standalone `gemini`: old unforceable `readiness_unavailable` | Old unforceable `readiness_unavailable` |
 | Hooks / compact recall / topic recall | Full | Unavailable until event adapter verified; explicit notes/MCP degraded fallback | Same | Unavailable |
 | Memory ingestion / tokens / context | Full | Step 9b: finished Codex 0.173.0 exec jobs (code/browse) feed their own rollout by thread_id as controller prompt + agent final reply; interactive panes, scanning other rollouts, tokens and hooks/context injection UNVERIFIED/not done | Unavailable until a verified versioned parser; tokens and context UNVERIFIED | Unavailable |
 | Exact resume / auto-resume | Full | Degraded: exact known ID; auto-resume disabled initially | Unavailable until verified | Unavailable; optionally relaunch command, labeled fresh |
@@ -168,19 +170,17 @@ launches. It does not enable lifecycle, resume, hooks or automated approvals.
   JSON-encoded strings form valid TOML basic strings; each entire override is
   shell-quoted once. No config file is edited. Direct mode is required because
   shared-daemon helper processes cannot reach the pane shell and are refused.
-- Antigravity 1.5.23 `agy --help` documents `--settings` as a JSON object or file
-  of session-only settings that are never saved. `agy mcp --help` and
-  `agy mcp add --help` confirm stdio command/args and repeatable `--env KEY=value`.
-  The installed executable's bundled **MCP Servers (`mcp_config.json`)** document
-  describes `mcpServers` entries with `command`, `args` and `env`; it also says
-  the Language Server spawns stdio helpers. Floaterm passes
-  `--settings '{"mcpServers":{"floatterm-browser-<pane UUID lowercase>":{"command":"<bundled helper>","args":[],"env":{"FLOATTERM_PANE_ID":"<pane UUID>"}}}}'`.
-  **UNVERIFIED:** whether this settings overlay accepts/merges the documented
-  MCP map, its precedence over an existing server, and whether that Language
-  Server stays under the pane shell. The bundled MCP document specifies a
-  separate global file, so help/schema evidence alone is not proof the overlay
-  reaches the MCP manager. No global registration or plugin installation is
-  substituted. Standalone `gemini` receives no guessed MCP flags.
+- Antigravity 1.5.23 live finding: `--settings` rejects `mcpServers` with
+  `Error: --settings: unknown setting "mcpServers"`; the initial implementation
+  confused the session settings schema with the separate MCP file schema.
+  Automatic MCP arguments are now disabled, so ordinary agy launch does not fail.
+  Local `agy --help`, `agy mcp --help`, `agy mcp add --help` and the installed
+  executable's bundled **MCP Servers (`mcp_config.json`)** document were checked.
+  The document lists only global `~/.gemini/config/mcp_config.json` and enabled
+  plugin `plugins/<plugin_name>/mcp_config.json`. No documented per-session flag,
+  workspace file, config-directory environment override or settings key pointing
+  to an MCP file was found. No global registration, plugin installation, project
+  file or guessed HOME override is substituted. agy MCP remains unavailable.
 - The surface UUID is bound at surface creation, after the pane exists; launch
   and fresh layout restoration use the same renderer. Static helper path/JSON
   are encoded before shell quoting. Non-Claude Claude-environment isolation
@@ -225,6 +225,191 @@ Measure actual helper parent chain and instructions exposure after app swap.
 Readiness-dependent controller tools still return `readiness_unavailable` for
 non-Claude target panes; MCP authorization does not make those panes idle.
 
+### Pane state adapter investigation (2026-12-04, incomplete)
+
+This is **not** acceptance of the requested step-2 done/ready/send lifecycle.
+Only launch repair and process-exit infrastructure are implemented in this diff.
+
+- Local `codex --help`, `codex exec --help`, `codex --version`, installed package
+  file inventory and native binary strings were inspected. The npm package has
+  a README but no bundled configuration guide/schema. Binary strings identify
+  `hooks/src/legacy_notify.rs`, `agent-turn-complete`, `thread-id`, `turn-id`,
+  `input-messages`, and `last-assistant-message`. This identifies a candidate;
+  strings are not proof of invocation timing or prompt readiness.
+- The public [Codex configuration schema](https://github.com/openai/codex/blob/main/codex-rs/core/config.schema.json)
+  describes `notify` as an external-command array and inline `hooks.Stop` as an
+  array of matcher groups. It is current-source evidence, not verification of
+  the installed 0.173.0 runtime. `-c notify=[...]` would replace an existing
+  notifier; replacing `hooks.Stop` could replace user inline hooks. Neither is
+  shipped here. No user hooks are trusted, disabled, replaced or read from disk.
+- An independent review rejected the initial notify candidate: completion of
+  turn A can arrive after the user has already entered/queued turn B. A helper
+  spawn timestamp newer than the input does not prove B completed or that the
+  TUI is resting. There is no enabled notification adapter and no `turn_done`
+  event for new clients. Both new clients continue refusing send with
+  `readiness_unavailable` (`FloatClientAdapters.readinessRefusal(for:)`).
+  The hook-review dialog is never inferred from text and remains `unknown`.
+- agy 1.5.23 `agy hooks --help` returns global help (no hooks subcommand).
+  The binary's bundled **Lifecycle Hooks (`hooks.json`)** document describes
+  named hooks including `Stop`, and merging named hooks from configs/plugins.
+  No documented way to carry an additional hooks file with `--settings` or a
+  per-session hooks path was found. This does **not** claim agy has no hooks;
+  it has no verified per-session completion integration within these constraints.
+- Codex/agy launch now uses the existing bundled executable as an app-owned
+  supervisor: `'<helper>' '--client-run' '<resolved client executable>' <argv>`.
+  Codex retains exactly its step-1 `--no-daemon -c 'mcp_servers.<pane-key>=...'`.
+  agy adds no MCP/settings/hook options. Client arguments remain individually
+  shell-quoted, including resume commands. Standalone gemini remains direct.
+  No submit-key adaptation is enabled because neither client is eligible for send.
+- The supervisor uses `posix_spawnp` with inherited terminal descriptors and
+  process group, then `waitpid` for the actual child. It registers before spawn
+  so immediate exec failures can be reported too. Private lifecycle requests use
+  the existing kernel peer PID/exact bundled path/pane ancestry gate; app-owned
+  launch argv and supervisor PID/start-time generation are checked additionally.
+  Child PID claims require an observed direct child with kernel start time.
+  No payload pane identity is accepted in place of the socket's verified pane.
+- `client_exited` is a sibling of `claude_exited`, with `client` (`codex` or
+  the persisted `gemini` discriminator for agy), `exit_code`, `signal`, and
+  `unexpected = exit_code != 0 || signal != 0`. No duplicate Claude event or
+  automatic new-client resume is emitted. `panes_list` uses `unknown` while
+  live and `off` after an authenticated exit, with `client`/`client_running`;
+  old Claude session IDs are not reused. Missing evidence stays unknown.
+
+Authored tests: `FloatClientStateTests` covers authenticated supervisor binding,
+spoofed pane/wrong executable/outside ancestry/wrong launch argv refusal,
+duplicate registration and exit, live-child exit refusal, immediate spawn
+failure, normal/nonzero/signal exits, and fail-closed unsupported completion.
+Launch goldens cover supervisor quoting, agy with no bad settings, retained Codex
+MCP options, and absence of notify/trust bypass. Claude state/readiness tests
+are unchanged. Swift syntax parsing and helper type checking passed. The production client/state
+code and extracted production peer-auth rules compiled with minimal app dependency
+stubs, and a standalone executable passed binding, signal-exit, unknown/off,
+completion-refusal and argv round-trip assertions for both clients. The new XCTest
+source type-checked against that stubbed module and the Xcode XCTest overlay;
+XCTest was not executed. Full-app compilation and live terminal behavior remain
+maintainer checks. No credential/auth files read,
+no user config writes, no commit/push, no file removals.
+
+**Open acceptance blockers:** a verified additive Codex event mechanism that
+preserves all existing notifier/hooks, exact input/turn/queued-work correlation,
+and a prompt-ready contract; actual supervisor terminal/signal behavior and
+socket/root capture timing (registration is synchronous with a 3-second
+response timeout per `_client_lifecycle` request, launch retried up to 20 times only on `noRecordedShell`; rejected/timed-out registration can leave exit observation
+unknown); agy per-session MCP/hooks support (if any). The
+requested launch → running → done-ready → send → running test is not claimed:
+that feature is intentionally still unavailable.
+
+### Pane state follow-up: scope consolidation and pane_close (2026-12-04)
+
+Unit A (consistency of the uncommitted tree). The change now contains only:
+(1) agy launched with no MCP/settings arguments (goldens updated), and
+(2) client process exit tracking via the `--client-run` supervisor above.
+Reverted from the previous partial work, to be redone in the Codex
+turn-complete unit: the helper's `--client-notify` mode, the runtime
+`-c notify=[...]` rewrite in `--client-run`, the `done` lifecycle event,
+`FloatClientState.noteInput/refusal`, and the `liveNudgeRefusal` / `typeAndSubmit`
+edits. `pane_send_text` and every other readiness gate are back to
+`FloatClientAdapters.readinessRefusal(for:)` = `readiness_unavailable` for
+explicit non-Claude panes. `FloatCodexNotify.swift` and
+`FloatCodexNotifyTests.swift` are no longer referenced by the helper build or
+the app and were moved out of the worktree for the later unit. Other details:
+- The supervisor needs `FLOATTERM_PANE_ID`; without it, it now `execvp`s the
+  client unsupervised instead of refusing to launch (state stays `unknown`).
+- `panes_list` uses its single existing process-table scan for both Claude
+  liveness and client state. Only supervised panes (see review follow-up) show
+  the process state, `client`, `client_running` and null session IDs; custom,
+  unknown and standalone `gemini` panes keep `readiness_unavailable` as state.
+- Private `_client_lifecycle` socket requests require `.allowed` from the
+  unchanged peer check (kernel peer PID, exact bundled helper path, pane
+  ancestry, app-owned launch client) plus exact launch argv and supervisor
+  PID/start time. Claude/nil/custom panes never record lifecycle.
+- The `events_since` tool description (shared with Claude panes) was not
+  changed; `client_exited` is documented here only.
+- MCP mode of the helper rejects `tools/call` names starting with `_`, so the
+  private `_client_lifecycle` request is never reachable as a tool.
+
+Unit B (controller `pane_close` for Codex/agy). The live finding was
+`refused`, `readiness_unavailable`, `forceable: false` even with `force=true`:
+`FloatPaneCloseTools.run` returned early on `readinessRefusal`. That early return
+is removed. For explicit non-Claude panes `facts` uses only Floaterm's own
+evidence: the `FloatClientState` phase and whether the pane's recorded shell is
+back at its prompt (same `FloatShellRules` check as resume). Rule:
+(superseded by the review follow-up below: only a shell at its prompt closes
+without force; any recorded state alone is refused with `forceable: true`);
+`force=true` → close. The controller's own pane and unknown pane IDs stay unforceable.
+Claude hook state, session IDs and subagent counts are never read for these
+panes (`sessionID` in the result is null). Claude/nil panes take the unchanged
+branch. Automatic close (`FloatPaneAutoClose`) still skips non-Claude panes, and
+`pane_send_text` gating is untouched. Records are in memory: after an app
+restart a still-running client pane reads `unknown` (force needed).
+
+Tests (XCTest/Swift Testing sources only; not executed here — `xcrun swiftc
+-parse` passed on every changed Swift file, and the helper sources type-check):
+`FloatClientStateTests` (`testSupervisorBindingAndNormalExit`,
+`testAgyNoCompletionAndAbnormalExit`,
+`testImmediateSpawnFailureReportsExitWithoutChildObservation`,
+`testSpoofedPaneWrongExecutableAndOutsideAncestryAreRefused`,
+`testLiveClientWithoutChildObservationStaysUnknownAndOffIsSticky`,
+`testClaudeAndCustomPanesNeverRecordLifecycle`); `FloatPaneCloseTests`
+(`explicitClientStateAloneNeverClosesWithoutForce`,
+`explicitClientUnknownRunningQuestionNeedForce`,
+`explicitClientRefusalNamesStateAndNeverReadiness`,
+`explicitClientShellAtPromptClosesEvenWithStaleRunning`,
+`explicitClientBackgroundWorkStillNeedsForce`,
+`claudeFactsWithoutClientPhaseAreUnchanged`);
+`FloatClientAutomationRuntimeTests/testRuntimeNonClaudePaneCloseIsForceableNotReadinessRefused`.
+**UNVERIFIED live:** supervisor terminal/signal behaviour, `client_exited`
+delivery, and an actual controller pane_close of a Codex and an agy pane
+(expected: refused forceable while running; closed with `force=true`).
+
+#### Review follow-up (2026-12-04)
+
+- **Supervised scope.** `FloatClientAdapters.supervisedProgram(_:)` is the single
+  test of "app-launched under `--client-run`": `.codex`, or `.gemini` whose
+  program choice (`LaunchAdapter.geminiProgram`, shared with the launch renderer)
+  is `agy`. pane_close and panes_list use the new path only for these; every
+  other non-Claude pane keeps the old behavior (unforceable `readiness_unavailable`).
+- **pane_close rule.** Recorded state alone never closes a pane without force,
+  `off` included: after a supervised client exits, a client started by hand (or
+  a launch whose argv no longer matches and is refused) would still read `off`.
+  Without force a supervised pane closes only when its recorded shell is back at
+  its prompt with no children, and `FloatBackgroundWork.paneHasBackgroundShells`
+  (the panes_list `busy` source) is false. That function only inspects Claude
+  process children, so for Codex/agy panes it currently always reports false.
+- **Fresh record.** A newly verified `launch` after `off` replaces the record
+  (new supervisor PID/start time, no child); the old generation can no longer
+  report. A live, not-yet-off supervisor still blocks a second launch.
+- **Record cleanup.** pane_close forgets the pane's record after closing;
+  panes_list prunes records whose pane surface no longer exists.
+- **Supervisor signals (UNVERIFIED live).** SIGINT/SIGQUIT/SIGTSTP stay default
+  through registration and are ignored only just before `posix_spawnp` (the
+  client gets them back as default). SIGTERM/SIGHUP to the supervisor are
+  forwarded to the client (held if they arrive before the spawn returns) and the
+  supervisor keeps waiting so the exit is reported. `waitpid` uses `WUNTRACED`:
+  when the client stops (Ctrl-Z or its own `SIGTSTP`), the supervisor stops
+  itself with SIGSTOP so the shell takes the terminal back, then sends SIGCONT
+  to the client when it is resumed.
+- **Stale test fixed.** `FloatClientAutomationRuntimeTests.testRuntimeMobileAnswerPromptAndSwitchAccountRefuseBeforeEffects`
+  expected Claude panes without a session to reach the account switcher. Commit
+  cb94a60 (an ancestor of this branch's base) added
+  `FloatMobileLiveCommands.switchAccountRefusal`, so such panes now refuse with
+  `Claude 세션이 있는 패널만 계정을 바꿀 수 있어` first. This change did not
+  touch that path, and Codex still refuses with `readiness_unavailable` first.
+  The test now asserts the session refusal, then gives the pane a session and
+  asserts the original switcher refusal.
+
+Tests added/changed: `FloatClientStateTests/testRelaunchAfterOffStartsFreshRecord`,
+`testLiveSupervisorBlocksSecondLaunchUntilOff`, `testForgetAndPruneDropClosedPaneRecords`;
+`FloatClientTests/testSupervisedProgramMatchesLaunchWrapping`;
+`FloatPaneCloseTests` `explicitClientStateAloneNeverClosesWithoutForce` (replaces
+`explicitClientDoneIdleOffAndShellCloseWithoutForce`),
+`explicitClientShellAtPromptClosesWithoutForce`,
+`explicitClientBackgroundWorkStillNeedsForce` (now at the prompt);
+`FloatClientAutomationRuntimeTests/testRuntimeNonClaudePaneCloseIsForceableNotReadinessRefused`
+(Codex forceable; custom keeps the old refusal even with force);
+`FloatClientAutomationRuntimeTests/testRuntimeMobileAnswerPromptAndSwitchAccountRefuseBeforeEffects`.
+Only `xcrun swiftc -parse` (all changed Swift files) and helper `-typecheck` were run.
+
 ## Incremental implementation plan
 
 Each step is a separate reviewable change; no step requires completing later adapters. All tests use synthetic/sanitized fixtures and temporary roots. Future macOS tests run through `float/xctest.sh -only-testing:GhosttyTests/<Suite>`; no tests or builds were run for this document.
@@ -232,13 +417,13 @@ Each step is a separate reviewable change; no step requires completing later ada
 | Step | Small deliverable | Independent acceptance / tests to add |
 |---|---|---|
 | 1 | Optional client discriminator and capabilities, no behavior changes | New FloatClientTests: old preset/layout decoding, exact legacy round-trip commands, unknown client preservation; existing FloatLayoutTests |
-| 2 | Adapter dispatch with Claude delegating to existing functions | Golden launch/environment bytes across default/designated/token/resume cases; FloatTests, FloatPaneOpenTests, FloatResumePlanTests; confirm legacy arbitrary presets unchanged |
+| 2 | Original adapter dispatch retained. Pane-state follow-up PARTIAL: supervisor/process exit implemented; verified completion/readiness/send NOT IMPLEMENTED | Golden launch/environment bytes across default/designated/token/resume cases; FloatTests, FloatPaneOpenTests, FloatResumePlanTests; confirm legacy arbitrary presets unchanged |
 | 3 | Explicit Codex/Gemini/custom launch configuration; preset/default-client and onboarding UI | Arg quoting, missing executable, inherited-env isolation, per-pane persistence; UI render, onboarding without Claude, and layout restore checks; Gemini options remain disabled until help verified |
 | 3b | Gemini adapter via the installed Antigravity CLI (`agy`): interactive pane launch, and `agy -p --output-format json` headless jobs. Gemini CLI (`gemini`) stays UNVERIFIED until installed | Help/version recorded first; argv quoting; no Claude env; headless result decoding from fake fixtures; shell tool denial reported as blocked, never bypassed (no `--dangerously-skip-permissions`) |
 | 4 | Implemented: bounded controller-only Codex exec jobs without pane MCP; macOS XCTest run pending. Local help: codex-cli 0.173.0; event schema UNVERIFIED, decoded defensively | Fake executable/event fixtures: stdin, output cap, split/malformed JSONL, stderr, nonzero exit, deadline/cancel, concurrency and no duplicate retries; caller authorization and cwd validation |
 | 4b | Step 4c: browse-only `--approve-for-me` routes approvals through automatic review with explicit `-s workspace-write`; code argv unchanged. Safety preamble also forbids entering card numbers. Snapshot `approvals` retains bounded, redacted verbatim JSONL events, newest kept; `approval_count` counts detected events; code jobs return empty/zero. Defensive nested type/decision detection on stdout and stderr; complete lines only, at most 256 records within the output byte cap. Existing overlong-line omission applies before detection (omitted lines cannot be counted); refusals retain `blocked` / `approval_required` and the human-pane alternative. No bypass flags or config overrides | LOCAL: maintainer verified Codex CLI 0.173.0 `exec --help`; fake-executable tests added. UNVERIFIED: exact approval event names/schema, actual browser round trip and runtime preamble compliance; macOS tests await maintainer execution. This supersedes the step-4b no-auto-review decision below |
-| 5 | Implemented per-launch MCP overrides: Codex `-c` / `--no-daemon`, Antigravity `--settings`; no user config writes. Existing temporary-home registration utility retained, not called by pane launches | Golden argv/quoting/env fixtures added. Local help + agy bundled stdio schema inspected; agy settings consumption and live helper env/topology UNVERIFIED |
-| 6 | Implemented kernel peer PID + exact bundled helper + recorded shell PID/start ancestry for app-owned Codex/Gemini launches. Custom/unknown refused; Claude auth unchanged. All readiness/automation gates remain unchanged | Existing refusal fixtures updated to paired verified-binding allow / spoof, wrong pane, PID reuse, unrelated/daemon, wrong helper denials. Real browser/todo/note round trips and XCTest execution UNVERIFIED |
+| 5 | Implemented per-launch MCP overrides: Codex `-c` / `--no-daemon`, Antigravity automatic MCP disabled after live settings rejection; no user config writes. Existing temporary-home registration utility retained, not called by pane launches | Golden argv/quoting/env fixtures added. Local help + agy bundled stdio schema inspected; agy MCP unavailable after live settings rejection; supervisor/live helper env/topology UNVERIFIED |
+| 6 | Implemented kernel peer PID + exact bundled helper + recorded shell PID/start ancestry for app-owned Codex/Gemini launches. Custom/unknown refused; Claude auth unchanged. Readiness/automation gates remain fail-closed; panes_list adds process-only state | Existing refusal fixtures updated to paired verified-binding allow / spoof, wrong pane, PID reuse, unrelated/daemon, wrong helper denials. Real browser/todo/note round trips and XCTest execution UNVERIFIED |
 | 7 | UNVERIFIED: exact Codex pane/session binding. Restore retains the existing fresh `codex` launch; no resume metadata or behavior added. Controller send stays refused with `readiness_unavailable` (step 6 unchanged) | Added FloatClientTests regression for a saved Codex layout without a session ID: fresh launch with per-launch MCP configuration, layout round-trip, stale Claude status ignored and readiness gates retained. Existing legacy layout, FloatResumePlanTests and FloatPaneOpenTests remain unchanged; XCTest execution pending |
 | 8 | Gemini (`agy`) code exec implemented; local help verified at 1.5.23; Gemini CLI (`gemini`) remains UNVERIFIED and unsupported for jobs | Fake-executable tests added for argv, empty stdin, secret environment isolation, JSON, malformed output and refusals. Runtime JSON schema, authentication, approval semantics, MCP/profile isolation and ancestry remain UNVERIFIED; no live jobs run. |
 | 9 | Step 9b implemented: finished Codex exec jobs feed their own 0.173.0 rollout by thread_id into memory as controller prompt + agent final reply (peer). Interactive Codex panes, automatic scanning of other rollouts, other versions, Gemini, hooks/context injection and tokens remain UNVERIFIED/not done; Swift XCTest execution pending | Memory clean/live tests for user/tool/final events, controller versus owner provenance, redaction, partial writes, compaction and dedup; hook install/uninstall preserves foreign settings and instructions |
@@ -314,7 +499,8 @@ wrong pane, shell PID reuse and daemon ancestry breaks. Claude fixtures are reta
 No verified interactive turn/idle signal was found in these help outputs. The
 capability gate reports `readiness_unavailable` and blocks controller send, close,
 auto-close and unattended updates for explicit non-Claude panes, including forced
-close/update. Human-confirmed updates retain their existing path. Claude and
+close/update. (Controller pane_close superseded by the 2026-12-04 follow-up below;
+auto-close and updates unchanged.) Human-confirmed updates retain their existing path. Claude and
 legacy nil-client gates retain their existing decisions.
 
 **UNVERIFIED:** full target compilation, XCTest execution, actual MCP process
@@ -403,7 +589,7 @@ re-resolves the role and checks the actual pane before consuming the slot.
 |---|---|---|---|
 | MCP dispatch (including browser/controller tools) | Verified peer binding required; blanket Codex/agy refusal superseded by 2026-12-04 pane MCP implementation | `F/Browser/FloatControlServer.swift`; `F/FloatProcessTable.swift` | Live transport validation; individual readiness-dependent tools still refuse |
 | Controller send / idle nudges / panes_list state | Already gated | `F/FloatController.swift:755`; `F/FloatController.swift:366` | — |
-| Close, including force; automatic close | Already gated | `F/FloatPaneClose.swift:66`; `F/FloatPaneAutoClose.swift:132` | — |
+| Close, including force; automatic close | Controller pane_close: process-state rule since 2026-12-04 follow-up (unknown/running need force). Automatic close: still gated | `F/FloatPaneClose.swift`; `F/FloatPaneAutoClose.swift:132` | — |
 | Unattended update, including forced/quiet/scheduled apply | Already gated | `F/FloatUpdater.swift:130` | — |
 | schedule_add: caller, explicit pane and current role holder; refusal precedes store.add/event | Gated now | `F/FloatSchedule.swift:219` | Verified readiness and role-to-pane launch binding at registration and delivery. |
 | Scheduled send and delivery-slot reservation | Already gated | `F/FloatSchedule.swift:314` | —; the slot is updated only after the live gate. |

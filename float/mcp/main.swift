@@ -345,7 +345,7 @@ func callFloatTerm(tool: String, args: [String: Any]) -> [String: Any] {
     var noSigPipe: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     // Never hang Claude's MCP connection if FloatTerm stops answering.
-    let waitMs = (args["timeout_ms"] as? Int ?? 15_000) + 30_000
+    let waitMs = tool == "_client_lifecycle" ? 3_000 : (args["timeout_ms"] as? Int ?? 15_000) + 30_000
     var timeout = timeval(tv_sec: waitMs / 1000, tv_usec: 0)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -414,6 +414,10 @@ func handle(_ message: [String: Any]) {
         result(id, ["tools": paneID.isEmpty ? [] : tools])
     case "tools/call":
         let name = params["name"] as? String ?? ""
+        // Private socket requests (leading underscore) are never reachable as MCP tools.
+        guard !name.hasPrefix("_") else {
+            return result(id, ["content": [["type": "text", "text": "unknown tool: \(name)"]], "isError": true])
+        }
         var args = params["arguments"] as? [String: Any] ?? [:]
         // The socket wait follows timeout_ms; a reply wait defaults to 2 minutes, at most 10.
         if name == "browser_owner_reply" || name == "assistant_confirm" {
@@ -432,6 +436,95 @@ func handle(_ message: [String: Any]) {
     default:
         failure(id, -32601, "method not found: \(method)")
     }
+}
+
+// Lifecycle mode never exposes a public MCP tool or forwards response text.
+let lifecycleArguments = Array(CommandLine.arguments.dropFirst())
+if lifecycleArguments.first == "--client-run" {
+    let command = Array(lifecycleArguments.dropFirst())
+    guard !command.isEmpty else { exit(1) }
+    if paneID.isEmpty {
+        // No pane identity: run the client unsupervised rather than refusing to launch it.
+        let strings = command.map { strdup($0) }
+        var argv = strings + [nil]
+        command[0].withCString { path in _ = execvp(path, &argv) }
+        exit(127)
+    }
+    // Root capture can trail the first shell command by one poll. Retry only that
+    // explicit transient refusal; never weaken authentication or retry arbitrary failures.
+    for _ in 0..<20 {
+        let registration = callFloatTerm(tool: "_client_lifecycle", args: ["event": "launch"])
+        if registration["retry"] as? Bool != true { break }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    // Keep the pane's foreground process group and inherited terminal descriptors.
+    // Signals the supervisor ignores or forwards are reset to default in the client.
+    let forwarded: [Int32] = [SIGTERM, SIGHUP]
+    var attributes: posix_spawnattr_t?
+    posix_spawnattr_init(&attributes)
+    var defaults = sigset_t()
+    sigemptyset(&defaults)
+    for number in [SIGINT, SIGQUIT, SIGTSTP] + forwarded { sigaddset(&defaults, number) }
+    posix_spawnattr_setsigdefault(&attributes, &defaults)
+    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF))
+    let strings = command.map { strdup($0) }
+    defer { strings.forEach { free($0) }; posix_spawnattr_destroy(&attributes) }
+    var argv = strings + [nil]
+    // SIGTERM/SIGHUP reaching the supervisor go to the client; the supervisor keeps
+    // waiting so the exit is still reported. A signal before the spawn returns is held.
+    let forwardLock = NSLock()
+    var forwardChild: pid_t = 0
+    var forwardPending: Int32 = 0
+    let forwardSources = forwarded.map { number -> DispatchSourceSignal in
+        let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
+        source.setEventHandler {
+            forwardLock.lock()
+            if forwardChild > 0 { kill(forwardChild, number) } else { forwardPending = number }
+            forwardLock.unlock()
+        }
+        return source
+    }
+    // Terminal interrupt/quit/suspend stay default until the client is about to start.
+    // The client gets the terminal's own signals (same process group); the supervisor
+    // follows a client stop below instead of being stopped by the terminal itself.
+    for number in [SIGINT, SIGQUIT, SIGTSTP] + forwarded { signal(number, SIG_IGN) }
+    forwardSources.forEach { $0.resume() }
+    var pid: pid_t = 0
+    let error = command[0].withCString { path in
+        posix_spawnp(&pid, path, nil, &attributes, &argv, environ)
+    }
+    guard error == 0 else {
+        _ = callFloatTerm(tool: "_client_lifecycle", args: ["event": "exited", "exit_code": 127, "signal": 0])
+        exit(127)
+    }
+    forwardLock.lock()
+    forwardChild = pid
+    if forwardPending != 0 { kill(pid, forwardPending) }
+    forwardLock.unlock()
+    _ = callFloatTerm(tool: "_client_lifecycle", args: ["event": "started", "pid": pid])
+    var status: Int32 = 0
+    while true {
+        let waited = waitpid(pid, &status, WUNTRACED)
+        if waited < 0 {
+            if errno == EINTR { continue }
+            exit(1)
+        }
+        // Darwin wait status: 0x7f in the low seven bits means stopped.
+        if status & 0x7f == 0x7f {
+            // The client stopped (Ctrl-Z or its own SIGTSTP). Stop the supervisor too so the
+            // shell sees the job stopped and takes the terminal back; on fg, continue the client.
+            kill(getpid(), SIGSTOP)
+            kill(pid, SIGCONT)
+            continue
+        }
+        break
+    }
+    // Low seven bits are the terminating signal, high byte the exit code.
+    let signalNumber = status & 0x7f
+    let code = (status >> 8) & 0xff
+    _ = callFloatTerm(tool: "_client_lifecycle", args: ["event": "exited", "exit_code": code,
+        "signal": signalNumber, "unexpected": signalNumber != 0 || code != 0])
+    exit(signalNumber == 0 ? code : 128 + signalNumber)
 }
 
 while let line = readLine(strippingNewline: true) {
