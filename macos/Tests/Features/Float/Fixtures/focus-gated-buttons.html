@@ -1,0 +1,73 @@
+<!doctype html>
+<!--
+  Manual check page for tool clicks in the pane browser (not run in CI).
+  Open it in the pane browser (file URL), keep the window inactive, and drive it with
+  browser_click / browser_click_at. Each button starts disabled and turns on only when:
+    A: a trusted mousemove reached the page (clickjacking-style guard)
+    B: document.hasFocus() is true
+    C: a trusted keydown reached the page
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Focus-gated buttons</title>
+<style>
+  body { font: 14px -apple-system, sans-serif; margin: 24px; }
+  button { width: 220px; height: 44px; margin: 8px 0; font-size: 14px; display: block; }
+  button:disabled { opacity: .45; }
+  table { border-collapse: collapse; margin-top: 16px; }
+  td { padding: 3px 10px; border-bottom: 1px solid #ddd; }
+  td:first-child { color: #666; }
+</style>
+</head>
+<body>
+<button id="a" disabled>A: after trusted mousemove</button>
+<button id="b" disabled>B: while document.hasFocus()</button>
+<button id="c" disabled>C: after trusted keydown</button>
+<table>
+  <tr><td>hasFocus</td><td id="focus"></td></tr>
+  <tr><td>visibilityState</td><td id="visibility"></td></tr>
+  <tr><td>last event</td><td id="last"></td></tr>
+  <tr><td>clicks A / B / C</td><td id="clicks">0 / 0 / 0</td></tr>
+</table>
+<script>
+  const a = document.getElementById('a');
+  const b = document.getElementById('b');
+  const c = document.getElementById('c');
+  const counts = { a: 0, b: 0, c: 0 };
+  window.focusFixture = { counts, events: [] };
+
+  function render() {
+    const focused = document.hasFocus();
+    b.disabled = !focused;
+    document.getElementById('focus').textContent = String(focused);
+    document.getElementById('visibility').textContent = document.visibilityState;
+    document.getElementById('clicks').textContent = counts.a + ' / ' + counts.b + ' / ' + counts.c;
+  }
+
+  function note(e) {
+    const entry = { type: e.type, isTrusted: e.isTrusted, buttons: e.buttons === undefined ? '-' : e.buttons };
+    window.focusFixture.events.push(entry);
+    document.getElementById('last').textContent =
+      entry.type + ' isTrusted=' + entry.isTrusted + ' buttons=' + entry.buttons;
+    render();
+  }
+
+  document.addEventListener('mousemove', e => { if (e.isTrusted) a.disabled = false; note(e); });
+  document.addEventListener('keydown', e => { if (e.isTrusted) c.disabled = false; note(e); });
+  for (const type of ['pointermove', 'mousedown', 'mouseup', 'click', 'focus', 'blur']) {
+    document.addEventListener(type, note, true);
+  }
+  window.addEventListener('focus', render);
+  window.addEventListener('blur', render);
+  document.addEventListener('visibilitychange', render);
+
+  a.addEventListener('click', () => { counts.a++; render(); });
+  b.addEventListener('click', () => { counts.b++; render(); });
+  c.addEventListener('click', () => { counts.c++; render(); });
+
+  render();
+  setInterval(render, 250);
+</script>
+</body>
+</html>

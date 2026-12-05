@@ -1140,9 +1140,485 @@ private final class WindowPage {
         }
     }
 
+    func toolClick(at point: CGPoint) async -> Bool {
+        await withCheckedContinuation { continuation in
+            view.sendToolClick(at: point) { continuation.resume(returning: $0 == .sent) }
+        }
+    }
+
     func close() {
         window.orderOut(nil)
         window.close()
+    }
+}
+
+/// A window that could become key, so "never made key" means something; counts every time it does.
+private final class KeyCountingWindow: NSWindow {
+    var becameKey = 0
+    override var canBecomeKey: Bool { true }
+    override func becomeKey() {
+        becameKey += 1
+        super.becomeKey()
+    }
+}
+
+/// One tool mouse event as the view saw it.
+private struct SeenToolEvent: Equatable {
+    let type: NSEvent.EventType
+    let point: CGPoint
+    let window: Int
+    let at: TimeInterval
+}
+
+/// A tool-driven FloatBrowserModel in an off-screen, key-capable window, with a stand-in terminal
+/// holding keyboard focus and every tool mouse event recorded (FloatWebView.onToolMouseEvent).
+@MainActor
+private final class ToolClickPage {
+    let slot: FloatBrowserSlot
+    let model: FloatBrowserModel
+    let view: FloatWebView
+    let window = KeyCountingWindow(contentRect: NSRect(x: -4000, y: -4000, width: 800, height: 640),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+    let terminal = NSTextView(frame: NSRect(x: 0, y: 0, width: 800, height: 40))
+    var seen: [SeenToolEvent] = []
+    var activations = 0
+    private var observer: NSObjectProtocol?
+
+    init(paneID: String = UUID().uuidString) {
+        slot = FloatBrowserSlot(paneID: paneID)
+        model = FloatBrowserModel(paneID: paneID, slot: slot, owner: .claude,
+                                  configuration: FloatBrowserModel.makeConfiguration(dataStore: .nonPersistent()))
+        view = model.webView as! FloatWebView
+        window.isReleasedWhenClosed = false
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 640))
+        view.frame = NSRect(x: 0, y: 40, width: 800, height: 600)
+        root.addSubview(view)
+        root.addSubview(terminal)
+        window.contentView = root
+        window.orderFrontRegardless()
+        window.makeFirstResponder(terminal)
+        view.onToolMouseEvent = { [weak self] event in
+            guard let self else { return }
+            let local = self.view.convert(event.locationInWindow, from: nil)
+            let topLeft = self.view.isFlipped ? local : CGPoint(x: local.x, y: self.view.bounds.height - local.y)
+            self.seen.append(.init(type: event.type, point: topLeft, window: event.windowNumber, at: ProcessInfo.processInfo.systemUptime))
+        }
+        observer = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.activations += 1 }
+        }
+    }
+
+    func load(_ html: String) async throws {
+        view.loadHTMLString(html, baseURL: URL(string: "https://example.test/"))
+        for _ in 0..<100 {
+            if !view.isLoading, try await page("document.readyState") as? String == "complete" { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    func page(_ expression: String) async throws -> Any? {
+        try await view.callAsyncJavaScript("return " + expression + ";", arguments: [:], in: nil, contentWorld: .page)
+    }
+
+    func toolClick(at point: CGPoint) async -> Bool {
+        await toolClickResult(at: point) == .sent
+    }
+
+    func toolClickResult(at point: CGPoint, expectedLabel: String? = nil) async -> FloatWebView.ToolClickResult {
+        await withCheckedContinuation { continuation in
+            view.sendToolClick(at: point, expectedLabel: expectedLabel) { continuation.resume(returning: $0) }
+        }
+    }
+
+    /// Two tool clicks started back to back, so their pauses overlap; results in call order.
+    func overlappingClicks(_ first: CGPoint, _ second: CGPoint) async -> [FloatWebView.ToolClickResult] {
+        await withCheckedContinuation { continuation in
+            var results: [Int: FloatWebView.ToolClickResult] = [:]
+            for (index, point) in [first, second].enumerated() {
+                view.sendToolClick(at: point) { result in
+                    results[index] = result
+                    if results.count == 2 { continuation.resume(returning: [results[0]!, results[1]!]) }
+                }
+            }
+        }
+    }
+
+    /// Runs `expression` in the tools-only JS world (where the click keeps its state).
+    func tools(_ expression: String) async throws -> Any? {
+        try await view.callAsyncJavaScript("return " + expression + ";", arguments: [:], in: nil, contentWorld: .defaultClient)
+    }
+
+    /// FloatBrowserControl.nativeClick: nil means "use the script click instead".
+    func nativeClick(_ selector: String, judged: FloatAssistantGuard.Judged? = nil) async -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError>? {
+        await withCheckedContinuation { continuation in
+            FloatBrowserControl.nativeClick(view, ["ref": "", "selector": selector, "text": ""], judged: judged) {
+                continuation.resume(returning: $0.map { $0.map { .init(text: FloatTextCuts.finish($0.text), imagePath: $0.imagePath) } })
+            }
+        }
+    }
+
+    /// The old click without the arming drag: buttonless move, down, up, sent straight to the view.
+    func clickWithoutArm(at point: CGPoint) {
+        for type in [NSEvent.EventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+            let local = view.isFlipped ? point : CGPoint(x: point.x, y: view.bounds.height - point.y)
+            guard let event = NSEvent.mouseEvent(with: type, location: view.convert(local, to: nil), modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                 context: nil, eventNumber: 0, clickCount: type == .mouseMoved ? 0 : 1,
+                                                 pressure: type == .leftMouseDown ? 1 : 0) else { continue }
+            switch type {
+            case .mouseMoved: view.mouseMoved(with: event)
+            case .leftMouseDown: view.mouseDown(with: event)
+            default: view.mouseUp(with: event)
+            }
+        }
+    }
+
+    var downsOrUps: Int { seen.filter { $0.type == .leftMouseDown || $0.type == .leftMouseUp }.count }
+
+    /// Runs a page tool through the same entry as the MCP call (assistant guard first), with this
+    /// pane's role answered as `role` only while the guard reads it (synchronously, on entry).
+    func runTool(_ tool: String, args: [String: Any], role: String?) async -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+        await withCheckedContinuation { continuation in
+            let previous = FloatPaneRoleStore.automationRole
+            let paneID = model.paneID
+            FloatPaneRoleStore.automationRole = { $0 == paneID ? role : previous?($0) }
+            model.noteToolCall()
+            FloatBrowserControl.runPageTool(tool, model: model, args: args) { result in
+                continuation.resume(returning: result.map { .init(text: FloatTextCuts.finish($0.text), imagePath: $0.imagePath) })
+            }
+            FloatPaneRoleStore.automationRole = previous
+        }
+    }
+
+    func close() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        FloatAssistantGuard.automationConfigs[model.paneID.uppercased()] = nil
+        view.onToolMouseEvent = nil
+        view.onToolClickArmed = nil
+        window.orderOut(nil)
+        window.close()
+        model.tearDown()
+    }
+}
+
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct FloatBrowserToolClickArmTests {
+    /// Button A turns on only after a trusted mousemove, like a clickjacking-guarded "Authorize".
+    static let html = """
+    <!doctype html><html><body style="margin:0">
+    <button id="a" disabled style="position:absolute;left:100px;top:200px;width:160px;height:40px"
+      onclick="window.aClicks = (window.aClicks || 0) + 1">Authorize</button>
+    <button id="send" style="position:absolute;left:300px;top:200px;width:120px;height:40px"
+      onclick="window.sendClicks = (window.sendClicks || 0) + 1">Send</button>
+    <button id="buy" style="position:absolute;left:300px;top:300px;width:120px;height:40px"
+      onclick="window.buyClicks = (window.buyClicks || 0) + 1">Buy now</button>
+    <button id="del" style="position:absolute;left:300px;top:400px;width:120px;height:40px"
+      onclick="window.delClicks = (window.delClicks || 0) + 1">Delete</button>
+    <button id="open" style="position:absolute;left:500px;top:200px;width:120px;height:40px"
+      onclick="window.openClicks = (window.openClicks || 0) + 1">Open</button>
+    <button id="swap" style="position:absolute;left:100px;top:300px;width:160px;height:40px"
+      onclick="window.swapClicks = (window.swapClicks || 0) + 1">Swap</button>
+    <button id="flip" style="position:absolute;left:100px;top:400px;width:160px;height:40px"
+      onclick="window.flipClicks = (window.flipClicks || 0) + 1">Open later</button>
+    <span id="lbl" style="display:none">Keep</span>
+    <button id="named" aria-labelledby="lbl" style="position:absolute;left:500px;top:300px;width:120px;height:40px"
+      onclick="window.namedClicks = (window.namedClicks || 0) + 1">Go</button>
+    <script>
+    // Same node, new label on hover (like "Subscribed" turning into "Unsubscribe").
+    document.getElementById('flip').addEventListener('mousemove', e => { if (e.isTrusted) e.currentTarget.textContent = 'Delete'; });
+    // Same node and visible text, new accessible name.
+    document.getElementById('named').addEventListener('mousemove', e => { if (e.isTrusted) document.getElementById('lbl').textContent = 'Delete'; });
+    document.addEventListener('mousemove', e => { if (e.isTrusted) document.getElementById('a').disabled = false; });
+    // Replaced by a look-alike on the first trusted move: the element under the point changes in the pause.
+    document.getElementById('swap').addEventListener('mousemove', e => {
+      if (!e.isTrusted) return;
+      const twin = e.currentTarget.cloneNode(true);
+      twin.id = 'swap2';
+      e.currentTarget.replaceWith(twin);
+    }, { once: true });
+    </script>
+    </body></html>
+    """
+
+    /// Guarded buttons, each refused in `ask` mode without an approval.
+    static let guardedButtons: [(kind: FloatAssistant.Kind, selector: String, counter: String, point: CGPoint)] = [
+        (.send, "#send", "sendClicks", CGPoint(x: 360, y: 220)),
+        (.purchase, "#buy", "buyClicks", CGPoint(x: 360, y: 320)),
+        (.delete, "#del", "delClicks", CGPoint(x: 360, y: 420)),
+    ]
+
+    /// Fixed modes for the page's pane (never the user's config file): send, purchase and delete ask.
+    private static func injectModes(_ page: ToolClickPage) {
+        var config = FloatAssistant.Config.defaults
+        config.modes[.send] = .ask
+        config.modes[.purchase] = .ask
+        config.modes[.delete] = .ask
+        FloatAssistantGuard.automationConfigs[page.model.paneID.uppercased()] = config
+    }
+
+    @Test func dragArmsThenMoveDownUpAllAtTheTargetAfterAPause() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        let target = CGPoint(x: 180, y: 220)
+        let responder = page.window.firstResponder
+        let wasKey = page.window.isKeyWindow
+        let wasActive = NSApp.isActive
+        #expect(await page.toolClick(at: target))
+        #expect(page.seen.map(\.type) == [.leftMouseDragged, .mouseMoved, .leftMouseDown, .leftMouseUp])
+        for event in page.seen {
+            #expect(abs(event.point.x - target.x) < 0.5 && abs(event.point.y - target.y) < 0.5)
+            // An event for this window only, not a system (cursor-moving) event.
+            #expect(event.window == page.window.windowNumber)
+        }
+        if page.seen.count == 4 {
+            #expect(page.seen[1].at - page.seen[0].at >= page.view.toolClickSettle * 0.8)
+            #expect(page.seen[3].at - page.seen[1].at < page.view.toolClickSettle)
+        }
+        #expect(page.window.firstResponder === responder)
+        #expect(page.window.firstResponder === page.terminal)
+        #expect(page.window.isKeyWindow == wasKey)
+        #expect(page.window.becameKey == 0)
+        #expect(NSApp.isActive == wasActive)
+        #expect(page.activations == 0)
+    }
+
+    @Test func aButtonEnabledOnlyByATrustedMoveTakesTheToolClickInAnInactiveWindow() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        #expect(!page.window.isKeyWindow)
+        #expect(await page.toolClick(at: CGPoint(x: 180, y: 220)))
+        for _ in 0..<40 where try await page.page("window.aClicks === undefined") as? Bool == true {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(try await page.page("window.aClicks") as? Int == 1)
+        #expect(page.window.becameKey == 0)
+        #expect(page.window.firstResponder === page.terminal)
+    }
+
+    @Test func browserClickInAnAssistantPaneRefusesAGuardedLabelBeforeAnyMouseEvent() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        Self.injectModes(page)
+        try await page.load(Self.html)
+        for guarded in Self.guardedButtons {
+            let refused = await page.runTool("browser_click", args: ["selector": guarded.selector], role: "assistant")
+            guard case .failure(let error) = refused else { Issue.record("guarded \(guarded.kind) click went through: \(refused)"); continue }
+            #expect(error.message == FloatAssistant.refusalMessage(kind: guarded.kind, mode: .ask))
+            #expect(page.seen.isEmpty)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            #expect(page.seen.isEmpty)
+            #expect(try await page.page("window.\(guarded.counter) === undefined") as? Bool == true)
+        }
+
+        // Control: an unguarded label in the same pane does get the native click (the sink works).
+        let open = await page.runTool("browser_click", args: ["selector": "#open"], role: "assistant")
+        guard case .success = open else { Issue.record("unguarded click refused: \(open)"); return }
+        #expect(page.seen.first?.type == .leftMouseDragged)
+        #expect(page.seen.count == 4)
+    }
+
+    @Test func clickAtInAnAssistantPaneRefusesAGuardedLabelBeforeAnyMouseEvent() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        Self.injectModes(page)
+        try await page.load(Self.html)
+        page.view.screenshotScale = 1
+        for guarded in Self.guardedButtons {
+            let refused = await page.runTool("browser_click_at", args: ["x": guarded.point.x, "y": guarded.point.y], role: "assistant")
+            guard case .failure(let error) = refused else { Issue.record("guarded \(guarded.kind) click_at went through: \(refused)"); continue }
+            #expect(error.message == FloatAssistant.refusalMessage(kind: guarded.kind, mode: .ask))
+            #expect(page.seen.isEmpty)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            #expect(page.seen.isEmpty)
+            #expect(try await page.page("window.\(guarded.counter) === undefined") as? Bool == true)
+        }
+
+        let open = await page.runTool("browser_click_at", args: ["x": 560, "y": 220], role: "assistant")
+        guard case .success = open else { Issue.record("unguarded click_at refused: \(open)"); return }
+        #expect(page.seen.map(\.type) == [.leftMouseDragged, .mouseMoved, .leftMouseDown, .leftMouseUp])
+    }
+
+    /// Control: the old click (no arming drag) does not reach a move-gated button in an inactive window.
+    /// If this WebKit passes buttonless moves to an inactive page, the control does not apply: recorded
+    /// as a known issue with that reason instead of a failure.
+    @Test func withoutTheArmTheMoveGatedButtonStaysDisabled() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        #expect(!page.window.isKeyWindow)
+        page.clickWithoutArm(at: CGPoint(x: 180, y: 220))
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let enabled = try await page.page("!document.getElementById('a').disabled") as? Bool
+        let clicks = try await page.page("window.aClicks === undefined") as? Bool
+        withKnownIssue("this WebKit forwards buttonless moves to an inactive page; the no-arm control does not apply", isIntermittent: true) {
+            #expect(enabled == false)
+            #expect(clicks == true)
+        }
+    }
+
+    @Test func windowGoneDuringThePauseFailsWithoutAClickOrScriptFallback() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        page.view.onToolClickArmed = { [weak page] in page?.view.removeFromSuperview() }
+        let result = await page.nativeClick("#open")
+        guard case .failure(let error)? = result else { Issue.record("expected a failure (no script fallback), got \(String(describing: result))"); return }
+        #expect(error.message.contains("browser window closed"))
+        #expect(page.seen.map(\.type) == [.leftMouseDragged])
+        #expect(page.downsOrUps == 0)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        #expect(try await page.page("window.openClicks === undefined") as? Bool == true)
+    }
+
+    @Test func navigationDuringThePauseFailsWithoutDownOrUp() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        page.view.toolClickSettle = 1
+        page.view.onToolClickArmed = { [weak page] in
+            page?.view.loadHTMLString("<!doctype html><p>moved</p>", baseURL: URL(string: "https://other.test/"))
+        }
+        let result = await page.toolClickResult(at: CGPoint(x: 560, y: 220))
+        guard case .aborted = result else { Issue.record("expected aborted, got \(result)"); return }
+        #expect(page.seen.map(\.type) == [.leftMouseDragged])
+        #expect(page.downsOrUps == 0)
+    }
+
+    @Test func elementChangeDuringThePauseFailsWithoutDownOrUpOrScriptFallback() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        let result = await page.nativeClick("#swap")
+        guard case .failure(let error)? = result else { Issue.record("expected a failure (no script fallback), got \(String(describing: result))"); return }
+        #expect(error.message.contains("another element"))
+        #expect(page.downsOrUps == 0)
+        try await Task.sleep(nanoseconds: 500_000_000)
+        #expect(try await page.page("document.getElementById('swap2') !== null") as? Bool == true)
+        #expect(try await page.page("window.swapClicks === undefined") as? Bool == true)
+    }
+
+    @Test func focusAPersonMovesDuringThePauseIsKept() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        let other = NSTextView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        page.window.contentView?.addSubview(other)
+        page.view.onToolClickArmed = { [weak page] in _ = page?.window.makeFirstResponder(other) }
+        #expect(await page.toolClick(at: CGPoint(x: 560, y: 220)))
+        #expect(page.window.firstResponder === other)
+        #expect(page.window.becameKey == 0)
+    }
+
+    @Test func labelThatTurnsIntoAGuardedOneOnHoverIsNotClickedInAnAssistantPane() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        Self.injectModes(page)
+        try await page.load(Self.html)
+        let result = await page.runTool("browser_click", args: ["selector": "#flip"], role: "assistant")
+        guard case .failure(let error) = result else { Issue.record("expected a failure, got \(result)"); return }
+        #expect(error.message.contains("label changed"))
+        #expect(page.seen.map(\.type) == [.leftMouseDragged])
+        #expect(page.downsOrUps == 0)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        #expect(try await page.page("document.getElementById('flip').textContent") as? String == "Delete")
+        #expect(try await page.page("window.flipClicks === undefined") as? Bool == true)
+    }
+
+    @Test func labelChangeOnHoverAbortsClickAtToo() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        Self.injectModes(page)
+        try await page.load(Self.html)
+        page.view.screenshotScale = 1
+        let result = await page.runTool("browser_click_at", args: ["x": 180, "y": 420], role: "assistant")
+        guard case .failure(let error) = result else { Issue.record("expected a failure, got \(result)"); return }
+        #expect(error.message.contains("label changed"))
+        #expect(page.downsOrUps == 0)
+        #expect(try await page.page("window.flipClicks === undefined") as? Bool == true)
+    }
+
+    @Test func accessibleNameChangeOnHoverAborts() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        let result = await page.toolClickResult(at: CGPoint(x: 560, y: 320))
+        #expect(result == .aborted("the label changed before the click"))
+        #expect(page.downsOrUps == 0)
+        #expect(try await page.page("window.namedClicks === undefined") as? Bool == true)
+    }
+
+    @Test func resizeDuringThePauseAborts() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        page.view.onToolClickArmed = { [weak page] in page?.view.setFrameSize(NSSize(width: 700, height: 600)) }
+        let result = await page.toolClickResult(at: CGPoint(x: 560, y: 220))
+        #expect(result == .aborted("the browser was resized before the click"))
+        #expect(page.downsOrUps == 0)
+        #expect(try await page.page("window.openClicks === undefined") as? Bool == true)
+    }
+
+    @Test func clickAtRefusesAPointThatNoLongerReadsAsTheGuardJudged() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        let refused = await page.toolClickResult(at: CGPoint(x: 560, y: 220), expectedLabel: "Not this")
+        #expect(refused == .aborted("not what the assistant guard checked at that point"))
+        // Refused before the arming drag.
+        #expect(page.seen.isEmpty)
+        #expect(await page.toolClickResult(at: CGPoint(x: 560, y: 220), expectedLabel: "Open") == .sent)
+    }
+
+    @Test func browserClickRefusesAnElementOtherThanTheJudgedOne() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        _ = try await page.tools("(window.__floatJudged = new Map([['k1', document.getElementById('send')], ['k2', document.getElementById('open')]])).size")
+        // The guard judged #send, the click found #open: refused, and not handed to the script click.
+        let other = await page.nativeClick("#open", judged: .init(label: "Open", elementKey: "k1"))
+        guard case .failure(let error)? = other else { Issue.record("expected a failure, got \(String(describing: other))"); return }
+        #expect(error.message.contains("assistant guard"))
+        // Right element, but it reads differently from what was judged.
+        let relabeled = await page.nativeClick("#open", judged: .init(label: "Opened", elementKey: "k2"))
+        guard case .failure? = relabeled else { Issue.record("expected a failure, got \(String(describing: relabeled))"); return }
+        #expect(page.seen.isEmpty)
+        let same = await page.nativeClick("#open", judged: .init(label: "Open", elementKey: "k2"))
+        guard case .success? = same else { Issue.record("expected the click, got \(String(describing: same))"); return }
+        #expect(page.downsOrUps == 2)
+    }
+
+    @Test func overlappingClicksEachCheckTheirOwnTarget() async throws {
+        let page = ToolClickPage()
+        defer { page.close() }
+        try await page.load(Self.html)
+        let results = await page.overlappingClicks(CGPoint(x: 560, y: 220), CGPoint(x: 360, y: 220))
+        #expect(results == [.sent, .sent])
+        #expect(page.seen.map(\.type).prefix(2) == [.leftMouseDragged, .leftMouseDragged])
+        for _ in 0..<40 where try await page.page("window.sendClicks === undefined") as? Bool == true {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(try await page.page("window.openClicks") as? Int == 1)
+        #expect(try await page.page("window.sendClicks") as? Int == 1)
+        // Every entry was used up by its own check.
+        #expect(try await page.tools("window.__floatToolArms.size") as? Int == 0)
+    }
+
+    /// The tool click never moves the person's cursor or reroutes through the window/app event queue.
+    @Test(.needsSourceTree) func toolClickPostsNoSystemEventsAndTakesNoFocus() throws {
+        let banned = ["CGWarpMouseCursorPosition", "CGDisplayMoveCursorToPoint", "CGAssociateMouseAndMouseCursorPosition",
+                      ".post(tap:", "CGEventPost", "postEvent(", "sendEvent(", "makeKey(", "makeKeyAndOrderFront(",
+                      "NSApp.activate", "activate(ignoringOtherApps:", "NSRunningApplication"]
+        let model = try String(contentsOf: try FloatTestSource.url("macos/Sources/Features/Float/Browser/FloatBrowserModel.swift"), encoding: .utf8)
+        let start = try #require(model.range(of: "final class FloatWebView: WKWebView {"))
+        let webView = String(model[start.lowerBound...])
+        let control = try String(contentsOf: try FloatTestSource.url("macos/Sources/Features/Float/Browser/FloatBrowserControl.swift"), encoding: .utf8)
+        for token in banned {
+            #expect(!webView.contains(token), "FloatWebView must not use \(token)")
+            #expect(!control.contains(token), "FloatBrowserControl must not use \(token)")
+        }
     }
 }
 
@@ -1194,7 +1670,7 @@ struct FloatBrowserNativeClickTests {
         page.view.screenshotScale = 2
         let point = try #require(page.view.viewPoint(screenshotX: 1200, y: 800))
         #expect(point == CGPoint(x: 600, y: 400))
-        #expect(page.view.sendToolClick(at: point))
+        #expect(await page.toolClick(at: point))
         for _ in 0..<40 where try await page.page("window.framed === undefined") as? Bool == true {
             try await Task.sleep(nanoseconds: 50_000_000)
         }

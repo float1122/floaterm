@@ -700,20 +700,164 @@ final class FloatWebView: WKWebView {
         super.keyDown(with: event)
     }
 
+    /// Pause between the pointer-arming drag and the click (sendToolClick).
+    static let defaultToolClickSettle: TimeInterval = 0.08
+
+    #if DEBUG
+    /// Test hook: sees each tool mouse event right before it goes to WebKit.
+    var onToolMouseEvent: ((NSEvent) -> Void)?
+    /// Test hook: runs right after the arming drag, before the pause.
+    var onToolClickArmed: (() -> Void)?
+    /// Test override of `defaultToolClickSettle`.
+    var toolClickSettle = FloatWebView.defaultToolClickSettle
+    #else
+    private var toolClickSettle: TimeInterval { Self.defaultToolClickSettle }
+    #endif
+
+    enum ToolClickResult: Equatable {
+        case sent
+        /// No window when the click was asked for: nothing was sent, a script click may stand in.
+        case noWindow
+        /// Stopped after the arming drag (window gone, page moved, target changed): no click was
+        /// sent, and no script click may stand in (it could land on a different page or element).
+        case aborted(String)
+    }
+
+    /// Tools-world (.defaultClient) scripts: the page cannot read or replace what they keep. Each click keeps
+    /// its own entry (`armKey`: this view's ID plus a per-call nonce), so overlapping clicks never check
+    /// against each other. Labels and names stay in the page; only a verdict word comes back.
+    private enum ArmScripts {
+        static let hit = FloatAssistantGuard.Scripts.helpers + """
+        const s = window.innerWidth / viewWidth;
+        const x = px * s, y = py * s;
+        let n = document.elementFromPoint(x, y);
+        while (n && n.shadowRoot) {
+          const inner = n.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === n) break;
+          n = inner;
+        }
+        // The accessible name parts the guard and assistive tech read, besides the visible text.
+        const agName = c => {
+          if (!c || !c.getAttribute) return '';
+          const by = (c.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
+            .map(id => { const r = document.getElementById(id); return r ? String(r.textContent || '') : ''; });
+          const secret = c.tagName === 'INPUT' && (c.type || '').toLowerCase() === 'password';
+          return JSON.stringify([c.getAttribute('aria-label'), by, c.getAttribute('title'), c.getAttribute('alt'),
+                                 secret ? '' : String(c.value === undefined ? '' : c.value), String(c.textContent || '')]);
+        };
+        const arms = window.__floatToolArms || (window.__floatToolArms = new Map());
+        """
+        /// Keeps the element at the point with its label and name; `expectedLabel` (the guard's) must match.
+        static let mark = hit + """
+        if (!n) return 'none';
+        const c = agControl(n);
+        const label = agText(c).slice(0, 1000);
+        if (expectedLabel !== null && label !== expectedLabel) return 'judged';
+        // Entries of clicks aborted before their check are dropped in bulk.
+        if (arms.size > 50) arms.clear();
+        arms.set(armKey, { n, label, name: agName(c) });
+        return 'ok';
+        """
+        /// Same element, same label, same name as at `mark`; the entry is used up.
+        static let check = hit + """
+        const arm = arms.get(armKey);
+        arms.delete(armKey);
+        if (!arm || !n || n !== arm.n) return 'element';
+        const c = agControl(n);
+        if (agText(c).slice(0, 1000) !== arm.label || agName(c) !== arm.name) return 'label';
+        return 'ok';
+        """
+    }
+
+    /// Prefix of this view's arm keys (ArmScripts).
+    private let toolArmID = UUID().uuidString
+
     /// Sends a left click at `point` (view coordinates, top-left origin) straight to
     /// WebKit, so the page sees a trusted click (isTrusted, user activation). Not
     /// counted as user input, and keyboard focus stays where it was (the terminal).
-    /// False without a window: the caller falls back to a script click.
-    func sendToolClick(at point: CGPoint) -> Bool {
-        guard let window, let move = toolMouseEvent(.mouseMoved, at: point),
-              let down = toolMouseEvent(.leftMouseDown, at: point),
-              let up = toolMouseEvent(.leftMouseUp, at: point) else { return false }
+    ///
+    /// Some sites keep sensitive buttons disabled until a trusted pointer move
+    /// (clickjacking defense). WebKit does not pass a buttonless move to the page
+    /// while the window is not key, so one button-pressed move (leftMouseDragged)
+    /// goes first, then the move/down/up click after the settle pause. The click is
+    /// dropped (`.aborted`) when, by then, the window is gone, the view was resized,
+    /// the page navigated, or the element under the point changed or reads differently
+    /// (visible text or accessible name). With `expectedLabel` (what the assistant
+    /// guard judged there) a different label at the point is refused before any event.
+    /// The events go to this view only: the window is never made key, the app is never
+    /// activated, and the system cursor does not move. Focus changes made by the events
+    /// are undone; focus changes a person makes during the pause are kept.
+    func sendToolClick(at point: CGPoint, expectedLabel: String? = nil, done: @escaping (ToolClickResult) -> Void) {
+        guard window != nil else { return done(.noWindow) }
+        let startURL = url
+        let startLoading = isLoading
+        let startBounds = bounds
+        let params: [String: Any] = ["px": point.x, "py": point.y, "viewWidth": bounds.width,
+                                     "armKey": toolArmID + ":" + UUID().uuidString, "expectedLabel": expectedLabel ?? NSNull()]
+        func pageMoved() -> Bool { url != startURL || (isLoading && !startLoading) }
+        callAsyncJavaScript(ArmScripts.mark, arguments: params, in: nil, in: .defaultClient) { [weak self] marked in
+            guard let self else { return done(.aborted("browser closed")) }
+            switch marked {
+            case .success(let value as String) where value == "ok": break
+            case .success(let value as String) where value == "judged":
+                return done(.aborted("not what the assistant guard checked at that point"))
+            default:
+                return done(.aborted("nothing to click at that point"))
+            }
+            guard let window = self.window, !pageMoved(), self.bounds == startBounds,
+                  let arm = self.toolMouseEvent(.leftMouseDragged, at: point) else {
+                return done(.aborted("the page changed before the click"))
+            }
+            self.dispatchKeepingFocus([arm], in: window)
+            #if DEBUG
+            self.onToolClickArmed?()
+            #endif
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.toolClickSettle) { [weak self] in
+                guard let self, self.window != nil else { return done(.aborted("browser window closed before the click")) }
+                guard !pageMoved() else { return done(.aborted("the page navigated before the click")) }
+                guard self.bounds == startBounds else { return done(.aborted("the browser was resized before the click")) }
+                self.callAsyncJavaScript(ArmScripts.check, arguments: params, in: nil, in: .defaultClient) { [weak self] checked in
+                    guard let self, let window = self.window else { return done(.aborted("browser window closed before the click")) }
+                    guard !pageMoved() else { return done(.aborted("the page navigated before the click")) }
+                    guard self.bounds == startBounds else { return done(.aborted("the browser was resized before the click")) }
+                    switch checked {
+                    case .success(let value as String) where value == "ok": break
+                    case .success(let value as String) where value == "label":
+                        return done(.aborted("the label changed before the click"))
+                    default:
+                        return done(.aborted("another element is at that point now"))
+                    }
+                    guard let move = self.toolMouseEvent(.mouseMoved, at: point),
+                          let down = self.toolMouseEvent(.leftMouseDown, at: point),
+                          let up = self.toolMouseEvent(.leftMouseUp, at: point) else {
+                        return done(.aborted("browser window closed before the click"))
+                    }
+                    self.dispatchKeepingFocus([move, down, up], in: window)
+                    done(.sent)
+                }
+            }
+        }
+    }
+
+    /// Sends `events` and undoes a first-responder change they caused (and only theirs).
+    private func dispatchKeepingFocus(_ events: [NSEvent], in window: NSWindow) {
         let responder = window.firstResponder
-        super.mouseMoved(with: move)
-        super.mouseDown(with: down)
-        super.mouseUp(with: up)
+        events.forEach(dispatchToolEvent)
         if window.firstResponder !== responder { window.makeFirstResponder(responder) }
-        return true
+    }
+
+    /// Hands one tool event to WebKit directly (never NSWindow.sendEvent / NSApp.postEvent).
+    private func dispatchToolEvent(_ event: NSEvent) {
+        #if DEBUG
+        onToolMouseEvent?(event)
+        #endif
+        switch event.type {
+        case .mouseMoved: super.mouseMoved(with: event)
+        case .leftMouseDown: super.mouseDown(with: event)
+        case .leftMouseUp: super.mouseUp(with: event)
+        case .leftMouseDragged: super.mouseDragged(with: event)
+        default: break
+        }
     }
 
     /// Presses at `from`, moves in `steps` even steps to `to` over `duration`, and

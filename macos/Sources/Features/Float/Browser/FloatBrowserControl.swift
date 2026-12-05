@@ -159,7 +159,7 @@ enum FloatBrowserControl {
         completion(.failure(.init(message: "호출한 쪽이 이 패널의 Claude가 아니라서 거부했어")))
     }
 
-    private static func runPageTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
+    static func runPageTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
         // While a held alert/confirm waits, the page's scripts are paused: answer it first.
         if let dialog = model.pendingDialog, tool != "browser_dialog" {
             return completion(.failure(.init(message: "페이지 대화상자가 답을 기다리고 있어 (\(dialog.shown)). browser_dialog 로 먼저 답해.")))
@@ -167,10 +167,10 @@ enum FloatBrowserControl {
         // Assistant panes: eval is refused; clicks, drags, selects, accepted dialogs and submits that read like a
         // purchase, send, post, sign-up, call or delete need the user's approval first, and targets that cannot
         // be read are refused (FloatAssistant.guardPlan). Other panes pass straight through.
-        FloatAssistantGuard.check(tool: tool, model: model, args: args) { refusal in
+        FloatAssistantGuard.check(tool: tool, model: model, args: args) { refusal, judged in
             if let refusal { return completion(.failure(.init(message: refusal))) }
             guard tool == "browser_dialog", let dialog = model.pendingDialog else {
-                return performPageTool(tool, model: model, args: args, completion: completion)
+                return performPageTool(tool, model: model, args: args, judged: judged, completion: completion)
             }
             let accept = args["accept"] as? Bool ?? true
             model.answerDialog(accept: accept, text: args["text"] as? String)
@@ -178,7 +178,8 @@ enum FloatBrowserControl {
         }
     }
 
-    private static func performPageTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
+    private static func performPageTool(_ tool: String, model: FloatBrowserModel, args: [String: Any],
+                                        judged: FloatAssistantGuard.Judged?, completion: @escaping Completion) {
         let webView = model.toolWebView
         switch tool {
         case "browser_dialog":
@@ -205,7 +206,7 @@ enum FloatBrowserControl {
             }
 
         case "browser_click":
-            clickTarget(model: model, args: args, completion: completion)
+            clickTarget(model: model, args: args, judged: judged, completion: completion)
 
         case "browser_upload_file":
             upload(model: model, args: args, completion: completion)
@@ -225,7 +226,7 @@ enum FloatBrowserControl {
             inspect(model: model, args: args, completion: completion)
 
         case "browser_click_at", "browser_drag":
-            pointerTool(tool, model: model, args: args, completion: completion)
+            pointerTool(tool, model: model, args: args, judged: judged, completion: completion)
 
         case "browser_ask_owner":
             askOwner(model: model, args: args, completion: completion)
@@ -271,17 +272,20 @@ enum FloatBrowserControl {
     }
 
     /// browser_click: a real click when the target is on screen, else a script click.
-    static func clickTarget(model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
+    /// `judged`: what the assistant guard allowed; the click goes only to that element with that label.
+    static func clickTarget(model: FloatBrowserModel, args: [String: Any], judged: FloatAssistantGuard.Judged? = nil,
+                            completion: @escaping Completion) {
         let webView = model.toolWebView
         // A target that is not found comes back with on-screen candidates (and a screenshot).
         let completion = notFoundHelp(model, completion)
         guard case .success(let frame) = frameTarget(webView, args) else { return completion(frameTarget(webView, args).map { _ in .init(text: "") }) }
-        let scripted = { evaluateUnlessDialog(model, webView, Scripts.locate + Scripts.quiet + Scripts.click, target(args), frame: frame) { result in
+        let params = judgedParams(target(args), judged)
+        let scripted = { evaluateUnlessDialog(model, webView, Scripts.locate + Scripts.judgedCheck + Scripts.quiet + Scripts.click, params, frame: frame) { result in
             afterAction(model, result, args, completion)
         } }
         // In another site's frame the element's page position is not known: script click.
         guard frame == nil, args["native"] as? Bool ?? true, let view = webView as? FloatWebView else { return scripted() }
-        nativeClick(view, target(args)) { result in
+        nativeClick(view, target(args), judged: judged) { result in
             // Not clickable natively (no window, covered element): the script click.
             guard let result else { return scripted() }
             afterAction(model, result, args, completion)
@@ -562,7 +566,9 @@ enum FloatBrowserControl {
 
     /// Clicks or drags at screenshot pixels with real mouse events: reaches what
     /// selectors cannot, such as a check box inside another site's frame.
-    static func pointerTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
+    /// `judged`: what the assistant guard allowed at the point; browser_click_at clicks only that label.
+    static func pointerTool(_ tool: String, model: FloatBrowserModel, args: [String: Any], judged: FloatAssistantGuard.Judged? = nil,
+                            completion: @escaping Completion) {
         guard let view = model.toolWebView as? FloatWebView, view.window != nil else {
             return completion(.failure(.init(message: "브라우저가 화면에 없어서 마우스 입력을 보낼 수 없어. browser_open 으로 다시 띄워.")))
         }
@@ -572,8 +578,13 @@ enum FloatBrowserControl {
             guard let x = number("x"), let y = number("y"), let point = view.viewPoint(screenshotX: x, y: y) else {
                 return completion(.failure(.init(message: outside)))
             }
-            guard view.sendToolClick(at: point) else { return completion(.failure(.init(message: outside))) }
-            return afterAction(model, .success(.init(text: "clicked at \(Int(x)),\(Int(y)) (native)")), args, completion)
+            return view.sendToolClick(at: point, expectedLabel: judged?.label) { result in
+                switch result {
+                case .sent: afterAction(model, .success(.init(text: "clicked at \(Int(x)),\(Int(y)) (native)")), args, completion)
+                case .noWindow: completion(.failure(.init(message: outside)))
+                case .aborted(let reason): completion(.failure(.init(message: abortedClick(reason))))
+                }
+            }
         }
         guard let fx = number("from_x"), let fy = number("from_y"), let tx = number("to_x"), let ty = number("to_y"),
               let from = view.viewPoint(screenshotX: fx, y: fy), let to = view.viewPoint(screenshotX: tx, y: ty) else {
@@ -617,19 +628,42 @@ enum FloatBrowserControl {
     /// Finds the target (Scripts.point) and clicks its center with real mouse events.
     /// Completes with nil when that is not possible (no window, element covered or
     /// off screen), so the caller can fall back to the script click.
-    static func nativeClick(_ view: FloatWebView, _ target: [String: Any], completion: @escaping (Result<Output, ControlError>?) -> Void) {
+    /// With `judged`, a target that is no longer the element the guard judged (or reads differently) is a
+    /// failure, never the script click.
+    static func nativeClick(_ view: FloatWebView, _ target: [String: Any], judged: FloatAssistantGuard.Judged? = nil,
+                            completion: @escaping (Result<Output, ControlError>?) -> Void) {
         guard view.window != nil else { return completion(nil) }
-        view.callAsyncJavaScript(Scripts.locate + Scripts.point, arguments: target, in: nil, in: .defaultClient) { result in
+        view.callAsyncJavaScript(Scripts.locate + Scripts.judgedCheck + Scripts.point, arguments: judgedParams(target, judged),
+                                 in: nil, in: .defaultClient) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(.init(message: jsErrorText(error))))
             case .success(let value):
                 guard let info = value as? [String: Any], info["hit"] as? Bool == true,
-                      let point = viewPoint(info, in: view),
-                      view.sendToolClick(at: point) else { return completion(nil) }
-                completion(.success(.init(text: "clicked \(info["label"] as? String ?? "") (native)")))
+                      let point = viewPoint(info, in: view) else { return completion(nil) }
+                view.sendToolClick(at: point, expectedLabel: judged?.label) { result in
+                    switch result {
+                    case .sent: completion(.success(.init(text: "clicked \(info["label"] as? String ?? "") (native)")))
+                    case .noWindow: completion(nil)
+                    // Not the script click: it would look the target up again, maybe on another page.
+                    case .aborted(let reason): completion(.failure(.init(message: abortedClick(reason))))
+                    }
+                }
             }
         }
+    }
+
+    /// A native click stopped between its arming move and the click (FloatWebView.ToolClickResult.aborted).
+    static func abortedClick(_ reason: String) -> String {
+        "클릭 직전에 화면이 바뀌어서 누르지 않았어 (\(reason)). browser_snapshot 으로 다시 확인하고 눌러."
+    }
+
+    /// Script arguments for Scripts.judgedCheck: `target` plus the guard's element key and label (null when unguarded).
+    static func judgedParams(_ target: [String: Any], _ judged: FloatAssistantGuard.Judged?) -> [String: Any] {
+        var params = target
+        params["judgedKey"] = judged?.elementKey ?? NSNull()
+        params["judgedLabel"] = judged?.label ?? NSNull()
+        return params
     }
 
     /// Page point (CSS px in the visual viewport) to view coordinates, top-left origin.
@@ -873,6 +907,20 @@ enum FloatBrowserControl {
           else if (el.isContentEditable) t += '[contenteditable]';
           return t;
         };
+
+        """
+
+        /// After `locate`: with a guard verdict (`judgedKey`, `judgedLabel`), the found element must be the one
+        /// the assistant guard judged (FloatAssistantGuard.Scripts.keepJudged) and still read the same.
+        static let judgedCheck = """
+        if (judgedKey !== null) {
+        \(FloatAssistantGuard.Scripts.helpers)
+          const kept = window.__floatJudged;
+          const judged = kept ? kept.get(judgedKey) : undefined;
+          if (judged !== el || agText(agControl(el)).slice(0, 1000) !== judgedLabel) {
+            throw new Error('the element changed after the assistant guard checked it; not clicked (browser_snapshot again)');
+          }
+        }
 
         """
 

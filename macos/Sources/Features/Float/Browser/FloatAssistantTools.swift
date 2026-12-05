@@ -132,36 +132,59 @@ enum FloatAssistantTools {
 /// without an approval, or when the target cannot be read or is inside an iframe (fail closed).
 /// Other panes pass straight through. Main thread only.
 enum FloatAssistantGuard {
-    /// Calls `then(nil)` to go ahead or `then(message)` to refuse.
-    static func check(tool: String, model: FloatBrowserModel, args: [String: Any], then: @escaping (String?) -> Void) {
+    #if DEBUG
+    /// Test hook: assistant modes per pane ID (uppercased), used instead of the user's config file.
+    static var automationConfigs: [String: FloatAssistant.Config] = [:]
+    #endif
+
+    /// The assistant modes the guard applies in `paneID`.
+    private static func config(paneID: String) -> FloatAssistant.Config {
+        #if DEBUG
+        if let injected = automationConfigs[paneID.uppercased()] { return injected }
+        #endif
+        return FloatAssistant.configured()
+    }
+
+    /// What the guard allowed: the label it judged and, for browser_click, a key under which the judged
+    /// element is kept in the tools world (`Scripts.keepJudged`), so the native click can check that it
+    /// clicks that same element with that same label.
+    struct Judged: Equatable {
+        let label: String
+        let elementKey: String?
+    }
+
+    /// Calls `then(nil, judged)` to go ahead (`judged` nil when the pane is not guarded) or `then(message, nil)` to refuse.
+    static func check(tool: String, model: FloatBrowserModel, args: [String: Any], then: @escaping (String?, Judged?) -> Void) {
         let paneID = model.paneID
         let role = FloatPaneRoleStore.shared.role(of: paneID)
         switch FloatAssistant.guardPlan(tool: tool, role: role, args: args) {
         case .pass:
-            then(nil)
+            then(nil, nil)
         case .refuse(let message):
             FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": "eval", "mode": "refused"])
-            then(message)
+            then(message, nil)
         case .check:
-            read(tool: tool, model: model, args: args) { read in
-                let decision = FloatAssistant.decide(role: role, read: read, config: FloatAssistant.configured(),
+            let elementKey = tool == "browser_click" ? UUID().uuidString : nil
+            read(tool: tool, model: model, args: args, elementKey: elementKey) { read in
+                let decision = FloatAssistant.decide(role: role, read: read, config: FloatAssistantGuard.config(paneID: paneID),
                                                      approvals: &FloatAssistantTools.approvals, pane: paneID, now: Date())
                 switch decision {
                 case .allow:
-                    then(nil)
+                    if case .label(let label) = read { return then(nil, Judged(label: label, elementKey: elementKey)) }
+                    then(nil, nil)
                 case .refuse(let kind, let mode):
                     FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": kind.rawValue, "mode": mode.rawValue])
-                    then(FloatAssistant.refusalMessage(kind: kind, mode: mode))
+                    then(FloatAssistant.refusalMessage(kind: kind, mode: mode), nil)
                 case .unclassified(let message):
                     FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": "unclassified", "mode": "refused"])
-                    then(message)
+                    then(message, nil)
                 }
             }
         }
     }
 
     /// Reads the target in the tools-only JS world (.defaultClient), never the page's own world.
-    private static func read(tool: String, model: FloatBrowserModel, args: [String: Any],
+    private static func read(tool: String, model: FloatBrowserModel, args: [String: Any], elementKey: String?,
                              done: @escaping (FloatAssistant.TargetRead) -> Void) {
         let webView = model.toolWebView
         switch tool {
@@ -185,7 +208,8 @@ enum FloatAssistantGuard {
         var params = FloatBrowserControl.target(args)
         params["submitting"] = tool == "browser_type"
         params["agChoice"] = tool == "browser_select" ? (args["value"] as? String ?? "") : NSNull()
-        run(webView, FloatBrowserControl.Scripts.locate + Scripts.helpers + Scripts.ofTarget, params, frame: frame, done: done)
+        params["agKeep"] = elementKey ?? NSNull()
+        run(webView, FloatBrowserControl.Scripts.locate + Scripts.helpers + Scripts.keepJudged + Scripts.ofTarget, params, frame: frame, done: done)
     }
 
     private static func readPoint(_ webView: WKWebView, _ rawX: Any?, _ rawY: Any?, done: @escaping (FloatAssistant.TargetRead) -> Void) {
@@ -227,6 +251,18 @@ enum FloatAssistantGuard {
                   n.getAttribute('placeholder'), href.startsWith('tel:') ? href : ''].filter(Boolean).join(' ');
         };
         const agControl = n => (n && n.closest && n.closest('a,button,[role=button],[role=link],input,summary,[onclick]')) || n;
+
+        """
+
+        /// Keeps the judged element (`el`) under `agKeep` in the tools world for the native click
+        /// (FloatBrowserControl.Scripts.judgedCheck). Nothing is kept when `agKeep` is null.
+        static let keepJudged = """
+        if (agKeep !== null) {
+          const kept = window.__floatJudged || (window.__floatJudged = new Map());
+          // Kept for the native click and a possible script click after it; old keys are dropped in bulk.
+          if (kept.size > 50) kept.clear();
+          kept.set(agKeep, el);
+        }
 
         """
 
