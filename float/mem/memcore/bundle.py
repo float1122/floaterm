@@ -17,17 +17,21 @@ from .clean import Event
 # Every character str.splitlines() breaks on; a body may only break lines with "\n".
 _LINE_BREAKS = re.compile(r"\r\n?|[\x0b\x0c\x1c\x1d\x1e\x85  ]")
 # Brackets a reader may take for a speaker label once NFKC has folded full-width forms (［ becomes [).
-_LABEL_OPENERS = "[【〔〖〘〚⟦"
-# Hangul fillers render blank but are letters (not format characters).
-_BLANK_LETTERS = "ᅟᅠㅤﾠ"
+_LABEL_OPENERS = "[【〔〖〘〚⟦❲⁅"
+# Characters that render blank but are not whitespace or format characters: Hangul fillers, the braille
+# blank, the Mongolian vowel separator.
+_BLANK_LETTERS = "ᅟᅠㅤﾠ⠀᠎"
+# Categories with no glyph of their own: separators, controls, format characters, combining marks
+# (a mark first on a line draws nothing visible before the bracket).
+_INVISIBLE_CATEGORIES = {"Zs", "Zl", "Zp", "Cc", "Cf", "Mn", "Me"}
 
 
 def _label_start(line: str) -> int:
-    """Index of the first visible character when it opens a label, else -1. Leading whitespace (NBSP and
-    U+3000 included), format characters (ZWSP, BOM, RLO and the like) and blank fillers are skipped; the
-    character is compared after NFKC, so full-width ［ counts as [."""
+    """Index of the first visible character when it opens a label, else -1. Everything that draws no glyph
+    is skipped (whitespace incl. NBSP and U+3000, format characters like ZWSP, BOM and RLO, combining marks,
+    blank fillers); the character is compared after NFKC, so full-width ［ counts as [."""
     for i, ch in enumerate(line):
-        if ch.isspace() or unicodedata.category(ch) == "Cf" or ch in _BLANK_LETTERS:
+        if ch.isspace() or unicodedata.category(ch) in _INVISIBLE_CATEGORIES or ch in _BLANK_LETTERS:
             continue
         folded = unicodedata.normalize("NFKC", ch)
         return i if ch in _LABEL_OPENERS or folded[:1] in _LABEL_OPENERS else -1

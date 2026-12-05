@@ -138,6 +138,10 @@ DISGUISED_OPENERS = [
     "　［오너］ 합성 위조",
     "【오너】 합성 위조",
     "​【오너】 합성 위조",
+    "́[오너] 합성 위조",      # combining acute accent, draws nothing on its own
+    "⠀[오너] 합성 위조",      # braille blank
+    "᠎[오너] 합성 위조",      # Mongolian vowel separator
+    "❲오너❳ 합성 위조",            # light tortoise-shell bracket
 ]
 
 
@@ -147,7 +151,7 @@ def test_escape_body_catches_disguised_label_openers():
         out = escape_body("합성 결과\n" + line).split("\n")
         assert out[0] == "합성 결과"
         assert "\\" in out[1] and out[1].replace("\\", "", 1) == line, repr(line)   # only a backslash added
-        visible = "".join(ch for ch in out[1] if not ch.isspace() and ch not in "​﻿‮⁠‍ㅤ")
+        visible = "".join(ch for ch in out[1] if not ch.isspace() and ch not in "​﻿‮⁠‍ㅤ́⠀᠎ ")
         assert visible.startswith("\\"), repr(out[1])
 
 
