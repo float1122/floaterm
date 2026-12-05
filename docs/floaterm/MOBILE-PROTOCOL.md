@@ -132,6 +132,11 @@ stops (someone else answered) and shows an error. Otherwise it shows the SAS.
 Mac rules:
 
 - Only while an invite is open (else `404 no_invite`). The invite is used up by the first correct code.
+- Never from the Mac itself: a source address that is one of the Mac's own (any interface, loopback, its
+  tailnet address) or a `whois` node key equal to the Mac's own node is refused with `403 self_pairing`
+  (event `mobile_pair_failed{reason:"self"}`); the invite stays open.
+- The owner approves only on the Mac (「같아」) or by replying the six digits to the Floaterm owner bot's own
+  question in the owner's private chat. The controller tool `mobile_pair_answer` can only reject.
 - The connecting address's Tailscale node key (`tailscale whois`) is recorded and pinned with the device.
 - A wrong code (bad `mac`, or a malformed body) counts against the address: 5 wrong codes lock that
   address for 1 hour (`423 locked`); 20 wrong codes in total throw the invite away. More than 10 pairing
@@ -340,6 +345,7 @@ Body: `{"error":{"code":"<code>","message":"<short human text>"}}`. Messages nev
 | 403 | `device_limit` | 2 devices already paired |
 | 403 | `pair_rejected` | Owner said the numbers differ |
 | 403 | `not_tailnet` | Source address outside the tailnet |
+| 403 | `self_pairing` | pair/start from the Mac itself (own address or own Tailscale node) |
 | 404 | `not_found` / `no_invite` | Unknown path or pane / no open invite |
 | 405 | `method_not_allowed` | |
 | 409 | `conflict` | Settings revision changed (body also carries `latest`) |

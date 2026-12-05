@@ -229,7 +229,7 @@ enum FloatMobileError: String, Error, Equatable {
     case sessionExpired = "session_expired", staleTS = "stale_ts", replay, badSeq = "bad_seq"
     case badSignature = "bad_signature", badCode = "bad_code"
     case biometricRequired = "biometric_required", forbidden, deviceLimit = "device_limit"
-    case pairRejected = "pair_rejected", notTailnet = "not_tailnet"
+    case pairRejected = "pair_rejected", notTailnet = "not_tailnet", selfPairing = "self_pairing"
     case notFound = "not_found", noInvite = "no_invite", methodNotAllowed = "method_not_allowed"
     case conflict, busy, pairExpired = "pair_expired", deviceExpired = "device_expired"
     case tooLarge = "too_large", locked, rateLimited = "rate_limited"
@@ -239,7 +239,7 @@ enum FloatMobileError: String, Error, Equatable {
         switch self {
         case .badRequest, .badSeal, .version: 400
         case .nodeMismatch, .unknownDevice, .sessionUnknown, .sessionExpired, .staleTS, .replay, .badSeq, .badSignature, .badCode: 401
-        case .biometricRequired, .forbidden, .deviceLimit, .pairRejected, .notTailnet: 403
+        case .biometricRequired, .forbidden, .deviceLimit, .pairRejected, .notTailnet, .selfPairing: 403
         case .notFound, .noInvite: 404
         case .methodNotAllowed: 405
         case .conflict, .busy: 409
@@ -274,6 +274,7 @@ enum FloatMobileError: String, Error, Equatable {
         case .deviceLimit: "two devices are already paired"
         case .pairRejected: "the owner rejected this pairing"
         case .notTailnet: "only tailnet addresses may connect"
+        case .selfPairing: "a phone cannot pair from this Mac itself"
         case .notFound: "not found"
         case .noInvite: "no open invite"
         case .methodNotAllowed: "method not allowed"

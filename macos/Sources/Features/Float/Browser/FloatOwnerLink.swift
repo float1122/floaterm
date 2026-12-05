@@ -256,9 +256,17 @@ final class FloatOwnerLink {
             guard let message = FloatOwnerLinkMessage.parse(line, fields: config.fields),
                   let answer = FloatOwnerLinkFilter.answer(message, ownerChatID: config.ownerChatID, questions: questionChats),
                   let open = pending.ask(for: answer.questionMessageID) else { continue }
-            if let check = checks[open], case .retry(let hint) = check(answer.text) {
-                notUnderstood(question: answer.questionMessageID, messageID: message.messageID, hint: hint, config: config)
-                continue
+            if let check = checks[open] {
+                switch check(answer.text) {
+                case .accept: break
+                case .retry(let hint):
+                    notUnderstood(question: answer.questionMessageID, messageID: message.messageID, hint: hint, config: config)
+                    continue
+                case .refuse(let reason):
+                    notUnderstood(question: answer.questionMessageID, messageID: message.messageID, hint: reason,
+                                  kind: .refused, config: config)
+                    continue
+                }
             }
             guard let ask = pending.resolve(messageID: answer.questionMessageID),
                   let handler = handlers.removeValue(forKey: ask) else { continue }
@@ -278,23 +286,25 @@ final class FloatOwnerLink {
 
     /// An unclear answer: the question stays open and the owner is told, through the send command,
     /// how to answer (rate limited). Recorded as owner_reply_not_accepted (kind and question id only).
-    private func notUnderstood(question: Int, messageID: Int?, hint: String, config: FloatOwnerLinkConfig) {
-        let missed = FloatOwnerBotMissed(kind: .unclear, question: question, messageID: messageID ?? question)
+    /// `kind` .refused: a clear answer that may not be taken here; the owner hears only the reason.
+    private func notUnderstood(question: Int, messageID: Int?, hint: String, kind: FloatOwnerBotMiss = .unclear,
+                               config: FloatOwnerLinkConfig) {
+        let missed = FloatOwnerBotMissed(kind: kind, question: question, messageID: messageID ?? question)
         let fresh = noticeLimit.allow(missed, now: now())
         let notify = fresh && noticeRate.allow(now: now())
         if fresh && !notify { noticeLimit.undo(missed) }
-        log("owner link reply not accepted: unclear for message \(question), notified \(notify)")
+        log("owner link reply not accepted: \(kind.rawValue) for message \(question), notified \(notify)")
         FloatEvents.record("owner_reply_not_accepted", paneID: "",
                            fields: ["kind": missed.kind.rawValue, "question": question, "notified": notify, "via": "link"])
         guard notify else { return }
         let log = log
-        let text = FloatOwnerBotText.notice(.unclear, hint: hint)
+        let text = FloatOwnerBotText.notice(kind, hint: hint)
         runner.run(executable: config.send, arguments: config.sendArguments(button: nil), input: Data(String(text.prefix(Self.maxText)).utf8),
                    timeout: Self.sendTimeout, maxOutput: FloatOwnerLinkSent.maxOutputBytes) { result in
             if case .failure(let error) = result {
                 DispatchQueue.main.async {
                     log("owner link notice failed: \(error.describe)")
-                    FloatEvents.record("owner_notice_failed", paneID: "", fields: ["kind": "unclear", "question": question, "via": "link"])
+                    FloatEvents.record("owner_notice_failed", paneID: "", fields: ["kind": kind.rawValue, "question": question, "via": "link"])
                 }
             }
         }

@@ -511,6 +511,17 @@ enum FloatPromptAnswer {
         option.label.lowercased().hasPrefix("yes")
     }
 
+    /// Labels that only deny (the phone's allowlist). Anything not on it counts as an approval for the
+    /// remote and hidden-content rules, so an unknown wording fails closed.
+    static let denialLabels: Set<String> = ["no", "deny", "cancel", "esc", "escape", "(esc)",
+                                            "no, and tell claude what to do differently (esc)"]
+
+    /// Pure: `option` is an explicit denial (`denialLabels`, trimmed and case-folded).
+    static func isDenial(_ option: FloatPermissionPrompt.Option) -> Bool {
+        denialLabels.contains(option.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(with: Locale(identifier: "en_US_POSIX")))
+    }
+
     /// A choice that keeps allowing beyond this one dialog ("don't ask again", "allow all").
     static func widens(_ option: FloatPermissionPrompt.Option) -> Bool {
         let label = option.label.lowercased()
@@ -522,7 +533,7 @@ enum FloatPromptAnswer {
     /// The policy reads `current.policyText`, the raw full command.
     static func refusal(current: FloatPermissionPrompt?, hash: String, choice: Int, by: Answerer,
                         toolInput: String? = nil, toolFilePath: String? = nil, toolCall: ToolCall? = nil,
-                        cwd: String? = nil) -> String? {
+                        cwd: String? = nil, scrub: (String) -> String = phoneScrub) -> String? {
         guard let current else { return "지금 그 패널에 권한 확인 창이 없어" }
         guard current.hash == hash else { return "그사이 창이 바뀌었어 (지금 hash \(current.hash)). events_since 로 새 창을 보고 다시 판단해" }
         guard let option = current.options.first(where: { $0.number == choice }) else {
@@ -530,6 +541,11 @@ enum FloatPromptAnswer {
         }
         if by != .owner, approves(option), !current.complete {
             return "창 위쪽까지 다 읽지 못해서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
+        }
+        // As for the phone and the bot: masked, hidden or cut text is not theirs to approve. File dialogs are left to
+        // the controller policy below (`ownerOnlyReason`).
+        if by != .owner, !isDenial(option), hidesText(current, scrub: scrub) {
+            return "가려지거나 잘린 내용이 있어서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
         if by != .owner, approves(option), widens(option) {
             return "「다시 묻지 않기」처럼 앞으로도 허용하는 선택지는 오너만 고를 수 있어. 1번(이번만) 또는 pane_prompt_ask_owner"
@@ -553,13 +569,15 @@ enum FloatPromptAnswer {
         let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(with: Locale(identifier: "en_US_POSIX"))
         let yes = ["yes", "yes, proceed"].contains(label)
-        let no = ["no", "deny", "cancel", "esc", "escape", "(esc)",
-                  "no, and tell claude what to do differently (esc)"].contains(label)
+        let no = isDenial(option)
         guard yes || no else {
             return "「다시 묻지 않기」 등 이번만 허용하는 선택지가 아닌 답은 폰에서 고를 수 없어. Mac에서 눌러 줘"
         }
         if yes && !current.complete {
             return "창 위쪽까지 다 읽지 못해서 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
+        }
+        if yes && isFileDialog(current) {
+            return phoneFileRefusal
         }
         if yes && phoneCannotShow(current, scrub: scrub) {
             return "명령 일부가 가려져(마스킹·보이지 않는 문자·잘림) 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
@@ -569,6 +587,9 @@ enum FloatPromptAnswer {
 
     /// Told to the owner over the bot when a remote approval is refused (`remoteRefusal`).
     static let remoteMaskedRefusal = "가려진 내용이 있어서 텔레로는 승인 못 해. 맥 화면에서 직접 확인해"
+
+    /// Told on the phone when it tries to approve an edit/write dialog: the dialog's file content is never sent.
+    static let phoneFileRefusal = "파일 내용이 안 보여서 폰에서는 허용할 수 없어. Mac에서 확인해 줘"
 
     /// Pure: why a remote answer (the owner bot, or the external link that relays it) may not press `choice`
     /// on `current`: an approval over a dialog the remote copy shows masked, hidden or cut (`phoneCannotShow`).
@@ -580,21 +601,22 @@ enum FloatPromptAnswer {
         case .button, .typed, .dismissed: return nil
         }
         // A dialog not read up to its top (`complete` false) counts as hidden too, as for the phone and controller.
-        guard let current, let option = current.options.first(where: { $0.number == choice }), approves(option),
+        // Anything but an explicit denial (`isDenial`, the phone's list) counts as an approval: fail closed.
+        guard let current, let option = current.options.first(where: { $0.number == choice }), !isDenial(option),
               !current.complete || phoneCannotShow(current, scrub: scrub) else { return nil }
         return remoteMaskedRefusal
     }
 
     /// How a remote reply reads against the dialog as it is now (`current`, the one named `hash`): a remote
-    /// approval `remoteRefusal` refuses keeps the question open and the owner is told why (the bot's existing
-    /// unclear-answer notice); otherwise as `replyCheck`. Once the dialog changed or closed the answer is taken
-    /// and refused on press. Pure.
+    /// approval `remoteRefusal` refuses keeps the question open and the owner is told just the reason
+    /// (`.refuse`, no unclear-answer prefix); otherwise as `replyCheck`. Once the dialog changed or closed the
+    /// answer is taken and refused on press. Pure.
     static func remoteReplyCheck(_ text: String, current: FloatPermissionPrompt?, hash: String,
                                  scrub: (String) -> String = phoneScrub) -> FloatOwnerReplyCheck {
         guard let current, current.hash == hash else { return .accept }
         if let choice = choice(fromReply: text, options: current.options),
            remoteRefusal(.bot(text), choice: choice, current: current, scrub: scrub) != nil {
-            return .retry(remoteMaskedRefusal)
+            return .refuse(remoteMaskedRefusal)
         }
         return replyCheck(text, options: current.options)
     }
@@ -607,7 +629,14 @@ enum FloatPromptAnswer {
     /// fields given may already be masked (FloatPermissionWatch.current), so one showing the mask counts too.
     /// A detail cut at `FloatPermissionPrompt.maxDetail` (ending in "…") hides the rest of the command, as
     /// the connected-app question refuses a value over its length limit.
+    /// An edit/write dialog counts too: its parse keeps only the path line, so the file content is never shown.
     static func phoneCannotShow(_ prompt: FloatPermissionPrompt, scrub: (String) -> String) -> Bool {
+        isFileDialog(prompt) || hidesText(prompt, scrub: scrub)
+    }
+
+    /// Pure: part of the dialog's own text is masked, hidden or cut (`phoneCannotShow` without the file-dialog rule).
+    /// The controller's floor: it reads the pane, and file dialogs stay under the controller policy (`ownerOnlyReason`).
+    static func hidesText(_ prompt: FloatPermissionPrompt, scrub: (String) -> String) -> Bool {
         if isCut(prompt.detail) { return true }
         let texts = [prompt.policyText, prompt.title, prompt.detail, prompt.question] + prompt.options.map(\.label)
         return texts.contains { FloatAPIOwnerAsk.unreadable($0, scrub: scrub) || $0.contains(FloatRedact.mask) }

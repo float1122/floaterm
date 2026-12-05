@@ -29,10 +29,16 @@ struct FloatMobileDeviceFile: Codable, Equatable {
     var devices: [FloatMobileDevice] = []
 
     static func load(_ url: URL) -> FloatMobileDeviceFile {
-        guard let data = try? Data(contentsOf: url) else { return .init() }
+        loadChecked(url) ?? .init()
+    }
+
+    /// The file as read, or nil when it could not be read or decoded (missing included): callers that act on
+    /// "which devices exist" must not take a failed read for an empty list.
+    static func loadChecked(_ url: URL) -> FloatMobileDeviceFile? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(FloatMobileDeviceFile.self, from: data)) ?? .init()
+        return try? decoder.decode(FloatMobileDeviceFile.self, from: data)
     }
 
     func save(_ url: URL) throws {
@@ -91,6 +97,10 @@ struct FloatMobileEnvironment {
     /// A page of the event feed from a byte cursor, and the feed's current end.
     var events: (_ cursor: UInt64, _ limit: Int) -> FloatEventLog.Page = { cursor, _ in .init(lines: [], next: cursor, rotated: false) }
     var eventsEnd: () -> UInt64 = { 0 }
+    /// Every address of this Mac (all interfaces, loopback, tailnet). pair/start refuses a "phone" at one of them.
+    var selfAddresses: () -> [String] = { [] }
+    /// This Mac's own Tailscale node key (blocks; called from a connection thread), nil when unknown.
+    var selfNodeKey: () -> String? = { nil }
     var makeCode: () -> String = { FloatPeerPairing.makeCode() }
     var makeEphemeral: () -> Curve25519.KeyAgreement.PrivateKey = { Curve25519.KeyAgreement.PrivateKey() }
     var random: (Int) -> Data = { FloatMobileProtocol.random($0) }
@@ -143,6 +153,8 @@ struct FloatMobileEnvironment {
                 if Thread.isMainThread { return FloatControllerTools.panesList() }
                 return DispatchQueue.main.sync { FloatControllerTools.panesList() }
             })
+        env.selfAddresses = { FloatPeerTailnet.selfAddresses() }
+        env.selfNodeKey = { FloatPeerTailnet.selfNodeKey() }
         env.paneText = { paneID, scope in
             let read = { () -> String? in
                 guard let surface = FloatControllerTools.surface(paneID) else { return nil }
@@ -352,6 +364,9 @@ final class FloatMobileServer {
     private var attempts = FloatPeerAttemptBook()
     private var pending: FloatMobilePending?
     private var rejected: [String: Date] = [:]
+    /// Devices revoked while the device file could not be written: gone from `file` in memory and refused for
+    /// pairing and requests until a save (retried each tick) goes through.
+    private(set) var revokedUnsaved: Set<String> = []
     private var sessions: [String: FloatMobileSession] = [:]
     private var sessionCounter: UInt64 = 0
     private var largeUploadInFlight = false
@@ -374,11 +389,15 @@ final class FloatMobileServer {
         env = environment
         push = environment.push ?? FloatMobilePush(file: environment.devicesFile.deletingLastPathComponent().appendingPathComponent("mobile-push-devices.json"),
                                                    now: environment.now, scrub: environment.scrub, record: environment.record)
-        file = FloatMobileDeviceFile.load(environment.devicesFile)
+        let loaded = FloatMobileDeviceFile.loadChecked(environment.devicesFile)
+        file = loaded ?? .init()
         let groups = environment.settingsOnMain && !Thread.isMainThread
             ? DispatchQueue.main.sync { environment.settingsGroups() } : environment.settingsGroups()
         settings = FloatMobileSettings(file: environment.devicesFile.deletingLastPathComponent().appendingPathComponent("mobile-settings.json"),
                                        groups: groups, onMain: environment.settingsOnMain, scrub: environment.scrub)
+        // Only a device file that was read can say which push registrations are stale (a revoke whose token
+        // cleanup never reached disk before a restart): a failed read is not "no devices", so nothing is pruned.
+        if let loaded { push.prune(keeping: Set(loaded.devices.map(\.id))) }
     }
 
     private func locked<T>(_ body: () -> T) -> T {
@@ -434,6 +453,7 @@ final class FloatMobileServer {
             return connections.values.filter { $0.device.map { !liveDevices.contains($0) } ?? false }
         }
         expiredSockets.forEach { $0.cut() }
+        retryRevokeSave()
         push.retryPendingRemovals()
         pollPush()
         ensureListener()
@@ -568,6 +588,8 @@ final class FloatMobileServer {
         let now = env.now()
         let result = locked { () -> ConfirmResult in
             guard var current = pending, current.pairing == pairing, now < current.expiresAt else { return .notFound }
+            // Already approved: a later wrong code neither counts nor can throw the approved pairing away.
+            if current.ownerSaysSame == true { return .approved }
             if FloatPeerPairing.sasMatches(code, current.sas) {
                 current.ownerSaysSame = true
                 pending = current
@@ -642,23 +664,32 @@ final class FloatMobileServer {
     func revokeAll() -> Int { revoke(where: { _ in true }) }
 
     private func revoke(where match: (FloatMobileDevice) -> Bool) -> Int {
-        let (removed, sockets) = locked { () -> ([FloatMobileDevice], [FloatMobileConnection]) in
+        let (removed, sockets, unsaved) = locked { () -> ([FloatMobileDevice], [FloatMobileConnection], Bool) in
             let removed = file.devices.filter(match)
-            guard !removed.isEmpty else { return ([], []) }
+            guard !removed.isEmpty else { return ([], [], false) }
             let ids = Set(removed.map(\.id))
             var next = file
             next.devices.removeAll { ids.contains($0.id) }
-            do { try next.save(env.devicesFile) } catch { return ([], []) }
+            // Fail closed: a failed write still revokes in memory (sessions, sockets, a deny list for pairing
+            // and requests); the save is retried each tick (`retryRevokeSave`).
+            var unsaved = false
+            do { try next.save(env.devicesFile) } catch {
+                unsaved = true
+                revokedUnsaved.formUnion(ids)
+            }
             file = next
             sessions = sessions.filter { !ids.contains($0.value.device) }
             for id in ids {
                 books[id] = nil
                 lastSeen[id] = nil
             }
-            return (removed, connections.values.filter { $0.device.map(ids.contains) ?? false })
+            return (removed, connections.values.filter { $0.device.map(ids.contains) ?? false }, unsaved)
         }
         sockets.forEach { $0.cut() }
         for device in removed { env.record("mobile_revoked", ["by": "mobile:" + device.id8]) }
+        if unsaved {
+            for device in removed { env.record("mobile_revoke_unsaved", ["by": "mobile:" + device.id8, "retry": "tick"]) }
+        }
         // Push cleanup is best-effort and per device: the device is already revoked and its sessions gone, and
         // pushes only ever go to live devices. A failed token-file write is retried on the next tick.
         for device in removed where !push.remove(device: device.id) {
@@ -669,6 +700,17 @@ final class FloatMobileServer {
             changed()
         }
         return removed.count
+    }
+
+    /// Writes the device file again while a revoke has not reached it. True when nothing is left unsaved.
+    @discardableResult
+    func retryRevokeSave() -> Bool {
+        locked {
+            guard !revokedUnsaved.isEmpty else { return true }
+            do { try file.save(env.devicesFile) } catch { return false }
+            revokedUnsaved = []
+            return true
+        }
     }
 
     /// What the settings tab shows. Never includes keys; the SAS only while a pairing waits.
@@ -720,7 +762,10 @@ final class FloatMobileServer {
         case upgrade(FloatMobileResponse, FloatMobileSession)
     }
 
-    private func deviceLocked(_ id: String) -> FloatMobileDevice? { file.devices.first { $0.id == id } }
+    private func deviceLocked(_ id: String) -> FloatMobileDevice? {
+        guard !revokedUnsaved.contains(id) else { return nil }
+        return file.devices.first { $0.id == id }
+    }
 
     /// One request from `remoteIP` (already checked to be a tailnet address by the listener).
     func handle(_ request: FloatMobileRequest, remoteIP: String, connection: FloatMobileConnection? = nil) -> Outcome {
@@ -765,6 +810,12 @@ final class FloatMobileServer {
         if let object, let v = (object["v"] as? NSNumber)?.intValue, v != FloatMobileProtocol.version {
             return .error(.version)
         }
+        // A "phone" on this Mac itself (its own tailnet IP, any interface address, loopback) is refused
+        // before the invite is touched: whoever has a shell here must not be able to pair as the phone.
+        if FloatPeerTailnet.isSameMachine(remoteIP: remoteIP, remoteNode: nil,
+                                          selfAddresses: env.selfAddresses(), selfNode: nil) {
+            return selfPairing()
+        }
         // Gate first (no whois for anyone while no invite is open).
         let gate: FloatMobileError? = locked {
             guard let current = invite, !current.isExpired(now: now) else {
@@ -793,8 +844,15 @@ final class FloatMobileServer {
             return wrongCode(source: source, now: now)
         }
         guard let node = nodeKey() else { return denied(.nodeMismatch, route: "pair/start") }
+        // Same rule by Tailscale node: the whois answer is this Mac's own node.
+        if FloatPeerTailnet.isSameMachine(remoteIP: remoteIP, remoteNode: node,
+                                          selfAddresses: [], selfNode: env.selfNodeKey()) {
+            return selfPairing()
+        }
         guard let macKey else { return .error(.internalError) }
         let deviceID = FloatMobileProtocol.deviceID(signKey: sign)
+        // A device revoked while its removal is not on disk yet cannot pair back in.
+        if locked({ revokedUnsaved.contains(deviceID) }) { return denied(.pairRejected, route: "pair/start") }
         let full = locked {
             file.devices.filter { !$0.isExpired(now: now) && $0.id != deviceID }.count >= FloatMobileProtocol.maxDevices
         }
@@ -821,6 +879,12 @@ final class FloatMobileServer {
         return .json(200, ["v": FloatMobileProtocol.version, "pairing": pairing, "kx": macKx.base64EncodedString(),
                            "nonce": macNonce.base64EncodedString(), "mac": macMAC.base64EncodedString(),
                            "expiresAt": FloatMobileProtocol.timestamp(expires)])
+    }
+
+    /// pair/start from this Mac itself: refused, the invite stays as it was.
+    private func selfPairing() -> FloatMobileResponse {
+        env.record("mobile_pair_failed", ["reason": "self"])
+        return .error(.selfPairing)
     }
 
     private func wrongCode(source: String, now: Date) -> FloatMobileResponse {
@@ -883,6 +947,7 @@ final class FloatMobileServer {
                                        expiresAt: now.addingTimeInterval(FloatMobileProtocol.deviceLifetime))
         let saved: FloatMobileError? = locked {
             guard pending?.pairing == pairing else { return .pairExpired }
+            guard !revokedUnsaved.contains(device.id) else { return .pairRejected }
             guard file.devices.filter({ !$0.isExpired(now: now) && $0.id != device.id }).count < FloatMobileProtocol.maxDevices else {
                 return .deviceLimit
             }

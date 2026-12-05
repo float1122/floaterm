@@ -517,6 +517,64 @@ struct FloatMobilePairingTests {
             #expect(mobileErrorCode(h.server.handle(FakePhone(ip: ip).pairStart(code: "K7P2QX9M"), remoteIP: ip).response) == "not_tailnet")
         }
     }
+
+    @Test func sameMachineComparisonIsPure() {
+        let mine = ["127.0.0.1", "::1", "192.168.1.5", "fe80::1%en0", "100.64.0.10", "fd7a:115c:a1e0::10"]
+        func same(_ ip: String, node: String? = nil, selfNode: String? = "nodekey:mac") -> Bool {
+            FloatPeerTailnet.isSameMachine(remoteIP: ip, remoteNode: node, selfAddresses: mine, selfNode: selfNode)
+        }
+        #expect(same("100.64.0.10"))
+        #expect(same(" 100.64.0.10 "))
+        #expect(same("::ffff:100.64.0.10"))
+        #expect(same("[::1]"))
+        #expect(same("FE80::1"))
+        #expect(same("fd7a:115c:a1e0::10"))
+        #expect(same("127.0.0.2"))  // loopback even when not listed
+        #expect(same("100.64.0.20", node: "nodekey:mac"))
+        #expect(!same("100.64.0.20", node: "nodekey:phone"))
+        #expect(!same("100.64.0.20"))
+        #expect(!same("100.64.0.20", node: "nodekey:mac", selfNode: nil))
+        #expect(!same("100.64.0.20", node: "", selfNode: ""))
+        #expect(!same("100.64.0.100"))
+        #expect(!FloatPeerTailnet.isSameMachine(remoteIP: "100.64.0.10", remoteNode: nil, selfAddresses: [], selfNode: nil))
+        #expect(FloatPeerTailnet.normalizedAddress("::FFFF:100.64.0.1") == "100.64.0.1")
+        #expect(FloatPeerTailnet.normalizedAddress("fe80::1%utun3") == "fe80::1")
+        let status = Data(#"{"Self":{"PublicKey":"nodekey:abc","TailscaleIPs":["100.64.0.10","fd7a::1"]}}"#.utf8)
+        #expect(FloatPeerTailnet.selfNodeKey(fromStatus: status) == "nodekey:abc")
+        #expect(FloatPeerTailnet.selfTailnetAddresses(fromStatus: status) == ["100.64.0.10", "fd7a::1"])
+        #expect(FloatPeerTailnet.selfNodeKey(fromStatus: Data(#"{"Self":{"PublicKey":"mkey:x"}}"#.utf8)) == nil)
+    }
+
+    @Test func pairStartFromTheMacsOwnAddressIsRefused() {
+        let h = MobileHarness.make { $0.selfAddresses = { ["127.0.0.1", "100.64.0.10", "192.168.1.5"] } }
+        h.whois.table["100.64.0.10"] = "nodekey:mac"
+        _ = h.server.makeInvite()
+        let me = FakePhone(ip: "100.64.0.10")
+        #expect(mobileErrorCode(h.server.handle(me.pairStart(code: "K7P2QX9M"), remoteIP: me.ip).response) == "self_pairing")
+        #expect(h.server.handle(me.pairStart(code: "K7P2QX9M"), remoteIP: me.ip).response.status == 403)
+        #expect(h.server.pendingPairings().isEmpty)
+        let failures = h.events.all().filter { $0.0 == "mobile_pair_failed" }
+        #expect(failures.count == 2 && failures.allSatisfy { $0.1["reason"] as? String == "self" })
+        // The invite is untouched: the real phone still pairs with the same code.
+        #expect(h.server.snapshot()["inviteOpen"] as? Bool == true)
+        let phone = FakePhone(ip: "100.64.0.20")
+        #expect(phone.readPairStart(h.server.handle(phone.pairStart(code: "K7P2QX9M"), remoteIP: phone.ip).response,
+                                    macKx: h.macKey.publicKey.rawRepresentation))
+    }
+
+    @Test func pairStartFromTheMacsOwnTailscaleNodeIsRefused() {
+        // Another address, but whois says it is this Mac's own node.
+        let h = MobileHarness.make { $0.selfNodeKey = { "nodekey:mac" } }
+        h.whois.table["100.64.0.30"] = "nodekey:mac"
+        _ = h.server.makeInvite()
+        let me = FakePhone(ip: "100.64.0.30")
+        #expect(mobileErrorCode(h.server.handle(me.pairStart(code: "K7P2QX9M"), remoteIP: me.ip).response) == "self_pairing")
+        #expect(h.server.pendingPairings().isEmpty)
+        #expect(h.events.all().contains { $0.0 == "mobile_pair_failed" && $0.1["reason"] as? String == "self" })
+        #expect(h.server.snapshot()["inviteOpen"] as? Bool == true)
+        // A different node still pairs.
+        #expect(mobilePair(h, FakePhone(ip: "100.64.0.20")))
+    }
 }
 
 // MARK: Sessions and signed requests

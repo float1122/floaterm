@@ -1190,8 +1190,11 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
                           candidates: rows, helper: helper, clientDirectory: { _ in "/fixture/bin" })
         }
         XCTAssertTrue(lifecycle(20, ["event": "launch"]))
-        XCTAssertTrue(lifecycle(20, ["event": "started", "pid": 30, "notify": true]))
-        XCTAssertTrue(lifecycle(40, ["event": "turn_complete", "inputs": [String]()]))
+        let token = String(repeating: "c3", count: 32)
+        XCTAssertTrue(lifecycle(20, ["event": "started", "pid": 30, "notify": true, "token": token]))
+        // Without the launch token a direct child's report is refused.
+        XCTAssertFalse(lifecycle(40, ["event": "turn_complete", "inputs": [String]()]))
+        XCTAssertTrue(lifecycle(40, ["event": "turn_complete", "inputs": [String](), "token": token]))
         events = []
         XCTAssertEqual(try reply("next task")["status"] as? String, "sent")
         XCTAssertEqual(input, ["next task", "enter"])
@@ -1200,8 +1203,14 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         input = []
         XCTAssertEqual(try reply("again")["reason"] as? String, FloatClientState.codexNotReady("running"))
         XCTAssertEqual(input, [])
-        // Codex-only escape from a running turn that never completes.
+        // Codex-only escape from a running turn that never completes, only while the screen (read fresh)
+        // shows Codex at an empty input line. A screen that does not is refused (fail-closed).
         events = []
+        XCTAssertEqual(try reply("again", force: true)["reason"] as? String, FloatClientState.codexScreenUnreadableRefusal)
+        _ = fixture(.codex, screen: "• Working (40s • esc to interrupt)\n")
+        XCTAssertEqual(try reply("again", force: true)["reason"] as? String, FloatClientState.codexNotAtInputRefusal)
+        XCTAssertEqual(input, [])
+        _ = fixture(.codex, screen: "› earlier\n\n• Stream error, retrying\n\n› Ask Codex to do anything\n\n  ? for shortcuts   100% context left\n")
         XCTAssertEqual(try reply("again", force: true)["status"] as? String, "sent")
         XCTAssertEqual(input, ["again", "enter"])
         XCTAssertEqual(events, ["controller_nudge"])

@@ -427,6 +427,26 @@ struct FloatOwnerLinkRuntimeTests {
         #expect(replies.isEmpty)
     }
 
+    @Test func aRefusedLinkAnswerSendsOnlyTheReasonAndKeepsTheQuestionOpen() async throws {
+        let (inbox, config) = try setup()
+        let runner = FakeRunner()
+        let link = FloatOwnerLink(config: { config }, runner: runner, pollInterval: 0.01, log: { _ in })
+        var replies: [String] = []
+        var sent = false
+        _ = link.ask(text: "q", timeout: 60, check: { $0 == "1" ? .refuse("가려진 내용이 있어서 승인 못 해") : .accept },
+                     sent: { _ in sent = true }, reply: { replies.append($0) })
+        await waitUntil { sent }
+        try append(#"{"message_id":8,"chat_id":4242,"text":"1","reply_to":501}"#, to: inbox)
+        await waitUntil { runner.calls.count == 2 }
+        #expect(runner.calls.last?.input == "가려진 내용이 있어서 승인 못 해")
+        #expect(replies.isEmpty)
+        #expect(link.isPolling)
+        // Still open: a denial goes through.
+        try append(#"{"message_id":9,"chat_id":4242,"text":"3","reply_to":501}"#, to: inbox)
+        await waitUntil { !replies.isEmpty }
+        #expect(replies == ["3"])
+    }
+
     @Test func theBotUsesTheLinkInsteadOfTelegram() async throws {
         let (inbox, config) = try setup()
         let runner = FakeRunner()

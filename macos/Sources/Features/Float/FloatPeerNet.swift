@@ -71,10 +71,89 @@ enum FloatPeerTailnet {
                   let me = root["Self"] as? [String: Any],
                   let ips = me["TailscaleIPs"] as? [String], ips.contains(where: FloatPeerTailnet.isTailnetIPv4) else { return }
             lock.lock()
-            // Cache only Self IPv4 facts, not peer metadata from status.
-            cached = try? JSONSerialization.data(withJSONObject: ["Self": ["TailscaleIPs": ips.filter(FloatPeerTailnet.isTailnetIPv4)]])
+            // Cache only Self facts (tailnet IPv4s and this node's own public key), not peer metadata from status.
+            var facts: [String: Any] = ["TailscaleIPs": ips.filter(FloatPeerTailnet.isTailnetIPv4)]
+            if let key = FloatPeerTailnet.selfNodeKey(fromStatus: data) { facts["PublicKey"] = key }
+            cached = try? JSONSerialization.data(withJSONObject: ["Self": facts])
             lock.unlock()
         }
+    }
+
+    /// `Self.PublicKey` ("nodekey:…") of a `tailscale status --json` document, or nil.
+    static func selfNodeKey(fromStatus data: Data) -> String? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let me = root["Self"] as? [String: Any], let key = me["PublicKey"] as? String,
+              key.hasPrefix("nodekey:"), key.count <= 100 else { return nil }
+        return key
+    }
+
+    /// `Self.TailscaleIPs` of a status document (any family), or [].
+    static func selfTailnetAddresses(fromStatus data: Data) -> [String] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let me = root["Self"] as? [String: Any], let ips = me["TailscaleIPs"] as? [String] else { return [] }
+        return ips
+    }
+
+    /// This Mac's own Tailscale node key: the background cache, else one blocking status read.
+    /// Blocks; call off the main thread. nil when Tailscale cannot tell.
+    static func selfNodeKey() -> String? {
+        if let cached = selfIPCache.value, let key = selfNodeKey(fromStatus: cached) { return key }
+        guard let data = FloatRemoteHosts.tailscaleStatus(runner: FloatProcessRunner()) else { return nil }
+        return selfNodeKey(fromStatus: data)
+    }
+
+    /// Every address on this Mac's own interfaces (IPv4 and IPv6, loopback included) plus its tailnet
+    /// addresses from the status cache. Used to refuse a "phone" that is really this Mac.
+    static func selfAddresses() -> [String] {
+        var all = allInterfaceAddresses()
+        if let cached = selfIPCache.value { all += selfTailnetAddresses(fromStatus: cached) }
+        if let local = localAddress() { all.append(local) }
+        return all
+    }
+
+    /// Pure: the remote end is this Mac itself, by address (any of `selfAddresses`, compared after
+    /// normalization) or by Tailscale node (`remoteNode` equals `selfNode`). Unknown node facts never match.
+    static func isSameMachine(remoteIP: String, remoteNode: String?, selfAddresses: [String], selfNode: String?) -> Bool {
+        let remote = normalizedAddress(remoteIP)
+        if !remote.isEmpty, selfAddresses.contains(where: { normalizedAddress($0) == remote }) { return true }
+        if isLoopback(remote) { return true }
+        if let remoteNode, let selfNode, !remoteNode.isEmpty, remoteNode == selfNode { return true }
+        return false
+    }
+
+    /// Lowercased, without a zone (`%en0`), brackets, or an IPv4-mapped IPv6 prefix (`::ffff:`). Pure.
+    static func normalizedAddress(_ text: String) -> String {
+        var value = text.trimmingCharacters(in: .whitespaces).lowercased()
+        if value.hasPrefix("["), value.hasSuffix("]") { value = String(value.dropFirst().dropLast()) }
+        if let zone = value.firstIndex(of: "%") { value = String(value[..<zone]) }
+        if value.hasPrefix("::ffff:"), isIPv4(String(value.dropFirst(7))) { value = String(value.dropFirst(7)) }
+        return value
+    }
+
+    private static func isIPv4(_ text: String) -> Bool {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { !$0.isEmpty && $0.count <= 3 && UInt8($0) != nil }
+    }
+
+    private static func isLoopback(_ normalized: String) -> Bool {
+        normalized == "::1" || (isIPv4(normalized) && normalized.hasPrefix("127."))
+    }
+
+    private static func allInterfaceAddresses() -> [String] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        var addresses: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard let addr = entry.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) || addr.pointee.sa_family == UInt8(AF_INET6) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            addresses.append(String(cString: host))
+        }
+        return addresses
     }
 
     /// This machine's tailnet IPv4 address, or nil when Tailscale is down.

@@ -295,6 +295,108 @@ final class FloatMobilePushTests: XCTestCase {
         for phone in phones { XCTAssertFalse(p.onDisk(phone.device)) }
     }
 
+    /// Makes the harness folder read-only so the device file cannot be written; `false` puts it back.
+    private func lockDeviceFolder(_ h: MobileHarness, _ locked: Bool) throws {
+        try FileManager.default.setAttributes([.posixPermissions: locked ? 0o500 : 0o700], ofItemAtPath: h.dir.path)
+    }
+
+    func testRevokeFailsClosedWhenTheDeviceFileCannotBeSaved() throws {
+        let p = FlakyPushFile()
+        let h = MobileHarness.make(configure: { $0.push = p.sender })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        p.register(phone.device)
+
+        try lockDeviceFolder(h, true)
+        defer { try? lockDeviceFolder(h, false) }
+        XCTAssertTrue(h.server.revoke(phone.device))
+        // Still on disk, but revoked in memory: requests, sessions and pairing back in are refused.
+        XCTAssertEqual(FloatMobileDeviceFile.load(h.devicesFile).devices.map(\.id), [phone.device])
+        XCTAssertEqual(h.server.revokedUnsaved, [phone.device])
+        XCTAssertEqual(mobileErrorCode(h.server.handle(phone.request("GET", "/v1/panes", now: h.clock.now), remoteIP: phone.ip).response),
+                       "unknown_device")
+        XCTAssertFalse(mobileOpenSession(h, phone))
+        XCTAssertNil(p.sender.registration(device: phone.device))
+        guard case .success = h.server.makeInvite() else { return XCTFail("no invite") }
+        XCTAssertEqual(mobileErrorCode(h.server.handle(phone.pairStart(code: "K7P2QX9M"), remoteIP: phone.ip).response), "pair_rejected")
+        let unsaved = h.events.all().filter { $0.0 == "mobile_revoke_unsaved" }
+        XCTAssertEqual(unsaved.count, 1)
+        XCTAssertEqual(unsaved.first?.1["by"] as? String, "mobile:" + String(phone.device.prefix(8)))
+        XCTAssertFalse(String(describing: h.events.all()).contains(p.token))
+        XCTAssertTrue(h.events.types().contains("mobile_revoked"))
+
+        // Still read-only: the tick keeps it pending.
+        h.server.tickNow()
+        XCTAssertEqual(h.server.revokedUnsaved, [phone.device])
+        // Writable again: the next tick saves the removal and lifts the deny list.
+        try lockDeviceFolder(h, false)
+        h.server.tickNow()
+        XCTAssertTrue(h.server.revokedUnsaved.isEmpty)
+        XCTAssertTrue(FloatMobileDeviceFile.load(h.devicesFile).devices.isEmpty)
+        XCTAssertEqual(h.events.types().filter { $0 == "mobile_revoke_unsaved" }.count, 1)
+    }
+
+    func testASavedRevokeRecordsNoUnsavedEvent() throws {
+        let h = MobileHarness.make()
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(h.server.revoke(phone.device))
+        XCTAssertTrue(h.server.revokedUnsaved.isEmpty)
+        XCTAssertFalse(h.events.types().contains("mobile_revoke_unsaved"))
+    }
+
+    func testStartPrunesTokensOfDevicesNoLongerInTheDeviceFile() throws {
+        let p = FlakyPushFile()
+        let h = MobileHarness.make(configure: { $0.push = p.sender })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        let ghost = "0123456789abcdef"
+        p.register(phone.device)
+        p.register(ghost)
+        // A restart: the device file is read, so the token of a device it no longer has is dropped from disk.
+        var env = h.server.env
+        env.push = FloatMobilePush(file: p.file)
+        _ = FloatMobileServer(environment: env)
+        XCTAssertTrue(p.onDisk(phone.device))
+        XCTAssertFalse(p.onDisk(ghost))
+    }
+
+    func testStartKeepsTokensWhenTheDeviceFileCannotBeRead() throws {
+        let p = FlakyPushFile()
+        let h = MobileHarness.make(configure: { $0.push = p.sender })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        p.register(phone.device)
+        // Unreadable (corrupt) and missing device files are not "no devices": nothing is pruned.
+        try Data("not json".utf8).write(to: h.devicesFile)
+        var env = h.server.env
+        env.push = FloatMobilePush(file: p.file)
+        _ = FloatMobileServer(environment: env)
+        XCTAssertTrue(p.onDisk(phone.device))
+        env.devicesFile = h.dir.appendingPathComponent("missing/mobile-devices.json")
+        env.push = FloatMobilePush(file: p.file)
+        _ = FloatMobileServer(environment: env)
+        XCTAssertTrue(p.onDisk(phone.device))
+    }
+
+    func testPruneKeepsListedDevicesAndRetriesAFailedWrite() throws {
+        let p = FlakyPushFile()
+        p.register("aaaaaaaaaaaaaaaa")
+        p.register("bbbbbbbbbbbbbbbb")
+        p.failAll = true
+        XCTAssertEqual(p.sender.prune(keeping: ["aaaaaaaaaaaaaaaa"]), 1)
+        XCTAssertNil(p.sender.registration(device: "bbbbbbbbbbbbbbbb"))
+        XCTAssertNotNil(p.sender.registration(device: "aaaaaaaaaaaaaaaa"))
+        XCTAssertEqual(p.sender.pendingRemovalCount, 1)
+        XCTAssertTrue(p.onDisk("bbbbbbbbbbbbbbbb"))
+        p.failAll = false
+        XCTAssertTrue(p.sender.retryPendingRemovals())
+        XCTAssertFalse(p.onDisk("bbbbbbbbbbbbbbbb"))
+        XCTAssertTrue(p.onDisk("aaaaaaaaaaaaaaaa"))
+        XCTAssertEqual(p.sender.prune(keeping: ["aaaaaaaaaaaaaaaa"]), 0)
+    }
+
     func testRevokeOfADeviceWithoutATokenNeverTouchesTheTokenFile() throws {
         let p = FlakyPushFile()
         let h = MobileHarness.make(configure: { $0.push = p.sender })

@@ -825,7 +825,7 @@ enum FloatControllerTools {
     }
 
     /// Types one line + Enter into a pane whose Claude is verifiably idle (or whose supervised Codex
-    /// is verified `done`, or `running` with `force: true` and no Codex approval prompt on screen; it becomes
+    /// is verified `done`, or `running` with `force: true` and a fresh screen showing Codex at an empty input line; it becomes
     /// `running`). agy panes are refused. `force` is ignored for every other pane. Logs only the length.
     static func sendText(_ args: [String: Any], callerPaneID: String? = nil) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         guard let paneID = args["paneID"] as? String, let pane = surface(paneID) else {
@@ -849,10 +849,12 @@ enum FloatControllerTools {
             forced = plain != nil && (args["force"] as? Bool) == true
                 && state.sendRefusal(paneID: paneID, client: client, program: program,
                                      candidates: candidates, force: true) == nil
-            // A forced paste ends with Enter, which would answer a Codex approval prompt on screen.
-            if forced, FloatClientState.codexApprovalOnScreen(pane.floatVisibleText) {
+            // A forced paste ends with Enter, which would answer whatever Codex is asking. Fail-closed: the
+            // screen is read now (no cache) and must show Codex at an empty input line, at the bottom.
+            let fresh = forced ? pane.floatFreshScreens() : nil
+            if forced, let screenRefusal = FloatClientState.forcedSendRefusal(viewport: fresh?.viewport, active: fresh?.active) {
                 forced = false
-                refusal = FloatClientState.codexApprovalOnScreenRefusal
+                refusal = screenRefusal
             } else {
                 refusal = forced ? nil : plain
             }

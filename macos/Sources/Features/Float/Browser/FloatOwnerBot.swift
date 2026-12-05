@@ -501,9 +501,16 @@ final class FloatOwnerBot: ObservableObject {
                 notMatched(missed, owner: owner)
             case .answer(let answer, let messageID):
                 guard let ask = pending.ask(for: answer.questionMessageID) else { continue }
-                if let check = checks[ask], case .retry(let hint) = check(answer.text) {
-                    notMatched(.init(kind: .unclear, question: answer.questionMessageID, messageID: messageID), owner: owner, hint: hint)
-                    continue
+                if let check = checks[ask] {
+                    switch check(answer.text) {
+                    case .accept: break
+                    case .retry(let hint):
+                        notMatched(.init(kind: .unclear, question: answer.questionMessageID, messageID: messageID), owner: owner, hint: hint)
+                        continue
+                    case .refuse(let reason):
+                        notMatched(.init(kind: .refused, question: answer.questionMessageID, messageID: messageID), owner: owner, hint: reason)
+                        continue
+                    }
                 }
                 closed.close(pending.messageIDs(of: ask), reason: .answered, now: time)
                 _ = pending.resolve(messageID: answer.questionMessageID)

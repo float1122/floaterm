@@ -9,6 +9,9 @@ import Foundation
 /// Codex appends its JSON payload, so the helper runs as
 ///   <helper> --client-notify <user notify JSON> <payload>
 /// reports the turn completion to the app, then execs the user's own notifier (if any) with the payload.
+/// The report carries the launch's notify token (`tokenVariable`), which the supervisor generated, put only in
+/// the Codex child's environment and gave to the app in its `started` report; the app accepts a completion
+/// only with that token.
 enum FloatCodexNotify {
     enum Failure: Error { case invalidConfiguration }
 
@@ -220,6 +223,36 @@ enum FloatCodexNotify {
     }
 
     static let maxInputs = 64
+
+    // MARK: Per-launch notify token (supervisor → Codex env → notifier → app)
+
+    /// Environment variable the supervisor sets for the Codex child only. Codex hands its own environment to
+    /// the notify program it runs. The name contains TOKEN on purpose: Codex's default shell environment
+    /// policy drops `*TOKEN*` variables from the commands the model runs. The notifier unsets it before it
+    /// execs the user's own notifier.
+    static let tokenVariable = "FLOATERM_NOTIFY_TOKEN"
+
+    /// 32 random bytes, hex. A new one for every supervised Codex launch.
+    static func makeToken() -> String {
+        var generator = SystemRandomNumberGenerator()
+        return (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255, using: &generator)) }.joined()
+    }
+
+    static func isToken(_ value: String) -> Bool { isDigest(value) }
+
+    /// Constant time over equal-length tokens; false for anything that is not a token.
+    static func tokensMatch(_ offered: String?, _ expected: String?) -> Bool {
+        guard let offered, let expected, isToken(offered), isToken(expected) else { return false }
+        return zip(offered.utf8, expected.utf8).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    /// The child environment for the supervised Codex: the supervisor's own, with the token set (or a stale
+    /// inherited one removed when there is no token). Pure.
+    static func childEnvironment(_ environment: [String: String], token: String?) -> [String: String] {
+        var out = environment
+        out[tokenVariable] = token
+        return out
+    }
 
     /// Digests of the turn's input messages, or nil when the payload is not an `agent-turn-complete`.
     /// Thread/turn IDs and cwd in the payload are ignored: the pane comes from the socket's peer check.

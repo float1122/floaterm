@@ -800,6 +800,7 @@ enum FloatTerm {
         if !FloatTerm.isUnitTestHost { FloatProxyDecisionCenter.shared.start() }  // proxy decisions: timer, pane lines, phone answers
         FloatPeerService.shared.start()  // listens on the tailnet address only while a peer is paired
         FloatMobileServer.shared.start()  // same rule: tailnet address only, while a phone is paired or invited
+        if !FloatTerm.isUnitTestHost { FloatMobilePairBot.shared.start() }  // owner-bot question for a waiting pairing's six digits (owner chat only)
         FloatAPIServer.shared.start()  // local app API: loopback + api.sock only, while an app is connected (skips the test host)
         FloatMemoryBridge.upgradeIfInstalled()
         if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint() }

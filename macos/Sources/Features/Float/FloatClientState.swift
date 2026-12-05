@@ -21,6 +21,9 @@ final class FloatClientState {
         var pending: String?
         /// Notifier processes already accepted (one report per notify process).
         var notifiers: [FloatPaneRoot] = []
+        /// Codex only: the per-launch token the supervisor put in Codex's environment (`started`). A turn
+        /// completion is accepted only with it; nil = no completion is ever accepted for this launch.
+        var notifyToken: String?
     }
 
     static let agySendRefusal = "completion_signal_unavailable: agy 패널은 Floaterm이 확인할 수 있는 턴 완료 신호가 없어서 안 보냈어"
@@ -81,11 +84,46 @@ final class FloatClientState {
     }
 
     static let codexApprovalOnScreenRefusal = "codex_approval_on_screen: Codex 패널 화면에 승인 질문이 떠 있어서 force로도 안 보냈어. Enter가 그 질문을 승인할 수 있어"
+    static let codexNotAtInputRefusal = "codex_not_at_input: Codex가 빈 입력줄에서 입력을 기다리는 화면인지 확인하지 못해서 force로도 안 보냈어. Enter가 다른 질문에 답할 수 있어"
+    static let codexScrolledRefusal = "codex_screen_scrolled: Codex 패널 화면이 스크롤백을 보고 있어서 force로도 안 보냈어. 맨 아래 화면을 확인할 수 없어"
+    static let codexScreenUnreadableRefusal = "codex_screen_unreadable: Codex 패널 화면을 지금 읽지 못해서 force로도 안 보냈어"
 
-    /// Lines of the visible screen checked for a Codex approval prompt (it sits at the bottom).
-    static let approvalScreenLines = 40
+    /// The forced-send gate on a screen read right before sending (no cache). Fail-closed: nil only when the
+    /// viewport is the live bottom screen, carries no Codex approval wording anywhere, and Codex sits at an
+    /// empty input line (`codexReadyForInput`). Pure.
+    static func forcedSendRefusal(viewport: String?, active: String?) -> String? {
+        guard let viewport, let active, !viewport.isEmpty else { return codexScreenUnreadableRefusal }
+        guard viewport == active else { return codexScrolledRefusal }
+        if codexApprovalOnScreen(viewport) { return codexApprovalOnScreenRefusal }
+        return codexReadyForInput(viewport) ? nil : codexNotAtInputRefusal
+    }
 
-    /// Wording of Codex's own approval prompts (codex-cli 0.173.0 TUI), lowercased.
+    /// Prompt markers of Codex's input line (codex-cli 0.173.0 composer; older TUIs used a bar).
+    static let codexComposerMarkers: Set<Character> = ["›", "▌"]
+    /// Codex's own empty-composer placeholders (codex-cli 0.173.0), lowercased. Other text = not empty.
+    static let codexComposerPlaceholders: Set<String> = ["ask codex to do anything", "ask a follow-up question"]
+    /// Non-empty lines allowed below the input line (Codex's footer: shortcuts hint, context left).
+    static let codexFooterLines = 3
+
+    /// Pure, the positive signal: the last input-line marker on the screen starts an empty line (or Codex's
+    /// placeholder), and below it are at most a few footer lines, none of them another marker or an option row.
+    /// An approval or question view replaces the input line, and its selected row (`› 1. Yes…`) is not empty.
+    static func codexReadyForInput(_ screen: String) -> Bool {
+        let lines = screen.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let composer = lines.lastIndex(where: { $0.first.map(codexComposerMarkers.contains) == true }) else { return false }
+        let below = lines[(composer + 1)...].filter { !$0.isEmpty }
+        guard below.count <= codexFooterLines, !below.contains(where: isOptionRow) else { return false }
+        let typed = lines[composer].dropFirst().trimmingCharacters(in: .whitespaces)
+        return typed.isEmpty || codexComposerPlaceholders.contains(typed.lowercased())
+    }
+
+    /// `1. …`, `2) …` and similar numbered choice rows. Pure.
+    private static func isOptionRow(_ line: String) -> Bool {
+        line.range(of: #"^[\p{Pd}>*•]?\s*\d{1,2}[.)]\s"#, options: .regularExpression) != nil
+    }
+
+    /// Wording of Codex's own approval prompts (codex-cli 0.173.0 TUI), lowercased. A second layer under
+    /// `codexReadyForInput`, checked over the whole screen.
     static let codexApprovalMarkers = [
         "would you like to run the following command",
         "would you like to make the following edits",
@@ -98,14 +136,20 @@ final class FloatClientState {
         "yes, and don't ask again",
         "no, and tell codex what to do differently",
         "no, continue without running it",
+        "allow this request and continue",
+        "allow for this session",
+        "always allow",
+        "do you want to proceed",
+        "yes, provide the requested info",
+        "yes, implement this plan",
+        "yes, continue anyway",
     ]
 
-    /// Pure: a Codex approval prompt among the last lines of the screen. Screen text is untrusted, but a
-    /// false match only refuses a forced send, so plain substring matching is enough here.
+    /// Pure: Codex approval wording anywhere on the screen. Screen text is untrusted, but a false match only
+    /// refuses a forced send, so plain substring matching is enough here.
     static func codexApprovalOnScreen(_ screen: String) -> Bool {
-        let tail = screen.components(separatedBy: .newlines).suffix(approvalScreenLines)
-            .joined(separator: "\n").lowercased().replacingOccurrences(of: "’", with: "'")
-        return codexApprovalMarkers.contains(where: tail.contains)
+        let text = screen.lowercased().replacingOccurrences(of: "’", with: "'")
+        return codexApprovalMarkers.contains(where: text.contains)
     }
 
     /// After Floaterm typed `text` into a `done` (or, forced, `running`) Codex pane: `running` until a
@@ -152,7 +196,10 @@ final class FloatClientState {
                   let child = candidates.first(where: { $0.pid == pid }), child.parentPID == peer.pid,
                   let childStart = child.startTime, childStart >= peerStart, !child.isZombie else { return false }
             record.process = .init(pid: pid, startTime: childStart)
-            if client == .codex { record.notify = Self.bool(args["notify"]) }
+            if client == .codex {
+                record.notify = Self.bool(args["notify"])
+                record.notifyToken = (args["token"] as? String).flatMap { FloatCodexNotify.isToken($0) ? $0 : nil }
+            }
             records[key] = record
             return true
         }
@@ -172,8 +219,9 @@ final class FloatClientState {
     }
 
     /// The peer is the `--client-notify` helper Codex ran. Payload thread/turn IDs are never used;
-    /// the pane is the socket's verified pane, and the process must be a direct child of that pane's
-    /// live supervised Codex (the exact PID/start time the supervisor reported as `started`).
+    /// the pane is the socket's verified pane, the process must be a direct child of that pane's
+    /// live supervised Codex (the exact PID/start time the supervisor reported as `started`), and the
+    /// report must carry the launch's notify token.
     private func turnComplete(key: String, paneID: String, client: FloatClient, peer: FloatProcessCandidate,
                               peerStart: Int64, args: [String: Any], candidates: [FloatProcessCandidate]) -> Bool {
         guard client == .codex, var record = records[key], record.client == client, record.phase != "off",
@@ -185,6 +233,9 @@ final class FloatClientState {
               // Codex runs its notify command itself: the notifier's parent must be the live supervised
               // Codex process. A deeper descendant (a tool command, a script Codex started) is refused.
               peer.parentPID == process.pid,
+              // The parent check alone is not a boundary (a model-run single command can be a direct child
+              // too): the report must carry this launch's token, which only Codex's own environment holds.
+              FloatCodexNotify.tokensMatch(args["token"] as? String, record.notifyToken),
               let inputs = args["inputs"] as? [String], inputs.count <= FloatCodexNotify.maxInputs,
               inputs.allSatisfy(FloatCodexNotify.isDigest) else { return false }
         let notifier = FloatPaneRoot(pid: peer.pid, startTime: peerStart)

@@ -22,7 +22,9 @@ struct FloatMobileSettingsView: View {
                     Text("폰으로 이 Mac의 패널을 보고 대화할 수 있어. 3단계면 끝나.")
                     Text("1. 폰에 Floaterm Remote 앱 설치")
                     Text("2. 폰에서 「맥 연결하기」를 누르고 아래 「폰 연결」의 QR 찍기")
-                    Text("3. 두 화면 숫자가 같으면 「같아」")
+                    Text("3. 폰 화면 숫자 6자리를 Floaterm 텔레그램 봇 질문에 답장으로 보내거나, 두 화면 숫자가 같으면 이 Mac에서 「같아」")
+                    Text("숫자는 컨트롤러 세션에 보내지 마. 컨트롤러는 연결을 승인할 수 없어.")
+                        .font(.caption)
                     Text("Mac과 폰 둘 다 Tailscale이 켜져 있어야 해. 폰은 앱을 열 때마다 Face ID를 써.")
                         .font(.caption)
                 }
@@ -94,7 +96,7 @@ struct FloatMobileSettingsView: View {
 
             if let pending = snapshot["pending"] as? [String: Any] {
                 Section("폰 화면 숫자와 같으면 「같아」") {
-                    Text("폰 「\(pending["name"] as? String ?? "")」 화면의 숫자가 아래와 같은지 봐.")
+                    Text("폰 「\(pending["name"] as? String ?? "")」 화면의 숫자가 아래와 같은지 봐. 텔레그램 봇 질문에 그 숫자를 답장으로 보내도 돼.")
                     Text(pending["sas"] as? String ?? "")
                         .font(.system(size: 32, weight: .semibold, design: .monospaced))
                     if pending["ownerSaysSame"] as? Bool == true {

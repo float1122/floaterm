@@ -173,6 +173,54 @@ final class FloatCodexNotifyTests: XCTestCase {
                        + ["--no-daemon", "--", "-c", "notify=['x']", "-p", "../bad"])
     }
 
+    func testNotifyTokenIsFreshHexAndComparedStrictly() {
+        let a = FloatCodexNotify.makeToken()
+        let b = FloatCodexNotify.makeToken()
+        XCTAssertTrue(FloatCodexNotify.isToken(a))
+        XCTAssertEqual(a.count, 64)
+        XCTAssertNotEqual(a, b)
+        XCTAssertTrue(FloatCodexNotify.tokensMatch(a, a))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch(a, b))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch(nil, a))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch(a, nil))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch(nil, nil))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch("", ""))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch(String(a.prefix(32)), String(a.prefix(32))))
+        XCTAssertFalse(FloatCodexNotify.tokensMatch(a.uppercased(), a.uppercased()))
+        // The env name keeps it out of model-run commands under Codex's default `*TOKEN*` exclude.
+        XCTAssertTrue(FloatCodexNotify.tokenVariable.uppercased().contains("TOKEN"))
+    }
+
+    func testChildEnvironmentCarriesOnlyThisLaunchesToken() {
+        let base = ["PATH": "/usr/bin", FloatCodexNotify.tokenVariable: "stale"]
+        let token = FloatCodexNotify.makeToken()
+        let child = FloatCodexNotify.childEnvironment(base, token: token)
+        XCTAssertEqual(child[FloatCodexNotify.tokenVariable], token)
+        XCTAssertEqual(child["PATH"], "/usr/bin")
+        // No token (agy, or no chained notifier): a stale inherited one is dropped.
+        XCTAssertNil(FloatCodexNotify.childEnvironment(base, token: nil)[FloatCodexNotify.tokenVariable])
+    }
+
+    /// The helper's wiring: the supervisor puts the token in the child env and the `started` report; the
+    /// notifier sends it with `turn_complete` and removes it before running the user's own notifier.
+    func testHelperPassesTheTokenAndNeverHandsItOn() throws {
+        let source = try String(contentsOf: try FloatTestSource.url("float/mcp/main.swift"), encoding: .utf8)
+        let notify = try XCTUnwrap(source.range(of: "if lifecycleArguments.first == FloatCodexNotify.flag {"))
+        let run = try XCTUnwrap(source.range(of: "if lifecycleArguments.first == \"--client-run\" {"))
+        let notifyBody = String(source[notify.upperBound..<run.lowerBound])
+        let unset = try XCTUnwrap(notifyBody.range(of: "unsetenv(FloatCodexNotify.tokenVariable)"))
+        let exec = try XCTUnwrap(notifyBody.range(of: "execArguments(chained)"))
+        XCTAssertLessThan(unset.lowerBound, exec.lowerBound)
+        XCTAssertTrue(notifyBody.contains("report[\"token\"] = notifyToken"))
+        let runBody = String(source[run.upperBound...])
+        XCTAssertTrue(runBody.contains("notifyToken = FloatCodexNotify.makeToken()"))
+        XCTAssertTrue(runBody.contains("FloatCodexNotify.childEnvironment(ProcessInfo.processInfo.environment, token: notifyToken)"))
+        XCTAssertTrue(runBody.contains("posix_spawnp(&pid, path, nil, &attributes, &argv, &envp)"))
+        XCTAssertTrue(runBody.contains("started[\"token\"] = notifyToken"))
+        // Never printed.
+        XCTAssertFalse(source.contains("print(notifyToken"))
+    }
+
     func testChainWithoutPayloadStillRunsUserNotifier() throws {
         let original = ["/n", "--flag"]
         XCTAssertEqual(try FloatCodexNotify.chainedArguments(encoded: try FloatCodexNotify.json(original), payload: nil),

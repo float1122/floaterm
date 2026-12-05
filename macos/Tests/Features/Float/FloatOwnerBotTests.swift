@@ -507,7 +507,8 @@ struct FloatOwnerBotNoticeTests {
     }
 
     @Test func everyNoticeSaysWhyAndHowToResend() {
-        for kind in FloatOwnerBotMiss.allCases {
+        // .refused carries only the asker's reason (no prefix); checked below.
+        for kind in FloatOwnerBotMiss.allCases where kind != .refused {
             let text = FloatOwnerBotText.notice(kind, hint: "번호만 다시 보내 주세요: 1, 2")
             #expect(text.contains("전달 안") || text.contains("받지 않아요") || text.contains("받아요"), "\(kind)")
             #expect(text.hasSuffix("요.") || text.hasSuffix("2"), "\(kind): \(text)")
@@ -516,6 +517,31 @@ struct FloatOwnerBotNoticeTests {
         #expect(FloatOwnerBotText.notice(.notReply).contains("답장(reply)"))
         #expect(FloatOwnerBotText.notice(.expired).contains("시간이 지나"))
         #expect(FloatOwnerBotText.notice(.closed).contains("앱에서 답했거나"))
+        // A refused (clear but not allowed) answer: the reason alone, never the unclear-answer prefix.
+        #expect(FloatOwnerBotText.notice(.refused, hint: "가려진 내용이 있어서 승인 못 해") == "가려진 내용이 있어서 승인 못 해")
+        #expect(!FloatOwnerBotText.notice(.refused).contains("알아듣지"))
+        #expect(FloatOwnerBotText.notice(.unclear, hint: "x").hasPrefix("답을 알아듣지 못해서"))
+    }
+
+    @Test func aRefusedAnswerTellsOnlyTheReasonAndKeepsTheQuestionOpen() async throws {
+        let transport = Fake()
+        let events = Events()
+        let bot = connected(transport, events: events)
+        var replies: [String] = []
+        var sent = false
+        let check: (String) -> FloatOwnerReplyCheck = { $0 == "1" ? .refuse("가려진 내용이 있어서 승인 못 해") : .accept }
+        _ = try #require(bot.askReply(text: "q", photo: nil, timeout: 600, check: check, sent: { _ in sent = true },
+                                      reply: { replies.append($0.text) }))
+        await waitUntil { sent }
+        transport.updateBatches = [Self.batch([update(85, replyTo: 501, text: "1")])]
+        await waitUntil { events.kinds == ["refused"] }
+        await waitUntil { notices(transport, questions: 1).count == 1 }
+        #expect(notices(transport, questions: 1).first?["text"] as? String == "가려진 내용이 있어서 승인 못 해")
+        #expect(replies.isEmpty)
+        // Still open: a denial goes through.
+        transport.updateBatches = [Self.batch([update(86, replyTo: 501, text: "3")])]
+        await waitUntil { replies == ["3"] }
+        #expect(replies == ["3"])
     }
 
     @Test func unmatchedOwnerMessagesAreAnsweredAndStrangersAreNot() async throws {

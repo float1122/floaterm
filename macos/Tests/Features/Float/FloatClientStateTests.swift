@@ -22,11 +22,87 @@ struct FloatCodexApprovalScreenTests {
         #expect(!FloatClientState.codexApprovalOnScreen("Usage limit reached. Try again later."))
     }
 
-    @Test func onlyTheScreenTailCounts() {
+    /// codex-cli 0.173.0 wording r2 found missing from the first list.
+    @Test(arguments: [
+        "› 1. Allow this request and continue", "› 2. Allow for this session", "  3. Always allow",
+        "Do you want to proceed?", "› 1. Yes, provide the requested info", "› 1. Yes, implement this plan",
+        "› 1. Yes, continue anyway",
+    ])
+    func newerApprovalWordingIsDetected(_ line: String) {
+        #expect(FloatClientState.codexApprovalOnScreen("› earlier output\n" + line + "\n"))
+    }
+
+    @Test func theWholeScreenCountsNotOnlyItsTail() {
         let old = "Would you like to run the following command?\n› 1. Yes, proceed\n"
-        let filler = String(repeating: "log line\n", count: FloatClientState.approvalScreenLines + 5)
-        #expect(!FloatClientState.codexApprovalOnScreen(old + filler))
+        let filler = String(repeating: "log line\n", count: 60)
+        #expect(FloatClientState.codexApprovalOnScreen(old + filler))
         #expect(FloatClientState.codexApprovalOnScreen(filler + old))
+    }
+}
+
+/// The positive signal for a forced send: a fresh, unscrolled screen with Codex at an empty input line.
+struct FloatCodexReadyScreenTests {
+    private static let footer = "\n\n  ? for shortcuts                                     100% context left\n"
+
+    @Test(arguments: [
+        "• Ran make\n  └ ok\n\n› Ask Codex to do anything" + footer,
+        "› earlier prompt\n\n• Done.\n\n›" + footer,
+        "› earlier prompt\n\n›   " + footer,
+        "▌ Ask Codex to do anything",
+        "› Ask a follow-up question" + footer,
+        // Working: the input line is still there and empty; Enter queues the text.
+        "• Working (12s • esc to interrupt)\n\n› Ask Codex to do anything" + footer,
+    ])
+    func emptyInputLineIsReady(_ screen: String) {
+        #expect(FloatClientState.codexReadyForInput(screen))
+        #expect(FloatClientState.forcedSendRefusal(viewport: screen, active: screen) == nil)
+    }
+
+    @Test(arguments: [
+        "",
+        "plain shell prompt $ ",
+        // Text typed into the input line: a forced paste would append to it.
+        "› half typed by the owner" + footer,
+        // A choice view replaces the input line; its selected row starts with the marker but is not empty.
+        "Approve?\n› 1. Yes\n  2. No" + footer,
+        "Pick one\n›\n  1. First\n  2. Second\n",
+        "› Ask Codex to do anything\n line\n line\n line\n line\n",
+        "Usage limit reached. Try again later.",
+    ])
+    func anythingElseIsNotReady(_ screen: String) {
+        #expect(!FloatClientState.codexReadyForInput(screen))
+        #expect(FloatClientState.forcedSendRefusal(viewport: screen, active: screen) != nil)
+    }
+
+    @Test func approvalWordingRefusesEvenWithAnEmptyLookingInputLine() {
+        let screen = "Would you like to run the following command?\n  $ rm -rf build\n\n›" + Self.footer
+        #expect(FloatClientState.forcedSendRefusal(viewport: screen, active: screen) == FloatClientState.codexApprovalOnScreenRefusal)
+        let newer = "Allow for this session\n\n› Ask Codex to do anything" + Self.footer
+        #expect(FloatClientState.forcedSendRefusal(viewport: newer, active: newer) == FloatClientState.codexApprovalOnScreenRefusal)
+    }
+
+    @Test func scrolledOrUnreadableScreensAreRefused() {
+        let ready = "› Ask Codex to do anything" + Self.footer
+        #expect(FloatClientState.forcedSendRefusal(viewport: "older scrollback\n" + ready, active: ready)
+                == FloatClientState.codexScrolledRefusal)
+        #expect(FloatClientState.forcedSendRefusal(viewport: nil, active: ready) == FloatClientState.codexScreenUnreadableRefusal)
+        #expect(FloatClientState.forcedSendRefusal(viewport: ready, active: nil) == FloatClientState.codexScreenUnreadableRefusal)
+        #expect(FloatClientState.forcedSendRefusal(viewport: "", active: "") == FloatClientState.codexScreenUnreadableRefusal)
+        #expect(FloatClientState.forcedSendRefusal(viewport: "› x", active: "› x") == FloatClientState.codexNotAtInputRefusal)
+    }
+
+    @Test func theForcedSendReadsTheScreenFreshWithoutTheCache() throws {
+        let url = try FloatTestSource.url("macos/Sources/Features/Float/FloatController.swift")
+        let source = try String(contentsOf: url, encoding: .utf8)
+        let start = try #require(source.range(of: "static func sendText(_ args: [String: Any]"))
+        let end = try #require(source.range(of: "guard typeAndSubmit(text, to: pane)", range: start.upperBound..<source.endIndex))
+        let body = String(source[start.upperBound..<end.lowerBound])
+        #expect(body.contains("pane.floatFreshScreens()"))
+        #expect(body.contains("FloatClientState.forcedSendRefusal("))
+        #expect(!body.contains("floatVisibleText"))
+        #expect(!body.contains("cachedVisibleContents"))
+        let fresh = try String(contentsOf: try FloatTestSource.url("macos/Sources/Features/Float/FloatCodexScreen.swift"), encoding: .utf8)
+        #expect(fresh.contains("GHOSTTY_POINT_VIEWPORT") && fresh.contains("GHOSTTY_POINT_ACTIVE"))
     }
 }
 
@@ -210,24 +286,58 @@ final class FloatClientStateTests: XCTestCase {
                 argv: [path ?? helper, flag, "[]", #"{"type":"agent-turn-complete"}"#], start: start)
     }
 
+    /// The launch's notify token the supervisor reported in `started` (fixture value).
+    private let token = String(repeating: "5a", count: 32)
+
     /// Socket peer check (exact helper, claimed pane, shell ancestry) and then the state's own rules.
     private func complete(_ state: FloatClientState, from peer: FloatProcessCandidate, inputs: [String],
-                          rows: [FloatProcessCandidate], claim: String? = nil) -> Bool {
+                          rows: [FloatProcessCandidate], claim: String? = nil, token: String?? = .none) -> Bool {
         let all = rows + [peer]
         guard FloatPeerAuth.verdict(peerPID: peer.pid, claimedPaneID: claim ?? pane, root: root, trusted: [],
                                     in: all, client: .codex, helperPath: helper) == .allowed else { return false }
+        var args: [String: Any] = ["event": "turn_complete", "inputs": inputs]
+        if let offered = token ?? self.token { args["token"] = offered }
         return state.receive(paneID: pane, client: .codex, command: "codex", peerPID: peer.pid,
-                             args: ["event": "turn_complete", "inputs": inputs], candidates: all, helper: helper,
+                             args: args, candidates: all, helper: helper,
                              clientDirectory: { _ in "/fixture/bin" })
     }
 
-    private func startedCodex(_ state: FloatClientState, notify: Bool? = true) -> [FloatProcessCandidate] {
+    private func startedCodex(_ state: FloatClientState, notify: Bool? = true, token: String?? = .none) -> [FloatProcessCandidate] {
         let rows = fixtures()
         XCTAssertTrue(receive(state, ["event": "launch"], rows: rows))
         var started: [String: Any] = ["event": "started", "pid": 30]
         if let notify { started["notify"] = notify }
+        if notify == true, let reported = token ?? self.token { started["token"] = reported }
         XCTAssertTrue(receive(state, started, rows: rows))
         return rows
+    }
+
+    /// A direct child of Codex is not enough (a model-run single command can be one): the report must carry
+    /// the token the supervisor put only in Codex's environment for this launch.
+    func testCodexNotifyNeedsTheLaunchToken() {
+        let state = FloatClientState(emit: { _, _, _ in XCTFail("no completion without the launch token") })
+        let rows = startedCodex(state)
+        XCTAssertFalse(complete(state, from: notifier(40), inputs: [], rows: rows, token: .some(nil)))
+        XCTAssertFalse(complete(state, from: notifier(41, start: 410), inputs: [], rows: rows,
+                                token: String(repeating: "5b", count: 32)))
+        XCTAssertFalse(complete(state, from: notifier(42, start: 420), inputs: [], rows: rows, token: "5a5a"))
+        XCTAssertFalse(complete(state, from: notifier(43, start: 430), inputs: [], rows: rows, token: token.uppercased()))
+        XCTAssertEqual(state.phase(paneID: pane, client: .codex, candidates: rows), "unknown")
+
+        // A launch whose supervisor reported no (or a malformed) token never accepts a completion.
+        for reported: String? in [nil, "not-a-token"] {
+            let noToken = FloatClientState(emit: { _, _, _ in XCTFail("no completion for a launch without a token") })
+            let launched = startedCodex(noToken, token: .some(reported))
+            XCTAssertNil(noToken.records[pane]?.notifyToken)
+            XCTAssertFalse(complete(noToken, from: notifier(44, start: 440), inputs: [], rows: launched))
+            XCTAssertFalse(complete(noToken, from: notifier(45, start: 450), inputs: [], rows: launched, token: .some(reported)))
+        }
+
+        // The right token from the direct child is accepted.
+        let accepted = FloatClientState(emit: { _, _, _ in })
+        let direct = startedCodex(accepted)
+        XCTAssertTrue(complete(accepted, from: notifier(46, start: 460), inputs: [], rows: direct))
+        XCTAssertEqual(accepted.phase(paneID: pane, client: .codex, candidates: direct), "done")
     }
 
     func testCodexLaunchStartedDoneSendRunningDone() {
@@ -355,7 +465,7 @@ final class FloatClientStateTests: XCTestCase {
         let rows = startedCodex(state)
         func direct(_ peer: FloatProcessCandidate, _ inputs: Any, rows: [FloatProcessCandidate]) -> Bool {
             state.receive(paneID: pane, client: .codex, command: "codex", peerPID: peer.pid,
-                          args: ["event": "turn_complete", "inputs": inputs], candidates: rows + [peer],
+                          args: ["event": "turn_complete", "inputs": inputs, "token": token], candidates: rows + [peer],
                           helper: helper, clientDirectory: { _ in "/fixture/bin" })
         }
         // Notifier older than the supervised Codex.

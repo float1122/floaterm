@@ -135,6 +135,27 @@ final class FloatMobilePush {
         return true
     }
 
+    /// Drops every registration whose device is not in `devices` (the paired list, read from the device file).
+    /// Callers pass only a list that was actually read: an empty list from a failed read must not reach here.
+    /// Returns how many were dropped; a failed write leaves them out of memory and pending, as `remove` does.
+    @discardableResult
+    func prune(keeping devices: Set<String>) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let stale = Set(registrations.keys).subtracting(devices)
+        guard !stale.isEmpty else { return 0 }
+        var next = registrations
+        for device in stale { next[device] = nil }
+        registrations = next
+        lastSent = lastSent.filter { key, _ in !stale.contains { key.hasPrefix($0 + ":") } }
+        if save(next) {
+            pendingRemovals = []
+        } else {
+            pendingRemovals.formUnion(stale)
+        }
+        return stale.count
+    }
+
     /// Writes the file again when an earlier removal did not reach it. True when nothing is left pending.
     @discardableResult
     func retryPendingRemovals() -> Bool {

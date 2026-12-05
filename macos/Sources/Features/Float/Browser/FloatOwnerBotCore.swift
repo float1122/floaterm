@@ -142,10 +142,12 @@ struct FloatOwnerBotAnswer: Equatable {
 }
 
 /// What the asker makes of a reply to its open question. `retry` keeps the question open and
-/// tells the owner `hint` (unclear answers are never taken as a yes).
+/// tells the owner `hint` (unclear answers are never taken as a yes). `refuse` also keeps it open, but the
+/// answer was clear and is not allowed: the owner is told only `reason`, without the unclear-answer prefix.
 enum FloatOwnerReplyCheck: Equatable {
     case accept
     case retry(String)
+    case refuse(String)
 }
 
 /// Why an owner message was not taken as an answer. The raw value goes to logs and events.
@@ -166,6 +168,8 @@ enum FloatOwnerBotMiss: String, Equatable, CaseIterable {
     case noText = "no_text"
     /// The asker could not read the answer; the question stays open.
     case unclear
+    /// The answer was clear but may not be taken over this channel; the question stays open.
+    case refused
 }
 
 /// One owner message that was not taken as an answer: what kind, which question (bot message id)
@@ -261,7 +265,7 @@ struct FloatOwnerBotNoticeLimit {
     private var stamps: [Date] = []
 
     static func key(_ missed: FloatOwnerBotMissed) -> String {
-        missed.kind == .unclear || missed.kind == .edited
+        missed.kind == .unclear || missed.kind == .refused || missed.kind == .edited
             ? "\(missed.kind.rawValue):m\(missed.messageID)"
             : "\(missed.kind.rawValue):q\(missed.question.map(String.init) ?? "-")"
     }
@@ -530,6 +534,8 @@ enum FloatOwnerBotText {
         case .edited: return "고친 메시지는 답으로 받지 않아요. 열린 질문이면 \(resend)"
         case .noText: return "글자로 된 답만 받아요. 질문 메시지에 글자로 답장해 주세요."
         case .unclear: return "답을 알아듣지 못해서 아직 전달 안 했어요. " + (hint ?? resend)
+        // The reason alone: the answer was understood, it is just not allowed here.
+        case .refused: return hint ?? "이 답은 여기서는 받을 수 없어서 전달 안 했어요."
         }
     }
 

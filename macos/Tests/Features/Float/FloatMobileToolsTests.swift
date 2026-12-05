@@ -146,7 +146,8 @@ struct FloatMobileToolsTests {
         h.clock.advance(FloatPeerPairing.codeLifetime + 1)
         #expect((object(call(h, "mobile_pair_pending"))?["pending"] as? [Any])?.isEmpty == true)
         let pairing = try #require(phone.pairing)
-        #expect(failed(call(h, "mobile_pair_answer", ["pairing": pairing, "code": try #require(phone.sas)])) != nil)
+        #expect(failed(call(h, "mobile_pair_answer", ["pairing": pairing, "same": false])) != nil)
+        #expect(h.server.ownerConfirm(pairing: pairing, code: try #require(phone.sas)) == .notFound)
         #expect(mobileErrorCode(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response) == "pair_expired")
         #expect(FloatMobileDeviceFile.load(h.devicesFile).devices.isEmpty)
     }
@@ -173,18 +174,30 @@ struct FloatMobileToolsTests {
         #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 202)
     }
 
-    @Test func theRightCodeSavesThePhoneLikeTheSettingsButton() throws {
+    /// Even the right six digits cannot come from the controller: it could have computed them itself
+    /// (a phone it drives from another tailnet machine). Nothing changes and no wrong-code try is spent.
+    @Test func theControllerCannotEnterTheCode() throws {
         let h = MobileHarness.make()
         let phone = try startPairing(h)
         let pairing = try #require(phone.pairing)
         let sas = try #require(phone.sas)
-        // The owner may type it with a space or dash in the middle.
-        let typed = String(sas.prefix(3)) + " " + String(sas.suffix(3))
-        let body = try #require(object(call(h, "mobile_pair_answer", ["pairing": pairing, "code": typed])))
-        #expect(body["answered"] as? String == "approved")
-        #expect(h.server.pendingPairings().first?.ownerSaysSame == true)
-        #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 200)
-        #expect(FloatMobileDeviceFile.load(h.devicesFile).devices.map(\.id) == [phone.device])
+        let eventsBefore = h.events.types()
+        for args: [String: Any] in [["pairing": pairing, "code": sas],
+                                    ["pairing": pairing, "code": String(sas.prefix(3)) + " " + String(sas.suffix(3))],
+                                    ["pairing": pairing, "code": sas, "same": true],
+                                    ["pairing": pairing, "code": sas, "same": false]] {
+            #expect(failed(call(h, "mobile_pair_answer", args)) == FloatMobileTools.approvalRefusal)
+        }
+        #expect(h.server.pendingPairings().first?.ownerSaysSame == nil)
+        #expect(h.events.types() == eventsBefore)
+        #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 202)
+        #expect(FloatMobileDeviceFile.load(h.devicesFile).devices.isEmpty)
+        // The tool schema no longer offers a code.
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(FloatAPIToolsData.json.utf8)) as? [String: Any])
+        let tools = try #require(root["tools"] as? [[String: Any]])
+        let entry = try #require(tools.first { $0["name"] as? String == "mobile_pair_answer" })
+        let properties = try #require((entry["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])
+        #expect(Set(properties.keys) == ["pairing", "same"])
     }
 
     @Test func sameTrueWithoutACodeIsRefused() throws {
@@ -212,17 +225,18 @@ struct FloatMobileToolsTests {
         let bad = wrong(sas)
         #expect(FloatMobileServer.maxWrongSAS == 3)
 
+        // The owner channel (owner-bot reply) path: the server's own comparison.
         for attempt in 1..<FloatMobileServer.maxWrongSAS {
-            #expect(failed(call(h, "mobile_pair_answer", ["pairing": pairing, "code": bad])) != nil)
+            #expect(h.server.ownerConfirm(pairing: pairing, code: bad) == .wrongCode(left: FloatMobileServer.maxWrongSAS - attempt))
             #expect(h.server.pendingPairings().first?.ownerSaysSame == nil)
             #expect(h.events.types().filter { $0 == "mobile_pair_failed" }.count == attempt)
             // Not approved: the phone is still waiting.
             #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 202)
         }
-        #expect(failed(call(h, "mobile_pair_answer", ["pairing": pairing, "code": bad])) != nil)
+        #expect(h.server.ownerConfirm(pairing: pairing, code: bad) == .discarded)
         #expect(h.server.pendingPairings().isEmpty)
         // Even the right code is too late now.
-        #expect(failed(call(h, "mobile_pair_answer", ["pairing": pairing, "code": sas])) != nil)
+        #expect(h.server.ownerConfirm(pairing: pairing, code: sas) == .notFound)
         #expect(mobileErrorCode(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response) == "pair_rejected")
         #expect(FloatMobileDeviceFile.load(h.devicesFile).devices.isEmpty)
         let failures = h.events.all().filter { $0.0 == "mobile_pair_failed" }
@@ -239,6 +253,34 @@ struct FloatMobileToolsTests {
         #expect(h.server.ownerConfirm(pairing: pairing, code: wrong(sas)) == .wrongCode(left: 2))
         #expect(h.server.ownerConfirm(pairing: "0000000000000000", code: sas) == .notFound)
         #expect(h.server.ownerConfirm(pairing: pairing, code: sas) == .approved)
+        #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 200)
+    }
+
+    @Test func wrongCodesAfterApprovalNeitherCountNorDiscardThePairing() throws {
+        let h = MobileHarness.make()
+        let phone = try startPairing(h)
+        let pairing = try #require(phone.pairing)
+        let sas = try #require(phone.sas)
+        #expect(h.server.ownerConfirm(pairing: pairing, code: sas) == .approved)
+        // More wrong codes than the cap: the approved pairing stays, nothing is recorded as a failure.
+        for _ in 0...FloatMobileServer.maxWrongSAS {
+            #expect(h.server.ownerConfirm(pairing: pairing, code: wrong(sas)) == .approved)
+        }
+        #expect(h.server.pendingPairings().first?.ownerSaysSame == true)
+        #expect(!h.events.types().contains("mobile_pair_failed"))
+        #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 200)
+        #expect(FloatMobileDeviceFile.load(h.devicesFile).devices.map(\.id) == [phone.device])
+    }
+
+    @Test func settingsApprovalIsNotUndoneByLaterWrongCodes() throws {
+        let h = MobileHarness.make()
+        let phone = try startPairing(h)
+        let pairing = try #require(phone.pairing)
+        let sas = try #require(phone.sas)
+        #expect(h.server.ownerAnswer(pairing: pairing, same: true))
+        for _ in 0..<FloatMobileServer.maxWrongSAS {
+            #expect(h.server.ownerConfirm(pairing: pairing, code: wrong(sas)) == .approved)
+        }
         #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 200)
     }
 
@@ -276,7 +318,9 @@ struct FloatMobileToolsTests {
         let bad = wrong(sas)
         _ = call(h, "mobile_pair_answer", ["pairing": pairing, "code": bad])
         _ = call(h, "mobile_pair_answer", ["pairing": pairing, "same": true])
-        #expect(object(call(h, "mobile_pair_answer", ["pairing": pairing, "code": sas]))?["answered"] as? String == "approved")
+        #expect(FloatMobilePairBot.check(bad, pairing: pairing, server: h.server) != .accept)
+        #expect(FloatMobilePairBot.check(sas, pairing: pairing, server: h.server) == .accept)
+        #expect(h.server.pendingPairings().first?.ownerSaysSame == true)
         let text = String(describing: h.events.all())
         #expect(!text.contains("CANRY7Q2") && !text.contains(url) && !text.contains(sas) && !text.contains(bad))
         #expect(h.events.types().contains("mobile_pair_failed"))
