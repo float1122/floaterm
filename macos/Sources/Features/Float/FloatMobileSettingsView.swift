@@ -18,10 +18,17 @@ struct FloatMobileSettingsView: View {
         let devices = snapshot["devices"] as? [[String: Any]] ?? []
         Form {
             Section {
-                Text("폰 앱(Floaterm Remote)으로 이 Mac의 패널을 보고 대화할 수 있어. 계정 없이 QR 한 번으로 그 폰을 등록하고, 폰은 앱을 열 때마다 Face ID를 거쳐. Tailscale 안에서만 열리고(이 Mac의 tailnet 주소에만 붙음), 내용은 폰과 Mac 사이에서 한 번 더 암호화돼.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("폰으로 이 Mac의 패널을 보고 대화할 수 있어. 3단계면 끝나.")
+                    Text("1. 폰에 Floaterm Remote 앱 설치")
+                    Text("2. 폰에서 「맥 연결하기」를 누르고 아래 「폰 연결」의 QR 찍기")
+                    Text("3. 두 화면 숫자가 같으면 「같아」")
+                    Text("Mac과 폰 둘 다 Tailscale이 켜져 있어야 해. 폰은 앱을 열 때마다 Face ID를 써.")
+                        .font(.caption)
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 LabeledContent("받기", value: snapshot["listening"] as? Bool == true ? "켜짐 (tailnet 주소에서만)" : "꺼짐")
                 HStack {
                     TextField("포트", text: $portText)
@@ -86,7 +93,7 @@ struct FloatMobileSettingsView: View {
             }
 
             if let pending = snapshot["pending"] as? [String: Any] {
-                Section("두 번째 확인 (6자리 숫자)") {
+                Section("폰 화면 숫자와 같으면 「같아」") {
                     Text("폰 「\(pending["name"] as? String ?? "")」 화면의 숫자가 아래와 같은지 봐.")
                     Text(pending["sas"] as? String ?? "")
                         .font(.system(size: 32, weight: .semibold, design: .monospaced))
