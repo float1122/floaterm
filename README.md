@@ -2,6 +2,8 @@
 
 # Floaterm: Float AGI Project
 
+**[한국어](README.ko.md)** · [English](#english)
+
 ### 혼자서 AI 팀 전체를 굴려 봐. 터미널 하나면 돼.
 ### Run a whole team of AIs. Alone. From one terminal.
 
@@ -63,6 +65,7 @@ Floaterm: Float AGI Project(플로텀)는 Claude Code 여러 세션을 한 사�
 - **예약 알림** — 네가 자는 동안에도 일은 돌아가. 재시작해도 안 사라지는 예약. 때가 되면 그 패널의 Claude가 쉴 때 한 줄을 쳐 줘요.
 - **원격 호스트 / Remote hosts** — tailnet·LAN의 다른 기계를 `~/.config/floaterm/hosts.json`에 ssh 별칭으로 등록하면, 컨트롤러가 jsonl 우체통으로 원격 Claude 세션에 일을 넘기고(`remote_send`), 답을 읽고(`remote_replies`, 완료 줄은 할 일 완료로), 원격 Chrome을 ssh 터널로 써요(`remote_cdp`). 원격 패널은 계획 중. Register other machines by ssh alias; the controller sends jobs through a jsonl mailbox, reads replies and tunnels to a remote Chrome. 안내 / Guide: [docs/floaterm/REMOTE.md](docs/floaterm/REMOTE.md)
 - **다른 플로텀과 협업 / Peer messenger** — Tailscale로 이어진 다른 Floaterm과 코드(1회용)와 확인 숫자로 페어링하고, 협업 요청·답만 주고받아요. 비밀값·개인 정보는 보내는 쪽과 받는 쪽에서 검사 2개로 막고, 받은 요청은 할 일로만 생겨요(패널에 자동 입력 없음). Pair with another Floaterm over Tailscale (one-time code + confirmation digits) and exchange collaboration requests only; two checks on both ends block secrets and personal details. 안내 / Guide: [docs/floaterm/PEERS.md](docs/floaterm/PEERS.md)
+- **부가기능 / More features** — 법률검토 MCP, 광고 세션 템플릿, 모바일 리모트, 오너 봇, 대리 결정, 로컬 API, 웹사이트 채팅 등 전체 표: [README.ko.md 「부가기능」](README.ko.md#부가기능) · English list below: [More features](#more-features)
 
 ## 빌드
 
@@ -182,6 +185,34 @@ Claude, Claude Code, Anthropic은 각 소유자의 상표이고, Floaterm은 Ant
 - **To-dos and note slots** — controller-assigned to-dos that sessions update themselves; per-session `task`/`carry` notes that come back after compaction or restart.
 - **Per-pane browser** — snapshot/click/type driven by Claude Code; `browser_fill_secret` fills passwords without the model ever seeing them, only on the secret's own origin.
 - **Schedules** — reminders that survive restarts and are typed into the pane when its Claude is idle.
+- **Remote hosts** — send jobs to Claude sessions on other machines over ssh and read their replies ([docs/floaterm/REMOTE.md](docs/floaterm/REMOTE.md)).
+- **Peer messenger** — trade collaboration requests with another Floaterm over Tailscale; received requests only become to-dos ([docs/floaterm/PEERS.md](docs/floaterm/PEERS.md)).
+- **Setup by your AI** — give your AI [SETUP-FOR-AI.md](docs/floaterm/SETUP-FOR-AI.md) and it installs and configures Floaterm.
+
+**Download:** signed and notarized builds are on [Releases](https://github.com/float1122/floaterm/releases) (file name `FloatTerm-…-macos.dmg`). Features marked "main" below are in source builds now and ship in the next release. The app shows "Floaterm"; the bundle and data folder are still `FloatTerm`, and MCP server names are `floatterm-…`.
+
+### More features
+
+| Feature | What it does | Docs |
+|---|---|---|
+| Built-in legal review MCP (main) | Read-only MCP that looks up Korean statutes and cases in official text; turn it on in Settings and add your own OC key. Not legal advice | [float/legal-mcp/README.md](float/legal-mcp/README.md) |
+| Built-in Floaterm MCP tools | Pane, to-do and browser tools plug into Claude Code over MCP (`floatterm-browser`) | [llms.txt](llms.txt) |
+| Ad session template (main) | Ready-made instructions and review subagents for a promo-work session | [examples/sessions/ad](examples/sessions/ad/README.md) |
+| Alternate engine prompts (main) | When tokens run low, asks whether to switch to an engine you registered; never switches on its own | Settings ▸ alternate engine |
+| Mobile remote | View and chat with your Mac's panes from a phone app, inside Tailscale only, paired by QR with no account or server. Build the app from source | [docs/floaterm/MOBILE-PROTOCOL.md](docs/floaterm/MOBILE-PROTOCOL.md) |
+| Owner bot | Answer permission prompts and questions from Telegram as well | "Owner questions" below |
+| Proxy decisions (main) | Controller decisions go to the owner bot and phone for your check; off by default | [docs/floaterm/PROXY-DECISION.md](docs/floaterm/PROXY-DECISION.md) |
+| Assistant mode | Errands like logins, buying, mail and social; asks before money or sending | [docs/floaterm/ASSISTANT.md](docs/floaterm/ASSISTANT.md) |
+| Guardrails | Risky permission prompts, payments and sends need human approval | — |
+| Presets and session restore | Save session setups, reopen them, and restore sessions after restart | [examples/presets.json](examples/presets.json) |
+| Auto lists | Keeps tables of panes, limits, jobs and to-dos fresh for agents | [docs/floaterm/USAGE.md](docs/floaterm/USAGE.md) §12 |
+| Local tag model (optional) | Optional on-device model that tags memories on your Mac | "Setup" below |
+| Local API (main) | Other apps on your Mac call Floaterm with per-app tokens and scopes | [docs/floaterm/API.md](docs/floaterm/API.md) |
+| Website chat (main) | Answer visitors from a chat widget on your site; you host the relay | [float/messenger/README.md](float/messenger/README.md) |
+| Contribute prompt | After fixing Floaterm, the controller asks whether to send a PR | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| One-press setup | The welcome window's button sets up integration, memory and controller | "Setup" below |
+
+**Featured on:** [GeekNews Show GN](https://news.hada.io/topic?id=38158) · [X](https://x.com/Float241126/status/2128796601024143589) · [Threads](https://www.threads.com/@float_1122/post/DgdtdG1kpyF) · [Reddit r/ClaudeAI](https://www.reddit.com/r/ClaudeAI/comments/1y5k215/show_us_what_youve_created_with_claude/19teyjv19v8v6/)
 
 **Build:** Apple silicon, Xcode 26, Zig 0.16.0, Python 3. `float/build.sh [--test] [--install]`; output `macos/build/Release/FloatTerm.app`.
 
