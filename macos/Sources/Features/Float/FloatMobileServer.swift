@@ -329,6 +329,8 @@ struct FloatMobilePending: Equatable {
     let expiresAt: Date
     /// nil until the owner answers on the Mac.
     var ownerSaysSame: Bool?
+    /// Wrong six-digit codes typed through `ownerConfirm`; at `FloatMobileServer.maxWrongSAS` the pairing is thrown away.
+    var sasWrong = 0
 
     var deviceID: String { FloatMobileProtocol.deviceID(signKey: sign) }
 }
@@ -526,23 +528,69 @@ final class FloatMobileServer {
         changed()
     }
 
-    /// A pairing waiting for the owner's comparison, as the controller tools show it. `sas` is the six digits.
+    /// A pairing waiting for the owner's comparison, as the controller tools show it. Deliberately has no SAS:
+    /// the six digits must come from the owner reading their phone, never from the server to the controller.
     struct PendingInfo: Equatable {
         let pairing: String
-        let sas: String
         let name: String
         let expiresAt: Date
         let ownerSaysSame: Bool?
     }
 
-    /// The pairing that waits for the owner's answer, if it has not expired. Never recorded anywhere.
+    /// The pairing that waits for the owner's answer, if it has not expired.
     func pendingPairings() -> [PendingInfo] {
         let now = env.now()
         return locked {
             guard let pending, now < pending.expiresAt else { return [] }
-            return [PendingInfo(pairing: pending.pairing, sas: pending.sas, name: pending.name,
+            return [PendingInfo(pairing: pending.pairing, name: pending.name,
                                 expiresAt: pending.expiresAt, ownerSaysSame: pending.ownerSaysSame)]
         }
+    }
+
+    /// Wrong six-digit codes `ownerConfirm` takes before it throws the pairing away.
+    static let maxWrongSAS = 3
+
+    enum ConfirmResult: Equatable {
+        /// The code matched: same effect as the settings tab's 「같아」.
+        case approved
+        /// Wrong code; `left` more tries before the pairing is thrown away.
+        case wrongCode(left: Int)
+        /// Wrong code and the cap was reached: the pairing is thrown away (the phone gets pair_rejected).
+        case discarded
+        /// No live pairing has that id.
+        case notFound
+    }
+
+    /// The controller path: approves only when `code` (the digits the owner read off their phone) equals this
+    /// pairing's SAS, compared in constant time. The code is never recorded.
+    func ownerConfirm(pairing: String, code: String) -> ConfirmResult {
+        let now = env.now()
+        let result = locked { () -> ConfirmResult in
+            guard var current = pending, current.pairing == pairing, now < current.expiresAt else { return .notFound }
+            if FloatPeerPairing.sasMatches(code, current.sas) {
+                current.ownerSaysSame = true
+                pending = current
+                return .approved
+            }
+            current.sasWrong += 1
+            if current.sasWrong >= Self.maxWrongSAS {
+                pending = nil
+                rejected[pairing] = current.expiresAt
+                return .discarded
+            }
+            pending = current
+            return .wrongCode(left: Self.maxWrongSAS - current.sasWrong)
+        }
+        switch result {
+        case .notFound, .approved:
+            break
+        case .wrongCode:
+            env.record("mobile_pair_failed", ["reason": "sas_mismatch", "discarded": false])
+        case .discarded:
+            env.record("mobile_pair_failed", ["reason": "sas_mismatch", "discarded": true])
+        }
+        if result != .notFound { changed() }
+        return result
     }
 
     /// The owner compared the six digits: same → the phone's next finish saves it; different → thrown away.
