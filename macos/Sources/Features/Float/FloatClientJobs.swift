@@ -38,7 +38,8 @@ final class FloatClientJobs: @unchecked Sendable {
     /// `cd ..`/`cd <abs cwd>` work; ~/.ssh, ~/Documents, ~/.gitconfig, home listing, /Volumes, /Users/Shared,
     /// /private/tmp, /private/var/folders and the /System/Volumes/Data aliases of home are refused; every
     /// write is refused; ls, cat, grep, date, python3, curl and Homebrew node run. Tools that need home or a
-    /// writable temp folder (the /usr/bin/git xcrun shim, gh) do not run, as since home was first denied.
+    /// writable temp folder (the /usr/bin/git xcrun shim, gh) do not run, as since home was first denied;
+    /// read-only git works through `browseShellEnvironment` (the real git, no user or system git config).
     /// `approval_policy="never"` means nothing is ever escalated for approval; a refused action is reported
     /// back to the model, the job does not stop. `--ignore-user-config` keeps the user's config.toml, with
     /// every MCP server it defines (such as a logged-in browser), out of the run. Never `--approve-for-me`.
@@ -46,7 +47,8 @@ final class FloatClientJobs: @unchecked Sendable {
     /// denied file; `-s read-only` must not be added, because it replaces the profile and the denied file
     /// became readable again. A custom profile has `network.enabled` false by default, so shell network
     /// stays off. Residual risk: system folders stay readable (/Library, /Applications, /opt/homebrew).
-    static func browseArguments(cwd: String, home: String = NSHomeDirectory(), codexHome: String? = nil) -> [String] {
+    static func browseArguments(cwd: String, home: String = NSHomeDirectory(), codexHome: String? = nil,
+                                path: String? = nil, gitDirectory: String? = nil) -> [String] {
         func quoted(_ text: String) -> String {
             "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
@@ -56,13 +58,75 @@ final class FloatClientJobs: @unchecked Sendable {
             + browseDeniedReads(home: home, codexHome: codexHome, cwd: cwd).map { ($0, "deny") }
             + browseReadableRoots(cwd: cwd).map { ($0, "read") }
         let entries = planned.filter { seen.insert($0.0).inserted }.map { quoted($0.0) + "=\"" + $0.1 + "\"" }
+        let shell = browseShellEnvironment(path: path, gitDirectory: gitDirectory)
+            .flatMap { ["-c", "shell_environment_policy.set.\($0.key)=" + quoted($0.value)] }
         return ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
                 "-c", "default_permissions=\"\(browsePermissionProfile)\"",
-                "-c", "permissions.\(browsePermissionProfile).filesystem={" + entries.joined(separator: ", ") + "}",
-                "-C", cwd, "-"]
+                "-c", "permissions.\(browsePermissionProfile).filesystem={" + entries.joined(separator: ", ") + "}"]
+            + shell + ["-C", cwd, "-"]
     }
 
     static let browsePermissionProfile = "floaterm_browse"
+
+    /// Environment Codex gives the browse job's commands (`shell_environment_policy.set`, applied to every
+    /// command it runs, on top of the inherited one), so read-only git works in the browse folder: git
+    /// status, log, diff, show. Git reads no global config (~/.gitconfig and ~/.config stay denied, and git
+    /// would stop on the refused open) and no system config (Xcode's names the keychain credential helper);
+    /// the per-user ignore and attributes files under ~/.config are switched off the same way, and optional
+    /// index locks are skipped (nothing is writable). No write entry or temp folder is needed for this.
+    /// With `gitDirectory` (see `browseGitDirectory`) PATH gets that folder before /usr/bin, whose git is an
+    /// xcrun shim that cannot run sandboxed (no user temp folder for its cache); without it PATH is inherited.
+    /// Verified with `codex sandbox` (codex-cli 0.173.0, no model call), which applies the same policy.
+    static func browseShellEnvironment(path: String?, gitDirectory: String?) -> [(key: String, value: String)] {
+        let git: [(key: String, value: String)] = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.excludesFile"), ("GIT_CONFIG_VALUE_0", "/dev/null"),
+            ("GIT_CONFIG_KEY_1", "core.attributesFile"), ("GIT_CONFIG_VALUE_1", "/dev/null")]
+        guard let gitDirectory else { return git }
+        return git + [("PATH", browseShellPath(path, gitDirectory: gitDirectory))]
+    }
+
+    /// PATH for browse commands: the given PATH with `gitDirectory` inserted once, right before the first
+    /// /usr/bin (appended when there is none), so nothing found earlier is shadowed. Empty and relative
+    /// entries (they would search the browse folder) and entries with control characters are dropped; no
+    /// usable entry gives the system default.
+    static func browseShellPath(_ path: String?, gitDirectory: String) -> String {
+        var entries = (path ?? "").split(separator: ":", omittingEmptySubsequences: true).map(String.init).filter {
+            $0.hasPrefix("/") && $0 != gitDirectory && !$0.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+        }
+        if entries.isEmpty { entries = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] }
+        entries.insert(gitDirectory, at: entries.firstIndex(of: "/usr/bin") ?? entries.endIndex)
+        return entries.joined(separator: ":")
+    }
+
+    /// `usr/bin` of a developer folder, when its git is an executable whose realpath lies inside one of
+    /// `readableRoots` (the profile's system reads), so the sandboxed shell can run it. nil otherwise.
+    static func browseGitDirectory(developerDirectory: String?, readableRoots: [String] = browseSystemReads) -> String? {
+        guard let developerDirectory, developerDirectory.hasPrefix("/") else { return nil }
+        let directory = developerDirectory + "/usr/bin"
+        guard let git = realPath(directory + "/git"), FileManager.default.isExecutableFile(atPath: git),
+              readableRoots.contains(where: { root in
+                  let base = realPath(root) ?? root
+                  return git.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+              }) else { return nil }
+        return directory
+    }
+
+    /// The active developer folder's git folder (`xcode-select -p`, which honours DEVELOPER_DIR), resolved
+    /// once outside the sandbox. `xcode-select -p` only prints; it never asks to install the tools.
+    static let activeGitDirectory: String? = {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        process.arguments = ["-p"]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let developer = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return browseGitDirectory(developerDirectory: developer)
+    }()
 
     /// System folders a browse job's tools read, on top of Codex's `:minimal` set. Missing ones are harmless.
     static let browseSystemReads = ["/usr", "/bin", "/sbin", "/System", "/Library", "/Applications", "/opt/homebrew",
@@ -406,6 +470,7 @@ final class FloatClientJobs: @unchecked Sendable {
     private let memoryRollout: @Sendable (Snapshot, URL) -> URL?
     private let memoryFeed: @Sendable ([String], Bool) -> Void
     private let browseDirectory: @Sendable () throws -> String
+    private let gitDirectory: @Sendable () -> String?
     private let home: String
     private let loginPath: @Sendable () -> String?
     private let refreshLoginPath: @Sendable () -> Void
@@ -468,6 +533,7 @@ final class FloatClientJobs: @unchecked Sendable {
              FloatShell.clientDirectory("codex").map { URL(fileURLWithPath: $0).appendingPathComponent("codex") }
          }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
          browseDirectory: @escaping @Sendable () throws -> String = { try FloatClientJobs.defaultBrowseDirectory() },
+         gitDirectory: @escaping @Sendable () -> String? = { FloatClientJobs.activeGitDirectory },
          geminiExecutable: @escaping @Sendable () -> URL? = {
              FloatShell.clientDirectory("agy").map { URL(fileURLWithPath: $0).appendingPathComponent("agy") }
          }, memoryEnabled: @escaping @Sendable () -> Bool = {
@@ -488,6 +554,7 @@ final class FloatClientJobs: @unchecked Sendable {
         self.geminiExecutable = geminiExecutable
         self.launcher = launcher
         self.browseDirectory = browseDirectory
+        self.gitDirectory = gitDirectory
         self.home = home
         self.loginPath = loginPath
         self.refreshLoginPath = refreshLoginPath
@@ -603,6 +670,8 @@ final class FloatClientJobs: @unchecked Sendable {
     private func execute(_ id: String) {
         let process = Process()
         let input = Pipe(), output = Pipe(), errors = Pipe()
+        // Resolved before the lock: the first lookup runs `xcode-select -p` (cached after that).
+        let browseGit = gitDirectory()
         lock.lock()
         guard let job = jobs[id], job.result.state == .running else {
             active -= 1; scheduleLocked(); lock.unlock(); return
@@ -624,7 +693,8 @@ final class FloatClientJobs: @unchecked Sendable {
         }
         process.executableURL = path
         process.arguments = job.result.kind == "browse"
-            ? Self.browseArguments(cwd: job.result.cwd, home: home, codexHome: environment["CODEX_HOME"])
+            ? Self.browseArguments(cwd: job.result.cwd, home: home, codexHome: environment["CODEX_HOME"],
+                                   path: environment["PATH"], gitDirectory: browseGit)
             : Self.codeArguments(cwd: job.result.cwd)
         if isGemini {
             // Verified with agy 1.5.23: `plan` only drafts a plan and waits for approval, while

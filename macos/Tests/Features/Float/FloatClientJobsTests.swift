@@ -131,20 +131,30 @@ final class FloatClientJobsTests: XCTestCase {
 
     func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
         let profile = FloatClientJobs.browseArguments(cwd: cwd)[8]
+        let shellEnvironment: [String] = FloatClientJobs.browseShellEnvironment(path: nil, gitDirectory: nil)
+            .flatMap { (pair: (key: String, value: String)) -> [String] in
+                let setting: String = "shell_environment_policy.set." + pair.key + "=\"" + pair.value + "\""
+                return ["-c", setting]
+            }
         XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
                        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
-                        "-c", "default_permissions=\"floaterm_browse\"", "-c", profile, "-C", cwd, "-"])
+                        "-c", "default_permissions=\"floaterm_browse\"", "-c", profile]
+                       + shellEnvironment + ["-C", cwd, "-"])
         XCTAssertTrue(profile.hasPrefix("permissions.floaterm_browse.filesystem={\":minimal\"=\"read\", \"/usr\"=\"read\", "),
                       profile)
         XCTAssertFalse(profile.contains(":root"), profile)
         let script = try fixture(#"""
-        [ "$#" -eq 12 ] || exit 21
+        [ "$#" -eq "$EXPECTED_COUNT" ] || exit 21
         [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = --ignore-user-config ] || exit 22
         [ "$4" = -c ] && [ "$5" = 'approval_policy="never"' ] || exit 22
         [ "$6" = -c ] && [ "$7" = 'default_permissions="floaterm_browse"' ] || exit 22
-        [ "$8" = -c ] && [ "$9" = "$EXPECTED_PROFILE" ] && [ "${10}" = -C ] || exit 22
-        [ "${11}" = "$EXPECTED_CWD" ] || exit 23
-        [ "${12}" = - ] || exit 24
+        [ "$8" = -c ] && [ "$9" = "$EXPECTED_PROFILE" ] || exit 22
+        shift 9
+        environment=
+        while [ "$1" = -c ]; do environment="$environment$2;"; shift 2; done
+        [ "$environment" = "$EXPECTED_ENVIRONMENT" ] || exit 26
+        [ "$1" = -C ] && [ "$2" = "$EXPECTED_CWD" ] || exit 23
+        [ "$3" = - ] || exit 24
         text=$(/bin/cat)
         [ "$text" = "$EXPECTED_PROMPT" ] || exit 25
         printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"browsed"}}'
@@ -155,9 +165,21 @@ final class FloatClientJobsTests: XCTestCase {
         let browseProfile = FloatClientJobs.browseArguments(cwd: resolvedBrowse)[8]
         XCTAssertTrue(browseProfile.hasSuffix(", \"" + resolvedBrowse + "\"=\"read\"}")
                       || browseProfile.contains("\"" + resolvedBrowse + "\"=\"read\", "), browseProfile)
+        // The job's own PATH and the resolved git folder reach the sandboxed commands' environment.
+        let expected = FloatClientJobs.browseArguments(cwd: resolvedBrowse, path: "/opt/homebrew/bin:/usr/bin:/bin",
+                                                       gitDirectory: "/Library/Developer/CommandLineTools/usr/bin")
+        let expectedEnvironment = expected.dropFirst(9).dropLast(3).enumerated()
+            .filter { $0.offset % 2 == 1 }.map { $0.element + ";" }.joined()
+        XCTAssertTrue(expectedEnvironment.contains("shell_environment_policy.set.PATH=\"/opt/homebrew/bin:"
+                                                   + "/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin\";"),
+                      expectedEnvironment)
         let jobs = FloatClientJobs(environment: ["EXPECTED_CWD": resolvedBrowse, "EXPECTED_PROFILE": browseProfile,
-                                                 "EXPECTED_PROMPT": FloatClientJobs.browsePreamble + "\n" + prompt],
-                                   executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
+                                                 "EXPECTED_PROMPT": FloatClientJobs.browsePreamble + "\n" + prompt,
+                                                 "EXPECTED_COUNT": String(expected.count),
+                                                 "EXPECTED_ENVIRONMENT": expectedEnvironment,
+                                                 "PATH": "/opt/homebrew/bin:/usr/bin:/bin"],
+                                   executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder },
+                                   gitDirectory: { "/Library/Developer/CommandLineTools/usr/bin" })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: prompt, kind: "browse").id)
         XCTAssertEqual(result.cwd, resolvedBrowse)
         XCTAssertEqual(result.state, .succeeded, "exit \(String(describing: result.exitStatus))")
@@ -471,7 +493,9 @@ final class FloatClientJobsTests: XCTestCase {
 
         let script = try fixture(#"""
         /bin/cat >/dev/null
-        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"${11}\"}}"
+        # The cwd is the argument before the final "-".
+        while [ "$#" -gt 2 ]; do shift; done
+        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$1\"}}"
         """#)
         let jobs = FloatClientJobs(home: FloatExecJobFixture.home, loginPath: FloatExecJobFixture.loginPath, executable: { script }, browseDirectory: { prepared })
         let browse = try wait(jobs, jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse").id)
@@ -1288,6 +1312,88 @@ struct FloatExecJobSecurityTests {
         let keys = profile.dropFirst("permissions.floaterm_browse.filesystem={".count).dropLast()
             .components(separatedBy: ", ").map { $0.components(separatedBy: "\"=\"").first ?? "" }
         #expect(Set(keys).count == keys.count)
+    }
+
+    /// Read-only git in the browse folder: the commands get git settings that never read the user's or the
+    /// system git config (~/.gitconfig stays denied, Xcode's system config names the keychain helper), and
+    /// the real git of the active developer folder before /usr/bin, whose xcrun shim cannot run sandboxed.
+    @Test func browseShellEnvironmentRunsGitWithoutUserConfig() {
+        let git: [(key: String, value: String)] = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.excludesFile"), ("GIT_CONFIG_VALUE_0", "/dev/null"),
+            ("GIT_CONFIG_KEY_1", "core.attributesFile"), ("GIT_CONFIG_VALUE_1", "/dev/null")]
+        func pairs(_ list: [(key: String, value: String)]) -> [String] { list.map { $0.key + "=" + $0.value } }
+        // Without a usable git folder PATH is left alone (inherited as before).
+        #expect(pairs(FloatClientJobs.browseShellEnvironment(path: "/usr/bin:/bin", gitDirectory: nil)) == pairs(git))
+        let tools = "/Library/Developer/CommandLineTools/usr/bin"
+        #expect(pairs(FloatClientJobs.browseShellEnvironment(path: "/opt/homebrew/bin:/usr/bin:/bin", gitDirectory: tools))
+                == pairs(git) + ["PATH=/opt/homebrew/bin:" + tools + ":/usr/bin:/bin"])
+        // Inserted right before /usr/bin, so nothing found earlier on PATH is shadowed; once, even if listed.
+        #expect(FloatClientJobs.browseShellPath("/a/bin:" + tools + ":/usr/bin:/bin:/usr/bin", gitDirectory: tools)
+                == "/a/bin:" + tools + ":/usr/bin:/bin:/usr/bin")
+        // Empty and relative entries (they would search the browse folder) and control characters are dropped.
+        #expect(FloatClientJobs.browseShellPath(":./bin:bin:/ok\n/x:/usr/bin::/bin", gitDirectory: tools)
+                == tools + ":/usr/bin:/bin")
+        // No /usr/bin: appended last. No PATH at all: the system default.
+        #expect(FloatClientJobs.browseShellPath("/opt/homebrew/bin", gitDirectory: tools) == "/opt/homebrew/bin:" + tools)
+        #expect(FloatClientJobs.browseShellPath(nil, gitDirectory: tools) == tools + ":/usr/bin:/bin:/usr/sbin:/sbin")
+        #expect(FloatClientJobs.browseShellPath("", gitDirectory: tools) == tools + ":/usr/bin:/bin:/usr/sbin:/sbin")
+    }
+
+    /// The settings reach Codex as `shell_environment_policy.set` entries after the permission profile, which
+    /// keeps every deny and gains no write entry (no temp folder is needed for read-only git).
+    @Test func browseArgumentsSetTheGitEnvironmentForCommands() throws {
+        let tools = "/Library/Developer/CommandLineTools/usr/bin"
+        let arguments = FloatClientJobs.browseArguments(cwd: "/fixture/browse", home: "/fixture/home",
+                                                        path: "/usr/bin:/bin", gitDirectory: tools)
+        #expect(Array(arguments.suffix(3)) == ["-C", "/fixture/browse", "-"])
+        let profile = try #require(arguments.firstIndex { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
+        let sets = Array(arguments[(profile + 1)..<(arguments.count - 3)])
+        let environment = FloatClientJobs.browseShellEnvironment(path: "/usr/bin:/bin", gitDirectory: tools)
+        let expected: [String] = environment.flatMap { (pair: (key: String, value: String)) -> [String] in
+            let setting: String = "shell_environment_policy.set." + pair.key + "=\"" + pair.value + "\""
+            return ["-c", setting]
+        }
+        #expect(sets == expected)
+        #expect(sets.contains("shell_environment_policy.set.GIT_CONFIG_GLOBAL=\"/dev/null\""))
+        #expect(sets.contains("shell_environment_policy.set.GIT_CONFIG_NOSYSTEM=\"1\""))
+        #expect(sets.contains("shell_environment_policy.set.PATH=\"" + tools + ":/usr/bin:/bin\""))
+        for secret in [".gitconfig", ".git-credentials", ".config"] {
+            #expect(arguments[profile].contains("\"/fixture/home/" + secret + "\"=\"deny\""))
+        }
+        #expect(!arguments.contains { $0.contains("\"write\"") })
+        // TOML escaping holds for odd PATH entries too.
+        let odd = FloatClientJobs.browseArguments(cwd: "/x", home: "/h", path: "/a\"b\\c:/usr/bin", gitDirectory: tools)
+        #expect(odd.contains("shell_environment_policy.set.PATH=\"/a\\\"b\\\\c:" + tools + ":/usr/bin\""))
+    }
+
+    /// The git folder is the active developer folder's usr/bin, only when its git is an executable whose
+    /// realpath lies inside a folder the browse profile reads (else the sandboxed shell could not run it).
+    @Test func browseGitDirectoryMustBeReadableInTheSandbox() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("exec-security-developer", isDirectory: true).path
+        try fm.createDirectory(atPath: root + "/Dev/usr/bin", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: root + "/NoGit/usr/bin", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: root + "/Plain/usr/bin", withIntermediateDirectories: true)
+        fm.createFile(atPath: root + "/Dev/usr/bin/git", contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+        fm.createFile(atPath: root + "/Plain/usr/bin/git", contents: Data(), attributes: [.posixPermissions: 0o644])
+        try? fm.createSymbolicLink(atPath: root + "/Link", withDestinationPath: root + "/Dev")
+        let real = try #require(FloatClientJobs.realPath(root))
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Dev", readableRoots: [real])
+                == root + "/Dev/usr/bin")
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Link", readableRoots: [real])
+                == root + "/Link/usr/bin")
+        // Outside every readable root (a link resolves first), no git, not executable, relative or nil: none.
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Dev", readableRoots: ["/usr"]) == nil)
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Link", readableRoots: [real + "/Other"]) == nil)
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/NoGit", readableRoots: [real]) == nil)
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Plain", readableRoots: [real]) == nil)
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: "relative/Dev", readableRoots: [real]) == nil)
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: nil, readableRoots: [real]) == nil)
+        // A root that merely starts like the folder does not count.
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Dev", readableRoots: [real + "/De"]) == nil)
+        // The default roots are the profile's system reads.
+        #expect(FloatClientJobs.browseGitDirectory(developerDirectory: root + "/Dev") == nil)
     }
 
     /// C4: a file planted in the browse folder (AGENTS.md and the like) refuses the job and stays in place.
