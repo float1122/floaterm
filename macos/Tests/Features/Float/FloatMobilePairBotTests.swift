@@ -59,6 +59,8 @@ struct FloatMobilePairBotTests {
         let question = try #require(transport.calls("sendMessage").first.map(transport.json))
         #expect((question["chat_id"] as? NSNumber)?.int64Value == FloatOwnerBotFilterTests.owner)
         #expect((question["text"] as? String)?.contains(sas) == false)
+        // It says where the request came from: Tailscale node name, OS and IP.
+        #expect((question["text"] as? String)?.contains("node-20 · iOS · 100.64.0.20") == true)
         #expect(pairBot.asked?.pairing == phone.pairing)
         // The right digits from another chat (someone else messaging the bot) do nothing.
         transport.updateBatches = [reply(1, to: 501, sas, chat: 999)]
@@ -76,6 +78,16 @@ struct FloatMobilePairBotTests {
         #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 200)
         // The digits never reach the event sink.
         #expect(!String(describing: h.events.all()).contains(sas))
+    }
+
+    @Test func theQuestionShowsTheNodeAndNeverTheDigits() {
+        let text = FloatMobilePairBot.question(deviceName: "Phone", source: FloatMobileServer.sourceLine(name: "my-iphone", os: "iOS", address: "100.64.0.20"))
+        #expect(text.contains("my-iphone · iOS · 100.64.0.20"))
+        #expect(text.contains("기기 이름: Phone"))
+        #expect(text.range(of: #"\d{6}"#, options: .regularExpression) == nil)
+        // A node that is not the phone is visible as such.
+        let other = FloatMobilePairBot.question(deviceName: "Phone", source: FloatMobileServer.sourceLine(name: "build-box", os: "linux", address: "100.64.0.31"))
+        #expect(other.contains("build-box · linux · 100.64.0.31"))
     }
 
     @Test func aWrongReplyKeepsTheQuestionOpenThenTheRightOneApproves() async throws {

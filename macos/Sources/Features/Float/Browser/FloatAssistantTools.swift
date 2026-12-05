@@ -94,12 +94,16 @@ enum FloatAssistantTools {
         let buttons = FloatSafeAlert.buttons(safe: "거절 / Deny", others: ["허락 / Allow"])
         FloatSafeAlert.add(buttons, to: alert)
         let yes: (NSApplication.ModalResponse) -> Bool = { $0 == .alertSecondButtonReturn }
+        // A synthetic click can press 「허락」: it counts only after Touch ID or the Mac password.
+        let gated: (Bool) -> Void = { allowed in
+            FloatOwnerPresenceGate.confirm(allowed, reason: "외부 연결로 온 허락을 쓰려면 본인 확인이 필요해", done: done)
+        }
         if let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { done(yes($0)) }
+            alert.beginSheetModal(for: window) { gated(yes($0)) }
             FloatSafeAlert.arm(alert)
         } else {
             FloatSafeAlert.arm(alert)
-            done(yes(alert.runModal()))
+            gated(yes(alert.runModal()))
         }
     }
 

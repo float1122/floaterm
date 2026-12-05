@@ -42,9 +42,13 @@ final class FloatMobilePairBot {
         return kept
     }
 
-    static func question(deviceName: String) -> String {
+    /// The question text: the phone-chosen name plus where the request came from (Tailscale node name, OS, IP;
+    /// `source` from `PendingInfo.source`). Never the six digits.
+    static func question(deviceName: String, source: String) -> String {
         "폰 연결 확인 / Phone pairing\n"
             + "기기 이름: \(FloatMobileTools.controllerSafeName(deviceName))\n"
+            + "요청한 기기 (Tailscale) / From: \(source)\n"
+            + "내 폰이 아니면 답하지 마 / If this is not your phone, do not reply.\n"
             + "폰 화면에 뜬 숫자 6자리를 이 메시지에 답장으로 보내줘. 지금 폰을 직접 연결하는 중이 아니면 답하지 마\n"
             + "Reply to this message with the 6 digits shown on the phone. If you are not pairing a phone right now, do not reply."
     }
@@ -82,7 +86,7 @@ final class FloatMobilePairBot {
         let server = server
         askedPairings.insert(pairing)
         let id = bot.askReply(
-            text: Self.question(deviceName: waiting.name), photo: nil, timeout: timeout,
+            text: Self.question(deviceName: waiting.name, source: waiting.source), photo: nil, timeout: timeout,
             check: { Self.check($0, pairing: pairing, server: server) },
             sent: { result in
                 if case .failure(let error) = result {

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Testing
 @testable import Ghostty
 
@@ -51,6 +52,12 @@ final class MobileCommands {
 
 final class MobileWhois {
     var table: [String: String] = ["100.64.0.20": "nodekey:phone", "100.64.0.21": "nodekey:other", "100.64.0.22": "nodekey:third"]
+    /// Hostinfo.OS per address; missing = "iOS" (the fake phones), an empty string = no OS reported.
+    var os: [String: String] = [:]
+
+    func node(_ ip: String) -> FloatTailnetNode? {
+        table[ip].map { FloatTailnetNode(key: $0, name: "node-" + ip.split(separator: ".").last.map(String.init)!, os: os[ip] ?? "iOS", ip: ip) }
+    }
 }
 
 struct MobileHarness {
@@ -117,6 +124,7 @@ struct MobileHarness {
         env.prompt = { commands.prompts[$0] }
         env.profiles = { commands.profiles }
         env.makeCode = { code }
+        env.whoisNode = { whois.node($0) }
         env.dashboardDirectory = dir.appendingPathComponent("dashboard.d")
         env.listens = false
         env.paneText = { id, _ in screens.text(id) }
@@ -574,6 +582,192 @@ struct FloatMobilePairingTests {
         #expect(h.server.snapshot()["inviteOpen"] as? Bool == true)
         // A different node still pairs.
         #expect(mobilePair(h, FakePhone(ip: "100.64.0.20")))
+    }
+
+    // MARK: HIGH-1: only iOS nodes may pair, and the owner sees where the request came from
+
+    @Test func pairStartFromANonIOSNodeIsRefusedAndTheInviteStays() {
+        let h = MobileHarness.make()
+        h.whois.os["100.64.0.21"] = "macOS"
+        h.whois.os["100.64.0.22"] = ""
+        _ = h.server.makeInvite()
+        let mac = FakePhone(ip: "100.64.0.21")
+        let response = h.server.handle(mac.pairStart(code: "K7P2QX9M"), remoteIP: mac.ip).response
+        #expect(mobileErrorCode(response) == "not_phone")
+        #expect(response.status == 403)
+        // No OS reported at all: refused too (fail closed).
+        let unknown = FakePhone(ip: "100.64.0.22")
+        #expect(mobileErrorCode(h.server.handle(unknown.pairStart(code: "K7P2QX9M"), remoteIP: unknown.ip).response) == "not_phone")
+        #expect(h.server.pendingPairings().isEmpty)
+        #expect(h.events.all().filter { $0.0 == "mobile_pair_failed" && $0.1["reason"] as? String == "not_ios" }.count == 2)
+        // The invite is untouched: the real phone still pairs with the same code.
+        #expect(h.server.snapshot()["inviteOpen"] as? Bool == true)
+        #expect(mobilePair(h, FakePhone(ip: "100.64.0.20")))
+    }
+
+    @Test func pairStartWithoutAWhoisAnswerIsRefused() {
+        let h = MobileHarness.make()
+        _ = h.server.makeInvite()
+        let phone = FakePhone(ip: "100.64.0.20")
+        h.whois.table[phone.ip] = nil
+        #expect(mobileErrorCode(h.server.handle(phone.pairStart(code: "K7P2QX9M"), remoteIP: phone.ip).response) == "node_mismatch")
+        #expect(h.server.pendingPairings().isEmpty)
+    }
+
+    @Test func theOSCheckIgnoresCaseAndTakesIPadOSAsIOS() {
+        func node(_ os: String) -> FloatTailnetNode { FloatTailnetNode(key: "nodekey:x", name: "n", os: os, ip: "100.64.0.20") }
+        #expect(node("iOS").isIOS && node("ios").isIOS && node("IOS").isIOS && node(" iOS ").isIOS)
+        for other in ["macOS", "", "iPadOS", "tvOS", "linux", "windows", "iOS-ish", "android"] {
+            #expect(!node(other).isIOS, "\(other)")
+        }
+        let h = MobileHarness.make()
+        h.whois.os["100.64.0.20"] = "ios"
+        #expect(mobilePair(h, FakePhone(ip: "100.64.0.20")))
+    }
+
+    @Test func whoisNodeParsingReadsKeyNameAndOS() throws {
+        let full = Data(#"{"Node":{"Key":"nodekey:abc","Name":"my-iphone.example-tailnet.ts.net.","ComputedName":"my-iphone","Hostinfo":{"OS":"iOS","Hostname":"iPhone"}},"UserProfile":{"LoginName":"x@example.com"}}"#.utf8)
+        #expect(FloatPeerTailnet.node(fromWhois: full, ip: "100.64.0.20")
+                == FloatTailnetNode(key: "nodekey:abc", name: "my-iphone", os: "iOS", ip: "100.64.0.20"))
+        // No ComputedName: the first label of Name.
+        let named = Data(#"{"Node":{"Key":"nodekey:abc","Name":"build-mac.example-tailnet.ts.net.","Hostinfo":{"OS":"macOS"}}}"#.utf8)
+        let mac = try #require(FloatPeerTailnet.node(fromWhois: named, ip: "100.64.0.21"))
+        #expect(mac.name == "build-mac" && mac.os == "macOS" && !mac.isIOS)
+        // No Hostinfo: empty OS, which is not iOS.
+        let bare = Data(#"{"Node":{"Key":"nodekey:abc"}}"#.utf8)
+        let unknown = try #require(FloatPeerTailnet.node(fromWhois: bare, ip: "100.64.0.22"))
+        #expect(unknown.os.isEmpty && unknown.name.isEmpty && !unknown.isIOS)
+        // No valid node key: no node, as before.
+        #expect(FloatPeerTailnet.node(fromWhois: Data(#"{"Node":{"Key":"mkey:x","Hostinfo":{"OS":"iOS"}}}"#.utf8), ip: "100.64.0.20") == nil)
+        #expect(FloatPeerTailnet.node(fromWhois: Data("nope".utf8), ip: "100.64.0.20") == nil)
+    }
+
+    @Test func thePendingPairingCarriesItsSource() throws {
+        let h = MobileHarness.make()
+        _ = h.server.makeInvite()
+        let phone = FakePhone(ip: "100.64.0.20")
+        #expect(phone.readPairStart(h.server.handle(phone.pairStart(code: "K7P2QX9M"), remoteIP: phone.ip).response,
+                                    macKx: h.macKey.publicKey.rawRepresentation))
+        let pending = try #require(h.server.snapshot()["pending"] as? [String: Any])
+        #expect(pending["source"] as? String == "node-20 · iOS · 100.64.0.20")
+        let info = try #require(h.server.pendingPairings().first)
+        #expect(info.source == "node-20 · iOS · 100.64.0.20")
+        // Unknown parts show as "?"; invisible characters in a node name become a visible marker.
+        #expect(FloatMobileServer.sourceLine(name: "", os: "", address: "100.64.0.9") == "? · ? · 100.64.0.9")
+        #expect(FloatMobileServer.sourceLine(name: "a\u{202E}b", os: "iOS", address: "100.64.0.9") == "a\u{FFFD}b · iOS · 100.64.0.9")
+        // The controller's tool still shows no node facts and no digits.
+        let tool = try #require(try? FloatMobileTools.result(tool: "mobile_pair_pending", args: [:], server: h.server).get())
+        #expect(!tool.text.contains(phone.sas ?? "-"))
+    }
+}
+
+// MARK: HIGH-1: the Mac's 「같아」 needs owner presence
+
+/// A fake owner-presence check: answers with `result` and counts the calls.
+final class FakeOwnerPresence: FloatOwnerPresence {
+    let result: FloatOwnerPresenceResult
+    private(set) var calls = 0
+    private(set) var reasons: [String] = []
+    init(_ result: FloatOwnerPresenceResult) { self.result = result }
+    func verify(reason: String, completion: @escaping (FloatOwnerPresenceResult) -> Void) {
+        calls += 1
+        reasons.append(reason)
+        completion(result)
+    }
+}
+
+struct FloatOwnerPresenceTests {
+    private func waiting() throws -> (MobileHarness, FakePhone, String) {
+        let h = MobileHarness.make()
+        _ = h.server.makeInvite()
+        let phone = FakePhone()
+        #expect(phone.readPairStart(h.server.handle(phone.pairStart(code: "K7P2QX9M"), remoteIP: phone.ip).response,
+                                    macKx: h.macKey.publicKey.rawRepresentation))
+        return (h, phone, try #require(phone.pairing))
+    }
+
+    @Test func sameApprovesOnlyAfterPresenceApproves() throws {
+        let (h, phone, pairing) = try waiting()
+        let presence = FakeOwnerPresence(.approved)
+        var applied: Bool?
+        FloatMobileSettingsView.ownerAnswer(server: h.server, pairing: pairing, same: true, presence: presence) { applied = $0 }
+        #expect(applied == true)
+        #expect(presence.calls == 1)
+        #expect(presence.reasons == [FloatMobileSettingsView.presenceReason])
+        #expect(h.server.pendingPairings().first?.ownerSaysSame == true)
+        #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 200)
+    }
+
+    @Test func aFailedOrCancelledPresenceApprovesNothing() throws {
+        for result in [FloatOwnerPresenceResult.failed, .cancelled] {
+            let (h, phone, pairing) = try waiting()
+            let presence = FakeOwnerPresence(result)
+            var applied: Bool?
+            FloatMobileSettingsView.ownerAnswer(server: h.server, pairing: pairing, same: true, presence: presence) { applied = $0 }
+            #expect(applied == false)
+            #expect(presence.calls == 1)
+            // Still waiting, not approved and not thrown away: the owner can try again or say no.
+            #expect(h.server.pendingPairings().first?.ownerSaysSame == nil)
+            #expect(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response.status == 202)
+        }
+    }
+
+    @Test func differentRejectsWithoutAskingForPresence() throws {
+        let (h, phone, pairing) = try waiting()
+        let presence = FakeOwnerPresence(.approved)
+        var applied: Bool?
+        FloatMobileSettingsView.ownerAnswer(server: h.server, pairing: pairing, same: false, presence: presence) { applied = $0 }
+        #expect(applied == true)
+        #expect(presence.calls == 0)
+        #expect(mobileErrorCode(h.server.handle(phone.pairFinish(), remoteIP: phone.ip).response) == "pair_rejected")
+    }
+
+    @Test func theGateTurnsOnlyAnApprovedYesIntoYes() {
+        for (result, expected) in [(FloatOwnerPresenceResult.approved, true), (.failed, false), (.cancelled, false)] {
+            let presence = FakeOwnerPresence(result)
+            var yes: Bool?
+            FloatOwnerPresenceGate.confirm(true, reason: "r", presence: presence) { yes = $0 }
+            #expect(yes == expected)
+            var no: Bool?
+            FloatOwnerPresenceGate.confirm(false, reason: "r", presence: presence) { no = $0 }
+            #expect(no == false)
+            #expect(presence.calls == 1)
+        }
+    }
+
+    @Test func localAuthenticationAnswersMapToResults() {
+        #expect(FloatLocalOwnerPresence.result(ok: true, error: nil) == .approved)
+        #expect(FloatLocalOwnerPresence.result(ok: false, error: LAError(.userCancel)) == .cancelled)
+        #expect(FloatLocalOwnerPresence.result(ok: false, error: LAError(.systemCancel)) == .cancelled)
+        #expect(FloatLocalOwnerPresence.result(ok: false, error: LAError(.appCancel)) == .cancelled)
+        #expect(FloatLocalOwnerPresence.result(ok: false, error: LAError(.authenticationFailed)) == .failed)
+        #expect(FloatLocalOwnerPresence.result(ok: false, error: LAError(.passcodeNotSet)) == .failed)
+        #expect(FloatLocalOwnerPresence.result(ok: false, error: nil) == .failed)
+    }
+
+    @Test func theUnitTestHostNeverApproves() async {
+        let yes = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                FloatOwnerPresenceGate.confirm(true, reason: "r") { continuation.resume(returning: $0) }
+            }
+        }
+        #expect(!yes)
+    }
+
+    /// Every owner-only Mac confirm a synthetic click could press goes through the presence gate,
+    /// and 「같아」 has no Return shortcut.
+    @Test func ownerOnlyConfirmsAreGated() throws {
+        func source(_ path: String) throws -> String {
+            try String(contentsOf: try FloatTestSource.url(path), encoding: .utf8)
+        }
+        let settings = try source("macos/Sources/Features/Float/FloatMobileSettingsView.swift")
+        #expect(!settings.contains(".keyboardShortcut(.defaultAction)"))
+        #expect(settings.contains("FloatOwnerPresenceGate.confirm(true"))
+        for path in ["macos/Sources/Features/Float/FloatPromptAnswer.swift",
+                     "macos/Sources/Features/Float/Browser/FloatAssistantTools.swift",
+                     "macos/Sources/Features/Float/Browser/FloatOwnerBot.swift"] {
+            #expect(try source(path).contains("FloatOwnerPresenceGate.confirm("), "\(path)")
+        }
     }
 }
 

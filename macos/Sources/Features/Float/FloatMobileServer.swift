@@ -82,6 +82,8 @@ struct FloatMobileEnvironment {
     var macKey: () -> Curve25519.KeyAgreement.PrivateKey?
     /// Tailscale node key behind a tailnet address. Blocks.
     var whois: (String) -> String?
+    /// The node behind a tailnet address (key, name, OS) for pair/start. Blocks. nil = unknown, refused.
+    var whoisNode: (String) -> FloatTailnetNode? = { _ in nil }
     var now: () -> Date
     var record: (_ type: String, _ fields: [String: Any]) -> Void
     var localAddress: () -> String?
@@ -153,6 +155,7 @@ struct FloatMobileEnvironment {
                 if Thread.isMainThread { return FloatControllerTools.panesList() }
                 return DispatchQueue.main.sync { FloatControllerTools.panesList() }
             })
+        env.whoisNode = { FloatPeerTailnet.whoisNode($0) }
         env.selfAddresses = { FloatPeerTailnet.selfAddresses() }
         env.selfNodeKey = { FloatPeerTailnet.selfNodeKey() }
         env.paneText = { paneID, scope in
@@ -337,6 +340,9 @@ struct FloatMobilePending: Equatable {
     let kx: Data
     let nodeKey: String
     let address: String
+    /// The Tailscale machine name and OS of the requesting node (whois), shown to the owner.
+    var nodeName = ""
+    var nodeOS = ""
     let sas: String
     let expiresAt: Date
     /// nil until the owner answers on the Mac.
@@ -556,6 +562,18 @@ final class FloatMobileServer {
         let name: String
         let expiresAt: Date
         let ownerSaysSame: Bool?
+        /// Where the request came from (Tailscale whois): machine name, OS, tailnet IP.
+        var nodeName = ""
+        var nodeOS = ""
+        var address = ""
+
+        var source: String { FloatMobileServer.sourceLine(name: nodeName, os: nodeOS, address: address) }
+    }
+
+    /// 「name · OS · IP」 of the requesting node for the owner (settings tab, owner-bot question). Pure.
+    static func sourceLine(name: String, os: String, address: String) -> String {
+        let parts = [FloatMobileTools.controllerSafeName(name), FloatMobileTools.controllerSafeName(os), address]
+        return parts.map { $0.isEmpty ? "?" : $0 }.joined(separator: " · ")
     }
 
     /// The pairing that waits for the owner's answer, if it has not expired.
@@ -564,7 +582,8 @@ final class FloatMobileServer {
         return locked {
             guard let pending, now < pending.expiresAt else { return [] }
             return [PendingInfo(pairing: pending.pairing, name: pending.name,
-                                expiresAt: pending.expiresAt, ownerSaysSame: pending.ownerSaysSame)]
+                                expiresAt: pending.expiresAt, ownerSaysSame: pending.ownerSaysSame,
+                                nodeName: pending.nodeName, nodeOS: pending.nodeOS, address: pending.address)]
         }
     }
 
@@ -734,7 +753,8 @@ final class FloatMobileServer {
             ]
             if let pending, now < pending.expiresAt {
                 out["pending"] = ["pairing": pending.pairing, "name": pending.name, "sas": pending.sas,
-                                  "ownerSaysSame": pending.ownerSaysSame.map { $0 as Any } ?? NSNull()]
+                                  "ownerSaysSame": pending.ownerSaysSame.map { $0 as Any } ?? NSNull(),
+                                  "source": Self.sourceLine(name: pending.nodeName, os: pending.nodeOS, address: pending.address)]
             }
             return out
         }
@@ -779,7 +799,7 @@ final class FloatMobileServer {
         }
         switch (request.method, request.path) {
         case ("POST", "/v1/pair/start"):
-            return .response(pairStart(request, remoteIP: remoteIP, nodeKey: nodeKey))
+            return .response(pairStart(request, remoteIP: remoteIP))
         case ("POST", "/v1/pair/finish"):
             return .response(pairFinish(request, nodeKey: nodeKey))
         case ("POST", "/v1/session"):
@@ -803,7 +823,7 @@ final class FloatMobileServer {
 
     // MARK: Pairing
 
-    private func pairStart(_ request: FloatMobileRequest, remoteIP: String, nodeKey: () -> String?) -> FloatMobileResponse {
+    private func pairStart(_ request: FloatMobileRequest, remoteIP: String) -> FloatMobileResponse {
         let now = env.now()
         let source = FloatPeerAttemptBook.remote(remoteIP)
         let object = object(request.body)
@@ -843,11 +863,18 @@ final class FloatMobileServer {
         guard FloatMobileProtocol.validHMAC(mac, for: FloatMobileProtocol.phoneMACMessage(sign: sign, bio: bio, kx: kx, nonce: nonce), key: key) else {
             return wrongCode(source: source, now: now)
         }
-        guard let node = nodeKey() else { return denied(.nodeMismatch, route: "pair/start") }
+        guard let whois = env.whoisNode(remoteIP) else { return denied(.nodeMismatch, route: "pair/start") }
+        let node = whois.key
         // Same rule by Tailscale node: the whois answer is this Mac's own node.
         if FloatPeerTailnet.isSameMachine(remoteIP: remoteIP, remoteNode: node,
                                           selfAddresses: [], selfNode: env.selfNodeKey()) {
             return selfPairing()
+        }
+        // Only a phone may pair: the node's Tailscale client must report iOS (iPadOS reports iOS too).
+        // Unknown or missing OS is refused. The invite stays open for the real phone.
+        guard whois.isIOS else {
+            env.record("mobile_pair_failed", ["reason": "not_ios"])
+            return denied(.notPhone, route: "pair/start")
         }
         guard let macKey else { return .error(.internalError) }
         let deviceID = FloatMobileProtocol.deviceID(signKey: sign)
@@ -867,7 +894,8 @@ final class FloatMobileServer {
             invite = nil
             let expires = current.expiresAt
             pending = FloatMobilePending(pairing: pairing, name: name, sign: sign, bio: bio, kx: kx, nodeKey: node,
-                                         address: remoteIP, sas: sas, expiresAt: expires, ownerSaysSame: nil)
+                                         address: remoteIP, nodeName: whois.name, nodeOS: whois.os,
+                                         sas: sas, expiresAt: expires, ownerSaysSame: nil)
             return expires
         }
         guard let expires else { return .error(.noInvite) }

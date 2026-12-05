@@ -97,14 +97,19 @@ struct FloatMobileSettingsView: View {
             if let pending = snapshot["pending"] as? [String: Any] {
                 Section("폰 화면 숫자와 같으면 「같아」") {
                     Text("폰 「\(pending["name"] as? String ?? "")」 화면의 숫자가 아래와 같은지 봐. 텔레그램 봇 질문에 그 숫자를 답장으로 보내도 돼.")
+                    LabeledContent("요청한 기기 (Tailscale)", value: pending["source"] as? String ?? "?")
+                        .font(.callout.monospaced())
+                    Text("내 폰이 아니면 「아니야」. 「같아」는 Touch ID나 Mac 암호를 물어.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Text(pending["sas"] as? String ?? "")
                         .font(.system(size: 32, weight: .semibold, design: .monospaced))
                     if pending["ownerSaysSame"] as? Bool == true {
                         Text("확인했어. 폰이 마무리하면 저장돼.").foregroundStyle(.secondary)
                     } else {
+                        // No keyboard shortcut: a synthetic Return must not approve. 「같아」 also needs owner presence.
                         HStack {
                             Button("같아") { answer(pending, same: true) }
-                                .keyboardShortcut(.defaultAction)
                             Button("아니야", role: .destructive) { answer(pending, same: false) }
                         }
                     }
@@ -179,13 +184,28 @@ struct FloatMobileSettingsView: View {
     }
 
     private func answer(_ pending: [String: Any], same: Bool) {
-        server.ownerAnswer(pairing: pending["pairing"] as? String ?? "", same: same)
-        message = same ? nil : "숫자가 달라서 버렸어. 중간에 누가 끼었을 수 있어. 다시 연결해"
-        if !same {
-            invite = nil
-            qr = nil
+        Self.ownerAnswer(server: server, pairing: pending["pairing"] as? String ?? "", same: same) { applied in
+            if same {
+                message = applied ? nil : "본인 확인이 안 돼서 승인하지 않았어"
+            } else {
+                message = "숫자가 달라서 버렸어. 중간에 누가 끼었을 수 있어. 다시 연결해"
+                invite = nil
+                qr = nil
+            }
+            refresh()
         }
-        refresh()
+    }
+
+    static let presenceReason = "폰 연결을 승인하려면 본인 확인이 필요해"
+
+    /// The settings tab's answer. 「아니야」 rejects at once; 「같아」 approves only after `presence` approves
+    /// (failure or cancel approves nothing). `done(applied)`: the server took the answer.
+    static func ownerAnswer(server: FloatMobileServer, pairing: String, same: Bool,
+                            presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared, done: @escaping (Bool) -> Void) {
+        guard same else { return done(server.ownerAnswer(pairing: pairing, same: false)) }
+        FloatOwnerPresenceGate.confirm(true, reason: presenceReason, presence: presence) { ok in
+            done(ok && server.ownerAnswer(pairing: pairing, same: true))
+        }
     }
 
     private func revoke(_ id: String, name: String) {

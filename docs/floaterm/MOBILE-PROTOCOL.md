@@ -135,8 +135,17 @@ Mac rules:
 - Never from the Mac itself: a source address that is one of the Mac's own (any interface, loopback, its
   tailnet address) or a `whois` node key equal to the Mac's own node is refused with `403 self_pairing`
   (event `mobile_pair_failed{reason:"self"}`); the invite stays open.
+- Only a phone: the `whois` node's `Hostinfo.OS` must be `iOS` (case-insensitive; iPadOS reports `iOS` too).
+  Any other or missing OS is refused with `403 not_phone` (event `mobile_pair_failed{reason:"not_ios"}`);
+  the invite stays open.
 - The owner approves only on the Mac (「같아」) or by replying the six digits to the Floaterm owner bot's own
   question in the owner's private chat. The controller tool `mobile_pair_answer` can only reject.
+  「같아」 has no keyboard shortcut and counts only after Touch ID or the Mac password (LocalAuthentication),
+  because a pane's child process inherits Floaterm's Accessibility trust and can press Floaterm's buttons.
+  The settings row and the bot question show where the request came from (Tailscale node name · OS · IP).
+- The Telegram reply path needs no Touch ID because it is filtered to the owner's private chat; its residual
+  risk is Accessibility typing into a logged-in Telegram client on a computer, and the node name · OS · IP in
+  the question is what lets the owner spot a request that is not their phone.
 - The connecting address's Tailscale node key (`tailscale whois`) is recorded and pinned with the device.
 - A wrong code (bad `mac`, or a malformed body) counts against the address: 5 wrong codes lock that
   address for 1 hour (`423 locked`); 20 wrong codes in total throw the invite away. More than 10 pairing
@@ -346,6 +355,7 @@ Body: `{"error":{"code":"<code>","message":"<short human text>"}}`. Messages nev
 | 403 | `pair_rejected` | Owner said the numbers differ |
 | 403 | `not_tailnet` | Source address outside the tailnet |
 | 403 | `self_pairing` | pair/start from the Mac itself (own address or own Tailscale node) |
+| 403 | `not_phone` | pair/start from a tailnet node whose Tailscale OS is not iOS (or unknown) |
 | 404 | `not_found` / `no_invite` | Unknown path or pane / no open invite |
 | 405 | `method_not_allowed` | |
 | 409 | `conflict` | Settings revision changed (body also carries `latest`) |

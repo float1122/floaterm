@@ -657,4 +657,95 @@ extension FloatPromptAnswerTests {
             #expect(!FloatPromptAnswer.isDenial(.init(number: 1, label: label)), "\(label)")
         }
     }
+
+    // MARK: L-4: the controller's cut-dialog and allow-always rules use !isDenial, not a "yes" prefix
+
+    @Test func anApprovalWithoutAYesPrefixIsStillRefusedOnACutDialog() throws {
+        let screen = """
+         Bash command
+           npm test
+         Do you want to proceed?
+         ❯ 1. Allow once
+           2. No, and tell Claude what to do differently (esc)
+        """
+        let p = try #require(FloatPermissionPrompt.parse(screen, paneID: "11111111-2222-3333-4444-555555555555"))
+        #expect(!p.complete)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 1, by: .controller)?.contains("위쪽") == true)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 2, by: .controller) == nil)
+    }
+
+    @Test func anAllowAlwaysWithoutAYesPrefixIsTheOwnersOnly() throws {
+        let screen = """
+        ╭──────────────────────────────────────────────╮
+        │ Bash command
+        │   npm test
+        │ Do you want to proceed?
+        │ ❯ 1. Allow once
+        │   2. Allow all commands during this session
+        │   3. No, and tell Claude what to do differently (esc)
+        ╰──────────────────────────────────────────────╯
+        """
+        let p = try #require(FloatPermissionPrompt.parse(screen, paneID: "11111111-2222-3333-4444-555555555555"))
+        #expect(p.complete)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 2, by: .controller)?.contains("오너만") == true)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 1, by: .controller) == nil)
+        #expect(FloatPromptAnswer.refusal(current: p, hash: p.hash, choice: 2, by: .owner) == nil)
+    }
+
+    // MARK: MED-3: a symlink as the last existing part of the path
+
+    /// A real temporary "home" with a project folder and a folder outside it. Removed by the caller.
+    private func symlinkFixture() throws -> (home: String, proj: String, outside: String) {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("float-boundary-\(UUID().uuidString)").path
+        let proj = home + "/proj"
+        let outside = home + "/outside"
+        try fm.createDirectory(atPath: proj + "/sub", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        return (home, proj, outside)
+    }
+
+    @Test func aNewFileThroughASymlinkedFolderIsOutside() throws {
+        let (home, proj, outside) = try symlinkFixture()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        try FileManager.default.createSymbolicLink(atPath: proj + "/linkdir", withDestinationPath: outside)
+        // linkdir exists (a symlink to a folder outside), new.txt does not exist yet.
+        #expect(FloatPromptAnswer.outsideProject("linkdir/new.txt", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject(proj + "/linkdir/new.txt", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("linkdir", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+    }
+
+    @Test func aDanglingSymlinkIsOutside() throws {
+        let (home, proj, _) = try symlinkFixture()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        // Points at a file that does not exist yet (like ~/.zshenv): a Write would create the target.
+        try FileManager.default.createSymbolicLink(atPath: proj + "/dangling", withDestinationPath: home + "/.zshenv-test")
+        #expect(FloatPromptAnswer.outsideProject("dangling", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        #expect(FloatPromptAnswer.outsideProject("dangling/x", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        // Dangling even when the target would be inside: the link cannot be resolved, so outside.
+        try FileManager.default.createSymbolicLink(atPath: proj + "/dangling-in", withDestinationPath: proj + "/later.txt")
+        #expect(FloatPromptAnswer.outsideProject("dangling-in", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+    }
+
+    @Test func aNewFileAndAnInsideSymlinkStayInside() throws {
+        let (home, proj, _) = try symlinkFixture()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        #expect(!FloatPromptAnswer.outsideProject("new.txt", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        #expect(!FloatPromptAnswer.outsideProject("sub/deeper/new.txt", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        // A symlink whose target resolves inside the project is inside.
+        try FileManager.default.createSymbolicLink(atPath: proj + "/inlink", withDestinationPath: proj + "/sub")
+        #expect(!FloatPromptAnswer.outsideProject("inlink/new.txt", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+        #expect(!FloatPromptAnswer.outsideProject("inlink", cwd: proj, home: home, workRoots: [], caseSensitive: true))
+    }
+
+    @Test func resolvedPathFollowsTheDeepestExistingPart() throws {
+        let (home, proj, outside) = try symlinkFixture()
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        try FileManager.default.createSymbolicLink(atPath: proj + "/linkdir", withDestinationPath: outside)
+        let realOutside = try #require(FloatPromptAnswer.resolvedPath(outside))
+        #expect(FloatPromptAnswer.resolvedPath(proj + "/linkdir/a/b.txt") == realOutside + "/a/b.txt")
+        try FileManager.default.createSymbolicLink(atPath: proj + "/dangling", withDestinationPath: home + "/nowhere")
+        #expect(FloatPromptAnswer.resolvedPath(proj + "/dangling") == nil)
+        #expect(FloatPromptAnswer.resolvedPath("/") == "/")
+    }
 }

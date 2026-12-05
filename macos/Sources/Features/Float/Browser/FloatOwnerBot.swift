@@ -592,12 +592,17 @@ final class FloatOwnerBot: ObservableObject {
             + "이 계정이 오너 질문을 받고 답해요. 본인이 아니면 「아니에요」를 누르세요. / This account will receive and answer owner questions."
         alert.alertStyle = .warning
         FloatSafeAlert.add(confirmButtons, to: alert)
+        // Binding the owner account is owner-only: a synthetic click on 「맞아요」 counts only after Touch ID
+        // or the Mac password.
+        let gated: (Bool) -> Void = { yes in
+            FloatOwnerPresenceGate.confirm(yes, reason: "오너 텔레그램 계정을 연결하려면 본인 확인이 필요해", done: answer)
+        }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            alert.beginSheetModal(for: window) { answer(isConfirmed($0)) }
+            alert.beginSheetModal(for: window) { gated(isConfirmed($0)) }
             FloatSafeAlert.arm(alert)
         } else {
             FloatSafeAlert.arm(alert)
-            answer(isConfirmed(alert.runModal()))
+            gated(isConfirmed(alert.runModal()))
         }
     }
 }

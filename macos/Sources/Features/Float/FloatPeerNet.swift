@@ -210,6 +210,30 @@ enum FloatPeerTailnet {
         return key
     }
 
+    /// `tailscale whois --json <ip>` → the node behind the address (key, name, OS). Blocks; call off the main thread.
+    static func whoisNode(_ ip: String, runner: FloatRemoteRunning = FloatProcessRunner()) -> FloatTailnetNode? {
+        guard isTailnetIPv4(ip), let exe = tailscaleExecutable() else { return nil }
+        let result = runner.run(exe, ["whois", "--json", ip], stdin: nil, timeout: 5)
+        guard result.status == 0 else { return nil }
+        return node(fromWhois: result.stdout, ip: ip)
+    }
+
+    /// The node facts of a whois document: `Node.Key` (required, as `nodeKey(fromWhois:)`), the machine name
+    /// (`Node.ComputedName`, else the first label of `Node.Name`, else `Node.Hostinfo.Hostname`) and
+    /// `Node.Hostinfo.OS` ("" when missing). Pure.
+    static func node(fromWhois data: Data, ip: String) -> FloatTailnetNode? {
+        guard let key = nodeKey(fromWhois: data),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let node = root["Node"] as? [String: Any] else { return nil }
+        let hostinfo = node["Hostinfo"] as? [String: Any] ?? [:]
+        let dnsLabel = (node["Name"] as? String)?.split(separator: ".").first.map(String.init)
+        let name = [node["ComputedName"] as? String, dnsLabel, hostinfo["Hostname"] as? String]
+            .compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        let os = hostinfo["OS"] as? String ?? ""
+        return FloatTailnetNode(key: key, name: String(name.prefix(FloatTailnetNode.maxField)),
+                                os: String(os.prefix(FloatTailnetNode.maxField)), ip: ip)
+    }
+
     /// This machine's MagicDNS name (to tell the other side where to join), or nil.
     static func selfDNSName(runner: FloatRemoteRunning = FloatProcessRunner()) -> String? {
         guard let data = FloatRemoteHosts.tailscaleStatus(runner: runner),
@@ -217,6 +241,21 @@ enum FloatPeerTailnet {
               let me = root["Self"] as? [String: Any], let name = me["DNSName"] as? String, !name.isEmpty else { return nil }
         return name.hasSuffix(".") ? String(name.dropLast()) : name
     }
+}
+
+/// A tailnet node as `tailscale whois` describes it. `name` and `os` are what that node's Tailscale client
+/// reports (the tailnet admin can rename the machine); they help the owner recognise a request, they are
+/// not proof of identity. The key is what gets pinned.
+struct FloatTailnetNode: Equatable {
+    static let maxField = 64
+
+    let key: String
+    let name: String
+    let os: String
+    let ip: String
+
+    /// Pair/start takes only iOS nodes. Tailscale reports iPadOS as "iOS" too. Unknown or empty: no.
+    var isIOS: Bool { os.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("iOS") == .orderedSame }
 }
 
 enum FloatPeerNetError: Error, Equatable {

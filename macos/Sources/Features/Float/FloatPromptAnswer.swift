@@ -421,19 +421,46 @@ enum FloatPromptAnswer {
         let trimmed = path.trimmingCharacters(in: .whitespaces)
         guard let cwd, !cwd.isEmpty, !trimmed.isEmpty,
               !trimmed.split(separator: "/").contains("..") else { return true }
-        func canonical(_ url: URL) -> String {
-            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        func canonical(_ url: URL) -> String? {
+            guard let path = resolvedPath(url.standardizedFileURL.path) else { return nil }
             return caseSensitive ? path : path.lowercased()
         }
-        let root = canonical(URL(fileURLWithPath: cwd))
-        let homeRoot = canonical(URL(fileURLWithPath: home))
-        let listed = (workRoots ?? FloatWorkRoots.configured(home: home)).map { canonical(URL(fileURLWithPath: $0)) }
+        guard let root = canonical(URL(fileURLWithPath: cwd)) else { return true }
+        // Unresolvable home: no home boundary (fail closed), listed work roots still count.
+        let homeRoot = canonical(URL(fileURLWithPath: home)) ?? ""
+        let listed = (workRoots ?? FloatWorkRoots.configured(home: home)).compactMap { canonical(URL(fileURLWithPath: $0)) }
         // Home itself is no boundary; a listed work root itself is (the person named that folder).
-        let insideHome = root != homeRoot && FloatWorkRoots.isInside(root, root: homeRoot)
+        let insideHome = !homeRoot.isEmpty && root != homeRoot && FloatWorkRoots.isInside(root, root: homeRoot)
         guard insideHome || listed.contains(where: { FloatWorkRoots.isInside(root, root: $0) }) else { return true }
         let expanded = (trimmed as NSString).expandingTildeInPath
-        let resolved = canonical(URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)))
+        guard let resolved = canonical(URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true))) else {
+            return true
+        }
         return !(resolved == root || resolved.hasPrefix(root + "/"))
+    }
+
+    /// `path` (absolute, already standardized) with every symlink resolved, also when its last parts do not
+    /// exist yet: the deepest entry that exists (`lstat`, so a symlink counts, dangling or not) goes through
+    /// `realpath`, and the missing parts are appended to that. A symlink whose target does not resolve
+    /// (dangling, anywhere on the way) gives nil: the caller counts it as outside, since a write through it
+    /// lands wherever the link points. Any lstat error other than "does not exist" also gives nil.
+    /// (`resolvingSymlinksInPath` leaves the whole path unresolved when its last part is missing.)
+    static func resolvedPath(_ path: String) -> String? {
+        var parts = path.split(separator: "/").map(String.init)
+        var missing: [String] = []
+        while true {
+            let prefix = "/" + parts.joined(separator: "/")
+            var info = stat()
+            if lstat(prefix, &info) == 0 {
+                guard let real = realpath(prefix, nil) else { return nil }
+                defer { free(real) }
+                let base = String(cString: real)
+                guard !missing.isEmpty else { return base }
+                return (base == "/" ? "" : base) + "/" + missing.reversed().joined(separator: "/")
+            }
+            guard errno == ENOENT, let last = parts.popLast() else { return nil }
+            missing.append(last)
+        }
     }
 
     /// Whether the home folder's volume tells names apart by case. Unknown counts as case-sensitive,
@@ -539,7 +566,8 @@ enum FloatPromptAnswer {
         guard let option = current.options.first(where: { $0.number == choice }) else {
             return "그 창에 \(choice)번 선택지가 없어"
         }
-        if by != .owner, approves(option), !current.complete {
+        // Anything but an explicit denial counts as an approval here (`isDenial`): an unknown wording fails closed.
+        if by != .owner, !isDenial(option), !current.complete {
             return "창 위쪽까지 다 읽지 못해서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
         // As for the phone and the bot: masked, hidden or cut text is not theirs to approve. File dialogs are left to
@@ -547,10 +575,10 @@ enum FloatPromptAnswer {
         if by != .owner, !isDenial(option), hidesText(current, scrub: scrub) {
             return "가려지거나 잘린 내용이 있어서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
-        if by != .owner, approves(option), widens(option) {
+        if by != .owner, !isDenial(option), widens(option) {
             return "「다시 묻지 않기」처럼 앞으로도 허용하는 선택지는 오너만 고를 수 있어. 1번(이번만) 또는 pane_prompt_ask_owner"
         }
-        if by != .owner, approves(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath,
+        if by != .owner, !isDenial(option), let reason = ownerOnlyReason(current, toolInput: toolInput, toolFilePath: toolFilePath,
                                                                           toolCall: toolCall, cwd: cwd) {
             return "\(reason) 명령은 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
         }
@@ -878,12 +906,16 @@ enum FloatPromptAnswer {
             + "External answers can be written by other programs, so Floaterm presses a prompt option only after you confirm here."
         alert.alertStyle = .warning
         FloatSafeAlert.add(linkConfirmButtons, to: alert)
+        // A synthetic click can press 「누르기」: it counts only after Touch ID or the Mac password.
+        let gated: (Bool) -> Void = { yes in
+            FloatOwnerPresenceGate.confirm(yes, reason: "외부 연결로 온 답을 누르려면 본인 확인이 필요해", done: done)
+        }
         if let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { done(isLinkConfirmed($0)) }
+            alert.beginSheetModal(for: window) { gated(isLinkConfirmed($0)) }
             FloatSafeAlert.arm(alert)
         } else {
             FloatSafeAlert.arm(alert)
-            done(isLinkConfirmed(alert.runModal()))
+            gated(isLinkConfirmed(alert.runModal()))
         }
     }
 }
