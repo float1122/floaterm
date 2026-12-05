@@ -5,14 +5,27 @@ place (bundle.Bundler) and survives FloatTerm restarts.
 """
 import json
 import os
+import re
 import time
 from typing import Callable, Dict, List, Optional
 
 from . import ingest, store
 from . import roles as roles_mod
 from .bundle import DEFAULT_WINDOW, Bundler
-from .clean import Event, transcript_events
+from .clean import EXEC_JOB_UNKNOWN, Event, transcript_events
 from .redact import redact
+
+_EXEC_JOB_SPEAKER = re.compile(r"exec-job:[A-Za-z0-9:._-]{1,64}")
+
+
+def is_exec_job_speaker(speaker) -> bool:
+    """`exec-job:<caller>`: a managed exec job's prompt, never the owner's or the controller's words."""
+    return isinstance(speaker, str) and _EXEC_JOB_SPEAKER.fullmatch(speaker) is not None
+
+
+def bundle_source_role(events) -> Optional[str]:
+    """The provenance stored on a live memory: the exec-job speaker when the bundle holds one, else None."""
+    return next((e.speaker for e in events if is_exec_job_speaker(e.speaker)), None)
 
 
 def feed(conn, key: str, speaker: str, text: str, ts: Optional[float] = None, channel: str = "",
@@ -55,6 +68,8 @@ def flush(conn, *, scope_of: Callable[[str], str], label: Callable[[str], str], 
                 scope=scope_of(k), source="live:%s:%d:%d" % (k, row_id[id(first)], int((first.ts or now) * 1000)),
                 text=b.render(label), kind=store.classify(owner_text), ts=ingest._iso(b.first_ts or now),
                 project=infer_project(owner_text), replace_source=False,
+                # exec-job bundles keep their real source, so recall never presents them as owner/controller words
+                from_role=bundle_source_role(b.events),
                 # verified owner words: transcript lines a person typed (feed_transcript, owner channel only)
                 owner_words=[e.text for e in b.owner_events if e.channel == "transcript"]))
             done_ids.extend(row_id[id(e)] for e in b.events)
@@ -89,13 +104,17 @@ def _complete_prefix(lines: List[str]) -> int:
 
 
 def feed_transcript(conn, key: str, path: str, assistant_role: str, final: bool = False,
-                    user_role: str = "owner", client: str = "claude") -> int:
+                    user_role: str = "owner", client: str = "claude",
+                    prompt_speaker: str = EXEC_JOB_UNKNOWN) -> int:
     """Queue owner text + final replies for turns completed since the last offset.
 
-    final=True (session ended) also flushes the trailing turn.
+    final=True (session ended) also flushes the trailing turn. prompt_speaker (codex only): the job
+    prompt's real source, `exec-job:<caller>`.
     """
     if client == "codex":
-        return _feed_codex_transcript(conn, key, path, assistant_role, final)
+        if not is_exec_job_speaker(prompt_speaker):
+            raise ValueError("codex prompt speaker must be exec-job:<caller>")
+        return _feed_codex_transcript(conn, key, path, assistant_role, final, prompt_speaker)
     if client != "claude":
         raise ValueError("Unknown transcript client: %s" % client)
     state_key = "transcript:%s" % os.path.realpath(path)
@@ -145,7 +164,7 @@ def _codex_complete_prefix(entries) -> int:
     return complete
 
 
-def _feed_codex_transcript(conn, key, path, assistant_role, final):
+def _feed_codex_transcript(conn, key, path, assistant_role, final, prompt_speaker):
     from .clean import codex_transcript_events
 
     state_key = "transcript:%s" % os.path.realpath(path)
@@ -196,7 +215,7 @@ def _feed_codex_transcript(conn, key, path, assistant_role, final):
                     or (e.get("type") == "event_msg" and p.get("type") == "task_complete")):
                 continue
         fresh.append(e)
-    events = codex_transcript_events([meta] + fresh, assistant_role)
+    events = codex_transcript_events([meta] + fresh, assistant_role, prompt_speaker=prompt_speaker)
     with conn:
         for ev in events:
             feed(conn, key, ev.speaker, ev.text, ev.ts or None, ev.channel, ev.ref, commit=False)

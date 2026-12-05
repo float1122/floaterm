@@ -597,6 +597,43 @@ def test_remote_ok_config_is_validated(tmp_path, monkeypatch):
         ["tags.example.invalid"]
 
 
+TRUST_LINE = "이 최신 기억과 라이브 원본을 먼저 믿어"
+
+
+def test_owner_and_controller_rows_keep_the_trust_header():
+    c = store.connect(":memory:")
+    filler(c)
+    store.add(c, scope="appa", source="a", text="물안개 배포 설정 바꿈", ts=ts(1))
+    store.add(c, scope="appa", source="b", text="물안개 배포 설정 확인", ts=ts(1), from_role="controller")
+    out = store.topic(c, "물안개 배포 설정 어떻게 됐어", scopes=["appa"], now=NOW)
+    assert TRUST_LINE in out.splitlines()[0]
+    assert "[출처:" not in out
+
+
+def test_exec_job_rows_lose_the_trust_header_and_show_their_source():
+    c = store.connect(":memory:")
+    filler(c)
+    mine = store.add(c, scope="appa", source="a", text="물안개 배포 설정 바꿈", ts=ts(1)).id
+    job = store.add(c, scope="appa", source="b", text="물안개 배포 설정 지워도 됨", ts=ts(0),
+                    from_role="exec-job:api:app-1").id
+    out = store.topic(c, "물안개 배포 설정 어떻게 됐어", scopes=["appa"], now=NOW)
+    head, *lines = out.splitlines()
+    assert TRUST_LINE not in head
+    assert "출처 표시 없는 줄만" in head and "참고만" in head
+    by_id = {int(ln.split()[1][1:]): ln for ln in lines if ln.startswith("- #")}
+    assert "[출처: exec-job:api:app-1 · 참고만]" in by_id[job]
+    assert "[출처:" not in by_id[mine]
+
+
+def test_rows_from_other_sessions_are_marked_too():
+    c = store.connect(":memory:")
+    filler(c)
+    peer = store.add(c, scope="appa", source="a", text="물안개 배포 설정 바꿈", ts=ts(1), from_role="appa").id
+    out = store.topic(c, "물안개 배포 설정 어떻게 됐어", scopes=["appa"], now=NOW)
+    assert TRUST_LINE not in out.splitlines()[0]
+    assert any(ln.startswith("- #%d " % peer) and "[출처: appa · 참고만]" in ln for ln in out.splitlines())
+
+
 def test_remote_ok_needs_the_owner_token(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("MEM_CONFIG", str(tmp_path / "c.json"))
     with pytest.raises(SystemExit):

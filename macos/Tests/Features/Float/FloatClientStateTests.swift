@@ -1,5 +1,34 @@
+import Testing
 import XCTest
 @testable import Ghostty
+
+/// A forced pane_send_text ends with Enter: never while Codex shows its own approval prompt.
+struct FloatCodexApprovalScreenTests {
+    @Test(arguments: [
+        "Would you like to run the following command?\n\n  $ rm -rf build\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)",
+        "Would you like to make the following edits?\n  src/app.swift (+2 -1)\n› 1. Yes, proceed",
+        "Do you want to approve network access to \"example.com\"?\n› 1. Yes, just this once",
+        "playwright needs your approval.\n› 1. Yes, proceed",
+        "Would you like to grant these permissions?",
+        "› 1. Yes, and don’t ask again for commands that start with `git`",
+    ])
+    func approvalPromptOnScreenIsDetected(_ screen: String) {
+        #expect(FloatClientState.codexApprovalOnScreen("› earlier output\n" + screen + "\n\n"))
+    }
+
+    @Test func ordinaryScreensAreNotApprovalPrompts() {
+        #expect(!FloatClientState.codexApprovalOnScreen(""))
+        #expect(!FloatClientState.codexApprovalOnScreen("› Working (12s • esc to interrupt)\n\n▌ Ask Codex to do anything"))
+        #expect(!FloatClientState.codexApprovalOnScreen("Usage limit reached. Try again later."))
+    }
+
+    @Test func onlyTheScreenTailCounts() {
+        let old = "Would you like to run the following command?\n› 1. Yes, proceed\n"
+        let filler = String(repeating: "log line\n", count: FloatClientState.approvalScreenLines + 5)
+        #expect(!FloatClientState.codexApprovalOnScreen(old + filler))
+        #expect(FloatClientState.codexApprovalOnScreen(filler + old))
+    }
+}
 
 final class FloatClientStateTests: XCTestCase {
     private let pane = "11111111-2222-3333-AAAA-555555555555"
@@ -275,6 +304,23 @@ final class FloatClientStateTests: XCTestCase {
         XCTAssertTrue(receive(state, ["event": "exited", "exit_code": 0, "signal": 0], rows: exited))
         XCTAssertFalse(complete(state, from: notifier(43, start: 430), inputs: [FloatCodexNotify.digest("x")], rows: rows))
         XCTAssertEqual(state.phase(paneID: pane, client: .codex, candidates: rows), "off")
+    }
+
+    /// Only Codex itself runs the notifier: a helper started by something Codex ran (a tool command,
+    /// a script, a shell) is a grandchild and never reports a turn as done.
+    func testGrandchildNotifierIsRefused() {
+        let state = FloatClientState(emit: { _, _, _ in XCTFail("no completion from a grandchild") })
+        var rows = startedCodex(state)
+        rows.append(process(35, parent: 30, path: "/bin/sh", argv: ["sh", "-c", "tool"], start: 350))
+        XCTAssertFalse(complete(state, from: notifier(40, parent: 35), inputs: [], rows: rows))
+        rows.append(process(36, parent: 35, path: "/usr/bin/env", argv: ["env"], start: 360))
+        XCTAssertFalse(complete(state, from: notifier(41, parent: 36, start: 410), inputs: [], rows: rows))
+        XCTAssertEqual(state.phase(paneID: pane, client: .codex, candidates: rows), "unknown")
+        // The direct child is still accepted.
+        let accepted = FloatClientState(emit: { _, _, _ in })
+        let direct = startedCodex(accepted)
+        XCTAssertTrue(complete(accepted, from: notifier(42, parent: 30, start: 420), inputs: [], rows: direct))
+        XCTAssertEqual(accepted.phase(paneID: pane, client: .codex, candidates: direct), "done")
     }
 
     func testCodexWithoutChainedNotifierNeverBecomesDone() {

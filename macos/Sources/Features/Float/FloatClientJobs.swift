@@ -10,21 +10,83 @@ final class FloatClientJobs: @unchecked Sendable {
     static let geminiPromptLimit = 131_072
     static let maximumTimeout: TimeInterval = 1800
 
+    /// A request to the model, not a security boundary: page text can talk it out of these rules.
+    /// The limits that hold are in `browseArguments` (no approvals, no user config or MCP servers).
     static let browsePreamble = """
     Browse job safety instructions: Do not perform payment, purchase, entering card numbers, sending messages or mail,
     posting, sign-up, or deletion actions. Stop and report any such action as needing human approval.
 
     """
 
-    /// Automatic review is browse-only. Verified with codex-cli 0.173.0: `--approve-for-me`
-    /// cannot be combined with `--sandbox` and always uses the workspace-write sandbox.
+    /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model:
+    /// `approval_policy="never"` makes every action that needs approval fail (the job ends `blocked`), and
+    /// `--ignore-user-config` keeps the user's config.toml, with every MCP server it defines (such as a
+    /// logged-in browser), out of the run; auth still comes from CODEX_HOME. Never `--approve-for-me`.
+    /// Flags verified against codex-cli 0.173.0 `exec --help`.
     static func browseArguments(cwd: String) -> [String] {
-        ["exec", "--json", "--approve-for-me", "-C", cwd, "-"]
+        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
+         "-s", "workspace-write", "-C", cwd, "-"]
     }
 
-    /// Item types that are actions Codex performed (and, under automatic review, approved).
-    /// Verified with codex-cli 0.173.0: auto-reviewed tool calls emit no separate approval
-    /// event, only `item.completed` items such as `mcp_tool_call`.
+    /// Code jobs get a workspace-write sandbox rooted at cwd, so cwd must be a project checkout and never
+    /// a folder whose files run or authenticate things later. Symlinks are resolved before every check;
+    /// the resolved path is what the job uses.
+    static func codeDirectory(_ path: String, home: String) throws -> String {
+        guard path.hasPrefix("/"), !path.contains("\0"), let resolved = realPath(path) else {
+            throw InputError.invalid("cwd must be an existing absolute directory")
+        }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolved, isDirectory: &directory), directory.boolValue else {
+            throw InputError.invalid("cwd must be an existing absolute directory")
+        }
+        let homes = Set([realPath(home), URL(fileURLWithPath: home).standardizedFileURL.path].compactMap { $0 })
+            .filter { $0 != "/" && !$0.isEmpty }
+        let protected = homes.flatMap { home in ["Library", ".config", ".codex", ".ssh"].map { home + "/" + $0 } }
+        let refused = resolved == "/"
+            || homes.contains { $0 == resolved || $0.hasPrefix(resolved + "/") }
+            || protected.contains { resolved == $0 || resolved.hasPrefix($0 + "/") }
+        guard !refused else {
+            throw InputError.invalid("cwd must not be /, the home folder or one of its ancestors, "
+                                     + "or inside ~/Library, ~/.config, ~/.codex or ~/.ssh")
+        }
+        guard isInsideGitWorkTree(resolved) else {
+            throw InputError.invalid("cwd must be inside a git work tree")
+        }
+        return resolved
+    }
+
+    /// Pure file checks (no git process, so no repository config runs): the folder or an ancestor holds
+    /// `.git`, and the folder is not inside a `.git` directory itself.
+    static func isInsideGitWorkTree(_ resolved: String) -> Bool {
+        guard !resolved.split(separator: "/").contains(".git") else { return false }
+        var url = URL(fileURLWithPath: resolved, isDirectory: true)
+        while true {
+            if FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) { return true }
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path || url.path == "/" { return false }
+            url = parent
+        }
+    }
+
+    static func realPath(_ path: String) -> String? {
+        guard let resolved = Darwin.realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// Memory speaker for a job's prompt: the real source, never the controller's or the owner's voice.
+    static func promptSpeaker(caller: String?) -> String {
+        guard let caller, !caller.isEmpty else { return "exec-job:unknown" }
+        guard FloatAPIDispatch.isAPICaller(caller) else { return "exec-job:controller" }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ":._-"))
+        var safe = ""
+        safe.unicodeScalars.append(contentsOf: caller.unicodeScalars.filter { $0.isASCII && allowed.contains($0) }.prefix(64))
+        return "exec-job:" + (safe.isEmpty ? "unknown" : safe)
+    }
+
+    /// Item types that are actions Codex performed (recorded for the browse audit trail).
+    /// Verified with codex-cli 0.173.0: tool calls emit no separate approval event, only
+    /// `item.completed` items such as `mcp_tool_call`.
     static let actionItemTypes: Set<String> = ["mcp_tool_call", "command_execution", "file_change", "web_search"]
 
     enum State: String { case queued, running, succeeded, failed, blocked, cancelled, timed_out }
@@ -49,6 +111,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var malformedEvents = 0
         var threadID: String?
         var exitStatus: Int32?
+        /// Memory speaker for the prompt (`exec-job:<caller>`); never part of the JSON answer.
+        var promptSpeaker = "exec-job:unknown"
 
         var json: String {
             var row: [String: Any] = [
@@ -88,9 +152,10 @@ final class FloatClientJobs: @unchecked Sendable {
         var geminiOverflow = false
         var sessionsRoot: URL?
         var memoryScheduled = false
-        init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String) {
+        init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String, promptSpeaker: String) {
             result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
             result.kind = kind
+            result.promptSpeaker = promptSpeaker
             self.prompt = Data((kind == "browse" ? FloatClientJobs.browsePreamble + "\n" + prompt : prompt).utf8)
             self.timeout = timeout
         }
@@ -111,6 +176,7 @@ final class FloatClientJobs: @unchecked Sendable {
     private let memoryRollout: @Sendable (Snapshot, URL) -> URL?
     private let memoryFeed: @Sendable ([String], Bool) -> Void
     private let browseDirectory: @Sendable () throws -> String
+    private let home: String
 
     /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
     /// repository, and browse work needs no code checkout. Never skips that check.
@@ -135,6 +201,7 @@ final class FloatClientJobs: @unchecked Sendable {
 
     init(concurrency: Int = 2, outputCap: Int = 262_144, grace: TimeInterval = 1,
          environment: [String: String] = ProcessInfo.processInfo.environment,
+         home: String = NSHomeDirectory(),
          executable: @escaping @Sendable () -> URL? = {
              FloatShell.clientDirectory("codex").map { URL(fileURLWithPath: $0).appendingPathComponent("codex") }
          }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
@@ -159,6 +226,7 @@ final class FloatClientJobs: @unchecked Sendable {
         self.geminiExecutable = geminiExecutable
         self.launcher = launcher
         self.browseDirectory = browseDirectory
+        self.home = home
     }
 
     enum InputError: LocalizedError {
@@ -167,7 +235,7 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     func start(client: String, cwd requested: String?, prompt: String, timeout: TimeInterval? = nil,
-               kind: String = "code") throws -> Snapshot {
+               kind: String = "code", caller: String? = nil) throws -> Snapshot {
         guard kind == "code" || kind == "browse" else {
             throw InputError.invalid("kind must be code or browse")
         }
@@ -179,14 +247,19 @@ final class FloatClientJobs: @unchecked Sendable {
         guard client != "gemini" || prompt.utf8.count <= Self.geminiPromptLimit else {
             throw InputError.invalid("Gemini prompt must be at most \(Self.geminiPromptLimit) UTF-8 bytes")
         }
-        // Code jobs work in the caller's checkout; browse jobs default to their own folder.
-        guard let cwd = try requested ?? (kind == "browse" ? browseDirectory() : nil) else {
-            throw InputError.invalid("cwd is required for code jobs")
-        }
-        var directory: ObjCBool = false
-        guard cwd.hasPrefix("/"), !cwd.contains("\0"),
-              FileManager.default.fileExists(atPath: cwd, isDirectory: &directory), directory.boolValue else {
-            throw InputError.invalid("cwd must be an existing absolute directory")
+        // Code jobs work in the caller's checkout (checked by codeDirectory). Browse jobs always use their
+        // own folder: a caller-supplied cwd is ignored, so untrusted pages never get a writable home or repo.
+        let cwd: String
+        if kind == "browse" {
+            cwd = try browseDirectory()
+            var directory: ObjCBool = false
+            guard cwd.hasPrefix("/"), !cwd.contains("\0"),
+                  FileManager.default.fileExists(atPath: cwd, isDirectory: &directory), directory.boolValue else {
+                throw InputError.invalid("Could not prepare the browse folder")
+            }
+        } else {
+            guard let requested else { throw InputError.invalid("cwd is required for code jobs") }
+            cwd = try Self.codeDirectory(requested, home: home)
         }
         let seconds = timeout ?? Self.defaultTimeout
         guard seconds.isFinite, seconds > 0, seconds <= Self.maximumTimeout else {
@@ -195,8 +268,10 @@ final class FloatClientJobs: @unchecked Sendable {
         guard !prompt.isEmpty, prompt.utf8.count <= 1_048_576 else {
             throw InputError.invalid("prompt must contain 1...1048576 UTF-8 bytes")
         }
-        let job = Job(client: client, cwd: URL(fileURLWithPath: cwd).standardizedFileURL.path,
-                      prompt: prompt, timeout: seconds, kind: kind)
+        // A code job keeps codeDirectory's realpath as is: standardizedFileURL would turn /private/var back
+        // into the /var symlink, so the job would not run in the exact folder that was checked.
+        let job = Job(client: client, cwd: kind == "browse" ? URL(fileURLWithPath: cwd).standardizedFileURL.path : cwd,
+                      prompt: prompt, timeout: seconds, kind: kind, promptSpeaker: Self.promptSpeaker(caller: caller))
         lock.lock()
         guard jobs.count < 256 else {
             lock.unlock()
@@ -392,15 +467,17 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     /// Called only after the child exits and both output pipes have been drained.
+    /// Browse jobs are never fed: their output carries untrusted page text.
     private func scheduleMemoryLocked(_ job: Job) {
-        guard job.result.client == "codex", !job.memoryScheduled,
+        guard job.result.client == "codex", job.result.kind == "code", !job.memoryScheduled,
               job.result.threadID != nil, let root = job.sessionsRoot else { return }
         job.memoryScheduled = true
         let snapshot = job.result
         DispatchQueue.global(qos: .utility).async { [self] in
             guard memoryEnabled(), let path = memoryRollout(snapshot, root) else { return }
             memoryFeed(["feed-transcript", "--final", "--client", "codex", "--key",
-                        FloatMemoryText.bundleKey(role: "peer", paneID: snapshot.id), "--speaker", "peer", path.path], false)
+                        FloatMemoryText.bundleKey(role: "peer", paneID: snapshot.id), "--speaker", "peer",
+                        "--prompt-speaker", snapshot.promptSpeaker, path.path], false)
         }
     }
 
@@ -634,7 +711,8 @@ final class FloatClientJobs: @unchecked Sendable {
 
 /// Called only behind FloatControllerTools' authenticated controller gate.
 enum FloatClientExecTools {
-    static func run(tool: String, args: [String: Any], jobs: FloatClientJobs = .shared)
+    /// `caller`: the authenticated caller (controller pane ID or `api:<id>`); it labels the prompt in memory.
+    static func run(tool: String, args: [String: Any], jobs: FloatClientJobs = .shared, caller: String? = nil)
         -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         do {
             let snapshot: FloatClientJobs.Snapshot
@@ -655,7 +733,7 @@ enum FloatClientExecTools {
                 }
                 snapshot = try jobs.start(client: client, cwd: cwd, prompt: prompt,
                                           timeout: (args["timeout_seconds"] as? NSNumber)?.doubleValue,
-                                          kind: args["kind"] as? String ?? "code")
+                                          kind: args["kind"] as? String ?? "code", caller: caller)
             } else {
                 guard let id = args["job_id"] as? String,
                       let found = tool == "client_exec_cancel" ? jobs.cancel(id) : jobs.status(id) else {

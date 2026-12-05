@@ -1275,6 +1275,25 @@ struct FloatShellPathTests {
         #expect(found == "/Users/x/.local/bin")
         #expect(FloatShell.firstDirectory(home: "/Users/x", containing: { _ in false }) == nil)
     }
+
+    /// Client launchers (codex, agy): system folders win over the user-writable ~/.local/bin, and empty or
+    /// relative PATH entries (which mean the current folder) are never searched.
+    @Test func clientDirectoryPrefersSystemFoldersAndSkipsRelativePathEntries() {
+        let everywhere: (String) -> Bool = { _ in true }
+        #expect(FloatShell.firstClientDirectory("codex", home: "/Users/x", path: "", isExecutable: everywhere)
+                == "/opt/homebrew/bin")
+        let local: (String) -> Bool = { $0 == "/Users/x/.local/bin/codex" || $0 == "/usr/bin/codex" }
+        #expect(FloatShell.firstClientDirectory("codex", home: "/Users/x", path: "/Users/x/.local/bin:/usr/bin",
+                                                isExecutable: local) == "/usr/bin")
+        let onlyLocal: (String) -> Bool = { $0 == "/Users/x/.local/bin/codex" }
+        #expect(FloatShell.firstClientDirectory("codex", home: "/Users/x", path: "/usr/bin", isExecutable: onlyLocal)
+                == "/Users/x/.local/bin")
+        var searched: [String] = []
+        _ = FloatShell.firstClientDirectory("codex", home: "/Users/x", path: ":.:bin:/usr/bin::",
+                                            isExecutable: { searched.append($0); return false })
+        #expect(searched == ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/usr/bin/codex",
+                             "/Users/x/.local/bin/codex"])
+    }
 }
 
 struct FloatProcessArgsTests {

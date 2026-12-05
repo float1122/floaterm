@@ -112,3 +112,23 @@ def test_later_bundle_with_reused_pending_id_does_not_wipe_earlier_memory():
     rows = c.execute("SELECT text, superseded_by FROM memories ORDER BY id").fetchall()
     assert len(rows) == 2 and all(r["superseded_by"] is None for r in rows)
     assert store.search(c, "대시보드", scope="appa")
+
+
+def test_exec_job_bundle_keeps_its_real_source():
+    c = store.connect(":memory:")
+    live.feed(c, "pane:peer:job-1", "exec-job:api:app-1", "합성 작업 지시", T0, channel="transcript")
+    live.feed(c, "pane:peer:job-1", "peer", "합성 결과", T0 + 5, channel="transcript")
+    live.feed(c, "pane:appa:p1", "owner", "합성 오너 말", T0)
+    flush(c, T0 + 4000)
+    rows = {r["scope"]: r for r in c.execute("SELECT scope, text, from_role FROM memories")}
+    assert rows["peer"]["from_role"] == "exec-job:api:app-1"
+    assert rows["peer"]["text"].splitlines()[0].startswith("[exec-job:api:app-1]")
+    assert "controller" not in rows["peer"]["text"] and "[오너]" not in rows["peer"]["text"]
+    assert rows["appa"]["from_role"] is None              # ordinary pane bundles are unchanged
+
+
+def test_exec_job_speaker_shape():
+    for ok in ("exec-job:unknown", "exec-job:controller", "exec-job:api:app-1"):
+        assert live.is_exec_job_speaker(ok)
+    for bad in ("controller", "owner", "exec-job:", "exec-job:a b", "exec-job:" + "x" * 65, None, 3):
+        assert not live.is_exec_job_speaker(bad)

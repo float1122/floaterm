@@ -1211,6 +1211,14 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         XCTAssertEqual(FloatControllerTools.nudgeFields(length: 5, forced: false) as NSDictionary,
                        ["length": 5] as NSDictionary)
         XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
+        // A forced send is refused while Codex shows its own approval prompt: Enter would approve it.
+        _ = fixture(.codex, screen: "› earlier\nWould you like to run the following command?\n\n  $ make\n\n"
+                    + "› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n")
+        XCTAssertEqual(try reply("approve this", force: true)["reason"] as? String,
+                       FloatClientState.codexApprovalOnScreenRefusal)
+        XCTAssertEqual(input, [])
+        XCTAssertEqual(events, ["nudge_refused"])
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
         // Unrelated automation gates are not opened by `done`.
         XCTAssertEqual(FloatControllerTools.liveNudgeRefusal(paneID: id), "readiness_unavailable")
     }

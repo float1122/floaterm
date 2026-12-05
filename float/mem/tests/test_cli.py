@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from memcore.cli import main
 from memcore import config
 
@@ -190,14 +192,48 @@ def test_feed_transcript_codex_controller_and_peer(tmp_path, capsys, monkeypatch
     ]
     path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
     out = json.loads(run(capsys, "--db", db, "feed-transcript", "--final", "--client", "codex",
-                         "--key", "pane:peer:job-1", "--speaker", "peer", str(path)))
-    assert out == {"events": 2, "assistant": "peer", "user": "controller"}
+                         "--key", "pane:peer:job-1", "--speaker", "peer",
+                         "--prompt-speaker", "exec-job:api:app-1", str(path)))
+    assert out == {"events": 2, "assistant": "peer", "user": "exec-job:api:app-1"}
     conn = store.connect(db)
     try:
         rows = conn.execute("SELECT speaker, text FROM pending_events ORDER BY id").fetchall()
-        assert [tuple(r) for r in rows] == [("controller", "Synthetic prompt"), ("peer", "Synthetic reply")]
+        assert [tuple(r) for r in rows] == [("exec-job:api:app-1", "Synthetic prompt"), ("peer", "Synthetic reply")]
     finally:
         conn.close()
+
+
+def test_feed_transcript_codex_without_prompt_speaker_is_never_controller(tmp_path, capsys, monkeypatch):
+    from memcore import store
+    monkeypatch.delenv("FLOATTERM_PANE_ID", raising=False)
+    monkeypatch.delenv("MEM_OWNER_TOKEN", raising=False)
+    db = str(tmp_path / "m.db")
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in [
+        {"type": "session_meta", "payload": {"cli_version": "0.173.0", "source": "exec", "thread_source": "user"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "Synthetic prompt"}]}},
+    ]), encoding="utf-8")
+    out = json.loads(run(capsys, "--db", db, "feed-transcript", "--final", "--client", "codex",
+                         "--key", "pane:peer:job-2", "--speaker", "peer", str(path)))
+    assert out["user"] == "exec-job:unknown"
+    conn = store.connect(db)
+    try:
+        speakers = [r[0] for r in conn.execute("SELECT speaker FROM pending_events")]
+        assert speakers == ["exec-job:unknown"]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("speaker", ["controller", "owner", "exec-job:", "exec-job:a b", "peer"])
+def test_feed_transcript_codex_refuses_non_exec_job_prompt_speaker(tmp_path, capsys, monkeypatch, speaker):
+    monkeypatch.delenv("FLOATTERM_PANE_ID", raising=False)
+    monkeypatch.delenv("MEM_OWNER_TOKEN", raising=False)
+    path = tmp_path / "rollout.jsonl"
+    path.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        run(capsys, "--db", str(tmp_path / "m.db"), "feed-transcript", "--final", "--client", "codex",
+            "--key", "pane:peer:job-3", "--speaker", "peer", "--prompt-speaker", speaker, str(path))
 
 
 def test_feed_transcript_default_matches_explicit_claude(tmp_path, capsys, monkeypatch):

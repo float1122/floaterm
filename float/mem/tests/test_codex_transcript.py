@@ -7,6 +7,9 @@ from memcore.clean import codex_transcript_events
 from memcore import live, store
 from memcore.redact import MASK
 
+# Job prompts are labelled with their real source, never as the controller's words.
+EXEC_JOB = "exec-job:unknown"
+
 
 def meta(**changes):
     return {"type": "session_meta", "payload": dict(
@@ -50,7 +53,7 @@ def test_exec_happy_path():
         entries.append({"type": "response_item", "payload": {"type": kind, "text": "noise"}})
     entries += [message("assistant", "Reply", "final_answer"), done()]
     ev = codex_transcript_events(entries, "appa")
-    assert [(e.speaker, e.text) for e in ev] == [("controller", "Prompt"), ("appa", "Reply")]
+    assert [(e.speaker, e.text) for e in ev] == [(EXEC_JOB,"Prompt"), ("appa", "Reply")]
     assert all(e.channel == "transcript" and e.ts > 0 for e in ev)
     assert [e.ref for e in ev] == ["user-id", "assistant-id"]
     assert all(e.speaker != "owner" for e in ev)
@@ -60,7 +63,7 @@ def test_fallback_and_per_turn_dedup():
     ev = codex_transcript_events([meta(), message("user", "First"), done("Fallback"),
                                  *turn("Second", "Final"), done("Mirror")], "appa")
     assert [(e.speaker, e.text) for e in ev] == [
-        ("controller", "First"), ("appa", "Fallback"), ("controller", "Second"), ("appa", "Final")]
+        (EXEC_JOB,"First"), ("appa", "Fallback"), (EXEC_JOB,"Second"), ("appa", "Final")]
     assert ev[1].ref == "done-id"
 
 
@@ -95,13 +98,13 @@ def test_live_incremental_redaction_and_late_mirror(tmp_path):
     secret = "sk-proj-" + ("Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYz" * 2)[:40]
     write(p, [meta(), *turn(reply="Key " + secret)])
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 2
-    assert texts(c) == [("controller", "Prompt"), ("appa", "Key " + MASK)]
+    assert texts(c) == [(EXEC_JOB,"Prompt"), ("appa", "Key " + MASK)]
     write(p, [done("Key " + secret)], "a")
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 0
     write(p, [*turn("Next", "Second"), done("Second")], "a")
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 2
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex", final=True) == 0
-    assert texts(c)[-2:] == [("controller", "Next"), ("appa", "Second")]
+    assert texts(c)[-2:] == [(EXEC_JOB,"Next"), ("appa", "Second")]
 
 
 def test_partial_write_and_trailing_turn(tmp_path):
@@ -121,7 +124,7 @@ def test_partial_write_and_trailing_turn(tmp_path):
     write(p, [message("user", "Unfinished")], "a")
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 0
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex", final=True) == 1
-    assert texts(c)[-1] == ("controller", "Unfinished")
+    assert texts(c)[-1] == (EXEC_JOB,"Unfinished")
 
 
 def test_live_fallback_and_malformed_lines(tmp_path):
@@ -132,7 +135,7 @@ def test_live_fallback_and_malformed_lines(tmp_path):
         f.write("not json\n")
     write(p, [done()], "a")
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 2
-    assert texts(c) == [("controller", "Prompt"), ("appa", "Reply")]
+    assert texts(c) == [(EXEC_JOB,"Prompt"), ("appa", "Reply")]
 
 
 def test_unknown_client(tmp_path):
@@ -147,4 +150,4 @@ def test_late_final_after_consumed_fallback_is_not_duplicated(tmp_path):
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 2
     write(p, [message("assistant", "Reply", "final_answer"), done()], "a")
     assert live.feed_transcript(c, "k", str(p), "appa", client="codex") == 0
-    assert texts(c) == [("controller", "Prompt"), ("appa", "Reply")]
+    assert texts(c) == [(EXEC_JOB,"Prompt"), ("appa", "Reply")]

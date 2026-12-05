@@ -65,9 +65,20 @@ enum FloatShell {
 
     /// Resolve client launchers like Claude, then let the pane's login shell use command -v.
     static func clientDirectory(_ executable: String) -> String? {
-        let directories = [NSHomeDirectory() + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-            + (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":")
-        return directories.first { FileManager.default.isExecutableFile(atPath: $0 + "/" + executable) }
+        firstClientDirectory(executable, home: NSHomeDirectory(),
+                             path: ProcessInfo.processInfo.environment["PATH"] ?? "",
+                             isExecutable: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    /// Pure: system locations first, then absolute PATH entries (empty and relative entries would
+    /// resolve against the current folder), and the user-writable `~/.local/bin` only last.
+    static func firstClientDirectory(_ executable: String, home: String, path: String,
+                                     isExecutable: (String) -> Bool) -> String? {
+        let local = home + "/.local/bin"
+        let directories = ["/opt/homebrew/bin", "/usr/local/bin"]
+            + path.components(separatedBy: ":").filter { $0.hasPrefix("/") && $0 != local && $0 != local + "/" }
+            + [local]
+        return directories.first { isExecutable($0 + "/" + executable) }
     }
 
     private static func lookupWithLoginShell() -> String? {

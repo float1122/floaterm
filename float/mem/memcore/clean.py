@@ -255,8 +255,15 @@ def parse_screen(text: str, assistant_role: str = "controller", leading_speaker:
     return events
 
 
-def codex_transcript_events(entries, assistant_role, roles=None) -> List[Event]:
-    """Parse only the verified 0.173 exec rollout contract; prompts are automation."""
+EXEC_JOB_UNKNOWN = "exec-job:unknown"
+
+
+def codex_transcript_events(entries, assistant_role, roles=None, prompt_speaker=EXEC_JOB_UNKNOWN) -> List[Event]:
+    """Parse only the verified 0.173 exec rollout contract; prompts are automation.
+
+    prompt_speaker: the prompt's real source (`exec-job:<caller>`). A job prompt is never stored as the
+    owner's or the controller's words, whoever started the job.
+    """
     entries = [e for e in entries if isinstance(e, dict)]
     meta = next((e.get("payload") for e in entries if e.get("type") == "session_meta"), None)
     if not isinstance(meta, dict) or not (
@@ -293,7 +300,7 @@ def codex_transcript_events(entries, assistant_role, roles=None) -> List[Event]:
                 if body:
                     texts.append(body)
             if texts:
-                events.append(Event(_ts(e), "controller", "\n\n".join(texts), "transcript",
+                events.append(Event(_ts(e), prompt_speaker, "\n\n".join(texts), "transcript",
                                     p.get("id") if isinstance(p.get("id"), str) else ""))
         elif is_message and p.get("role") == "assistant" and p.get("phase") == "final_answer":
             final_seen = True

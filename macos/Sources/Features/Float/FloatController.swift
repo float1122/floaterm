@@ -340,7 +340,7 @@ enum FloatControllerTools {
     static func perform(tool: String, callerPaneID: String, args: [String: Any], completion: @escaping FloatBrowserControl.Completion) {
         switch tool {
         case _ where FloatClientJobs.names.contains(tool):
-            completion(FloatClientExecTools.run(tool: tool, args: args))
+            completion(FloatClientExecTools.run(tool: tool, args: args, caller: callerPaneID))
         case "panes_list":
             completion(.success(.init(text: json(panesList()))))
         case "events_since":
@@ -825,8 +825,8 @@ enum FloatControllerTools {
     }
 
     /// Types one line + Enter into a pane whose Claude is verifiably idle (or whose supervised Codex
-    /// is verified `done`, or `running` with `force: true`; it becomes `running`). agy panes are refused.
-    /// `force` is ignored for every other pane. Logs only the length.
+    /// is verified `done`, or `running` with `force: true` and no Codex approval prompt on screen; it becomes
+    /// `running`). agy panes are refused. `force` is ignored for every other pane. Logs only the length.
     static func sendText(_ args: [String: Any], callerPaneID: String? = nil) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         guard let paneID = args["paneID"] as? String, let pane = surface(paneID) else {
             return .failure(.init(message: "패널을 찾을 수 없어 (paneID 확인)"))
@@ -849,7 +849,13 @@ enum FloatControllerTools {
             forced = plain != nil && (args["force"] as? Bool) == true
                 && state.sendRefusal(paneID: paneID, client: client, program: program,
                                      candidates: candidates, force: true) == nil
-            refusal = forced ? nil : plain
+            // A forced paste ends with Enter, which would answer a Codex approval prompt on screen.
+            if forced, FloatClientState.codexApprovalOnScreen(pane.floatVisibleText) {
+                forced = false
+                refusal = FloatClientState.codexApprovalOnScreenRefusal
+            } else {
+                refusal = forced ? nil : plain
+            }
         } else {
             refusal = liveNudgeRefusal(paneID: paneID)
         }

@@ -80,6 +80,34 @@ final class FloatClientState {
         return Self.codexNotReady(phase)
     }
 
+    static let codexApprovalOnScreenRefusal = "codex_approval_on_screen: Codex 패널 화면에 승인 질문이 떠 있어서 force로도 안 보냈어. Enter가 그 질문을 승인할 수 있어"
+
+    /// Lines of the visible screen checked for a Codex approval prompt (it sits at the bottom).
+    static let approvalScreenLines = 40
+
+    /// Wording of Codex's own approval prompts (codex-cli 0.173.0 TUI), lowercased.
+    static let codexApprovalMarkers = [
+        "would you like to run the following command",
+        "would you like to make the following edits",
+        "would you like to grant these permissions",
+        "would you like to send input to",
+        "do you want to approve network access",
+        "needs your approval",
+        "yes, proceed",
+        "yes, just this once",
+        "yes, and don't ask again",
+        "no, and tell codex what to do differently",
+        "no, continue without running it",
+    ]
+
+    /// Pure: a Codex approval prompt among the last lines of the screen. Screen text is untrusted, but a
+    /// false match only refuses a forced send, so plain substring matching is enough here.
+    static func codexApprovalOnScreen(_ screen: String) -> Bool {
+        let tail = screen.components(separatedBy: .newlines).suffix(approvalScreenLines)
+            .joined(separator: "\n").lowercased().replacingOccurrences(of: "’", with: "'")
+        return codexApprovalMarkers.contains(where: tail.contains)
+    }
+
     /// After Floaterm typed `text` into a `done` (or, forced, `running`) Codex pane: `running` until a
     /// completion whose inputs include this text is verified. A forced send replaces the pending text.
     func noteSent(paneID: String, text: String, forced: Bool = false) {
@@ -144,7 +172,7 @@ final class FloatClientState {
     }
 
     /// The peer is the `--client-notify` helper Codex ran. Payload thread/turn IDs are never used;
-    /// the pane is the socket's verified pane, and the process must descend from that pane's
+    /// the pane is the socket's verified pane, and the process must be a direct child of that pane's
     /// live supervised Codex (the exact PID/start time the supervisor reported as `started`).
     private func turnComplete(key: String, paneID: String, client: FloatClient, peer: FloatProcessCandidate,
                               peerStart: Int64, args: [String: Any], candidates: [FloatProcessCandidate]) -> Bool {
@@ -154,6 +182,9 @@ final class FloatClientState {
               peer.args.argv.dropFirst().first == FloatCodexNotify.flag, peerStart >= process.startTime,
               let chain = FloatPeerAuth.ancestry(of: peer, reachingRoot: record.supervisor, in: candidates),
               chain.contains(where: { $0.pid == process.pid && $0.startTime == process.startTime }),
+              // Codex runs its notify command itself: the notifier's parent must be the live supervised
+              // Codex process. A deeper descendant (a tool command, a script Codex started) is refused.
+              peer.parentPID == process.pid,
               let inputs = args["inputs"] as? [String], inputs.count <= FloatCodexNotify.maxInputs,
               inputs.allSatisfy(FloatCodexNotify.isDigest) else { return false }
         let notifier = FloatPaneRoot(pid: peer.pid, startTime: peerStart)

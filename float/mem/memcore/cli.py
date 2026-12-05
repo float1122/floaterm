@@ -12,7 +12,7 @@ from . import budget as context_budget, config, ingest, live, notes as notes_mod
 from . import topic_state
 from .redact import redact
 from .bundle import bundle_all
-from .clean import parse_screen, transcript_events
+from .clean import EXEC_JOB_UNKNOWN, parse_screen, transcript_events
 from .tagger import RemoteTagger, TaggerUnavailable, allowed_urls, parse_output
 
 log = logging.getLogger("mem")
@@ -747,8 +747,12 @@ def cmd_feed_transcript(args, conn, roles):
         raise SystemExit("mem: owner keys are not for transcripts")
     assistant, user = _transcript_roles(roles, caller, args.speaker)
     if args.client == "codex":
-        n = live.feed_transcript(conn, args.key, args.file, assistant, final=args.final, client="codex")
-        _out(json.dumps({"events": n, "assistant": assistant, "user": "controller"}))
+        speaker = args.prompt_speaker or EXEC_JOB_UNKNOWN
+        if not live.is_exec_job_speaker(speaker):
+            raise SystemExit("mem: --prompt-speaker must be exec-job:<caller>")
+        n = live.feed_transcript(conn, args.key, args.file, assistant, final=args.final, client="codex",
+                                 prompt_speaker=speaker)
+        _out(json.dumps({"events": n, "assistant": assistant, "user": speaker}))
         return
     n = live.feed_transcript(conn, args.key, args.file, assistant, final=args.final, user_role=user)
     _out(json.dumps({"events": n, "assistant": assistant, "user": user}))
@@ -1016,6 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
     ft.add_argument("--speaker", required=True, help="role of the session")
     ft.add_argument("--final", action="store_true", help="turn is finished (Stop hook): include the last turn")
     ft.add_argument("--client", choices=("claude", "codex"), default="claude")
+    ft.add_argument("--prompt-speaker", help="codex: the job prompt's real source, exec-job:<caller>")
     ft.add_argument("file")
 
     nt = sub.add_parser("note", help="session notes (task/carry): set|delete read JSON from stdin")
