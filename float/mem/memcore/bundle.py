@@ -7,6 +7,7 @@ question/reply verbatim). No summary line: reference engines summarise with an L
 which mem does not call.
 """
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
@@ -15,14 +16,34 @@ from .clean import Event
 
 # Every character str.splitlines() breaks on; a body may only break lines with "\n".
 _LINE_BREAKS = re.compile(r"\r\n?|[\x0b\x0c\x1c\x1d\x1e\x85  ]")
-_LINE_OPENS_LABEL = re.compile(r"(?m)^([ \t]*)\[")
+# Brackets a reader may take for a speaker label once NFKC has folded full-width forms (［ becomes [).
+_LABEL_OPENERS = "[【〔〖〘〚⟦"
+# Hangul fillers render blank but are letters (not format characters).
+_BLANK_LETTERS = "ᅟᅠㅤﾠ"
+
+
+def _label_start(line: str) -> int:
+    """Index of the first visible character when it opens a label, else -1. Leading whitespace (NBSP and
+    U+3000 included), format characters (ZWSP, BOM, RLO and the like) and blank fillers are skipped; the
+    character is compared after NFKC, so full-width ［ counts as [."""
+    for i, ch in enumerate(line):
+        if ch.isspace() or unicodedata.category(ch) == "Cf" or ch in _BLANK_LETTERS:
+            continue
+        folded = unicodedata.normalize("NFKC", ch)
+        return i if ch in _LABEL_OPENERS or folded[:1] in _LABEL_OPENERS else -1
+    return -1
 
 
 def escape_body(body: str) -> str:
     """A body line after the first that opens with `[` would read as a new speaker turn (a forged `[오너] …`
-    inside a job's reply); it gets a backslash, `\\[오너] …`, so it stays visible but is never a label."""
+    inside a job's reply); it gets a backslash, `\\[오너] …`, so it stays visible but is never a label.
+    Invisible or full-width disguises (`\\u200b[오너]`, `\\u3000［오너］`, `【오너】`) are caught the same way."""
     first, sep, rest = _LINE_BREAKS.sub("\n", body).partition("\n")
-    return first + sep + _LINE_OPENS_LABEL.sub(lambda m: m.group(1) + "\\[", rest)
+    lines = []
+    for line in rest.split("\n"):
+        start = _label_start(line)
+        lines.append(line if start < 0 else line[:start] + "\\" + line[start:])
+    return first + sep + "\n".join(lines)
 
 DEFAULT_WINDOW = float(config.OWNER_DEFAULTS["bundle_window_sec"])
 # Transcript turns: a Claude reply can take many minutes after the owner's message, so an

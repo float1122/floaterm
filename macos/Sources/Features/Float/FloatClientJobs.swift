@@ -21,31 +21,62 @@ final class FloatClientJobs: @unchecked Sendable {
     """
 
     /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model,
-    /// and they cannot write: `-s read-only` makes the sandbox refuse every write (the model sees
-    /// "Operation not permitted" and the turn goes on), and `approval_policy="never"` means nothing is ever
-    /// escalated for approval; a refused action is reported back to the model, the job does not stop.
-    /// `--ignore-user-config` keeps the user's config.toml, with every MCP server it defines (such as a
-    /// logged-in browser), out of the run; auth still comes from CODEX_HOME. Never `--approve-for-me`.
-    /// Flags verified against codex-cli 0.173.0 (`exec --help`, and a read-only run refusing `touch`).
-    static func browseArguments(cwd: String) -> [String] {
-        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
-         "-s", "read-only", "-C", cwd, "-"]
+    /// and they cannot write: the `floaterm_browse` permission profile grants read on `:root` only, so the
+    /// sandbox refuses every write (the model sees "Operation not permitted" and the turn goes on), and
+    /// denies reads of `browseDeniedReads` (ssh keys, Codex auth, shell rc). `approval_policy="never"` means
+    /// nothing is ever escalated for approval; a refused action is reported back to the model, the job does
+    /// not stop. `--ignore-user-config` keeps the user's config.toml, with every MCP server it defines (such
+    /// as a logged-in browser), out of the run; auth still comes from CODEX_HOME. Never `--approve-for-me`.
+    /// Verified against codex-cli 0.173.0: with this profile `exec` refused `touch` and `cat` of a denied
+    /// file and read other files; `-s read-only` must not be added, because it replaces the profile and the
+    /// denied file became readable again. Shell network stays off under the profile, as under read-only.
+    /// Other files under home stay readable (residual risk).
+    static func browseArguments(cwd: String, home: String = NSHomeDirectory(), codexHome: String? = nil) -> [String] {
+        func quoted(_ text: String) -> String {
+            "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let entries = ["\":root\"=\"read\""] + browseDeniedReads(home: home, codexHome: codexHome).map { quoted($0) + "=\"deny\"" }
+        return ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
+                "-c", "default_permissions=\"\(browsePermissionProfile)\"",
+                "-c", "permissions.\(browsePermissionProfile).filesystem={" + entries.joined(separator: ", ") + "}",
+                "-C", cwd, "-"]
+    }
+
+    static let browsePermissionProfile = "floaterm_browse"
+
+    /// Paths a browse job's shell must not read: ~/.ssh, the Codex auth file and ~/.zshrc. A symlinked
+    /// entry is denied under both its own path and its realpath (the sandbox checks resolved paths).
+    static func browseDeniedReads(home: String, codexHome: String?) -> [String] {
+        let base = realPath(home) ?? home
+        let codex = codexHome.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? base + "/.codex"
+        return [base + "/.ssh", codex + "/auth.json", base + "/.zshrc"].flatMap { path -> [String] in
+            guard let real = realPath(path), real != path else { return [path] }
+            return [path, real]
+        }
     }
 
     static let codeDirectoryRefusal = "cwd must not be /, the home folder, a folder outside home "
         + "(such as /opt/homebrew, /usr/local, /Users/Shared, another user's home or /Volumes), "
         + "a hidden folder directly under home (~/.*), ~/Library, "
-        + "or a client launcher folder (~/.local/bin, PATH entries), or anything inside them"
+        + "or a client launcher folder (~/.local/bin, PATH entries), or anything inside them, "
+        + "and must not contain a client launcher folder"
+
+    static let launchedBinaryRefusal = "cwd must not contain a program Floaterm runs for jobs "
+        + "(codex, agy, claude or the interpreter behind them, symlinks resolved)"
 
     /// Code jobs get a workspace-write sandbox rooted at cwd, so cwd must be a project checkout and never
     /// a folder whose files run or authenticate things later. Allowlist: cwd and its git repository root
     /// sit strictly below the home folder, outside every hidden folder directly under home (~/.*) and
-    /// ~/Library, and outside every folder `FloatShell` searches for client launchers (PATH is `searchPath`).
+    /// ~/Library, and outside every folder `FloatShell` searches for client launchers (PATH is `searchPath`);
+    /// no launcher folder may sit inside cwd either (it is writable there), and no program Floaterm runs
+    /// (`launchedBinaries`, by realpath). Residual risk: files inside the repo that run later outside the
+    /// sandbox (Makefile, .mcp.json, git hooks of a nested checkout) stay writable for the job.
     /// Home and the protected folders are matched by device and inode, so aliases such as the firmlink
     /// /System/Volumes/Data/Users/... cannot slip past a string compare. Symlinks are resolved first; the job
     /// uses the resolved path rebuilt on the resolved home.
     static func codeDirectory(_ path: String, home: String,
-                              searchPath: String = ProcessInfo.processInfo.environment["PATH"] ?? "") throws -> String {
+                              searchPath: String = launcherSearchPath,
+                              launchedBinaries: [String] = []) throws -> String {
         guard path.hasPrefix("/"), !path.contains("\0"), let resolved = realPath(path) else {
             throw InputError.invalid("cwd must be an existing absolute directory")
         }
@@ -65,11 +96,26 @@ final class FloatClientJobs: @unchecked Sendable {
               library == nil || fileID(prefix(homeDepth + 1)) != library else {
             throw InputError.invalid(codeDirectoryRefusal)
         }
-        let launchers = Set(FloatShell.clientSearchDirectories(home: home, path: searchPath).compactMap(fileID))
+        // Launcher folders: none may be cwd, an ancestor of cwd below home, or anywhere inside cwd (a job
+        // could plant or change a launcher there, even in a PATH folder that does not exist yet).
+        // Ancestors are matched by device and inode and by resolved path; descendants only by resolved path.
+        let searched = FloatShell.clientSearchDirectories(home: home, path: searchPath)
+        let launchers = Set(searched.compactMap(fileID))
+        let cwdComponents = comparableComponents(resolved)
+        let homeComponentCount = comparableComponents(prefix(homeDepth)).count
         guard !((homeDepth + 1)...parts.count).contains(where: { depth in
             fileID(prefix(depth)).map { launchers.contains($0) } == true
+        }), !searched.contains(where: { launcher in
+            let folder = comparableComponents(launcher)
+            return isLeadingPart(cwdComponents, of: folder)
+                || (folder.count > homeComponentCount && isLeadingPart(folder, of: cwdComponents))
         }) else {
             throw InputError.invalid(codeDirectoryRefusal)
+        }
+        // Programs Floaterm runs itself, by realpath: `npm/bun/pnpm link` puts a symlink in a system folder
+        // that points into a checkout, which the folder checks above cannot see.
+        guard !launchedBinaries.contains(where: { isLeadingPart(cwdComponents, of: comparableComponents($0)) }) else {
+            throw InputError.invalid(launchedBinaryRefusal)
         }
         // Pure file checks (no git process, so no repository config runs). The repository root is the
         // nearest folder holding a real .git, searched from cwd up to, never including, home.
@@ -111,6 +157,85 @@ final class FloatClientJobs: @unchecked Sendable {
         guard let resolved = Darwin.realpath(path, nil) else { return nil }
         defer { free(resolved) }
         return String(cString: resolved)
+    }
+
+    /// Path components for prefix comparisons: the longest existing leading part resolved by realpath
+    /// (symlinks followed, on-disk case), the missing rest appended lexically, and the firmlink prefix
+    /// /System/Volumes/Data dropped so both spellings of a Data-volume folder compare equal.
+    static func comparableComponents(_ path: String) -> [String] {
+        var head = path.split(separator: "/").map(String.init)
+        var missing: [String] = []
+        var components: [String] = []
+        while true {
+            if let real = realPath("/" + head.joined(separator: "/")) {
+                components = real.split(separator: "/").map(String.init)
+                break
+            }
+            guard let last = head.popLast() else { break }
+            missing.insert(last, at: 0)
+        }
+        for part in missing where part != "." {
+            if part == ".." { _ = components.popLast() } else { components.append(part) }
+        }
+        let firmlink = ["System", "Volumes", "Data"]
+        if components.starts(with: firmlink) { components.removeFirst(firmlink.count) }
+        return components
+    }
+
+    /// `leading` equals `components` or is a leading part of it, case ignored (APFS is case-insensitive
+    /// by default; on a case-sensitive volume this only refuses more).
+    static func isLeadingPart(_ leading: [String], of components: [String]) -> Bool {
+        leading.count <= components.count
+            && zip(leading, components).allSatisfy { pair in pair.0.caseInsensitiveCompare(pair.1) == .orderedSame }
+    }
+
+    /// PATH the launcher check covers: the app process PATH, the PATH FloatShell gives pane shells (the
+    /// resolved claude folder first) and the login-shell PATH FloatShell cached at launch. No shell is run here.
+    static var launcherSearchPath: String {
+        let process = ProcessInfo.processInfo.environment
+        return launcherSearchPath(process: process["PATH"],
+                                  pane: FloatShell.environment(process, directory: FloatShell.claudeDirectory)["PATH"],
+                                  login: FloatShell.loginShellPath)
+    }
+
+    /// Pure: the union of the given PATH strings (empty ones skipped).
+    static func launcherSearchPath(process: String?, pane: String?, login: String?) -> String {
+        [process, pane, login].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ":")
+    }
+
+    /// Code job arguments. `/tmp` and `$TMPDIR` are taken out of the writable roots: by default
+    /// workspace-write lets the job change scripts other sessions run from there.
+    static func codeArguments(cwd: String) -> [String] {
+        ["exec", "--json",
+         "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+         "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+         "-C", cwd, "-s", "workspace-write", "-"]
+    }
+
+    /// The interpreter a script launcher starts (its `#!` line), such as the node behind the npm codex
+    /// shim: an absolute interpreter as written, or an `env` name looked up on `searchPath` like env does.
+    /// nil for a binary launcher or an interpreter that is not found.
+    static func scriptInterpreter(_ launcher: String, searchPath: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: launcher) else { return nil }
+        defer { try? handle.close() }
+        let head = String(decoding: (try? handle.read(upToCount: 512)) ?? Data(), as: UTF8.self)
+        guard head.hasPrefix("#!"), let line = head.dropFirst(2).split(separator: "\n").first else { return nil }
+        let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\r" }).map(String.init)
+        guard let first = words.first else { return nil }
+        guard (first as NSString).lastPathComponent == "env" else { return first }
+        guard let name = words.dropFirst().first(where: { !$0.hasPrefix("-") && !$0.contains("=") }) else { return nil }
+        if name.hasPrefix("/") { return name }
+        return searchPath.components(separatedBy: ":").filter { $0.hasPrefix("/") }
+            .map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Every program a job start may run: the codex and agy launchers, claude, and the interpreter each
+    /// script launcher names (found on the job environment's PATH).
+    private func launchedBinaries() -> [String] {
+        let launchers = [executable()?.path, geminiExecutable()?.path,
+                         FloatShell.claudeDirectory.map { $0 + "/claude" }].compactMap { $0 }
+        let searchPath = environment["PATH"] ?? ""
+        return launchers + launchers.compactMap { Self.scriptInterpreter($0, searchPath: searchPath) }
     }
 
     /// Memory speaker for a job's prompt: the real source, never the controller's or the owner's voice.
@@ -191,6 +316,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var geminiOverflow = false
         var sessionsRoot: URL?
         var memoryScheduled = false
+        /// The cwd a code job asked for, checked again right before it starts.
+        var requestedCwd: String?
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String, promptSpeaker: String) {
             result = Snapshot(id: UUID().uuidString, client: client, cwd: cwd)
             result.kind = kind
@@ -335,7 +462,7 @@ final class FloatClientJobs: @unchecked Sendable {
             }
         } else {
             guard let requested else { throw InputError.invalid("cwd is required for code jobs") }
-            cwd = try Self.codeDirectory(requested, home: home)
+            cwd = try Self.codeDirectory(requested, home: home, launchedBinaries: launchedBinaries())
         }
         let seconds = timeout ?? Self.defaultTimeout
         guard seconds.isFinite, seconds > 0, seconds <= Self.maximumTimeout else {
@@ -348,6 +475,7 @@ final class FloatClientJobs: @unchecked Sendable {
         // into the /var symlink, so the job would not run in the exact folder that was checked.
         let job = Job(client: client, cwd: kind == "browse" ? URL(fileURLWithPath: cwd).standardizedFileURL.path : cwd,
                       prompt: prompt, timeout: seconds, kind: kind, promptSpeaker: Self.promptSpeaker(caller: caller))
+        if kind == "code" { job.requestedCwd = requested }
         lock.lock()
         guard jobs.count < 256 else {
             lock.unlock()
@@ -415,9 +543,19 @@ final class FloatClientJobs: @unchecked Sendable {
             job.result.message = isGemini ? "Antigravity executable (agy) not found" : "Codex executable not found"
             finishLocked(job, status: nil); lock.unlock(); return
         }
+        // A queued code job may wait minutes; a folder on its path can be swapped for a link meanwhile.
+        // Check again right before the start and run only when the answer is the very same realpath.
+        if job.result.kind == "code" {
+            let again = try? Self.codeDirectory(job.requestedCwd ?? "", home: home, launchedBinaries: launchedBinaries())
+            guard let again, again == job.result.cwd else {
+                job.result.message = "cwd changed or is no longer allowed since the job was queued; job not started"
+                finishLocked(job, status: nil); lock.unlock(); return
+            }
+        }
         process.executableURL = path
-        process.arguments = job.result.kind == "browse" ? Self.browseArguments(cwd: job.result.cwd)
-            : ["exec", "--json", "-C", job.result.cwd, "-s", "workspace-write", "-"]
+        process.arguments = job.result.kind == "browse"
+            ? Self.browseArguments(cwd: job.result.cwd, home: home, codexHome: environment["CODEX_HOME"])
+            : Self.codeArguments(cwd: job.result.cwd)
         if isGemini {
             // Verified with agy 1.5.23: `plan` only drafts a plan and waits for approval, while
             // `accept-edits` with --sandbox edits files and completes in print mode.

@@ -67,11 +67,14 @@ final class FloatClientJobsTests: XCTestCase {
     private var resolvedBrowse: String { URL(fileURLWithPath: FloatExecJobFixture.browseFolder).standardizedFileURL.path }
 
     func testStdinArgumentsEnvironmentAndSplitEvents() throws {
-        // Seven typed arguments, with cwd kept as one argument.
+        // Eleven typed arguments, with cwd kept as one argument and /tmp, $TMPDIR excluded from writes.
         let valid = try fixture(#"""
-        [ "$#" -eq 7 ] || exit 21
-        [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = -C ] || exit 22
-        [ "$5" = -s ] && [ "$6" = workspace-write ] && [ "$7" = - ] || exit 23
+        [ "$#" -eq 11 ] || exit 21
+        [ "$1" = exec ] && [ "$2" = --json ] || exit 22
+        [ "$3" = -c ] && [ "$4" = sandbox_workspace_write.exclude_slash_tmp=true ] || exit 22
+        [ "$5" = -c ] && [ "$6" = sandbox_workspace_write.exclude_tmpdir_env_var=true ] || exit 22
+        [ "$7" = -C ] && [ "$8" = "$(/bin/pwd -P)" ] || exit 22
+        [ "$9" = -s ] && [ "${10}" = workspace-write ] && [ "${11}" = - ] || exit 23
         [ -z "$CLAUDE_TEST" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$FLOATTERM_PANE_ID" ] || exit 24
         [ "$KEEP_TEST" = kept ] || exit 25
         text=$(/bin/cat)
@@ -99,23 +102,26 @@ final class FloatClientJobsTests: XCTestCase {
     }
 
     func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
+        let profile = FloatClientJobs.browseArguments(cwd: cwd)[8]
         XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
                        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
-                        "-s", "read-only", "-C", cwd, "-"])
+                        "-c", "default_permissions=\"floaterm_browse\"", "-c", profile, "-C", cwd, "-"])
+        XCTAssertTrue(profile.hasPrefix("permissions.floaterm_browse.filesystem={\":root\"=\"read\", "), profile)
         let script = try fixture(#"""
-        [ "$#" -eq 10 ] || exit 21
+        [ "$#" -eq 12 ] || exit 21
         [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = --ignore-user-config ] || exit 22
         [ "$4" = -c ] && [ "$5" = 'approval_policy="never"' ] || exit 22
-        [ "$6" = -s ] && [ "$7" = read-only ] && [ "$8" = -C ] || exit 22
-        [ "$9" = "$EXPECTED_CWD" ] || exit 23
-        [ "${10}" = - ] || exit 24
+        [ "$6" = -c ] && [ "$7" = 'default_permissions="floaterm_browse"' ] || exit 22
+        [ "$8" = -c ] && [ "$9" = "$EXPECTED_PROFILE" ] && [ "${10}" = -C ] || exit 22
+        [ "${11}" = "$EXPECTED_CWD" ] || exit 23
+        [ "${12}" = - ] || exit 24
         text=$(/bin/cat)
         [ "$text" = "$EXPECTED_PROMPT" ] || exit 25
         printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"browsed"}}'
         """#)
         let prompt = "Inspect the page; literal $(exit 99)"
         // The caller's cwd is ignored: browse always runs in its own folder.
-        let jobs = FloatClientJobs(environment: ["EXPECTED_CWD": resolvedBrowse,
+        let jobs = FloatClientJobs(environment: ["EXPECTED_CWD": resolvedBrowse, "EXPECTED_PROFILE": profile,
                                                  "EXPECTED_PROMPT": FloatClientJobs.browsePreamble + "\n" + prompt],
                                    executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: prompt, kind: "browse").id)
@@ -327,6 +333,62 @@ final class FloatClientJobsTests: XCTestCase {
         XCTAssertEqual(result.cwd, resolvedCwd)
     }
 
+    /// MED-2: a queued job whose folder is swapped for a link to a protected folder never starts.
+    func testQueuedCodeJobIsCheckedAgainBeforeItStarts() throws {
+        let fm = FileManager.default
+        let home = FloatExecJobFixture.home
+        let project = home + "/toctou-" + UUID().uuidString.prefix(8).lowercased()
+        try fm.createDirectory(atPath: project + "/.git", withIntermediateDirectories: true)
+        fm.createFile(atPath: project + "/.git/HEAD", contents: Data("ref: refs/heads/main\n".utf8))
+        try fm.createDirectory(atPath: project + "/sub", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: home + "/.toctou-secret", withIntermediateDirectories: true)
+        let script = try fixture("/bin/cat >/dev/null\nexec /bin/sleep 1")
+        let launches = FloatJobLaunchCounter()
+        let jobs = FloatClientJobs(concurrency: 1, home: home, executable: { script },
+                                   launcher: { try launches.launch($0) })
+        let first = try jobs.start(client: "codex", cwd: cwd, prompt: "task")
+        let second = try jobs.start(client: "codex", cwd: project + "/sub", prompt: "task")
+        XCTAssertEqual(jobs.status(second.id)?.state, .queued)
+        // While it waits, the folder becomes a link to a hidden folder under home (renamed, nothing removed).
+        try fm.moveItem(atPath: project + "/sub", toPath: project + "/sub-before")
+        try fm.createSymbolicLink(atPath: project + "/sub", withDestinationPath: home + "/.toctou-secret")
+        let refused = try wait(jobs, second.id, timeout: 10)
+        XCTAssertEqual(refused.state, .failed)
+        XCTAssertTrue(refused.message.contains("cwd changed"), refused.message)
+        XCTAssertEqual(try wait(jobs, first.id).exitStatus, 0)
+        XCTAssertEqual(launches.count, 1)
+    }
+
+    /// A codex launcher linked into the checkout (npm/bun/pnpm link) or its interpreter inside it refuses the job.
+    func testCodeJobRefusesCwdHoldingALaunchedProgram() throws {
+        let fm = FileManager.default
+        let home = FloatExecJobFixture.home
+        let project = home + "/linked-" + UUID().uuidString.prefix(8).lowercased()
+        try fm.createDirectory(atPath: project + "/.git", withIntermediateDirectories: true)
+        fm.createFile(atPath: project + "/.git/HEAD", contents: Data("ref: refs/heads/main\n".utf8))
+        try fm.createDirectory(atPath: project + "/bin", withIntermediateDirectories: true)
+        // The launcher sits in a system-like folder outside home but links into the checkout.
+        let inside = project + "/bin/cli.js"
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: inside))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: inside)
+        let outside = try fixture("exit 0").deletingLastPathComponent().appendingPathComponent("linked-codex")
+        try fm.createSymbolicLink(atPath: outside.path, withDestinationPath: inside)
+        let linked = FloatClientJobs(home: home, executable: { outside })
+        XCTAssertThrowsError(try linked.start(client: "codex", cwd: project, prompt: "task")) { error in
+            XCTAssertEqual(error.localizedDescription, FloatClientJobs.launchedBinaryRefusal)
+        }
+        // A shim outside the checkout whose `env` interpreter is found inside it.
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: URL(fileURLWithPath: project + "/bin/fakenode"))
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: project + "/bin/fakenode")
+        let shim = try fixture("exit 0")
+        try Data("#!/usr/bin/env fakenode\n".utf8).write(to: shim)
+        let interpreted = FloatClientJobs(environment: ["PATH": "/usr/bin:" + project + "/bin"], home: home,
+                                          executable: { shim })
+        XCTAssertThrowsError(try interpreted.start(client: "codex", cwd: project, prompt: "task")) { error in
+            XCTAssertEqual(error.localizedDescription, FloatClientJobs.launchedBinaryRefusal)
+        }
+    }
+
     func testStderrRefusalSurvivesTailAndSecretsAreRedactedBeforeTruncation() throws {
         let script = try fixture(#"""
         /bin/cat >/dev/null
@@ -375,7 +437,7 @@ final class FloatClientJobsTests: XCTestCase {
 
         let script = try fixture(#"""
         /bin/cat >/dev/null
-        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$9\"}}"
+        printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"${11}\"}}"
         """#)
         let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, browseDirectory: { prepared })
         let browse = try wait(jobs, jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse").id)
@@ -539,7 +601,7 @@ extension FloatClientJobsTests {
             let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                        memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", caller: caller).id)
-            XCTAssertEqual(result.threadID, memoryThread)
+            XCTAssertEqual(result.threadID, memoryThread, result.state.rawValue + ": " + result.message)
             let status = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
             XCTAssertEqual(status["thread_id"] as? String, memoryThread)
             XCTAssertNil(status["prompt_speaker"])
@@ -637,7 +699,7 @@ extension FloatClientJobsTests {
             let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                        memoryEnabled: { enabled }, memoryFeed: { recorder.feed($0, $1) })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
-            XCTAssertEqual(result.threadID, memoryThread)
+            XCTAssertEqual(result.threadID, memoryThread, result.state.rawValue + ": " + result.message)
             wait(for: [event], timeout: 0.2)
             XCTAssertEqual(recorder.values.count, 0)
         }
@@ -767,12 +829,159 @@ struct FloatExecJobSecurityTests {
                 #expect(Self.refusal(path, searchPath: searchPath)?.contains("must not be /") == true, "\(path) must be refused")
             }
         }
-        // Without that PATH entry the same checkout is a normal work tree; its sibling stays allowed.
+        // Without that PATH entry the same checkout is a normal work tree.
         let project = try #require(FloatClientJobs.realPath(bin + "/sub"))
         #expect(try FloatClientJobs.codeDirectory(bin + "/sub", home: Self.home, searchPath: "/usr/bin") == project)
-        #expect(Self.refusal(Self.home + "/tools", searchPath: "/usr/bin:" + bin) == nil)
+        // Its parent holds the launcher folder, so it is refused too.
+        #expect(Self.refusal(Self.home + "/tools", searchPath: "/usr/bin:" + bin)?.contains("must not be /") == true)
         let searched = FloatShell.clientSearchDirectories(home: "/Users/x", path: "/usr/bin:relative")
         #expect(searched == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/Users/x/.local/bin"])
+    }
+
+    /// A fake home (temporary) with a git project `projects` whose `tools/bin` is a launcher folder candidate,
+    /// and a sibling project `other`.
+    private static func launcherHome(_ name: String) throws -> String {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(name, isDirectory: true).path
+        try makeRepo(home + "/projects")
+        try makeRepo(home + "/other")
+        try fm.createDirectory(atPath: home + "/projects/tools/bin", withIntermediateDirectories: true)
+        return home
+    }
+
+    /// A launcher folder below cwd (a PATH entry inside the project) refuses cwd, even before it exists.
+    @Test func codeJobRefusesLauncherFolderBelowCwd() throws {
+        let home = try Self.launcherHome("exec-security-launcher-below")
+        for launcher in [home + "/projects/tools/bin", home + "/projects/tools/bin/", home + "/projects/not-yet/bin",
+                         home + "/projects/tools/../tools/bin"] {
+            #expect(Self.refusal(home + "/projects", home: home, searchPath: "/usr/bin:" + launcher)?
+                .contains("must not contain a client launcher folder") == true, "\(launcher) below cwd must refuse it")
+        }
+        // A symlinked spelling of cwd is resolved before comparing.
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent("exec-security-launcher-link").path
+        try? FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: home + "/projects")
+        #expect(Self.refusal(link, home: home, searchPath: home + "/projects/tools/bin") != nil)
+    }
+
+    /// The launcher folder itself, and anything inside it, is refused.
+    @Test func codeJobRefusesTheLauncherFolderItself() throws {
+        let home = try Self.launcherHome("exec-security-launcher-self")
+        let bin = home + "/projects/tools/bin"
+        let real = try #require(FloatClientJobs.realPath(bin))
+        for searchPath in [bin, real, "/usr/bin:" + bin + "/"] {
+            #expect(Self.refusal(bin, home: home, searchPath: searchPath)?.contains("must not be /") == true)
+        }
+    }
+
+    /// An unrelated sibling of the launcher's project is still allowed.
+    @Test func codeJobAllowsSiblingOfLauncherFolder() throws {
+        let home = try Self.launcherHome("exec-security-launcher-sibling")
+        let other = try #require(FloatClientJobs.realPath(home + "/other"))
+        #expect(try FloatClientJobs.codeDirectory(home + "/other", home: home,
+                                                  searchPath: "/usr/bin:" + home + "/projects/tools/bin") == other)
+        // A name that only shares a string prefix is not inside the launcher's project.
+        try Self.makeRepo(home + "/projects-two")
+        #expect(Self.refusal(home + "/projects-two", home: home, searchPath: home + "/projects/tools/bin") == nil)
+    }
+
+    /// The firmlink alias /System/Volumes/Data/... names the same folders, on either side of the comparison.
+    @Test func codeJobRefusesLauncherBelowFirmlinkAlias() throws {
+        let home = try Self.launcherHome("exec-security-launcher-firmlink")
+        let real = try #require(FloatClientJobs.realPath(home))
+        let alias = "/System/Volumes/Data" + real
+        guard FileManager.default.fileExists(atPath: alias) else { return }
+        let refusals = [
+            Self.refusal(alias + "/projects", home: home, searchPath: real + "/projects/tools/bin"),
+            Self.refusal(real + "/projects", home: home, searchPath: alias + "/projects/tools/bin"),
+            Self.refusal(alias + "/projects", home: home, searchPath: alias + "/projects/not-yet/bin"),
+        ]
+        for message in refusals {
+            #expect(message?.contains("must not contain a client launcher folder") == true)
+        }
+        #expect(FloatClientJobs.comparableComponents(alias + "/projects/not-yet/bin")
+                == FloatClientJobs.comparableComponents(real + "/projects/not-yet/bin"))
+    }
+
+    /// A PATH entry that is a symlink is compared by its realpath: a link outside home into the checkout.
+    @Test func codeJobRefusesSymlinkedPathEntryIntoCwd() throws {
+        let home = try Self.launcherHome("exec-security-launcher-pathlink")
+        let link = FileManager.default.temporaryDirectory.appendingPathComponent("exec-security-pathlink-bin").path
+        try? FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: home + "/projects/tools/bin")
+        for path in [home + "/projects", home + "/projects/tools/bin"] {
+            #expect(Self.refusal(path, home: home, searchPath: "/usr/bin:" + link) != nil, "\(path) must be refused")
+        }
+        #expect(Self.refusal(home + "/other", home: home, searchPath: "/usr/bin:" + link) == nil)
+    }
+
+    /// Programs Floaterm runs are compared by realpath, so a link into the checkout refuses it.
+    @Test func codeJobRefusesLaunchedProgramInsideCwd() throws {
+        let fm = FileManager.default
+        let home = try Self.launcherHome("exec-security-launched")
+        fm.createFile(atPath: home + "/projects/cli.js", contents: Data("#!/bin/sh\n".utf8))
+        let link = fm.temporaryDirectory.appendingPathComponent("exec-security-launched-codex").path
+        try? fm.createSymbolicLink(atPath: link, withDestinationPath: home + "/projects/cli.js")
+        #expect(throws: FloatClientJobs.InputError.self) {
+            try FloatClientJobs.codeDirectory(home + "/projects", home: home, searchPath: "", launchedBinaries: [link])
+        }
+        // Without that program the same checkout is allowed.
+        #expect(Self.refusal(home + "/projects", home: home, searchPath: "") == nil)
+        let other = try #require(FloatClientJobs.realPath(home + "/other"))
+        #expect(try FloatClientJobs.codeDirectory(home + "/other", home: home, searchPath: "",
+                                                  launchedBinaries: [link, "/usr/bin/true"]) == other)
+    }
+
+    /// The interpreter of a script launcher: absolute as written, or the env name found on PATH.
+    @Test func scriptInterpreterFollowsTheShebang() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("exec-security-shebang", isDirectory: true).path
+        try fm.createDirectory(atPath: base + "/bin", withIntermediateDirectories: true)
+        fm.createFile(atPath: base + "/bin/fakenode", contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o700])
+        let scripts = ["env": "#!/usr/bin/env fakenode\n", "env-s": "#!/usr/bin/env -S fakenode --flag\r\n",
+                       "absolute": "#!/bin/sh -e\n", "binary": "\u{7F}ELF", "missing": "#!/usr/bin/env not-on-path-xyz\n"]
+        for (name, body) in scripts {
+            fm.createFile(atPath: base + "/" + name, contents: Data(body.utf8))
+        }
+        let path = "relative:" + base + "/bin"
+        #expect(FloatClientJobs.scriptInterpreter(base + "/env", searchPath: path) == base + "/bin/fakenode")
+        #expect(FloatClientJobs.scriptInterpreter(base + "/env-s", searchPath: path) == base + "/bin/fakenode")
+        #expect(FloatClientJobs.scriptInterpreter(base + "/absolute", searchPath: path) == "/bin/sh")
+        #expect(FloatClientJobs.scriptInterpreter(base + "/binary", searchPath: path) == nil)
+        #expect(FloatClientJobs.scriptInterpreter(base + "/missing", searchPath: path) == nil)
+        #expect(FloatClientJobs.scriptInterpreter(base + "/env", searchPath: "") == nil)
+    }
+
+    /// The launcher PATH set is the app PATH, the pane-shell PATH and the cached login-shell PATH.
+    @Test func launcherSearchPathIsTheUnionOfAppPaneAndLoginPaths() {
+        #expect(FloatClientJobs.launcherSearchPath(process: "/usr/bin", pane: "/a/claude:/usr/bin", login: "/login/bin")
+                == "/usr/bin:/a/claude:/usr/bin:/login/bin")
+        #expect(FloatClientJobs.launcherSearchPath(process: "/usr/bin", pane: "", login: nil) == "/usr/bin")
+        let parsed = FloatShell.parseLoginShellOutput("rc noise\n/x/bin/claude\n"
+                                                      + FloatShell.loginPathMarker + "/x/bin:/login/bin\n")
+        #expect(parsed.directory == "/x/bin")
+        #expect(parsed.path == "/x/bin:/login/bin")
+        let noClaude = FloatShell.parseLoginShellOutput(FloatShell.loginPathMarker + "/login/bin\n")
+        #expect(noClaude.directory == nil)
+        #expect(noClaude.path == "/login/bin")
+        #expect(FloatShell.parseLoginShellOutput("").path == nil)
+    }
+
+    /// Code jobs take /tmp and $TMPDIR out of the writable roots.
+    @Test func codeArgumentsExcludeTemporaryFolders() {
+        #expect(FloatClientJobs.codeArguments(cwd: "/fixture/app")
+                == ["exec", "--json", "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                    "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                    "-C", "/fixture/app", "-s", "workspace-write", "-"])
+    }
+
+    /// The job docs name the residual risk of repository files that run later.
+    @Test func execStartDocsNameTheResidualRisk() throws {
+        let root = try #require(try JSONSerialization.jsonObject(with: Data(FloatAPIToolsData.json.utf8)) as? [String: Any])
+        let tools = try #require(root["tools"] as? [[String: Any]])
+        let start = try #require(tools.first { $0["name"] as? String == "client_exec_start" })
+        let text = try #require(start["description"] as? String)
+        #expect(text.contains("Residual risk"))
+        #expect(text.contains("Makefile"))
+        #expect(text.contains("checked again right before"))
     }
 
     /// (c) A .git at home (or above) never makes a folder under home a work tree.
@@ -889,9 +1098,35 @@ struct FloatExecJobSecurityTests {
         #expect(policy != nil)
         #expect(policy.map { arguments[$0 - 1] } == "-c")
         #expect(arguments.contains("--ignore-user-config"))
-        #expect(arguments.firstIndex(of: "-s").map { arguments[$0 + 1] } == "read-only")
+        // The read-only permission profile, never -s (it would replace the profile and its denied reads).
+        #expect(!arguments.contains("-s"))
+        #expect(arguments.contains("default_permissions=\"floaterm_browse\""))
+        #expect(arguments.contains { $0.hasPrefix("permissions.floaterm_browse.filesystem={\":root\"=\"read\"") })
+        #expect(!arguments.contains { $0.contains("\"write\"") })
         #expect(!arguments.contains("workspace-write"))
         #expect(FloatClientJobs.browsePreamble.isEmpty == false)
+    }
+
+    /// L-12: the browse profile denies reading ssh keys, the Codex auth file and the shell rc, by link and realpath.
+    @Test func browseProfileDeniesSecretReads() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("exec-security-browse-home", isDirectory: true).path
+        try fm.createDirectory(atPath: home + "/dotfiles", withIntermediateDirectories: true)
+        fm.createFile(atPath: home + "/dotfiles/zshrc", contents: Data())
+        try? fm.createSymbolicLink(atPath: home + "/.zshrc", withDestinationPath: home + "/dotfiles/zshrc")
+        let real = try #require(FloatClientJobs.realPath(home))
+        let denied = FloatClientJobs.browseDeniedReads(home: home, codexHome: nil)
+        #expect(denied == [real + "/.ssh", real + "/.codex/auth.json", real + "/.zshrc", real + "/dotfiles/zshrc"])
+        #expect(FloatClientJobs.browseDeniedReads(home: home, codexHome: "/elsewhere/codex-home").contains("/elsewhere/codex-home/auth.json"))
+        // A relative CODEX_HOME is ignored in favour of ~/.codex.
+        #expect(FloatClientJobs.browseDeniedReads(home: home, codexHome: "relative").contains(real + "/.codex/auth.json"))
+        let profile = try #require(FloatClientJobs.browseArguments(cwd: "/fixture/browse", home: home)
+            .first { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
+        #expect(profile == "permissions.floaterm_browse.filesystem={\":root\"=\"read\", \"" + real + "/.ssh\"=\"deny\", \""
+                + real + "/.codex/auth.json\"=\"deny\", \"" + real + "/.zshrc\"=\"deny\", \"" + real + "/dotfiles/zshrc\"=\"deny\"}")
+        // Quotes and backslashes in a path stay inside the TOML string.
+        let odd = FloatClientJobs.browseArguments(cwd: "/x", home: "/no\"such\\home").joined(separator: " ")
+        #expect(odd.contains("\"/no\\\"such\\\\home/.ssh\"=\"deny\""))
     }
 
     /// C4: a file planted in the browse folder (AGENTS.md and the like) refuses the job and stays in place.

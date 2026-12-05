@@ -51,16 +51,42 @@ enum FloatShell {
         return firstDirectory(home: NSHomeDirectory(), containing: { FileManager.default.isExecutableFile(atPath: $0) })
     }
 
-    /// Call once at launch (off main). Falls back to asking an interactive login shell.
+    private static var cachedLoginPath: String?
+
+    /// PATH of the user's interactive login shell (what pane shells end up with), cached by `warmUp()`;
+    /// nil until that lookup has finished. Read only, never runs a shell.
+    static var loginShellPath: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedLoginPath
+    }
+
+    /// Call once at launch (off main). Asks an interactive login shell once for its PATH (kept for the exec
+    /// job launcher check) and, when no fixed folder holds claude, for the claude folder.
     static func warmUp() {
         DispatchQueue.global(qos: .utility).async {
+            let lookup = lookupWithLoginShell()
             let found = firstDirectory(home: NSHomeDirectory(), containing: { FileManager.default.isExecutableFile(atPath: $0) })
-                ?? lookupWithLoginShell()
+                ?? lookup.directory
             lock.lock()
             cachedDirectory = found
+            if let path = lookup.path { cachedLoginPath = path }
             lock.unlock()
             logger.notice("claude directory: \(found ?? "not found", privacy: .public)")
         }
+    }
+
+    /// Marks the PATH line in the login-shell lookup output.
+    static let loginPathMarker = "FLOATTERM_LOGIN_PATH="
+
+    /// Pure: the claude folder (from the last plain line, an absolute `command -v` answer) and the PATH
+    /// (from the last marker line) in the login-shell lookup output. Other lines (rc noise) are ignored.
+    static func parseLoginShellOutput(_ text: String) -> (directory: String?, path: String?) {
+        let lines = text.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
+        let path = lines.last { $0.hasPrefix(loginPathMarker) }.map { String($0.dropFirst(loginPathMarker.count)) }
+        let answer = lines.last { !$0.hasPrefix(loginPathMarker) } ?? ""
+        let directory = answer.hasPrefix("/") ? (answer as NSString).deletingLastPathComponent : nil
+        return (directory, path.flatMap { $0.isEmpty ? nil : $0 })
     }
 
     /// Resolve client launchers like Claude, then let the pane's login shell use command -v.
@@ -85,22 +111,19 @@ enum FloatShell {
             + [local]
     }
 
-    private static func lookupWithLoginShell() -> String? {
+    private static func lookupWithLoginShell() -> (directory: String?, path: String?) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lic", "command -v claude"]
+        process.arguments = ["-lic", "command -v claude; print -r -- \"\(loginPathMarker)$PATH\""]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
+        do { try process.run() } catch { return (nil, nil) }
         let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + lookupTimeout, execute: killer)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         killer.cancel()
-        let path = String(decoding: data, as: UTF8.self)
-            .split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
-        guard path.hasPrefix("/") else { return nil }
-        return (path as NSString).deletingLastPathComponent
+        return parseLoginShellOutput(String(decoding: data, as: UTF8.self))
     }
 }
