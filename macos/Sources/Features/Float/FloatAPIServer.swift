@@ -557,6 +557,13 @@ enum FloatAPIOwnerAsk {
         }
     }
 
+    /// Pure: text the owner cannot read as is: hidden characters (`hides`), or text the mask changes. The owner
+    /// never allows anything over a `[REDACTED]` or a hidden character they could not read. Shared by the
+    /// connected-app question and the phone's permission answers (FloatPromptAnswer.phoneRefusal).
+    static func unreadable(_ text: String, scrub: (String) -> String) -> Bool {
+        hides(text) || scrub(text) != text
+    }
+
     /// The question's mask: the secret registry, then FloatRedact, with canonical UUID tokens kept (a session,
     /// pane, preset or profile id is never a secret by its shape alone). Main thread or not.
     static let liveScrub: (String) -> String = { text in
@@ -645,7 +652,7 @@ enum FloatAPIOwnerAsk {
         var masked = false
         func describe(_ text: String) -> String {
             let shown = scrub(text)
-            if shown != text { masked = true }
+            if unreadable(text, scrub: scrub) { masked = true }
             described.append(shown)
             return oneLine(shown)
         }

@@ -544,8 +544,10 @@ enum FloatPromptAnswer {
     /// nil when the phone may press `choice` on `current`; otherwise why not. The phone answers with the owner's
     /// authority but sees only a masked, possibly cut copy. Only plain one-time yes or explicit denial
     /// labels are allowed, and a cut dialog cannot be approved. A changed hash or a missing choice is
-    /// left to `refusal` (a conflict, not a phone rule).
-    static func phoneRefusal(current: FloatPermissionPrompt?, hash: String, choice: Int) -> String? {
+    /// left to `refusal` (a conflict, not a phone rule). Nor can a dialog be approved when the phone would show
+    /// part of it masked or hidden (`phoneCannotShow`): a `[REDACTED]` can swallow a whole shell line.
+    static func phoneRefusal(current: FloatPermissionPrompt?, hash: String, choice: Int,
+                             scrub: (String) -> String = phoneScrub) -> String? {
         guard let current, current.hash == hash,
               let option = current.options.first(where: { $0.number == choice }) else { return nil }
         let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -559,7 +561,21 @@ enum FloatPromptAnswer {
         if yes && !current.complete {
             return "창 위쪽까지 다 읽지 못해서 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
         }
+        if yes && phoneCannotShow(current, scrub: scrub) {
+            return "명령 일부가 가려져(마스킹·보이지 않는 문자) 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
+        }
         return nil
+    }
+
+    /// The mask the phone's copy of a dialog goes through (FloatMobileCommands.prompt, eventFields). Main thread.
+    static let phoneScrub: (String) -> String = { FloatRedact.redact(FloatSecretRegistry.shared.scrub($0)) }
+
+    /// Pure: true when the phone cannot show `prompt` as it is. The raw command (policy text) and every field
+    /// must be readable by the same rule as the connected-app question (FloatAPIOwnerAsk.unreadable). The
+    /// fields given may already be masked (FloatPermissionWatch.current), so one showing the mask counts too.
+    static func phoneCannotShow(_ prompt: FloatPermissionPrompt, scrub: (String) -> String) -> Bool {
+        let texts = [prompt.policyText, prompt.title, prompt.detail, prompt.question] + prompt.options.map(\.label)
+        return texts.contains { FloatAPIOwnerAsk.unreadable($0, scrub: scrub) || $0.contains(FloatRedact.mask) }
     }
 
     /// Presses `choice` on the pane's dialog named `hash`. Returns the tool text.
