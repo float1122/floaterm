@@ -216,6 +216,95 @@ final class FloatMobilePushTests: XCTestCase {
         XCTAssertTrue(h.server.revoke(phone.device))
         XCTAssertNil(f.sender.registration(device: phone.device))
     }
+
+    /// A push store whose token-file writes fail on demand.
+    private final class FlakyPushFile {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("MobilePushFlaky-\(UUID().uuidString)/push-devices.json")
+        /// Every write fails while true.
+        var failAll = false
+        /// The next N writes fail.
+        var failNext = 0
+        lazy var sender = FloatMobilePush(file: file, write: { [unowned self] data, url in
+            if self.failAll { throw CocoaError(.fileWriteNoPermission) }
+            if self.failNext > 0 { self.failNext -= 1; throw CocoaError(.fileWriteNoPermission) }
+            try FloatPeerFiles.writePrivate(data, to: url)
+        })
+        let token = String(repeating: "cd", count: 32)
+        func register(_ device: String) { XCTAssertEqual(sender.register(device: device, body: ["token": token, "env": "sandbox", "preview": false]), 200) }
+        /// What a fresh launch would load from disk.
+        func onDisk(_ device: String) -> Bool { FloatMobilePush(file: file).registration(device: device) != nil }
+    }
+
+    func testRevokeCutsDeviceAndSessionEvenWhenTheTokenFileWriteFails() throws {
+        let p = FlakyPushFile()
+        let h = MobileHarness.make(configure: { $0.push = p.sender })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        XCTAssertTrue(mobileOpenSession(h, phone))
+        p.register(phone.device)
+        XCTAssertTrue(p.onDisk(phone.device))
+
+        p.failAll = true
+        XCTAssertTrue(h.server.revoke(phone.device))
+        XCTAssertTrue(FloatMobileDeviceFile.load(h.devicesFile).devices.isEmpty)
+        XCTAssertEqual(mobileErrorCode(h.server.handle(phone.request("GET", "/v1/panes", now: h.clock.now), remoteIP: phone.ip).response),
+                       "unknown_device")
+        XCTAssertTrue(h.events.types().contains("mobile_revoked"))
+        // Out of memory at once (nothing more is pushed to it); the file still has it until a write works.
+        XCTAssertNil(p.sender.registration(device: phone.device))
+        XCTAssertEqual(p.sender.pendingRemovalCount, 1)
+        XCTAssertTrue(p.onDisk(phone.device))
+        let failures = h.events.all().filter { $0.0 == "mobile_push_cleanup_failed" }
+        XCTAssertEqual(failures.count, 1)
+        XCTAssertEqual(failures.first?.1["by"] as? String, "mobile:" + String(phone.device.prefix(8)))
+        XCTAssertFalse(String(describing: h.events.all()).contains(p.token))
+
+        // Still failing: the tick keeps it pending and records nothing new.
+        h.server.tickNow()
+        XCTAssertEqual(p.sender.pendingRemovalCount, 1)
+        XCTAssertEqual(h.events.types().filter { $0 == "mobile_push_cleanup_failed" }.count, 1)
+        // Disk works again: the next tick finishes the cleanup.
+        p.failAll = false
+        h.server.tickNow()
+        XCTAssertEqual(p.sender.pendingRemovalCount, 0)
+        XCTAssertFalse(p.onDisk(phone.device))
+    }
+
+    func testRevokeAllWithOneFailingTokenRemovalRevokesEveryDevice() throws {
+        let p = FlakyPushFile()
+        let h = MobileHarness.make(configure: { $0.push = p.sender })
+        let phones = [FakePhone(ip: "100.64.0.20"), FakePhone(ip: "100.64.0.21")]
+        for phone in phones {
+            XCTAssertTrue(mobilePair(h, phone))
+            XCTAssertTrue(mobileOpenSession(h, phone))
+            p.register(phone.device)
+        }
+
+        p.failNext = 1
+        XCTAssertEqual(h.server.revokeAll(), phones.count)
+        XCTAssertTrue(FloatMobileDeviceFile.load(h.devicesFile).devices.isEmpty)
+        for phone in phones {
+            XCTAssertEqual(mobileErrorCode(h.server.handle(phone.request("GET", "/v1/panes", now: h.clock.now), remoteIP: phone.ip).response),
+                           "unknown_device")
+            XCTAssertNil(p.sender.registration(device: phone.device))
+        }
+        XCTAssertEqual(h.events.types().filter { $0 == "mobile_revoked" }.count, phones.count)
+        XCTAssertEqual(h.events.types().filter { $0 == "mobile_push_cleanup_failed" }.count, 1)
+        // The second removal's successful write carried the first one too.
+        XCTAssertEqual(p.sender.pendingRemovalCount, 0)
+        for phone in phones { XCTAssertFalse(p.onDisk(phone.device)) }
+    }
+
+    func testRevokeOfADeviceWithoutATokenNeverTouchesTheTokenFile() throws {
+        let p = FlakyPushFile()
+        let h = MobileHarness.make(configure: { $0.push = p.sender })
+        let phone = FakePhone()
+        XCTAssertTrue(mobilePair(h, phone))
+        p.failAll = true
+        XCTAssertTrue(h.server.revoke(phone.device))
+        XCTAssertFalse(h.events.types().contains("mobile_push_cleanup_failed"))
+        XCTAssertEqual(p.sender.pendingRemovalCount, 0)
+    }
     func testExistingSignalsDriveAllPushKindsWithoutSocketAndSkipPhoneItems() throws {
         let f = Fixture()
         f.register(preview: true)

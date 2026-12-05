@@ -434,6 +434,7 @@ final class FloatMobileServer {
             return connections.values.filter { $0.device.map { !liveDevices.contains($0) } ?? false }
         }
         expiredSockets.forEach { $0.cut() }
+        push.retryPendingRemovals()
         pollPush()
         ensureListener()
     }
@@ -647,7 +648,6 @@ final class FloatMobileServer {
             let ids = Set(removed.map(\.id))
             var next = file
             next.devices.removeAll { ids.contains($0.id) }
-            for id in ids { guard push.remove(device: id) else { return ([], []) } }
             do { try next.save(env.devicesFile) } catch { return ([], []) }
             file = next
             sessions = sessions.filter { !ids.contains($0.value.device) }
@@ -659,6 +659,11 @@ final class FloatMobileServer {
         }
         sockets.forEach { $0.cut() }
         for device in removed { env.record("mobile_revoked", ["by": "mobile:" + device.id8]) }
+        // Push cleanup is best-effort and per device: the device is already revoked and its sessions gone, and
+        // pushes only ever go to live devices. A failed token-file write is retried on the next tick.
+        for device in removed where !push.remove(device: device.id) {
+            env.record("mobile_push_cleanup_failed", ["by": "mobile:" + device.id8, "retry": "tick"])
+        }
         if !removed.isEmpty {
             ensureListener()
             changed()

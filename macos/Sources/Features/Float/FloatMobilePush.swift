@@ -50,7 +50,11 @@ final class FloatMobilePush {
     private let now: () -> Date
     private let scrub: (String) -> String
     private let record: (String, [String: Any]) -> Void
+    private let write: (Data, URL) throws -> Void
     private var registrations: [String: Registration]
+    /// Devices dropped from memory whose removal has not reached the file yet (the write failed).
+    /// Retried by `retryPendingRemovals` on the server tick; any later successful save also carries it.
+    private var pendingRemovals: Set<String> = []
     private var lastSent: [String: Date] = [:]
     private var cachedJWT: (value: String, at: Date, config: Config)?
     private var disabledLogged = false
@@ -63,8 +67,10 @@ final class FloatMobilePush {
              return try P256.Signing.PrivateKey(pemRepresentation: pem)
          }, transport: @escaping Transport = FloatMobilePush.send,
          now: @escaping () -> Date = Date.init, scrub: @escaping (String) -> String = { $0 },
-         record: @escaping (String, [String: Any]) -> Void = { _, _ in }) {
+         record: @escaping (String, [String: Any]) -> Void = { _, _ in },
+         write: @escaping (Data, URL) throws -> Void = { try FloatPeerFiles.writePrivate($0, to: $1) }) {
         self.file = file
+        self.write = write
         self.config = config
         self.keyLoader = keyLoader
         self.transport = transport
@@ -104,20 +110,46 @@ final class FloatMobilePush {
         next[device] = value
         guard save(next) else { return 500 }
         registrations = next
+        pendingRemovals = []
         return 200
     }
 
+    /// Drops the device's token. It always leaves memory at once (no more pushes to it); false means the file
+    /// write failed, so the removal waits in `pendingRemovals` for `retryPendingRemovals`.
     @discardableResult
     func remove(device: String, matching: Registration? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         if let matching, registrations[device] != matching { return true }
+        // Nothing stored for it: no write needed (a device that never registered cannot fail its revoke here).
+        guard registrations[device] != nil else { return true }
         var next = registrations
         next[device] = nil
-        guard save(next) else { return false }
         registrations = next
         lastSent = lastSent.filter { !$0.key.hasPrefix(device + ":") }
+        guard save(next) else {
+            pendingRemovals.insert(device)
+            return false
+        }
+        pendingRemovals = []
         return true
+    }
+
+    /// Writes the file again when an earlier removal did not reach it. True when nothing is left pending.
+    @discardableResult
+    func retryPendingRemovals() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pendingRemovals.isEmpty else { return true }
+        guard save(registrations) else { return false }
+        pendingRemovals = []
+        return true
+    }
+
+    var pendingRemovalCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingRemovals.count
     }
 
     func registration(device: String) -> Registration? {
@@ -128,7 +160,7 @@ final class FloatMobilePush {
 
     private func save(_ values: [String: Registration]) -> Bool {
         guard let data = try? JSONEncoder().encode(values) else { return false }
-        return (try? FloatPeerFiles.writePrivate(data, to: file)) != nil
+        return (try? write(data, file)) != nil
     }
 
     static func payload(_ item: Item, registration: Registration, scrub: (String) -> String) -> [String: Any] {
