@@ -562,9 +562,41 @@ enum FloatPromptAnswer {
             return "창 위쪽까지 다 읽지 못해서 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
         }
         if yes && phoneCannotShow(current, scrub: scrub) {
-            return "명령 일부가 가려져(마스킹·보이지 않는 문자) 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
+            return "명령 일부가 가려져(마스킹·보이지 않는 문자·잘림) 폰에서는 허용할 수 없어. Mac에서 창 전체를 보고 눌러 줘"
         }
         return nil
+    }
+
+    /// Told to the owner over the bot when a remote approval is refused (`remoteRefusal`).
+    static let remoteMaskedRefusal = "가려진 내용이 있어서 텔레로는 승인 못 해. 맥 화면에서 직접 확인해"
+
+    /// Pure: why a remote answer (the owner bot, or the external link that relays it) may not press `choice`
+    /// on `current`: an approval over a dialog the remote copy shows masked, hidden or cut (`phoneCannotShow`).
+    /// nil for a denial, and for the in-app sheet (the owner is at the Mac and can read the pane itself).
+    static func remoteRefusal(_ answer: FloatOwnerQuestion.Answer, choice: Int, current: FloatPermissionPrompt?,
+                              scrub: (String) -> String = phoneScrub) -> String? {
+        switch answer {
+        case .bot, .link: break
+        case .button, .typed, .dismissed: return nil
+        }
+        // A dialog not read up to its top (`complete` false) counts as hidden too, as for the phone and controller.
+        guard let current, let option = current.options.first(where: { $0.number == choice }), approves(option),
+              !current.complete || phoneCannotShow(current, scrub: scrub) else { return nil }
+        return remoteMaskedRefusal
+    }
+
+    /// How a remote reply reads against the dialog as it is now (`current`, the one named `hash`): a remote
+    /// approval `remoteRefusal` refuses keeps the question open and the owner is told why (the bot's existing
+    /// unclear-answer notice); otherwise as `replyCheck`. Once the dialog changed or closed the answer is taken
+    /// and refused on press. Pure.
+    static func remoteReplyCheck(_ text: String, current: FloatPermissionPrompt?, hash: String,
+                                 scrub: (String) -> String = phoneScrub) -> FloatOwnerReplyCheck {
+        guard let current, current.hash == hash else { return .accept }
+        if let choice = choice(fromReply: text, options: current.options),
+           remoteRefusal(.bot(text), choice: choice, current: current, scrub: scrub) != nil {
+            return .retry(remoteMaskedRefusal)
+        }
+        return replyCheck(text, options: current.options)
     }
 
     /// The mask the phone's copy of a dialog goes through (FloatMobileCommands.prompt, eventFields). Main thread.
@@ -573,9 +605,17 @@ enum FloatPromptAnswer {
     /// Pure: true when the phone cannot show `prompt` as it is. The raw command (policy text) and every field
     /// must be readable by the same rule as the connected-app question (FloatAPIOwnerAsk.unreadable). The
     /// fields given may already be masked (FloatPermissionWatch.current), so one showing the mask counts too.
+    /// A detail cut at `FloatPermissionPrompt.maxDetail` (ending in "…") hides the rest of the command, as
+    /// the connected-app question refuses a value over its length limit.
     static func phoneCannotShow(_ prompt: FloatPermissionPrompt, scrub: (String) -> String) -> Bool {
+        if isCut(prompt.detail) { return true }
         let texts = [prompt.policyText, prompt.title, prompt.detail, prompt.question] + prompt.options.map(\.label)
         return texts.contains { FloatAPIOwnerAsk.unreadable($0, scrub: scrub) || $0.contains(FloatRedact.mask) }
+    }
+
+    /// Pure: a detail `FloatPermissionPrompt.parse` cut at its length cap.
+    static func isCut(_ detail: String) -> Bool {
+        detail.count > FloatPermissionPrompt.maxDetail && detail.hasSuffix("…")
     }
 
     /// Presses `choice` on the pane's dialog named `hash`. Returns the tool text.
@@ -715,8 +755,7 @@ enum FloatPromptAnswer {
             paneID: paneID, inApp: inApp, botText: telegramText(prompt: prompt, pane: name, note: note), timeout: ownerWait,
             check: { text in
                 // The dialog as it is now; once it changed or closed the answer is taken and refused on press.
-                guard let now = FloatPermissionWatch.current(paneID: paneID), now.hash == hash else { return .accept }
-                return replyCheck(text, options: now.options)
+                remoteReplyCheck(text, current: FloatPermissionWatch.current(paneID: paneID), hash: hash)
             },
             mobile: mobile,
             asked: { channels, error in
@@ -762,6 +801,11 @@ enum FloatPromptAnswer {
         let current = FloatPermissionWatch.current(paneID: paneID)
         guard let choice = choice(from: answer, sheetOptions: sheetOptions, currentOptions: current?.options ?? []) else {
             FloatEvents.record("permission_owner_unclear", paneID: paneID, fields: ["hash": hash])
+            return
+        }
+        // The reply check already told the owner; this catches a remote approval that reached here anyway.
+        if remoteRefusal(answer, choice: choice, current: current) != nil {
+            record(paneID: paneID, prompt: current, choice: choice, by: .owner, outcome: "refused")
             return
         }
         let label = current?.options.first { $0.number == choice }?.label ?? ""
