@@ -745,26 +745,90 @@ final class FloatWebView: WKWebView {
           return JSON.stringify([c.getAttribute('aria-label'), by, c.getAttribute('title'), c.getAttribute('alt'),
                                  secret ? '' : String(c.value === undefined ? '' : c.value), String(c.textContent || '')]);
         };
+        // What the control shows outside its text: generated ::before/::after content (its own and its
+        // first descendants'), images (alt, src), inline SVG markup and its background image. Kept as a
+        // short hash, so a hover that swaps only an icon or CSS text is still seen.
+        const agLook = c => {
+          if (!c || !c.querySelectorAll) return '';
+          const hash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16) + ':' + s.length; };
+          const nodes = [c, ...Array.from(c.querySelectorAll('*')).slice(0, 50)];
+          const parts = [getComputedStyle(c).backgroundImage];
+          for (const e of nodes) {
+            parts.push(getComputedStyle(e, '::before').content, getComputedStyle(e, '::after').content);
+          }
+          const imgs = (c.tagName === 'IMG' ? [c] : []).concat(Array.from(c.querySelectorAll('img')).slice(0, 20));
+          for (const i of imgs) parts.push(String(i.getAttribute('alt')), String(i.currentSrc || i.getAttribute('src')));
+          const svgs = (c.tagName.toLowerCase() === 'svg' ? [c] : []).concat(Array.from(c.querySelectorAll('svg')).slice(0, 20));
+          for (const s of svgs) parts.push(hash(String(s.outerHTML).slice(0, 50000)));
+          return hash(JSON.stringify(parts));
+        };
         const arms = window.__floatToolArms || (window.__floatToolArms = new Map());
         """
-        /// Keeps the element at the point with its label and name; `expectedLabel` (the guard's) must match.
+        /// Keeps the element at the point with its label, name and look. With a guard verdict, a frame there
+        /// is refused (its document is not read), the element must be the one the guard kept under
+        /// `expectedKey` (FloatAssistantGuard.Scripts.keepJudged / atPoint), and the label must match.
+        /// Also engages the click-time gate: a capture listener on this window that drops a trusted
+        /// pointerdown / mousedown / click at this point unless it still goes to the kept element reading
+        /// the same. It lives only for this call: released after its click, on a failed check, or after 1 s,
+        /// and it ignores events anywhere else, so a person's own clicks elsewhere pass untouched.
         static let mark = hit + """
         if (!n) return 'none';
+        const guarded = expectedLabel !== null || expectedKey !== null;
+        if (guarded && ['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(n.tagName)) return 'frame';
+        if (expectedKey !== null) {
+          const kept = window.__floatJudged;
+          if (!kept || kept.get(expectedKey) !== n) return 'judged';
+        }
         const c = agControl(n);
         const label = agText(c).slice(0, 1000);
         if (expectedLabel !== null && label !== expectedLabel) return 'judged';
         // Entries of clicks aborted before their check are dropped in bulk.
         if (arms.size > 50) arms.clear();
-        arms.set(armKey, { n, label, name: agName(c) });
+        const arm = { n, label, name: agName(c), look: agLook(c), gate: null, timer: 0 };
+        const reads = () => {
+          const cc = agControl(arm.n);
+          return agText(cc).slice(0, 1000) === arm.label && agName(cc) === arm.name && agLook(cc) === arm.look;
+        };
+        const types = ['pointerdown', 'mousedown', 'click'];
+        arm.release = () => {
+          clearTimeout(arm.timer);
+          if (!arm.gate) return;
+          for (const t of types) window.removeEventListener(t, arm.gate, true);
+          arm.gate = null;
+        };
+        const gate = e => {
+          if (!e.isTrusted || Math.abs(e.clientX - x) > 3 || Math.abs(e.clientY - y) > 3) return;
+          const target = e.composedPath ? e.composedPath()[0] : e.target;
+          if (target === arm.n && arm.n.isConnected && reads()) {
+            if (e.type === 'click') arm.release();
+            return;
+          }
+          e.stopImmediatePropagation();
+          e.preventDefault();
+        };
+        arm.engage = () => {
+          clearTimeout(arm.timer);
+          if (!arm.gate) {
+            arm.gate = gate;
+            for (const t of types) window.addEventListener(t, gate, true);
+          }
+          arm.timer = setTimeout(arm.release, 1000);
+        };
+        arm.engage();
+        arms.set(armKey, arm);
         return 'ok';
         """
-        /// Same element, same label, same name as at `mark`; the entry is used up.
+        /// Same element, label, name and look as at `mark`; the entry is used up. On success the gate's
+        /// 1 s clock restarts for the press that follows at once; on failure the gate is released.
         static let check = hit + """
         const arm = arms.get(armKey);
         arms.delete(armKey);
-        if (!arm || !n || n !== arm.n) return 'element';
+        const fail = verdict => { if (arm && arm.release) arm.release(); return verdict; };
+        if (!arm || !n || n !== arm.n) return fail('element');
         const c = agControl(n);
-        if (agText(c).slice(0, 1000) !== arm.label || agName(c) !== arm.name) return 'label';
+        if (agText(c).slice(0, 1000) !== arm.label || agName(c) !== arm.name) return fail('label');
+        if (agLook(c) !== arm.look) return fail('look');
+        arm.engage();
         return 'ok';
         """
     }
@@ -779,21 +843,26 @@ final class FloatWebView: WKWebView {
     /// Some sites keep sensitive buttons disabled until a trusted pointer move
     /// (clickjacking defense). WebKit does not pass a buttonless move to the page
     /// while the window is not key, so one button-pressed move (leftMouseDragged)
-    /// goes first, then the move/down/up click after the settle pause. The click is
-    /// dropped (`.aborted`) when, by then, the window is gone, the view was resized,
-    /// the page navigated, or the element under the point changed or reads differently
-    /// (visible text or accessible name). With `expectedLabel` (what the assistant
-    /// guard judged there) a different label at the point is refused before any event.
+    /// goes first (it also puts the pointer there), then down/up right after the check
+    /// that follows the settle pause; no extra move in between that could wake a hover.
+    /// The click is dropped (`.aborted`) when, by then, the window is gone, the view was
+    /// resized, the page navigated, or the element under the point changed or reads
+    /// differently (visible text, accessible name, icon or generated text). A tools-world
+    /// gate holds the same check when the press reaches the page (ArmScripts.mark).
+    /// With a guard verdict (`expectedLabel`, `expectedElementKey`), a frame at the point,
+    /// another element than the guard kept, or another label is refused before any event.
     /// The events go to this view only: the window is never made key, the app is never
     /// activated, and the system cursor does not move. Focus changes made by the events
     /// are undone; focus changes a person makes during the pause are kept.
-    func sendToolClick(at point: CGPoint, expectedLabel: String? = nil, done: @escaping (ToolClickResult) -> Void) {
+    func sendToolClick(at point: CGPoint, expectedLabel: String? = nil, expectedElementKey: String? = nil,
+                       done: @escaping (ToolClickResult) -> Void) {
         guard window != nil else { return done(.noWindow) }
         let startURL = url
         let startLoading = isLoading
         let startBounds = bounds
         let params: [String: Any] = ["px": point.x, "py": point.y, "viewWidth": bounds.width,
-                                     "armKey": toolArmID + ":" + UUID().uuidString, "expectedLabel": expectedLabel ?? NSNull()]
+                                     "armKey": toolArmID + ":" + UUID().uuidString, "expectedLabel": expectedLabel ?? NSNull(),
+                                     "expectedKey": expectedElementKey ?? NSNull()]
         func pageMoved() -> Bool { url != startURL || (isLoading && !startLoading) }
         callAsyncJavaScript(ArmScripts.mark, arguments: params, in: nil, in: .defaultClient) { [weak self] marked in
             guard let self else { return done(.aborted("browser closed")) }
@@ -801,6 +870,8 @@ final class FloatWebView: WKWebView {
             case .success(let value as String) where value == "ok": break
             case .success(let value as String) where value == "judged":
                 return done(.aborted("not what the assistant guard checked at that point"))
+            case .success(let value as String) where value == "frame":
+                return done(.aborted("a frame is at that point; its content was not checked"))
             default:
                 return done(.aborted("nothing to click at that point"))
             }
@@ -824,15 +895,16 @@ final class FloatWebView: WKWebView {
                     case .success(let value as String) where value == "ok": break
                     case .success(let value as String) where value == "label":
                         return done(.aborted("the label changed before the click"))
+                    case .success(let value as String) where value == "look":
+                        return done(.aborted("the icon or generated text changed before the click"))
                     default:
                         return done(.aborted("another element is at that point now"))
                     }
-                    guard let move = self.toolMouseEvent(.mouseMoved, at: point),
-                          let down = self.toolMouseEvent(.leftMouseDown, at: point),
+                    guard let down = self.toolMouseEvent(.leftMouseDown, at: point),
                           let up = self.toolMouseEvent(.leftMouseUp, at: point) else {
                         return done(.aborted("browser window closed before the click"))
                     }
-                    self.dispatchKeepingFocus([move, down, up], in: window)
+                    self.dispatchKeepingFocus([down, up], in: window)
                     done(.sent)
                 }
             }

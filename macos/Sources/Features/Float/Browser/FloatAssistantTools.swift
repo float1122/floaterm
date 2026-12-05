@@ -164,7 +164,7 @@ enum FloatAssistantGuard {
             FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": "eval", "mode": "refused"])
             then(message, nil)
         case .check:
-            let elementKey = tool == "browser_click" ? UUID().uuidString : nil
+            let elementKey = tool == "browser_click" || tool == "browser_click_at" ? UUID().uuidString : nil
             read(tool: tool, model: model, args: args, elementKey: elementKey) { read in
                 let decision = FloatAssistant.decide(role: role, read: read, config: FloatAssistantGuard.config(paneID: paneID),
                                                      approvals: &FloatAssistantTools.approvals, pane: paneID, now: Date())
@@ -192,7 +192,7 @@ enum FloatAssistantGuard {
             // No pending dialog: the tool only reports that there is none.
             return done(.label(model.pendingDialog?.shown ?? ""))
         case "browser_click_at":
-            return readPoint(webView, args["x"], args["y"], done: done)
+            return readPoint(webView, args["x"], args["y"], keep: elementKey, done: done)
         case "browser_drag":
             return readPoint(webView, args["from_x"], args["from_y"]) { from in
                 readPoint(webView, args["to_x"], args["to_y"]) { to in done(combine(from, to)) }
@@ -212,11 +212,13 @@ enum FloatAssistantGuard {
         run(webView, FloatBrowserControl.Scripts.locate + Scripts.helpers + Scripts.keepJudged + Scripts.ofTarget, params, frame: frame, done: done)
     }
 
-    private static func readPoint(_ webView: WKWebView, _ rawX: Any?, _ rawY: Any?, done: @escaping (FloatAssistant.TargetRead) -> Void) {
+    /// `keep`: keeps the element read there under this key (Scripts.atPoint), for browser_click_at's own check.
+    private static func readPoint(_ webView: WKWebView, _ rawX: Any?, _ rawY: Any?, keep: String? = nil,
+                                  done: @escaping (FloatAssistant.TargetRead) -> Void) {
         guard let view = webView as? FloatWebView, view.bounds.width > 0,
               let x = (rawX as? NSNumber)?.doubleValue, let y = (rawY as? NSNumber)?.doubleValue,
               let point = view.viewPoint(screenshotX: x, y: y) else { return done(.unreadable("point is off the page")) }
-        let params: [String: Any] = ["px": point.x, "py": point.y, "viewWidth": view.bounds.width]
+        let params: [String: Any] = ["px": point.x, "py": point.y, "viewWidth": view.bounds.width, "agKeep": keep ?? NSNull()]
         run(webView, Scripts.helpers + Scripts.atPoint, params, frame: nil, done: done)
     }
 
@@ -297,6 +299,12 @@ enum FloatAssistantGuard {
         }
         if (!n) return { kind: 'none' };
         if (['IFRAME', 'FRAME', 'OBJECT', 'EMBED'].includes(n.tagName)) return { kind: 'frame' };
+        if (agKeep !== null) {
+          // The exact element judged here, for the click's own check (FloatWebView ArmScripts.mark).
+          const kept = window.__floatJudged || (window.__floatJudged = new Map());
+          if (kept.size > 50) kept.clear();
+          kept.set(agKeep, n);
+        }
         return { kind: 'label', label: agText(agControl(n)).slice(0, 1000) };
         """
     }

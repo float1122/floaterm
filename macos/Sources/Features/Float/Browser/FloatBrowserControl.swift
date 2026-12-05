@@ -578,7 +578,7 @@ enum FloatBrowserControl {
             guard let x = number("x"), let y = number("y"), let point = view.viewPoint(screenshotX: x, y: y) else {
                 return completion(.failure(.init(message: outside)))
             }
-            return view.sendToolClick(at: point, expectedLabel: judged?.label) { result in
+            return view.sendToolClick(at: point, expectedLabel: judged?.label, expectedElementKey: judged?.elementKey) { result in
                 switch result {
                 case .sent: afterAction(model, .success(.init(text: "clicked at \(Int(x)),\(Int(y)) (native)")), args, completion)
                 case .noWindow: completion(.failure(.init(message: outside)))
