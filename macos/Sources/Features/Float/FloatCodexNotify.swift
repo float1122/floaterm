@@ -11,7 +11,7 @@ import Foundation
 /// reports the turn completion to the app, then execs the user's own notifier (if any) with the payload.
 /// The report carries the launch's notify token (`tokenVariable`), which the supervisor generated, put only in
 /// the Codex child's environment and gave to the app in its `started` report; the app accepts a completion
-/// only with that token.
+/// only with that token. The token is an extra layer, not a secret from the model (see `tokenVariable`).
 enum FloatCodexNotify {
     enum Failure: Error { case invalidConfiguration }
 
@@ -227,9 +227,19 @@ enum FloatCodexNotify {
     // MARK: Per-launch notify token (supervisor → Codex env → notifier → app)
 
     /// Environment variable the supervisor sets for the Codex child only. Codex hands its own environment to
-    /// the notify program it runs. The name contains TOKEN on purpose: Codex's default shell environment
-    /// policy drops `*TOKEN*` variables from the commands the model runs. The notifier unsets it before it
-    /// execs the user's own notifier.
+    /// the notify program it runs. The notifier unsets it before it execs the user's own notifier.
+    ///
+    /// The token is NOT secret from the model. Under Codex's default configuration the commands the model
+    /// runs inherit this variable (Codex drops `*TOKEN*` names only with `ignore_default_excludes = false` set
+    /// explicitly or `inherit = "core"`), and even without it a sandboxed command can read the parent Codex
+    /// process's whole environment through sysctl `KERN_PROCARGS2`. What stops a forged report under the
+    /// default sandbox is that it refuses unix-socket connects; with `network_access = true` or
+    /// `danger-full-access` a model-run command can connect and present the token.
+    ///
+    /// So the token is one extra layer (it keeps out processes that are not in this Codex's environment), not
+    /// the boundary. A forged completion only yields `done`, and every Codex send in `done` still passes the
+    /// fresh screen check before the paste and the paste confirmation before Enter
+    /// (`FloatClientState.forcedSendRefusal` / `pastedSubmitRefusal`). That screen check is the real gate.
     static let tokenVariable = "FLOATERM_NOTIFY_TOKEN"
 
     /// 32 random bytes, hex. A new one for every supervised Codex launch.

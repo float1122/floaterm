@@ -47,11 +47,13 @@ final class FloatClientState {
     /// Drop a closed pane's record.
     func forget(paneID: String) {
         records.removeValue(forKey: paneID.uppercased())
+        forcedSends.removeValue(forKey: paneID.uppercased())
     }
 
     /// Drop records of panes that no longer exist (panes can close without telling us).
     func prune(exists: (String) -> Bool) {
         records = records.filter { exists($0.key) }
+        forcedSends = forcedSends.filter { exists($0.key) }
     }
 
     /// `off` only says the last supervised launch exited. It never proves the pane is
@@ -83,19 +85,61 @@ final class FloatClientState {
         return Self.codexNotReady(phase)
     }
 
-    static let codexApprovalOnScreenRefusal = "codex_approval_on_screen: Codex 패널 화면에 승인 질문이 떠 있어서 force로도 안 보냈어. Enter가 그 질문을 승인할 수 있어"
-    static let codexNotAtInputRefusal = "codex_not_at_input: Codex가 빈 입력줄에서 입력을 기다리는 화면인지 확인하지 못해서 force로도 안 보냈어. Enter가 다른 질문에 답할 수 있어"
-    static let codexScrolledRefusal = "codex_screen_scrolled: Codex 패널 화면이 스크롤백을 보고 있어서 force로도 안 보냈어. 맨 아래 화면을 확인할 수 없어"
-    static let codexScreenUnreadableRefusal = "codex_screen_unreadable: Codex 패널 화면을 지금 읽지 못해서 force로도 안 보냈어"
+    static let codexApprovalOnScreenRefusal = "codex_approval_on_screen: Codex 패널 화면에 승인 질문이 떠 있어서 안 보냈어. Enter가 그 질문을 승인할 수 있어"
+    static let codexNotAtInputRefusal = "codex_not_at_input: Codex가 빈 입력줄에서 입력을 기다리는 화면인지 확인하지 못해서 안 보냈어. Enter가 다른 질문에 답할 수 있어"
+    static let codexScrolledRefusal = "codex_screen_scrolled: Codex 패널 화면이 스크롤백을 보고 있어서 안 보냈어. 맨 아래 화면을 확인할 수 없어"
+    static let codexScreenUnreadableRefusal = "codex_screen_unreadable: Codex 패널 화면을 지금 읽지 못해서 안 보냈어"
+    static let codexApprovalAfterPasteRefusal = "codex_approval_after_paste: 붙여넣은 뒤 Codex 화면에 승인 질문이 보여서 Enter를 안 눌렀어. 붙여넣은 글이 입력줄에 남아 있을 수 있어"
+    static let codexPasteNotConfirmedRefusal = "codex_paste_not_confirmed: 붙여넣은 글이 Codex 입력줄에 그대로 보이는 걸 확인하지 못해서 Enter를 안 눌렀어. 붙여넣은 글이 입력줄에 남아 있을 수 있어"
+    static let codexSendInFlightRefusal = "codex_send_in_flight: 이 Codex 패널에 보내는 중인 글이 아직 확인 중이라 안 보냈어"
+    static func codexForceRateLimited(_ seconds: Int) -> String {
+        "codex_force_rate_limited: 이 Codex 패널에 force 전송을 \(forcedSendWindowSeconds)초에 \(forcedSendLimit)번까지만 해. \(seconds)초 뒤에 다시 해 봐"
+    }
 
-    /// The forced-send gate on a screen read right before sending (no cache). Fail-closed: nil only when the
-    /// viewport is the live bottom screen, carries no Codex approval wording anywhere, and Codex sits at an
-    /// empty input line (`codexReadyForInput`). Pure.
+    /// The screen gate every Codex send passes (`done` and forced alike), on a screen read right before the
+    /// paste (no cache). Fail-closed: nil only when the viewport is the live bottom screen, carries no Codex
+    /// approval wording anywhere, and Codex sits at an empty input line (`codexReadyForInput`). Pure.
+    /// This screen check, with `pastedSubmitRefusal` after the paste, is the real gate for Codex sends: the
+    /// notify token only stops a forged `done` from processes that cannot read it (see FloatCodexNotify).
     static func forcedSendRefusal(viewport: String?, active: String?) -> String? {
         guard let viewport, let active, !viewport.isEmpty else { return codexScreenUnreadableRefusal }
         guard viewport == active else { return codexScrolledRefusal }
         if codexApprovalOnScreen(viewport) { return codexApprovalOnScreenRefusal }
         return codexReadyForInput(viewport) ? nil : codexNotAtInputRefusal
+    }
+
+    /// The Enter gate, on a screen read after Floaterm pasted `text`: nil only when the viewport is the live
+    /// bottom screen, shows no Codex approval wording, and Codex's input line holds exactly `text` (whitespace
+    /// ignored: the composer wraps long lines) with at most its footer below. Anything else keeps Enter
+    /// unpressed. A pasted text that itself contains approval wording is refused too (fail-closed). Pure.
+    static func pastedSubmitRefusal(viewport: String?, active: String?, text: String) -> String? {
+        guard let viewport, let active, !viewport.isEmpty else { return codexScreenUnreadableRefusal }
+        guard viewport == active else { return codexScrolledRefusal }
+        if codexApprovalOnScreen(viewport) { return codexApprovalAfterPasteRefusal }
+        return codexInputHolds(viewport, text: text) ? nil : codexPasteNotConfirmedRefusal
+    }
+
+    /// Forced sends per pane within `forcedSendWindowSeconds`. A forced send exists to get past a `running` that
+    /// will never complete (usage limit, Esc, error); a controller needs one, maybe a retry, per stuck turn.
+    /// Three a minute leaves room for that and a mistyped first try, while a looping or injected controller
+    /// can no longer hammer a pane with Enter-terminated pastes. Each one still passes both screen checks.
+    static let forcedSendLimit = 3
+    static let forcedSendWindowSeconds = 60
+    private var forcedSends: [String: [Date]] = [:]
+
+    /// nil when a forced send to this pane fits the window now; otherwise the refusal (with seconds to wait).
+    func forcedSendRateRefusal(paneID: String, now: Date = Date()) -> String? {
+        let window = TimeInterval(Self.forcedSendWindowSeconds)
+        let recent = (forcedSends[paneID.uppercased()] ?? []).filter { now.timeIntervalSince($0) < window }
+        guard recent.count >= Self.forcedSendLimit, let oldest = recent.min() else { return nil }
+        return Self.codexForceRateLimited(max(1, Int((window - now.timeIntervalSince(oldest)).rounded(.up))))
+    }
+
+    /// Counts a forced paste (whether or not Enter followed: the paste itself reached the pane).
+    func noteForcedSend(paneID: String, now: Date = Date()) {
+        let key = paneID.uppercased()
+        let window = TimeInterval(Self.forcedSendWindowSeconds)
+        forcedSends[key] = (forcedSends[key] ?? []).filter { now.timeIntervalSince($0) < window } + [now]
     }
 
     /// Prompt markers of Codex's input line (codex-cli 0.173.0 composer; older TUIs used a bar).
@@ -105,16 +149,40 @@ final class FloatClientState {
     /// Non-empty lines allowed below the input line (Codex's footer: shortcuts hint, context left).
     static let codexFooterLines = 3
 
-    /// Pure, the positive signal: the last input-line marker on the screen starts an empty line (or Codex's
-    /// placeholder), and below it are at most a few footer lines, none of them another marker or an option row.
+    /// Pure, the positive signal: the last input-line marker on the screen is followed by Codex's own
+    /// empty-composer placeholder, and below it are at most a few footer lines, none of them an option row.
     /// An approval or question view replaces the input line, and its selected row (`› 1. Yes…`) is not empty.
+    /// A bare marker is not enough: a question's blank free-text answer line, an unnumbered choice list under
+    /// a bare `›`, or a draft whose first line is empty all look like that, and Enter would answer or submit
+    /// them. codex-cli 0.173.0 always draws a placeholder in an empty composer (both strings are in its binary).
     static func codexReadyForInput(_ screen: String) -> Bool {
         let lines = screen.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
         guard let composer = lines.lastIndex(where: { $0.first.map(codexComposerMarkers.contains) == true }) else { return false }
         let below = lines[(composer + 1)...].filter { !$0.isEmpty }
         guard below.count <= codexFooterLines, !below.contains(where: isOptionRow) else { return false }
         let typed = lines[composer].dropFirst().trimmingCharacters(in: .whitespaces)
-        return typed.isEmpty || codexComposerPlaceholders.contains(typed.lowercased())
+        return codexComposerPlaceholders.contains(typed.lowercased())
+    }
+
+    /// Pure: the last input-line marker starts exactly `text` (whitespace ignored, so the composer may wrap it
+    /// over several lines), ending on a line boundary, with at most a few non-option footer lines after it.
+    static func codexInputHolds(_ screen: String, text: String) -> Bool {
+        let wanted = text.filter { !$0.isWhitespace }
+        guard !wanted.isEmpty else { return false }
+        let lines = screen.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let composer = lines.lastIndex(where: { $0.first.map(codexComposerMarkers.contains) == true }) else { return false }
+        var seen = ""
+        var index = composer
+        while index < lines.count {
+            let line = index == composer ? String(lines[index].dropFirst()) : lines[index]
+            seen += line.filter { !$0.isWhitespace }
+            index += 1
+            guard wanted.hasPrefix(seen) else { return false }
+            if seen == wanted { break }
+        }
+        guard seen == wanted else { return false }
+        let below = lines[index...].filter { !$0.isEmpty }
+        return below.count <= codexFooterLines && !below.contains(where: isOptionRow)
     }
 
     /// `1. …`, `2) …` and similar numbered choice rows. Pure.

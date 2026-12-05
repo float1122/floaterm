@@ -500,6 +500,36 @@ The `pane_send_text` input schema gained the optional `force` boolean (described
 Codex-only, ignored for all other panes); its description text and `panes_list` were not
 edited. `controller_nudge` carries `forced` only when a forced send happened.
 
+**Screen gate on every Codex send (2026-12-05).** `done` alone no longer licenses a send:
+after a verified completion the owner can type into the pane by hand, Codex can then show an
+approval prompt, and the pane still reads `done`. So every Codex `pane_send_text` (`done` and
+forced alike, `FloatControllerTools.sendCodex`) now: (1) passes the state gate; (2) forced only:
+at most `FloatClientState.forcedSendLimit` (3) forced sends per pane per 60 s
+(`codex_force_rate_limited`); (3) reads the screen fresh (viewport = active screen, no cache) and
+needs no Codex approval wording anywhere and Codex's input line holding its own empty-composer
+placeholder (`forcedSendRefusal`; a bare `›` no longer counts, since a question's blank answer
+line, unnumbered choices under a bare marker and a draft with an empty first line look the same);
+(4) pastes the text only; (5) re-reads the screen fresh every 50 ms for up to ~1.5 s until the input
+line holds exactly the pasted text (whitespace ignored, footer allowed below) and no approval wording
+shows (`pastedSubmitRefusal`), then re-checks the state gate, and only then presses Enter and sets
+`running`. Otherwise Enter is not pressed and the send is refused
+(`codex_paste_not_confirmed`, `codex_approval_after_paste`); the pasted text may stay in the input
+line, which makes the next send's screen check refuse until it is cleared. One Codex send per pane is
+confirmed at a time (`codex_send_in_flight`). The reply now comes after the confirmation.
+Residual: the last read and the Enter run in the same main-queue turn, but Codex could still redraw
+between them; the window is one turn instead of the whole paste.
+
+**The notify token is not a secret from the model.** Under Codex's default configuration the
+commands the model runs inherit `FLOATERM_NOTIFY_TOKEN` (the `*TOKEN*` exclude applies only with
+`ignore_default_excludes = false` set explicitly or `inherit = "core"`), and a sandboxed command can
+read the parent Codex's environment through sysctl `KERN_PROCARGS2` anyway. What blocks a forged
+completion under the default sandbox is its refusal of unix-socket connects; with
+`network_access = true` or `danger-full-access` a model-run command can forge one. The token is
+kept as one extra layer (it keeps out processes outside that Codex's environment), not as the
+boundary. A forged completion only yields `done`, and the screen gate above is the real gate for
+what a send can do. Redesigning the token (inherited fd, one-shot socket) was considered and not
+done: with the screen gate, a forged `done` only opens "send to a Codex that is visibly idle".
+
 **CLI facts.**
 - VERIFIED locally (codex-cli 0.173.0): `codex --help` documents `-c, --config <key=value>`
   with the value parsed as TOML (example `-c 'sandbox_permissions=["disk-full-read-access"]'`)

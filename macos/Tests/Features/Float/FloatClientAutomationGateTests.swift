@@ -519,6 +519,10 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
     private var switches: [FloatSwitchResume] = []
     private var clouds: [FloatCloudLoginRelaunch] = []
     private var permissions: [FloatPermissionWatch] = []
+    /// Codex send fixtures: the screen the fresh read returns (nil = the pane's fixture screen), and what a
+    /// paste turns it into (nil = unchanged). By default the paste shows in the input line, as Codex draws it.
+    private var codexScreen: String?
+    private var afterPaste: ((String) -> String)? = { "› " + $0 + "\n\n  ? for shortcuts   100% context left\n" }
 
     override func tearDown() {
         if Thread.isMainThread {
@@ -542,6 +546,9 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         FloatControllerTools.automationPanes = nil
         FloatControllerTools.automationResumeFacts = nil
         FloatControllerTools.automationSubmit = nil
+        FloatControllerTools.automationPaste = nil
+        FloatControllerTools.automationEnter = nil
+        FloatControllerTools.automationScreens = nil
         FloatControllerTools.automationCandidates = nil
         FloatClientState.shared.forget(paneID: id)
         FloatAccountSwitcher.automationInput = nil
@@ -595,6 +602,19 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
             self?.input += [text, "enter"]
             return true
         }
+        codexScreen = nil
+        afterPaste = { "› " + $0 + "\n\n  ? for shortcuts   100% context left\n" }
+        FloatControllerTools.automationScreens = { [weak self] pane in
+            guard let screen = self?.codexScreen else { return pane.floatFreshScreens() }
+            return (screen, screen)
+        }
+        FloatControllerTools.automationPaste = { [weak self] text, _ in
+            guard let self else { return false }
+            self.input.append(text)
+            if let afterPaste = self.afterPaste { self.codexScreen = afterPaste(text) }
+            return true
+        }
+        FloatControllerTools.automationEnter = { [weak self] _ in self?.input.append("enter") }
         FloatProfileStore.automationPrepare = { [weak self] _ in self?.writes.append("profile") }
         FloatTrustCarryOver.automationWrite = { [weak self] kind in
             self?.writes.append(kind)
@@ -1149,9 +1169,20 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         func reply(_ text: String, force: Bool? = nil) throws -> [String: Any] {
             var args: [String: Any] = ["paneID": id, "text": text]
             if let force { args["force"] = force }
-            let output = try FloatControllerTools.sendText(args).get()
+            var result: Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError>?
+            let answered = expectation(description: "pane_send_text answered")
+            FloatControllerTools.sendText(args) {
+                XCTAssertNil(result, "answered more than once")
+                result = $0
+                answered.fulfill()
+            }
+            wait(for: [answered], timeout: 5)
+            let output = try XCTUnwrap(result).get()
             return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.text.utf8)) as? [String: Any])
         }
+        let idleScreen = "› earlier\n\n• Done.\n\n› Ask a follow-up question\n\n  ? for shortcuts   100% context left\n"
+        let approvalScreen = "› earlier\nWould you like to run the following command?\n\n  $ make\n\n"
+            + "› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n"
         _ = fixture(.gemini, command: "agy")
         XCTAssertEqual(try reply("hello")["reason"] as? String, FloatClientState.agySendRefusal)
         XCTAssertEqual(try reply("hello", force: true)["reason"] as? String, FloatClientState.agySendRefusal)
@@ -1179,7 +1210,7 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
                   args: .init(execPath: path, argv: argv, environment: ["FLOATTERM_PANE_ID=" + id]), startTime: start)
         }
         let mcp = FloatClientAdapters.LaunchAdapter.mcpArguments(program: "codex", paneID: id, helper: helper)
-        let rows = [row(10, 1, "/bin/zsh", ["zsh"], 100),
+        var rows = [row(10, 1, "/bin/zsh", ["zsh"], 100),
                     row(20, 10, helper, [helper, "--client-run", "/fixture/bin/codex"] + mcp, 200),
                     row(30, 20, "/fixture/bin/codex", ["codex"], 300),
                     row(40, 30, helper, [helper, FloatCodexNotify.flag, "[]", "{}"], 400)]
@@ -1196,6 +1227,11 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         XCTAssertFalse(lifecycle(40, ["event": "turn_complete", "inputs": [String]()]))
         XCTAssertTrue(lifecycle(40, ["event": "turn_complete", "inputs": [String](), "token": token]))
         events = []
+        // `done` alone is not enough (r3 MED-4): the fresh screen must show the idle input line too.
+        XCTAssertEqual(try reply("next task")["reason"] as? String, FloatClientState.codexScreenUnreadableRefusal)
+        XCTAssertEqual(input, [])
+        events = []
+        codexScreen = idleScreen
         XCTAssertEqual(try reply("next task")["status"] as? String, "sent")
         XCTAssertEqual(input, ["next task", "enter"])
         XCTAssertEqual(events, ["controller_nudge"])
@@ -1206,6 +1242,7 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
         // Codex-only escape from a running turn that never completes, only while the screen (read fresh)
         // shows Codex at an empty input line. A screen that does not is refused (fail-closed).
         events = []
+        codexScreen = nil
         XCTAssertEqual(try reply("again", force: true)["reason"] as? String, FloatClientState.codexScreenUnreadableRefusal)
         _ = fixture(.codex, screen: "• Working (40s • esc to interrupt)\n")
         XCTAssertEqual(try reply("again", force: true)["reason"] as? String, FloatClientState.codexNotAtInputRefusal)
@@ -1221,12 +1258,76 @@ final class FloatClientAutomationRuntimeTests: XCTestCase {
                        ["length": 5] as NSDictionary)
         XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
         // A forced send is refused while Codex shows its own approval prompt: Enter would approve it.
-        _ = fixture(.codex, screen: "› earlier\nWould you like to run the following command?\n\n  $ make\n\n"
-                    + "› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n")
+        _ = fixture(.codex, screen: approvalScreen)
         XCTAssertEqual(try reply("approve this", force: true)["reason"] as? String,
                        FloatClientState.codexApprovalOnScreenRefusal)
         XCTAssertEqual(input, [])
         XCTAssertEqual(events, ["nudge_refused"])
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
+
+        // Forced sends are rate limited per pane: one forced send so far, two more fit, the next is refused
+        // before the screen is read or anything is typed.
+        _ = fixture(.codex)
+        codexScreen = idleScreen
+        XCTAssertEqual(try reply("retry one", force: true)["status"] as? String, "sent")
+        codexScreen = idleScreen
+        XCTAssertEqual(try reply("retry two", force: true)["status"] as? String, "sent")
+        XCTAssertEqual(input, ["retry one", "enter", "retry two", "enter"])
+        input = []
+        events = []
+        codexScreen = idleScreen
+        let limited = try XCTUnwrap(try reply("retry three", force: true)["reason"] as? String)
+        XCTAssertTrue(limited.hasPrefix("codex_force_rate_limited:"), limited)
+        XCTAssertEqual(input, [])
+        XCTAssertEqual(events, ["nudge_refused"])
+
+        // Back to `done`: a verified completion carrying the last sent text.
+        func complete(_ pid: Int32, _ text: String) {
+            rows.append(row(pid, 30, helper, [helper, FloatCodexNotify.flag, "[]", "{}"], Int64(pid) * 10))
+            XCTAssertTrue(lifecycle(pid, ["event": "turn_complete", "inputs": [FloatCodexNotify.digest(text)], "token": token]))
+            XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "done")
+        }
+        complete(41, "retry two")
+
+        // r3 MED-4: a plain send in `done` with Codex's approval prompt on screen is refused; nothing typed.
+        events = []
+        codexScreen = approvalScreen
+        XCTAssertEqual(try reply("next")["reason"] as? String, FloatClientState.codexApprovalOnScreenRefusal)
+        XCTAssertEqual(input, [])
+        XCTAssertEqual(events, ["nudge_refused"])
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "done")
+        // A question with a blank free-text answer line is not an idle input line either.
+        codexScreen = "Question 1/1: What should the release be called?\n\n›\n\n  enter to submit answer\n"
+        XCTAssertEqual(try reply("next")["reason"] as? String, FloatClientState.codexNotAtInputRefusal)
+        XCTAssertEqual(input, [])
+
+        // The paste never shows in the input line: no Enter, refusal, still `done`.
+        events = []
+        codexScreen = idleScreen
+        afterPaste = nil
+        XCTAssertEqual(try reply("lost paste")["reason"] as? String, FloatClientState.codexPasteNotConfirmedRefusal)
+        XCTAssertEqual(input, ["lost paste"])
+        XCTAssertEqual(events, ["nudge_refused"])
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "done")
+
+        // An approval prompt appears after the paste: no Enter, refusal, still `done`.
+        input = []
+        events = []
+        codexScreen = idleScreen
+        afterPaste = { _ in approvalScreen }
+        XCTAssertEqual(try reply("raced")["reason"] as? String, FloatClientState.codexApprovalAfterPasteRefusal)
+        XCTAssertEqual(input, ["raced"])
+        XCTAssertEqual(events, ["nudge_refused"])
+        XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "done")
+
+        // An idle input line in `done`, and the paste shows there: paste, then Enter, then `running`.
+        input = []
+        events = []
+        codexScreen = idleScreen
+        afterPaste = { "› earlier\n\n› " + $0 + "\n\n  ? for shortcuts   100% context left\n" }
+        XCTAssertEqual(try reply("next task please")["status"] as? String, "sent")
+        XCTAssertEqual(input, ["next task please", "enter"])
+        XCTAssertEqual(events, ["controller_nudge"])
         XCTAssertEqual(state.phase(paneID: id, client: .codex, candidates: rows), "running")
         // Unrelated automation gates are not opened by `done`.
         XCTAssertEqual(FloatControllerTools.liveNudgeRefusal(paneID: id), "readiness_unavailable")

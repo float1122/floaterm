@@ -346,7 +346,7 @@ enum FloatControllerTools {
         case "events_since":
             completion(.success(.init(text: eventsSince(args))))
         case "pane_send_text":
-            completion(sendText(args, callerPaneID: callerPaneID))
+            sendText(args, callerPaneID: callerPaneID, completion: completion)
         case "presets_list":
             let store = FloatProfileStore.shared
             let rows = FloatControllerPresets.rows(FloatPresetStore.shared.presets) { store.profile(id: $0) }
@@ -824,60 +824,151 @@ enum FloatControllerTools {
         }
     }
 
-    /// Types one line + Enter into a pane whose Claude is verifiably idle (or whose supervised Codex
-    /// is verified `done`, or `running` with `force: true` and a fresh screen showing Codex at an empty input line; it becomes
-    /// `running`). agy panes are refused. `force` is ignored for every other pane. Logs only the length.
-    static func sendText(_ args: [String: Any], callerPaneID: String? = nil) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+    /// Types one line + Enter into a pane whose Claude is verifiably idle, or into a supervised Codex pane that
+    /// is verified `done` (or `running` with `force: true`) and whose fresh screen shows Codex at an empty input
+    /// line; there the Enter waits until the pasted text is seen in the input line (`sendCodex`), and the pane
+    /// becomes `running`. agy panes are refused. `force` is ignored for every other pane. Logs only the length.
+    /// Calls back on main, exactly once (Claude panes synchronously, Codex panes after the paste is confirmed).
+    static func sendText(_ args: [String: Any], callerPaneID: String? = nil,
+                         completion: @escaping FloatBrowserControl.Completion) {
         guard let paneID = args["paneID"] as? String, let pane = surface(paneID) else {
-            return .failure(.init(message: "패널을 찾을 수 없어 (paneID 확인)"))
+            return completion(.failure(.init(message: "패널을 찾을 수 없어 (paneID 확인)")))
         }
         let text = args["text"] as? String ?? ""
         if let problem = FloatNudgeGate.validate(text) {
-            return .success(.init(text: verdict("refused", problem)))
+            return completion(.success(.init(text: verdict("refused", problem))))
         }
         // Supervised Codex/agy panes use their own verified lifecycle; every other pane
         // (Claude, legacy, custom, standalone gemini) keeps the unchanged live nudge gate.
-        let supervised = FloatClientAdapters.supervisedProgram(pane.floatLaunch)
-        // `force` only means something for supervised Codex in `running`; everywhere else it is ignored.
-        var forced = false
-        let refusal: String?
-        if let program = supervised {
-            let state = FloatClientState.shared
-            let client = pane.floatLaunch?.client
-            let candidates = clientCandidates()
-            let plain = state.sendRefusal(paneID: paneID, client: client, program: program, candidates: candidates)
-            forced = plain != nil && (args["force"] as? Bool) == true
-                && state.sendRefusal(paneID: paneID, client: client, program: program,
-                                     candidates: candidates, force: true) == nil
-            // A forced paste ends with Enter, which would answer whatever Codex is asking. Fail-closed: the
-            // screen is read now (no cache) and must show Codex at an empty input line, at the bottom.
-            let fresh = forced ? pane.floatFreshScreens() : nil
-            if forced, let screenRefusal = FloatClientState.forcedSendRefusal(viewport: fresh?.viewport, active: fresh?.active) {
-                forced = false
-                refusal = screenRefusal
-            } else {
-                refusal = forced ? nil : plain
-            }
-        } else {
-            refusal = liveNudgeRefusal(paneID: paneID)
+        if let program = FloatClientAdapters.supervisedProgram(pane.floatLaunch) {
+            return sendCodex(text, program: program, force: (args["force"] as? Bool) == true, paneID: paneID,
+                             pane: pane, callerPaneID: callerPaneID, completion: completion)
         }
-        if let refusal {
-            FloatEvents.record("nudge_refused", paneID: paneID,
-                               fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": refusal]) { $1 })
-            return .success(.init(text: verdict("refused", refusal)))
+        if let refusal = liveNudgeRefusal(paneID: paneID) {
+            return completion(refuse(paneID: paneID, refusal))
         }
-        // Same text path as Claude panes: Codex 0.173.0 enables bracketed paste (mode 2004), then Enter.
         guard typeAndSubmit(text, to: pane) else {
             FloatEvents.record("nudge_failed", paneID: paneID, fields: ["kind": "no_surface", "length": text.count])
-            return .success(.init(text: verdict("failed", "패널에 입력할 터미널이 없어서 못 보냈어. 텍스트는 안 들어갔어")))
+            return completion(.success(.init(text: verdict("failed", "패널에 입력할 터미널이 없어서 못 보냈어. 텍스트는 안 들어갔어"))))
         }
-        if supervised != nil { FloatClientState.shared.noteSent(paneID: paneID, text: text, forced: forced) }
+        completion(sent(text, paneID: paneID, callerPaneID: callerPaneID, forced: false))
+    }
+
+    /// Codex sends whose paste is still being confirmed (main thread). A second send waits for the first.
+    private static var codexSendsInFlight: Set<String> = []
+    /// Post-paste screen reads: every `codexConfirmInterval` seconds, `codexConfirmAttempts` times (~1.5 s).
+    /// Codex redraws its composer within a frame or two of a bracketed paste; longer means something else
+    /// happened, and Enter stays unpressed.
+    static let codexConfirmAttempts = 30
+    static let codexConfirmInterval = 0.05
+
+    /// Every Codex send, `done` included (MED-4): the state gate, the forced-send rate limit, a fresh screen
+    /// showing Codex at an empty input line with no approval prompt; then paste only; then fresh re-reads until
+    /// the pasted text shows in the input line with no approval prompt, the state gate again, and only then Enter.
+    /// Anything else returns a refusal and presses nothing (the pasted text may stay in the input line, which
+    /// makes the next send's screen check refuse until someone clears it).
+    private static func sendCodex(_ text: String, program: String, force: Bool, paneID: String,
+                                  pane: Ghostty.SurfaceView, callerPaneID: String?,
+                                  completion: @escaping FloatBrowserControl.Completion) {
+        let state = FloatClientState.shared
+        let client = pane.floatLaunch?.client
+        let plain = state.sendRefusal(paneID: paneID, client: client, program: program, candidates: clientCandidates())
+        // `force` only means something for supervised Codex in `running`; everywhere else it is ignored.
+        let forced = plain != nil && force
+            && state.sendRefusal(paneID: paneID, client: client, program: program,
+                                 candidates: clientCandidates(), force: true) == nil
+        if let refusal = forced ? nil : plain { return completion(refuse(paneID: paneID, refusal)) }
+        let key = paneID.uppercased()
+        guard !codexSendsInFlight.contains(key) else {
+            return completion(refuse(paneID: paneID, FloatClientState.codexSendInFlightRefusal))
+        }
+        if forced, let limited = state.forcedSendRateRefusal(paneID: paneID) {
+            return completion(refuse(paneID: paneID, limited))
+        }
+        // The paste ends with Enter, which would answer whatever Codex is asking. Fail-closed: the screen is
+        // read now (no cache) and must show Codex at an empty input line, at the bottom.
+        let fresh = freshScreens(pane)
+        if let screenRefusal = FloatClientState.forcedSendRefusal(viewport: fresh?.viewport, active: fresh?.active) {
+            return completion(refuse(paneID: paneID, screenRefusal))
+        }
+        // Codex 0.173.0 enables bracketed paste (mode 2004): the text lands in the composer, nothing submits.
+        guard paste(text, to: pane) else {
+            FloatEvents.record("nudge_failed", paneID: paneID, fields: ["kind": "no_surface", "length": text.count])
+            return completion(.success(.init(text: verdict("failed", "패널에 입력할 터미널이 없어서 못 보냈어. 텍스트는 안 들어갔어"))))
+        }
+        if forced { state.noteForcedSend(paneID: paneID) }
+        codexSendsInFlight.insert(key)
+        confirmPaste(text, pane: pane, attemptsLeft: codexConfirmAttempts) { screenRefusal in
+            codexSendsInFlight.remove(key)
+            // The lifecycle may have moved while we waited (exit, a forged or real notify): judge it again.
+            let again = state.sendRefusal(paneID: paneID, client: pane.floatLaunch?.client, program: program,
+                                          candidates: clientCandidates(), force: forced)
+            if let refusal = screenRefusal ?? again { return completion(refuse(paneID: paneID, refusal)) }
+            pressEnter(pane)
+            state.noteSent(paneID: paneID, text: text, forced: forced)
+            completion(sent(text, paneID: paneID, callerPaneID: callerPaneID, forced: forced))
+        }
+    }
+
+    /// Re-reads the screen fresh until `pastedSubmitRefusal` passes, an approval prompt shows (stop at once),
+    /// or the attempts run out (the last refusal). Main thread; the verdict and the Enter run in the same
+    /// main-queue turn, so nothing drawn after this read is acted on blindly by a later block.
+    private static func confirmPaste(_ text: String, pane: Ghostty.SurfaceView, attemptsLeft: Int,
+                                     done: @escaping (String?) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + codexConfirmInterval) {
+            let fresh = freshScreens(pane)
+            let refusal = FloatClientState.pastedSubmitRefusal(viewport: fresh?.viewport, active: fresh?.active, text: text)
+            if refusal == nil || refusal == FloatClientState.codexApprovalAfterPasteRefusal || attemptsLeft <= 1 {
+                return done(refusal)
+            }
+            confirmPaste(text, pane: pane, attemptsLeft: attemptsLeft - 1, done: done)
+        }
+    }
+
+    private static func refuse(paneID: String, _ refusal: String) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+        FloatEvents.record("nudge_refused", paneID: paneID,
+                           fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": refusal]) { $1 })
+        return .success(.init(text: verdict("refused", refusal)))
+    }
+
+    private static func sent(_ text: String, paneID: String, callerPaneID: String?, forced: Bool) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         FloatEvents.record("controller_nudge", paneID: paneID, fields: nudgeFields(length: text.count, forced: forced))
         // Text from a local-API app (caller "api:<id>") is not a pane's words: it stays out of memory.
         if let callerPaneID, !FloatAPIDispatch.isAPICaller(callerPaneID) {
             MainActor.assumeIsolated { FloatMemory.shared.recordPeer(fromPaneID: callerPaneID, toPaneID: paneID, text: text) }
         }
         return .success(.init(text: verdict("sent")))
+    }
+
+    /// The viewport and active screen read right now (no cache); a test seam in DEBUG.
+    static func freshScreens(_ pane: Ghostty.SurfaceView) -> (viewport: String, active: String)? {
+        #if DEBUG
+        if let automationScreens { return automationScreens(pane) }
+        #endif
+        return pane.floatFreshScreens()
+    }
+
+    /// The text only (bracketed paste when the terminal enabled mode 2004), no Enter. False when the pane has
+    /// no terminal surface to type into (nothing was sent).
+    static func paste(_ text: String, to pane: Ghostty.SurfaceView) -> Bool {
+        #if DEBUG
+        if let automationPaste { return automationPaste(text, pane) }
+        #endif
+        guard let model = pane.surfaceModel else { return false }
+        MainActor.assumeIsolated { model.sendText(text) }
+        return true
+    }
+
+    /// Exactly one Enter key press.
+    static func pressEnter(_ pane: Ghostty.SurfaceView) {
+        #if DEBUG
+        if let automationEnter { return automationEnter(pane) }
+        #endif
+        guard let model = pane.surfaceModel else { return }
+        MainActor.assumeIsolated {
+            model.sendKeyEvent(.init(key: .enter, action: .press, mods: []))
+            model.sendKeyEvent(.init(key: .enter, action: .release, mods: []))
+        }
     }
 
     /// `controller_nudge` fields: the length only (unchanged for unforced sends), plus `forced` for a
@@ -953,6 +1044,10 @@ enum FloatControllerTools {
     /// Scoped by the test fixture; nil preserves the live resolver.
     static var automationResumeFacts: ((FloatPaneResume.Request) -> FloatPaneResume.Facts)?
     static var automationSubmit: ((String, Ghostty.SurfaceView) -> Bool)?
+    /// Codex send seams: the paste alone, the Enter alone, and the fresh screen read.
+    static var automationPaste: ((String, Ghostty.SurfaceView) -> Bool)?
+    static var automationEnter: ((Ghostty.SurfaceView) -> Void)?
+    static var automationScreens: ((Ghostty.SurfaceView) -> (viewport: String, active: String)?)?
     static var automationSurface: ((String) -> Ghostty.SurfaceView?)?
     static var automationPanes: (() -> [(pane: Ghostty.SurfaceView, window: TerminalController)])?
 

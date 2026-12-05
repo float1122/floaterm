@@ -187,8 +187,19 @@ final class FloatCodexNotifyTests: XCTestCase {
         XCTAssertFalse(FloatCodexNotify.tokensMatch("", ""))
         XCTAssertFalse(FloatCodexNotify.tokensMatch(String(a.prefix(32)), String(a.prefix(32))))
         XCTAssertFalse(FloatCodexNotify.tokensMatch(a.uppercased(), a.uppercased()))
-        // The env name keeps it out of model-run commands under Codex's default `*TOKEN*` exclude.
-        XCTAssertTrue(FloatCodexNotify.tokenVariable.uppercased().contains("TOKEN"))
+        // The token is not hidden from model-run commands: under Codex's default config they inherit the
+        // variable, and KERN_PROCARGS2 shows the parent's environment anyway. It is one extra layer, not the
+        // boundary; the screen check on every Codex send is (FloatCodexSendGateSourceTests).
+        XCTAssertEqual(FloatCodexNotify.tokenVariable, "FLOATERM_NOTIFY_TOKEN")
+    }
+
+    /// The source must not claim the token is secret from the model (r3 MED-5), and must say what the gate is.
+    func testTokenDocumentationDoesNotClaimSecrecy() throws {
+        let url = try FloatTestSource.url("macos/Sources/Features/Float/FloatCodexNotify.swift")
+        let source = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(source.contains("policy drops `*TOKEN*` variables from the commands the model runs"))
+        XCTAssertTrue(source.contains("The token is NOT secret from the model"))
+        XCTAssertTrue(source.contains("That screen check is the real gate"))
     }
 
     func testChildEnvironmentCarriesOnlyThisLaunchesToken() {

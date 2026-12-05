@@ -46,8 +46,7 @@ struct FloatCodexReadyScreenTests {
 
     @Test(arguments: [
         "• Ran make\n  └ ok\n\n› Ask Codex to do anything" + footer,
-        "› earlier prompt\n\n• Done.\n\n›" + footer,
-        "› earlier prompt\n\n›   " + footer,
+        "› earlier prompt\n\n• Done.\n\n› Ask a follow-up question" + footer,
         "▌ Ask Codex to do anything",
         "› Ask a follow-up question" + footer,
         // Working: the input line is still there and empty; Enter queues the text.
@@ -68,6 +67,17 @@ struct FloatCodexReadyScreenTests {
         "Pick one\n›\n  1. First\n  2. Second\n",
         "› Ask Codex to do anything\n line\n line\n line\n line\n",
         "Usage limit reached. Try again later.",
+        // A bare marker is no longer enough (r3 L-8): Codex's empty composer always shows its placeholder.
+        "› earlier prompt\n\n• Done.\n\n›" + footer,
+        "› earlier prompt\n\n›   " + footer,
+        // Unnumbered choices under a bare marker.
+        "Which branch should I use?\n›\n  main\n  release" + footer,
+        "Pick one\n› Keep going\n  Stop here\n",
+        // A question with a blank free-text answer line.
+        "Question 1/1: What should the release be called?\n\n›" + footer,
+        "What should I name it?\n›  \n\n  enter to submit answer   esc to cancel\n",
+        // A draft whose first line is empty.
+        "›\n  second line of a draft" + footer,
     ])
     func anythingElseIsNotReady(_ screen: String) {
         #expect(!FloatClientState.codexReadyForInput(screen))
@@ -91,18 +101,94 @@ struct FloatCodexReadyScreenTests {
         #expect(FloatClientState.forcedSendRefusal(viewport: "› x", active: "› x") == FloatClientState.codexNotAtInputRefusal)
     }
 
-    @Test func theForcedSendReadsTheScreenFreshWithoutTheCache() throws {
+    /// Every Codex send (not only forced ones) reads the screen fresh before the paste and again before Enter.
+    @Test func everyCodexSendReadsTheScreenFreshWithoutTheCache() throws {
         let url = try FloatTestSource.url("macos/Sources/Features/Float/FloatController.swift")
         let source = try String(contentsOf: url, encoding: .utf8)
-        let start = try #require(source.range(of: "static func sendText(_ args: [String: Any]"))
-        let end = try #require(source.range(of: "guard typeAndSubmit(text, to: pane)", range: start.upperBound..<source.endIndex))
+        let start = try #require(source.range(of: "private static func sendCodex("))
+        let end = try #require(source.range(of: "private static func refuse(", range: start.upperBound..<source.endIndex))
         let body = String(source[start.upperBound..<end.lowerBound])
-        #expect(body.contains("pane.floatFreshScreens()"))
-        #expect(body.contains("FloatClientState.forcedSendRefusal("))
+        #expect(body.contains("let fresh = freshScreens(pane)\n        if let screenRefusal = FloatClientState.forcedSendRefusal("))
+        #expect(body.contains("FloatClientState.pastedSubmitRefusal("))
+        #expect(!body.contains("typeAndSubmit"))
         #expect(!body.contains("floatVisibleText"))
         #expect(!body.contains("cachedVisibleContents"))
-        let fresh = try String(contentsOf: try FloatTestSource.url("macos/Sources/Features/Float/FloatCodexScreen.swift"), encoding: .utf8)
-        #expect(fresh.contains("GHOSTTY_POINT_VIEWPORT") && fresh.contains("GHOSTTY_POINT_ACTIVE"))
+        let fresh = try #require(source.range(of: "static func freshScreens("))
+        #expect(source[fresh.upperBound...].prefix(300).contains("pane.floatFreshScreens()"))
+        let screen = try String(contentsOf: try FloatTestSource.url("macos/Sources/Features/Float/FloatCodexScreen.swift"), encoding: .utf8)
+        #expect(screen.contains("GHOSTTY_POINT_VIEWPORT") && screen.contains("GHOSTTY_POINT_ACTIVE"))
+    }
+}
+
+/// After the paste, Enter only when the input line holds exactly the pasted text and no approval shows (r3 L-7).
+struct FloatCodexPastedSubmitTests {
+    private static let footer = "\n\n  ? for shortcuts                                     100% context left\n"
+
+    @Test(arguments: [
+        "› earlier\n\n• Done.\n\n› next task" + footer,
+        "▌ next task",
+        // The composer wraps a long line; whitespace is ignored.
+        "› earlier\n\n› please run the unit tests and then\n  summarize the failures" + footer,
+    ])
+    func pastedTextInTheInputLineMaySubmit(_ screen: String) {
+        let text = screen.contains("please") ? "please run the unit tests and then summarize the failures" : "next task"
+        #expect(FloatClientState.pastedSubmitRefusal(viewport: screen, active: screen, text: text) == nil)
+    }
+
+    @Test func anApprovalAfterThePasteKeepsEnterUnpressed() {
+        let screen = "Would you like to run the following command?\n  $ rm -rf build\n› 1. Yes, proceed (y)\n  2. No (esc)\n"
+        #expect(FloatClientState.pastedSubmitRefusal(viewport: screen, active: screen, text: "next task")
+                == FloatClientState.codexApprovalAfterPasteRefusal)
+        let both = "Allow for this session\n\n› next task" + Self.footer
+        #expect(FloatClientState.pastedSubmitRefusal(viewport: both, active: both, text: "next task")
+                == FloatClientState.codexApprovalAfterPasteRefusal)
+    }
+
+    @Test(arguments: [
+        // Not drawn yet: still the placeholder.
+        "› Ask Codex to do anything" + footer,
+        // Text appended to something already typed, or only part of it shown.
+        "› owner draft next task" + footer,
+        "› next" + footer,
+        "› next task and more" + footer,
+        // The text went somewhere else (a question's answer line followed by its options).
+        "› next task\n  1. First\n  2. Second\n",
+        "next task\n› Ask Codex to do anything" + footer,
+        "",
+    ])
+    func anythingElseKeepsEnterUnpressed(_ screen: String) {
+        #expect(FloatClientState.pastedSubmitRefusal(viewport: screen, active: screen, text: "next task") != nil)
+    }
+
+    @Test func scrolledOrUnreadableAfterThePasteKeepsEnterUnpressed() {
+        let ready = "› next task" + Self.footer
+        #expect(FloatClientState.pastedSubmitRefusal(viewport: "old\n" + ready, active: ready, text: "next task")
+                == FloatClientState.codexScrolledRefusal)
+        #expect(FloatClientState.pastedSubmitRefusal(viewport: nil, active: ready, text: "next task")
+                == FloatClientState.codexScreenUnreadableRefusal)
+    }
+}
+
+/// Forced sends are rate limited per pane (r3 MED-5 condition 3).
+struct FloatCodexForcedSendRateTests {
+    @Test func forcedSendsAreLimitedPerPaneWindow() throws {
+        let state = FloatClientState(emit: { _, _, _ in })
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        for i in 0..<FloatClientState.forcedSendLimit {
+            #expect(state.forcedSendRateRefusal(paneID: "p1", now: start + Double(i)) == nil)
+            state.noteForcedSend(paneID: "p1", now: start + Double(i))
+        }
+        let limited = try #require(state.forcedSendRateRefusal(paneID: "P1", now: start + 10))
+        #expect(limited.hasPrefix("codex_force_rate_limited:"))
+        #expect(limited == FloatClientState.codexForceRateLimited(50))
+        // Other panes are not affected.
+        #expect(state.forcedSendRateRefusal(paneID: "p2", now: start + 10) == nil)
+        // The oldest one leaves the window after 60 seconds.
+        #expect(state.forcedSendRateRefusal(paneID: "p1", now: start + 59.5) != nil)
+        #expect(state.forcedSendRateRefusal(paneID: "p1", now: start + 60) == nil)
+        // Forgetting the pane drops its count.
+        state.forget(paneID: "p1")
+        #expect(state.forcedSendRateRefusal(paneID: "p1", now: start + 10) == nil)
     }
 }
 
