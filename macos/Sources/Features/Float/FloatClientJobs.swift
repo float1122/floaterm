@@ -21,21 +21,27 @@ final class FloatClientJobs: @unchecked Sendable {
     """
 
     /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model,
-    /// and they cannot write: the `floaterm_browse` permission profile grants read on `:root` only, so the
-    /// sandbox refuses every write (the model sees "Operation not permitted" and the turn goes on), and
-    /// denies reads of `browseDeniedReads` (ssh keys, Codex auth, shell rc). `approval_policy="never"` means
-    /// nothing is ever escalated for approval; a refused action is reported back to the model, the job does
-    /// not stop. `--ignore-user-config` keeps the user's config.toml, with every MCP server it defines (such
-    /// as a logged-in browser), out of the run; auth still comes from CODEX_HOME. Never `--approve-for-me`.
-    /// Verified against codex-cli 0.173.0: with this profile `exec` refused `touch` and `cat` of a denied
-    /// file and read other files; `-s read-only` must not be added, because it replaces the profile and the
-    /// denied file became readable again. Shell network stays off under the profile, as under read-only.
-    /// Other files under home stay readable (residual risk).
+    /// and they cannot write: the `floaterm_browse` permission profile has no write entry, so the sandbox
+    /// refuses every write (the model sees "Operation not permitted" and the turn goes on). Reads: `:root`
+    /// (system tools outside home), minus the whole real home folder and the secrets in `browseDeniedReads`,
+    /// with only the browse folder itself (`browseReadableRoots`, the job's cwd) reopened read-only. Codex
+    /// resolves overlapping entries by specificity ("more specific entries override broader entries"; deny
+    /// wins only on the same path), so the cwd entry reopens just that folder. Codex itself (auth from
+    /// CODEX_HOME, session files) runs outside the sandbox; only the commands the model runs are limited.
+    /// `approval_policy="never"` means nothing is ever escalated for approval; a refused action is reported
+    /// back to the model, the job does not stop. `--ignore-user-config` keeps the user's config.toml, with
+    /// every MCP server it defines (such as a logged-in browser), out of the run. Never `--approve-for-me`.
+    /// Verified against codex-cli 0.173.0 (earlier deny-list profile): `exec` refused `touch` and `cat` of a
+    /// denied file; `-s read-only` must not be added, because it replaces the profile and the denied file
+    /// became readable again. A custom profile has `network.enabled` false by default, so shell network
+    /// stays off. Residual risk: readable files outside home (/Users/Shared, mounted volumes).
     static func browseArguments(cwd: String, home: String = NSHomeDirectory(), codexHome: String? = nil) -> [String] {
         func quoted(_ text: String) -> String {
             "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
-        let entries = ["\":root\"=\"read\""] + browseDeniedReads(home: home, codexHome: codexHome).map { quoted($0) + "=\"deny\"" }
+        let entries = ["\":root\"=\"read\""]
+            + browseDeniedReads(home: home, codexHome: codexHome).map { quoted($0) + "=\"deny\"" }
+            + browseReadableRoots(cwd: cwd).map { quoted($0) + "=\"read\"" }
         return ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
                 "-c", "default_permissions=\"\(browsePermissionProfile)\"",
                 "-c", "permissions.\(browsePermissionProfile).filesystem={" + entries.joined(separator: ", ") + "}",
@@ -44,15 +50,21 @@ final class FloatClientJobs: @unchecked Sendable {
 
     static let browsePermissionProfile = "floaterm_browse"
 
-    /// Paths a browse job's shell must not read: ~/.ssh, the Codex auth file and ~/.zshrc. A symlinked
-    /// entry is denied under both its own path and its realpath (the sandbox checks resolved paths).
+    /// Paths a browse job's shell must not read: the whole real home folder, plus ~/.ssh, the Codex auth file
+    /// and ~/.zshrc by name (a link there may point out of home, where `:root` reads). A symlinked entry is
+    /// denied under both its own path and its realpath (the sandbox checks resolved paths).
     static func browseDeniedReads(home: String, codexHome: String?) -> [String] {
         let base = realPath(home) ?? home
         let codex = codexHome.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? base + "/.codex"
-        return [base + "/.ssh", codex + "/auth.json", base + "/.zshrc"].flatMap { path -> [String] in
-            guard let real = realPath(path), real != path else { return [path] }
-            return [path, real]
-        }
+        return [base] + [base + "/.ssh", codex + "/auth.json", base + "/.zshrc"].flatMap(withRealPath)
+    }
+
+    /// The only folder a browse job reads inside home: its own cwd, by path and realpath.
+    static func browseReadableRoots(cwd: String) -> [String] { withRealPath(cwd) }
+
+    private static func withRealPath(_ path: String) -> [String] {
+        guard let real = realPath(path), real != path else { return [path] }
+        return [path, real]
     }
 
     static let codeDirectoryRefusal = "cwd must not be /, the home folder, a folder outside home "
@@ -64,6 +76,10 @@ final class FloatClientJobs: @unchecked Sendable {
     static let launchedBinaryRefusal = "cwd must not contain a program Floaterm runs for jobs "
         + "(codex, agy, claude or the interpreter behind them, symlinks resolved)"
 
+    static let loginPathRefusal = "code jobs need the login shell PATH to check client launcher folders, "
+        + "and it is not known yet (still loading, or the login shell failed or timed out); "
+        + "Floaterm is asking the login shell again, retry in a few seconds"
+
     /// Code jobs get a workspace-write sandbox rooted at cwd, so cwd must be a project checkout and never
     /// a folder whose files run or authenticate things later. Allowlist: cwd and its git repository root
     /// sit strictly below the home folder, outside every hidden folder directly under home (~/.*) and
@@ -74,8 +90,7 @@ final class FloatClientJobs: @unchecked Sendable {
     /// Home and the protected folders are matched by device and inode, so aliases such as the firmlink
     /// /System/Volumes/Data/Users/... cannot slip past a string compare. Symlinks are resolved first; the job
     /// uses the resolved path rebuilt on the resolved home.
-    static func codeDirectory(_ path: String, home: String,
-                              searchPath: String = launcherSearchPath,
+    static func codeDirectory(_ path: String, home: String, searchPath: String,
                               launchedBinaries: [String] = []) throws -> String {
         guard path.hasPrefix("/"), !path.contains("\0"), let resolved = realPath(path) else {
             throw InputError.invalid("cwd must be an existing absolute directory")
@@ -190,17 +205,28 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     /// PATH the launcher check covers: the app process PATH, the PATH FloatShell gives pane shells (the
-    /// resolved claude folder first) and the login-shell PATH FloatShell cached at launch. No shell is run here.
-    static var launcherSearchPath: String {
+    /// resolved claude folder first) and the login-shell PATH (`loginPath`, FloatShell's cache by default).
+    /// nil while the login PATH is unknown: folders only rc files put on PATH (such as ~/bin) would be
+    /// missed, so code jobs are refused (fail closed) and a new lookup is requested. No shell is run here.
+    private func launcherSearchPath() -> String? {
         let process = ProcessInfo.processInfo.environment
-        return launcherSearchPath(process: process["PATH"],
-                                  pane: FloatShell.environment(process, directory: FloatShell.claudeDirectory)["PATH"],
-                                  login: FloatShell.loginShellPath)
+        let path = Self.launcherSearchPath(process: process["PATH"],
+                                           pane: FloatShell.environment(process, directory: FloatShell.claudeDirectory)["PATH"],
+                                           login: loginPath())
+        if path == nil { refreshLoginPath() }
+        return path
     }
 
-    /// Pure: the union of the given PATH strings (empty ones skipped).
-    static func launcherSearchPath(process: String?, pane: String?, login: String?) -> String {
-        [process, pane, login].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ":")
+    /// Pure: the union of the given PATH strings (empty ones skipped); nil without a known login PATH.
+    static func launcherSearchPath(process: String?, pane: String?, login: String?) -> String? {
+        guard let login, !login.isEmpty else { return nil }
+        return [process, pane, login].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ":")
+    }
+
+    /// The checked cwd of a code job: refused while the login PATH is unknown, then `codeDirectory`.
+    private func checkedCodeDirectory(_ path: String) throws -> String {
+        guard let searchPath = launcherSearchPath() else { throw InputError.invalid(Self.loginPathRefusal) }
+        return try Self.codeDirectory(path, home: home, searchPath: searchPath, launchedBinaries: launchedBinaries())
     }
 
     /// Code job arguments. `/tmp` and `$TMPDIR` are taken out of the writable roots: by default
@@ -343,6 +369,8 @@ final class FloatClientJobs: @unchecked Sendable {
     private let memoryFeed: @Sendable ([String], Bool) -> Void
     private let browseDirectory: @Sendable () throws -> String
     private let home: String
+    private let loginPath: @Sendable () -> String?
+    private let refreshLoginPath: @Sendable () -> Void
 
     /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
     /// repository, and browse work needs no code checkout. Never skips that check.
@@ -396,6 +424,8 @@ final class FloatClientJobs: @unchecked Sendable {
     init(concurrency: Int = 2, outputCap: Int = 262_144, grace: TimeInterval = 1,
          environment: [String: String] = ProcessInfo.processInfo.environment,
          home: String = NSHomeDirectory(),
+         loginPath: @escaping @Sendable () -> String? = { FloatShell.loginShellPath },
+         refreshLoginPath: @escaping @Sendable () -> Void = { FloatShell.refreshLoginPathIfNeeded() },
          executable: @escaping @Sendable () -> URL? = {
              FloatShell.clientDirectory("codex").map { URL(fileURLWithPath: $0).appendingPathComponent("codex") }
          }, launcher: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
@@ -421,6 +451,8 @@ final class FloatClientJobs: @unchecked Sendable {
         self.launcher = launcher
         self.browseDirectory = browseDirectory
         self.home = home
+        self.loginPath = loginPath
+        self.refreshLoginPath = refreshLoginPath
     }
 
     enum InputError: LocalizedError {
@@ -462,7 +494,7 @@ final class FloatClientJobs: @unchecked Sendable {
             }
         } else {
             guard let requested else { throw InputError.invalid("cwd is required for code jobs") }
-            cwd = try Self.codeDirectory(requested, home: home, launchedBinaries: launchedBinaries())
+            cwd = try checkedCodeDirectory(requested)
         }
         let seconds = timeout ?? Self.defaultTimeout
         guard seconds.isFinite, seconds > 0, seconds <= Self.maximumTimeout else {
@@ -546,7 +578,7 @@ final class FloatClientJobs: @unchecked Sendable {
         // A queued code job may wait minutes; a folder on its path can be swapped for a link meanwhile.
         // Check again right before the start and run only when the answer is the very same realpath.
         if job.result.kind == "code" {
-            let again = try? Self.codeDirectory(job.requestedCwd ?? "", home: home, launchedBinaries: launchedBinaries())
+            let again = try? checkedCodeDirectory(job.requestedCwd ?? "")
             guard let again, again == job.result.cwd else {
                 job.result.message = "cwd changed or is no longer allowed since the job was queued; job not started"
                 finishLocked(job, status: nil); lock.unlock(); return

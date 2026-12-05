@@ -51,28 +51,31 @@ enum FloatShell {
         return firstDirectory(home: NSHomeDirectory(), containing: { FileManager.default.isExecutableFile(atPath: $0) })
     }
 
-    private static var cachedLoginPath: String?
+    /// The login-shell PATH. Used only by the exec code-job launcher-folder check
+    /// (`FloatClientJobs.launcherSearchPath`), which refuses code jobs while it is unknown.
+    static let loginPath = FloatLoginPathCache(lookup: { lookupWithLoginShell().path })
 
-    /// PATH of the user's interactive login shell (what pane shells end up with), cached by `warmUp()`;
-    /// nil until that lookup has finished. Read only, never runs a shell.
-    static var loginShellPath: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return cachedLoginPath
-    }
+    /// PATH of the user's interactive login shell (what pane shells end up with), once a lookup has
+    /// succeeded; nil while unknown (not loaded yet, or the lookup failed or timed out). Never runs a shell.
+    static var loginShellPath: String? { loginPath.path }
 
-    /// Call once at launch (off main). Asks an interactive login shell once for its PATH (kept for the exec
-    /// job launcher check) and, when no fixed folder holds claude, for the claude folder.
+    /// Starts a new login-shell PATH lookup in the background unless one is running or the PATH is known.
+    static func refreshLoginPathIfNeeded() { loginPath.refreshIfNeeded() }
+
+    /// Off main. Asks an interactive login shell for its PATH (for the exec code-job launcher check) and,
+    /// when no fixed folder holds claude, for the claude folder. Runs at launch and on onboarding re-checks.
     static func warmUp() {
+        loginPath.beginExternalLookup()
         DispatchQueue.global(qos: .utility).async {
             let lookup = lookupWithLoginShell()
             let found = firstDirectory(home: NSHomeDirectory(), containing: { FileManager.default.isExecutableFile(atPath: $0) })
                 ?? lookup.directory
             lock.lock()
             cachedDirectory = found
-            if let path = lookup.path { cachedLoginPath = path }
             lock.unlock()
+            loginPath.record(lookup.path)
             logger.notice("claude directory: \(found ?? "not found", privacy: .public)")
+            if lookup.path == nil { logger.error("login shell PATH lookup failed or timed out; code jobs refused until it succeeds") }
         }
     }
 
@@ -124,6 +127,75 @@ enum FloatShell {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         killer.cancel()
-        return parseLoginShellOutput(String(decoding: data, as: UTF8.self))
+        return loginLookupResult(output: String(decoding: data, as: UTF8.self),
+                                 timedOut: process.terminationReason == .uncaughtSignal)
+    }
+
+    /// Pure: the lookup answer. A shell stopped by a signal (the timeout) never yields a PATH, since its
+    /// output may be cut short; its claude folder answer is still used.
+    static func loginLookupResult(output: String, timedOut: Bool) -> (directory: String?, path: String?) {
+        let parsed = parseLoginShellOutput(output)
+        return (parsed.directory, timedOut ? nil : parsed.path)
+    }
+}
+
+/// The login-shell PATH, fail-closed: `path` is nil until a lookup succeeds. A failed or timed-out lookup
+/// leaves it unknown and can be retried (`refreshIfNeeded`); a known PATH is kept and not looked up again.
+final class FloatLoginPathCache: @unchecked Sendable {
+    enum State: Equatable { case unknown, loading, loaded(String), failed }
+
+    private let lock = NSLock()
+    private var current: State = .unknown
+    private let lookup: @Sendable () -> String?
+    private let run: @Sendable (@escaping @Sendable () -> Void) -> Void
+
+    init(lookup: @escaping @Sendable () -> String?,
+         run: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void = {
+             DispatchQueue.global(qos: .utility).async(execute: $0)
+         }) {
+        self.lookup = lookup
+        self.run = run
+    }
+
+    var state: State { lock.lock(); defer { lock.unlock() }; return current }
+
+    var path: String? {
+        guard case .loaded(let path) = state else { return nil }
+        return path
+    }
+
+    /// Starts a lookup when the PATH is unknown or the last lookup failed; false when one is running or
+    /// the PATH is already known.
+    @discardableResult func refreshIfNeeded() -> Bool {
+        lock.lock()
+        switch current {
+        case .loading, .loaded:
+            lock.unlock()
+            return false
+        case .unknown, .failed:
+            current = .loading
+            lock.unlock()
+        }
+        run { [self] in record(lookup()) }
+        return true
+    }
+
+    /// A lookup started elsewhere (`FloatShell.warmUp`) is running; it reports through `record`.
+    func beginExternalLookup() {
+        lock.lock(); defer { lock.unlock() }
+        if case .loaded = current { return }
+        current = .loading
+    }
+
+    /// A lookup answer: a non-empty PATH is kept; nil or empty marks a failure unless a PATH is already known.
+    func record(_ path: String?) {
+        lock.lock(); defer { lock.unlock() }
+        if let path, !path.isEmpty {
+            current = .loaded(path)
+        } else if case .loaded = current {
+            return
+        } else {
+            current = .failed
+        }
     }
 }
