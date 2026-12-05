@@ -90,6 +90,17 @@ def test_apply_merges_into_premise_and_timeline_and_hides_sources_but_not_owner_
     assert log["applied_ts"] and set(json.loads(log["changed"])) == {a, b, chat, res}
 
 
+def test_apply_merge_keeps_the_exec_job_label():
+    c = store.connect(":memory:")
+    a, b, chat, owner = seed(c)
+    c.execute("UPDATE memories SET from_role=? WHERE id=?", ("exec-job:api:app-1", b))
+    pid = dream_session.prepare(c, "appa", now=NOW)["packet"]
+    out = apply_(c, "appa", merge_reply(pid, [a, b]), now=NOW)
+    assert out["ok"] and len(out["merged"]) == 1
+    res = out["merged"][0]["result"]
+    assert c.execute("SELECT from_role FROM memories WHERE id=?", (res,)).fetchone()[0] == "exec-job:api:app-1"
+
+
 def test_apply_rejects_ids_not_in_the_packet():
     c = store.connect(":memory:")
     a, b, chat, owner = seed(c)

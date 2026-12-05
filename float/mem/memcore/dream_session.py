@@ -712,7 +712,7 @@ def _apply_merge(conn, ad, scope: str, pid: int, n: int, g: dict, allowed: set, 
     tags = list(dict.fromkeys(t for r in src_rows for t in _tags(r)))[:MAX_TAGS]
     newest = max(src_rows, key=lambda r: dream.ts_epoch(r["ts"]))
     result = ad.add(scope=scope, source="dream:s%d:%d" % (pid, n), text=text, ts=newest["ts"], tags=tags,
-                    replace_source=False)
+                    replace_source=False, from_role=dream.merged_from_role(src_rows))
     hidden, visible = [], []
     for i, r in rows.items():
         if stays_visible(r, text, tags):

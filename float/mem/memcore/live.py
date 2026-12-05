@@ -28,8 +28,23 @@ def bundle_source_role(events) -> Optional[str]:
     return next((e.speaker for e in events if is_exec_job_speaker(e.speaker)), None)
 
 
+def _key_source_state(key: str) -> str:
+    return "exec-job-source:" + key
+
+
+def key_source_role(conn, key: str) -> Optional[str]:
+    """The exec-job speaker ever fed under this bundle key (kept across flushes), else None."""
+    row = conn.execute("SELECT value FROM ingest_state WHERE key=?", (_key_source_state(key),)).fetchone()
+    return row[0] if row and is_exec_job_speaker(row[0]) else None
+
+
 def feed(conn, key: str, speaker: str, text: str, ts: Optional[float] = None, channel: str = "",
          ref: str = "", commit: bool = True) -> None:
+    if is_exec_job_speaker(speaker):
+        # the job's reply may close in a later bundle than its prompt; the key keeps the first exec-job label
+        conn.execute("INSERT OR IGNORE INTO ingest_state (key, value) VALUES (?, ?)", (_key_source_state(key), speaker))
+        if commit:
+            conn.commit()
     body = redact(text or "").strip()
     if not body:
         return
@@ -58,6 +73,7 @@ def flush(conn, *, scope_of: Callable[[str], str], label: Callable[[str], str], 
         closed.extend(bundler.flush(now))
         done_ids: List[int] = []
         items = []
+        key_role = key_source_role(conn, k)
         for b in closed:
             owner_text = "\n".join(e.text for e in b.owner_events) or b.events[0].text
             # pending_events ids restart at 1 once the table empties, so "<key>:<first row id>" alone came back
@@ -68,8 +84,9 @@ def flush(conn, *, scope_of: Callable[[str], str], label: Callable[[str], str], 
                 scope=scope_of(k), source="live:%s:%d:%d" % (k, row_id[id(first)], int((first.ts or now) * 1000)),
                 text=b.render(label), kind=store.classify(owner_text), ts=ingest._iso(b.first_ts or now),
                 project=infer_project(owner_text), replace_source=False,
-                # exec-job bundles keep their real source, so recall never presents them as owner/controller words
-                from_role=bundle_source_role(b.events),
+                # exec-job bundles keep their real source, so recall never presents them as owner/controller words;
+                # every bundle under a key that ever carried an exec-job speaker keeps that label
+                from_role=bundle_source_role(b.events) or key_role,
                 # verified owner words: transcript lines a person typed (feed_transcript, owner channel only)
                 owner_words=[e.text for e in b.owner_events if e.channel == "transcript"]))
             done_ids.extend(row_id[id(e)] for e in b.events)

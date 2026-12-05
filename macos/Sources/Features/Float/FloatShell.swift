@@ -74,11 +74,15 @@ enum FloatShell {
     /// resolve against the current folder), and the user-writable `~/.local/bin` only last.
     static func firstClientDirectory(_ executable: String, home: String, path: String,
                                      isExecutable: (String) -> Bool) -> String? {
+        clientSearchDirectories(home: home, path: path).first { isExecutable($0 + "/" + executable) }
+    }
+
+    /// Pure: every folder `firstClientDirectory` searches, in search order.
+    static func clientSearchDirectories(home: String, path: String) -> [String] {
         let local = home + "/.local/bin"
-        let directories = ["/opt/homebrew/bin", "/usr/local/bin"]
+        return ["/opt/homebrew/bin", "/usr/local/bin"]
             + path.components(separatedBy: ":").filter { $0.hasPrefix("/") && $0 != local && $0 != local + "/" }
             + [local]
-        return directories.first { isExecutable($0 + "/" + executable) }
     }
 
     private static func lookupWithLoginShell() -> String? {

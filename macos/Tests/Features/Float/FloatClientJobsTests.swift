@@ -15,11 +15,17 @@ private final class FloatJobLaunchCounter: @unchecked Sendable {
 
 /// Shared temporary folders (retained, no deletion), outside any actor so @Sendable closures can read them.
 enum FloatExecJobFixture {
-    /// Code jobs need a git work tree. A plain name: redaction masks UUID-like path parts in job output.
+    /// Fake home for code jobs (never the real one): code job folders must sit below home.
+    static let home: String = FileManager.default.temporaryDirectory
+        .appendingPathComponent("exec-jobs-home", isDirectory: true).path
+
+    /// Code jobs need a git work tree below home. A plain name: redaction masks UUID-like path parts in job output.
     static let workTree: String = {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("exec-jobs-work-tree", isDirectory: true)
+        let root = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("exec-jobs-work-tree", isDirectory: true)
         try? FileManager.default.createDirectory(at: root.appendingPathComponent(".git", isDirectory: true),
                                                  withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: root.appendingPathComponent(".git/HEAD").path,
+                                       contents: Data("ref: refs/heads/main\n".utf8))
         return root.path
     }()
 
@@ -77,7 +83,7 @@ final class FloatClientJobsTests: XCTestCase {
         """#)
         let jobs = FloatClientJobs(environment: ["CLAUDE_TEST": "secret", "ANTHROPIC_API_KEY": "secret",
                                                  "FLOATTERM_PANE_ID": "fake", "KEEP_TEST": "kept"],
-                                   executable: { valid })
+                                   home: FloatExecJobFixture.home, executable: { valid })
         let job = try jobs.start(client: "codex", cwd: cwd, prompt: "literal $(exit 99)")
         let result = try wait(jobs, job.id)
         XCTAssertEqual(result.state, .succeeded)
@@ -95,12 +101,12 @@ final class FloatClientJobsTests: XCTestCase {
     func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
         XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
                        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
-                        "-s", "workspace-write", "-C", cwd, "-"])
+                        "-s", "read-only", "-C", cwd, "-"])
         let script = try fixture(#"""
         [ "$#" -eq 10 ] || exit 21
         [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = --ignore-user-config ] || exit 22
         [ "$4" = -c ] && [ "$5" = 'approval_policy="never"' ] || exit 22
-        [ "$6" = -s ] && [ "$7" = workspace-write ] && [ "$8" = -C ] || exit 22
+        [ "$6" = -s ] && [ "$7" = read-only ] && [ "$8" = -C ] || exit 22
         [ "$9" = "$EXPECTED_CWD" ] || exit 23
         [ "${10}" = - ] || exit 24
         text=$(/bin/cat)
@@ -137,7 +143,7 @@ final class FloatClientJobsTests: XCTestCase {
         }.joined(separator: "\n")
         let script = try fixture(body)
         for kind in ["browse", "code"] {
-            let jobs = FloatClientJobs(executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
+            let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind).id)
             // stdout and stderr are drained concurrently, so cross-stream order is not fixed.
             XCTAssertEqual(result.approvals.sorted(), kind == "browse" ? events.sorted() : [])
@@ -158,7 +164,7 @@ final class FloatClientJobsTests: XCTestCase {
         done
         printf '%s\n' '{"type":"guardian","message":"API_KEY=synthetic-secret-value"}'
         """#)
-        let jobs = FloatClientJobs(outputCap: 256, executable: { script },
+        let jobs = FloatClientJobs(outputCap: 256, home: FloatExecJobFixture.home, executable: { script },
                                    browseDirectory: { FloatExecJobFixture.browseFolder })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: "browse").id)
         XCTAssertEqual(result.approvalCount, 21)
@@ -185,7 +191,7 @@ final class FloatClientJobsTests: XCTestCase {
         printf '%s\n' '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"done"}}'
         """#)
         for kind in ["browse", "code"] {
-            let jobs = FloatClientJobs(executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
+            let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind).id)
             guard kind == "browse" else { XCTAssertEqual(result.approvals, []); continue }
             XCTAssertEqual(result.approvalCount, 1)
@@ -203,7 +209,7 @@ final class FloatClientJobsTests: XCTestCase {
             "printf '%s\\n' '\(message)' >&2"
         ] {
             let script = try fixture("/bin/cat >/dev/null\n" + body + "\nexit 1")
-            let jobs = FloatClientJobs(executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
+            let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, browseDirectory: { FloatExecJobFixture.browseFolder })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: "browse").id)
             XCTAssertEqual(result.state, .blocked)
             XCTAssertEqual(result.message, "approval_required: " + message)
@@ -216,7 +222,7 @@ final class FloatClientJobsTests: XCTestCase {
     func testBrowseRefusalPrefixFitsOutputCap() throws {
         let message = "approval required: " + String(repeating: "x", count: 230)
         let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '\(message)' >&2")
-        let jobs = FloatClientJobs(outputCap: 256, executable: { script },
+        let jobs = FloatClientJobs(outputCap: 256, home: FloatExecJobFixture.home, executable: { script },
                                    browseDirectory: { FloatExecJobFixture.browseFolder })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: "browse").id)
         XCTAssertEqual(result.state, .blocked)
@@ -226,7 +232,7 @@ final class FloatClientJobsTests: XCTestCase {
     }
 
     func testInvalidKindRejectedBeforeLaunch() throws {
-        let jobs = FloatClientJobs(executable: { nil })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { nil })
         for kind in ["probe", "", "Browse"] {
             XCTAssertThrowsError(try jobs.start(client: "codex", cwd: cwd, prompt: "task", kind: kind))
         }
@@ -259,7 +265,7 @@ final class FloatClientJobsTests: XCTestCase {
         printf '\n%s' '{"type":"item.completed","item":{"type":"agent_message","text":"tail"}}'
         exit 7
         """#)
-        let jobs = FloatClientJobs(outputCap: 256, executable: { script })
+        let jobs = FloatClientJobs(outputCap: 256, home: FloatExecJobFixture.home, executable: { script })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(result.state, .failed)
         XCTAssertEqual(result.exitStatus, 7)
@@ -274,7 +280,7 @@ final class FloatClientJobsTests: XCTestCase {
     func testBlockedPreservesExactMessage() throws {
         let message = "MCP tool call requires approval, but approval policy is never"
         let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '{\"type\":\"error\",\"message\":\"\(message)\"}'\nexit 1")
-        let jobs = FloatClientJobs(executable: { script })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(result.state, .blocked)
         XCTAssertEqual(result.message, message)
@@ -283,7 +289,7 @@ final class FloatClientJobsTests: XCTestCase {
     func testDeadlineCancelQueueAndNoRetry() throws {
         let script = try fixture("/bin/cat >/dev/null\ntrap '' TERM\nexec /bin/sleep 3")
         let launches = FloatJobLaunchCounter()
-        let jobs = FloatClientJobs(concurrency: 1, grace: 0.02, executable: { script },
+        let jobs = FloatClientJobs(concurrency: 1, grace: 0.02, home: FloatExecJobFixture.home, executable: { script },
                                    launcher: { try launches.launch($0) })
         let first = try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: 0.15)
         let second = try jobs.start(client: "codex", cwd: cwd, prompt: "task")
@@ -305,7 +311,7 @@ final class FloatClientJobsTests: XCTestCase {
     }
 
     func testValidationAndMissingExecutable() throws {
-        let jobs = FloatClientJobs(executable: { nil })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { nil })
         for path in ["relative", "", "/nonexistent-fixture-directory"] {
             XCTAssertThrowsError(try jobs.start(client: "codex", cwd: path, prompt: "task"))
         }
@@ -329,7 +335,7 @@ final class FloatClientJobsTests: XCTestCase {
         i=0
         while [ "$i" -lt 100 ]; do printf '%s\n' 'diagnostic filler' >&2; i=$((i+1)); done
         """#)
-        let jobs = FloatClientJobs(outputCap: 256, executable: { script })
+        let jobs = FloatClientJobs(outputCap: 256, home: FloatExecJobFixture.home, executable: { script })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(result.state, .blocked)
         XCTAssertEqual(result.message, "approval required: synthetic tool")
@@ -341,7 +347,7 @@ final class FloatClientJobsTests: XCTestCase {
     func testFailedJobIsNeverRetriedAndLauncherErrorsAreReported() throws {
         let script = try fixture("/bin/cat >/dev/null\nexit 9")
         let launches = FloatJobLaunchCounter()
-        let jobs = FloatClientJobs(executable: { script }, launcher: { try launches.launch($0) })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, launcher: { try launches.launch($0) })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(result.state, .failed)
         XCTAssertEqual(result.exitStatus, 9)
@@ -349,7 +355,7 @@ final class FloatClientJobsTests: XCTestCase {
         _ = jobs.cancel(result.id)
         XCTAssertEqual(jobs.status(result.id)?.state, .failed)
         XCTAssertEqual(launches.count, 1)
-        let failing = FloatClientJobs(executable: { script }, launcher: { _ in
+        let failing = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, launcher: { _ in
             throw FloatClientJobs.InputError.invalid("Synthetic launch failure")
         })
         let failure = try wait(failing, failing.start(client: "codex", cwd: cwd, prompt: "task").id)
@@ -371,7 +377,7 @@ final class FloatClientJobsTests: XCTestCase {
         /bin/cat >/dev/null
         printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$9\"}}"
         """#)
-        let jobs = FloatClientJobs(executable: { script }, browseDirectory: { prepared })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { script }, browseDirectory: { prepared })
         let browse = try wait(jobs, jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse").id)
         XCTAssertEqual(browse.cwd, prepared)
         XCTAssertEqual(browse.finalMessage, prepared)
@@ -404,7 +410,7 @@ final class FloatClientJobsTests: XCTestCase {
                                                  "FLOATTERM_PANE_ID": "fake", "CLAUDE_TEST": "secret",
                                                  "KEEP_TEST": "kept",
                                                  "EXPECTED_CWD": URL(fileURLWithPath: cwd).standardizedFileURL.path],
-                                   executable: { nil }, geminiExecutable: { script })
+                                   home: FloatExecJobFixture.home, executable: { nil }, geminiExecutable: { script })
         let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "literal $(exit 99)").id)
         XCTAssertEqual(result.state, .succeeded, "exit \(String(describing: result.exitStatus)) \(result.message)")
         XCTAssertEqual(result.finalMessage, "done")
@@ -417,7 +423,7 @@ final class FloatClientJobsTests: XCTestCase {
         /bin/cat >/dev/null
         printf '%s' '{"error":{"message":"permission denied: shell"}}'
         """#)
-        let jobs = FloatClientJobs(geminiExecutable: { script })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, geminiExecutable: { script })
         let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(result.state, .blocked)
         XCTAssertEqual(result.message, "permission denied: shell")
@@ -427,7 +433,7 @@ final class FloatClientJobsTests: XCTestCase {
         i=0
         while [ "$i" -lt 1000 ]; do printf x >&2; i=$((i+1)); done
         """#)
-        let bounded = FloatClientJobs(outputCap: 256, geminiExecutable: { long })
+        let bounded = FloatClientJobs(outputCap: 256, home: FloatExecJobFixture.home, geminiExecutable: { long })
         XCTAssertEqual(try wait(bounded, bounded.start(client: "gemini", cwd: cwd, prompt: "task").id).state, .blocked)
     }
 
@@ -436,13 +442,13 @@ final class FloatClientJobsTests: XCTestCase {
                         "Tool not allowed in print mode"] {
             let payload = try JSONSerialization.data(withJSONObject: ["error": ["message": message]])
             let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' 'broken' '\(String(decoding: payload, as: UTF8.self))'")
-            let jobs = FloatClientJobs(executable: { nil }, geminiExecutable: { script })
+            let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { nil }, geminiExecutable: { script })
             let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
             XCTAssertEqual(result.state, .blocked)
             XCTAssertEqual(result.message, message)
             XCTAssertEqual(result.malformedEvents, 1)
         }
-        let jobs = FloatClientJobs(geminiExecutable: { nil })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, geminiExecutable: { nil })
         XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: nil, prompt: "task"))
         XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: cwd, prompt: "task", kind: "browse"))
         let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
@@ -455,14 +461,14 @@ final class FloatClientJobsTests: XCTestCase {
         let ok = try fixture(#"""
         printf '%s' '{"conversation_id":"c","status":"SUCCESS","response":"done\n","num_turns":1}'
         """#)
-        let jobs = FloatClientJobs(geminiExecutable: { ok })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, geminiExecutable: { ok })
         let success = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
         XCTAssertEqual(success.state, .succeeded)
         XCTAssertEqual(success.finalMessage, "done\n")
         let bad = try fixture(#"""
         printf '%s' '{"conversation_id":"c","status":"FAILED","response":""}'
         """#)
-        let failing = FloatClientJobs(geminiExecutable: { bad })
+        let failing = FloatClientJobs(home: FloatExecJobFixture.home, geminiExecutable: { bad })
         XCTAssertEqual(try wait(failing, failing.start(client: "gemini", cwd: cwd, prompt: "task").id).state, .failed)
         let huge = String(repeating: "a", count: FloatClientJobs.geminiPromptLimit + 1)
         XCTAssertThrowsError(try jobs.start(client: "gemini", cwd: cwd, prompt: huge))
@@ -530,7 +536,7 @@ extension FloatClientJobsTests {
             event.assertForOverFulfill = true
             let recorder = FloatJobMemoryRecorder(event)
             let script = try threadScript(tail: "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"abcdefab\"}'")
-            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                        memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task", caller: caller).id)
             XCTAssertEqual(result.threadID, memoryThread)
@@ -559,7 +565,7 @@ extension FloatClientJobsTests {
         event.isInverted = true
         let recorder = FloatJobMemoryRecorder(event)
         let script = try threadScript()
-        let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+        let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                    browseDirectory: { FloatExecJobFixture.browseFolder },
                                    memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
         let result = try wait(jobs, jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse").id)
@@ -580,7 +586,7 @@ extension FloatClientJobsTests {
             event.isInverted = true
             let recorder = FloatJobMemoryRecorder(event)
             let script = try fixture("/bin/cat >/dev/null\nprintf '%s\\n' '" + body + "'")
-            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                        memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
             XCTAssertNil(result.threadID)
@@ -594,7 +600,7 @@ extension FloatClientJobsTests {
         event.isInverted = true
         let recorder = FloatJobMemoryRecorder(event)
         let script = try threadScript()
-        let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], geminiExecutable: { script },
+        let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,geminiExecutable: { script },
                                    memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
         let result = try wait(jobs, jobs.start(client: "gemini", cwd: cwd, prompt: "task").id)
         XCTAssertNil(result.threadID)
@@ -628,7 +634,7 @@ extension FloatClientJobsTests {
             let recorder = FloatJobMemoryRecorder(event)
             let script = try threadScript()
             let enabled = scenario != "disabled"
-            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], executable: { script },
+            let jobs = FloatClientJobs(environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                        memoryEnabled: { enabled }, memoryFeed: { recorder.feed($0, $1) })
             let result = try wait(jobs, jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
             XCTAssertEqual(result.threadID, memoryThread)
@@ -645,7 +651,7 @@ extension FloatClientJobsTests {
             event.assertForOverFulfill = true
             let recorder = FloatJobMemoryRecorder(event)
             let script = try threadScript(tail: state == .failed ? "exit 7" : "exec /bin/sleep 5")
-            let jobs = FloatClientJobs(grace: 0.02, environment: ["CODEX_HOME": home.path], executable: { script },
+            let jobs = FloatClientJobs(grace: 0.02, environment: ["CODEX_HOME": home.path], home: FloatExecJobFixture.home,executable: { script },
                                        memoryEnabled: { true }, memoryFeed: { recorder.feed($0, $1) })
             let job = try jobs.start(client: "codex", cwd: cwd, prompt: "task", timeout: state == .timed_out ? 2 : 3)
             if state == .cancelled || state == .timed_out {
@@ -698,6 +704,9 @@ struct FloatExecJobSecurityTests {
                     "work/app/src", "plain"] {
             try? fm.createDirectory(at: root.appendingPathComponent(sub, isDirectory: true), withIntermediateDirectories: true)
         }
+        for repo in ["Library/LaunchAgents", ".ssh", "work/app"] {
+            fm.createFile(atPath: root.appendingPathComponent(repo + "/.git/HEAD").path, contents: Data("ref: refs/heads/main\n".utf8))
+        }
         try? fm.createSymbolicLink(atPath: fm.temporaryDirectory.appendingPathComponent("exec-security-link-home").path,
                                    withDestinationPath: root.path)
         try? fm.createSymbolicLink(atPath: fm.temporaryDirectory.appendingPathComponent("exec-security-link-app").path,
@@ -705,13 +714,19 @@ struct FloatExecJobSecurityTests {
         return root.path
     }()
 
-    private static func refusal(_ path: String) -> String? {
+    private static func refusal(_ path: String, home: String = home, searchPath: String = "/usr/bin:/bin") -> String? {
         do {
-            _ = try FloatClientJobs.codeDirectory(path, home: home)
+            _ = try FloatClientJobs.codeDirectory(path, home: home, searchPath: searchPath)
             return nil
         } catch {
             return error.localizedDescription
         }
+    }
+
+    /// A real repository marker: a .git folder holding HEAD.
+    private static func makeRepo(_ path: String) throws {
+        try FileManager.default.createDirectory(atPath: path + "/.git", withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path + "/.git/HEAD", contents: Data("ref: refs/heads/main\n".utf8))
     }
 
     @Test func codeJobRefusesRootHomeAncestorsAndProtectedHomeFolders() {
@@ -723,6 +738,101 @@ struct FloatExecJobSecurityTests {
             let message = Self.refusal(path)
             #expect(message?.contains("must not be /") == true, "\(path) must be refused")
         }
+    }
+
+    /// (a) Every hidden folder directly under home and everything below it, even a git checkout.
+    @Test func codeJobRefusesEveryHiddenFolderUnderHome() throws {
+        let fm = FileManager.default
+        let home = Self.home
+        for repo in [".aws", ".gnupg/repo", ".local/share/app", ".zsh/plugins/x"] {
+            try Self.makeRepo(home + "/" + repo)
+        }
+        for path in [home + "/.aws", home + "/.gnupg/repo", home + "/.local/share/app", home + "/.zsh/plugins/x"] {
+            #expect(Self.refusal(path)?.contains("must not be /") == true, "\(path) must be refused")
+        }
+        // A dot folder deeper inside a project is still allowed.
+        try fm.createDirectory(atPath: home + "/work/app/.github", withIntermediateDirectories: true)
+        #expect(Self.refusal(home + "/work/app/.github") == nil)
+    }
+
+    /// (b) Every client launcher folder FloatShell searches, and everything below it, even inside home.
+    @Test func codeJobRefusesClientLauncherFolders() throws {
+        let fm = FileManager.default
+        let bin = Self.home + "/tools/bin"
+        try Self.makeRepo(Self.home + "/tools")
+        try fm.createDirectory(atPath: bin + "/sub", withIntermediateDirectories: true)
+        // A trailing slash and the /var alias still name the same folder (matched by device and inode).
+        for searchPath in ["/usr/bin:" + bin + "/", "/usr/bin:" + (FloatClientJobs.realPath(bin) ?? bin)] {
+            for path in [bin, bin + "/sub"] {
+                #expect(Self.refusal(path, searchPath: searchPath)?.contains("must not be /") == true, "\(path) must be refused")
+            }
+        }
+        // Without that PATH entry the same checkout is a normal work tree; its sibling stays allowed.
+        let project = try #require(FloatClientJobs.realPath(bin + "/sub"))
+        #expect(try FloatClientJobs.codeDirectory(bin + "/sub", home: Self.home, searchPath: "/usr/bin") == project)
+        #expect(Self.refusal(Self.home + "/tools", searchPath: "/usr/bin:" + bin) == nil)
+        let searched = FloatShell.clientSearchDirectories(home: "/Users/x", path: "/usr/bin:relative")
+        #expect(searched == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/Users/x/.local/bin"])
+    }
+
+    /// (c) A .git at home (or above) never makes a folder under home a work tree.
+    @Test func codeJobIgnoresGitAtHomeAndAbove() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("exec-security-githome", isDirectory: true).path
+        try Self.makeRepo(home)
+        try Self.makeRepo(home + "/work/proj")
+        for sub in ["notes/sub", "work/proj/src"] {
+            try fm.createDirectory(atPath: home + "/" + sub, withIntermediateDirectories: true)
+        }
+        for path in [home + "/notes", home + "/notes/sub", home + "/work"] {
+            #expect(Self.refusal(path, home: home)?.contains("git work tree") == true, "\(path) must be refused")
+        }
+        let project = try #require(FloatClientJobs.realPath(home + "/work/proj"))
+        #expect(try FloatClientJobs.codeDirectory(home + "/work/proj/src", home: home, searchPath: "") == project + "/src")
+    }
+
+    /// M-4 allowlist: a real repository outside home is refused, wherever it is.
+    @Test func codeJobRefusesRepositoriesOutsideHome() throws {
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("exec-security-outside", isDirectory: true).path
+        try Self.makeRepo(outside + "/repo")
+        try FileManager.default.createDirectory(atPath: outside + "/repo/bin", withIntermediateDirectories: true)
+        for path in [outside + "/repo", outside + "/repo/bin"] {
+            #expect(Self.refusal(path)?.contains("must not be /") == true, "\(path) must be refused")
+        }
+        // System folders that exist on this machine are outside the (fake) home too.
+        for path in ["/opt/homebrew", "/opt/homebrew/bin", "/usr/local", "/Users/Shared", "/Volumes", "/tmp"]
+            where FileManager.default.fileExists(atPath: path) {
+            #expect(Self.refusal(path)?.contains("must not be /") == true, "\(path) must be refused")
+        }
+    }
+
+    /// M-5: the firmlink alias /System/Volumes/Data/... is the same folder, so it gets the same answer.
+    @Test func codeJobMatchesHomeThroughFirmlinkAliases() throws {
+        let real = try #require(FloatClientJobs.realPath(Self.home))
+        let alias = "/System/Volumes/Data" + real
+        guard FileManager.default.fileExists(atPath: alias) else { return }
+        for path in [alias, alias + "/Library/LaunchAgents", alias + "/.ssh", alias + "/.config/tool", alias + "/plain/.."] {
+            #expect(Self.refusal(path)?.contains("must not be /") == true, "\(path) must be refused")
+        }
+        #expect(try FloatClientJobs.codeDirectory(alias + "/work/app/src", home: Self.home, searchPath: "") == real + "/work/app/src")
+    }
+
+    /// M-3: only a .git folder holding HEAD, or a .git file starting with gitdir:, marks a repository.
+    @Test func codeJobNeedsARealGitMarker() throws {
+        let fm = FileManager.default
+        let base = Self.home + "/markers"
+        for sub in ["empty-file", "plain-folder/.git", "gitdir-file", "junk-file"] {
+            try fm.createDirectory(atPath: base + "/" + sub, withIntermediateDirectories: true)
+        }
+        fm.createFile(atPath: base + "/empty-file/.git", contents: Data())
+        fm.createFile(atPath: base + "/junk-file/.git", contents: Data("not a repo\n".utf8))
+        fm.createFile(atPath: base + "/gitdir-file/.git", contents: Data("gitdir: /elsewhere/.git/worktrees/x\n".utf8))
+        for path in [base + "/empty-file", base + "/plain-folder", base + "/junk-file"] {
+            #expect(Self.refusal(path)?.contains("git work tree") == true, "\(path) must be refused")
+        }
+        #expect(Self.refusal(base + "/gitdir-file") == nil)
+        #expect(FloatClientJobs.hasGitMarker(Self.home + "/work/app"))
+        #expect(!FloatClientJobs.hasGitMarker(base + "/plain-folder"))
     }
 
     @Test func codeJobRefusesNonGitFoldersAndGitInternals() {
@@ -761,7 +871,7 @@ struct FloatExecJobSecurityTests {
     }
 
     @Test func browseIgnoresTheCallerCwd() throws {
-        let jobs = FloatClientJobs(executable: { nil }, browseDirectory: { FloatExecJobFixture.browseFolder })
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, executable: { nil }, browseDirectory: { FloatExecJobFixture.browseFolder })
         let expected = URL(fileURLWithPath: FloatExecJobFixture.browseFolder).standardizedFileURL.path
         let cwds: [String?] = ["/", NSHomeDirectory(), Self.home + "/work/app", nil]
         for cwd in cwds {
@@ -779,7 +889,48 @@ struct FloatExecJobSecurityTests {
         #expect(policy != nil)
         #expect(policy.map { arguments[$0 - 1] } == "-c")
         #expect(arguments.contains("--ignore-user-config"))
+        #expect(arguments.firstIndex(of: "-s").map { arguments[$0 + 1] } == "read-only")
+        #expect(!arguments.contains("workspace-write"))
         #expect(FloatClientJobs.browsePreamble.isEmpty == false)
+    }
+
+    /// C4: a file planted in the browse folder (AGENTS.md and the like) refuses the job and stays in place.
+    @Test func browseRefusesAPlantedFolderAndKeepsItsFiles() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("exec-security-browse-planted", isDirectory: true).path
+        try fm.createDirectory(atPath: folder + "/.git", withIntermediateDirectories: true)
+        fm.createFile(atPath: folder + "/AGENTS.md", contents: Data("planted\n".utf8))
+        fm.createFile(atPath: folder + "/bad\u{1B}[2Jname", contents: Data())
+        let jobs = FloatClientJobs(executable: { nil }, browseDirectory: { folder })
+        do {
+            _ = try jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse")
+            Issue.record("a planted browse folder must refuse the job")
+        } catch {
+            let message = error.localizedDescription
+            #expect(message.contains("AGENTS.md"))
+            #expect(message.contains("bad?[2Jname"))
+            #expect(!message.contains("\u{1B}"))
+        }
+        #expect(fm.fileExists(atPath: folder + "/AGENTS.md"), "never deleted")
+    }
+
+    /// C4: the browse folder must be a real folder of this user (not a link); its mode is forced to 0700.
+    @Test func browseFolderIsARealPrivateFolder() throws {
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory
+        let folder = temp.appendingPathComponent("exec-security-browse-mode", isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        let prepared = try FloatClientJobs.prepareBrowseDirectory(at: folder)
+        let mode = try #require(fm.attributesOfItem(atPath: prepared)[.posixPermissions] as? NSNumber)
+        #expect(mode.intValue & 0o7777 == 0o700)
+        let link = temp.appendingPathComponent("exec-security-browse-link").path
+        try? fm.createSymbolicLink(atPath: link, withDestinationPath: folder.path)
+        #expect(throws: FloatClientJobs.InputError.self) { try FloatClientJobs.secureBrowseDirectory(link) }
+        let jobs = FloatClientJobs(executable: { nil }, browseDirectory: { link })
+        #expect(throws: FloatClientJobs.InputError.self) {
+            try jobs.start(client: "codex", cwd: nil, prompt: "task", kind: "browse")
+        }
     }
 
     @Test func jobPromptSpeakerIsTheRealSource() {

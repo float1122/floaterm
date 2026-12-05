@@ -122,10 +122,11 @@ class Adapter:
     def get(self, mid: int):
         return self.conn.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
 
-    def add(self, *, scope: str, source: str, text: str, ts: str, tags: List[str], replace_source: bool) -> int:
+    def add(self, *, scope: str, source: str, text: str, ts: str, tags: List[str], replace_source: bool,
+            from_role: Optional[str] = None) -> int:
         from . import store  # FloatTerm: redaction, FTS, tag index, auto links
         return store.add(self.conn, scope=scope, source=source, text=text, ts=ts, base_tags=tags,
-                         replace_source=replace_source).id
+                         replace_source=replace_source, from_role=from_role).id
 
     def retire(self, mid: int) -> None:
         self.conn.execute("UPDATE memories SET superseded_by=0 WHERE id=?", (mid,))
@@ -136,6 +137,21 @@ class Adapter:
     def link(self, src: int, dst: int, rel: str) -> None:
         self.conn.execute("INSERT OR IGNORE INTO links(src, dst, rel, created_at) VALUES (?,?,?,?)",
                           (src, dst, rel, _now_iso()))
+
+
+def merged_from_role(rows) -> Optional[str]:
+    """Provenance for a row merged from `rows`: any exec-job label wins (a job's words never turn trusted by
+    being merged), then any other untrusted source, then the from_role every input shares, else None."""
+    from .live import is_exec_job_speaker
+    from .store import untrusted_source
+    roles = [r["from_role"] if "from_role" in r.keys() else None for r in rows]
+    job = next((x for x in roles if is_exec_job_speaker(x)), None)
+    if job:
+        return job
+    other = next((x for x in roles if untrusted_source({"from_role": x})), None)
+    if other:
+        return other
+    return roles[0] if roles and all(x == roles[0] for x in roles) else None
 
 
 # ---- model ------------------------------------------------------------------------
@@ -317,7 +333,7 @@ def run(conn, scope: str, *, apply: bool = False, complete: Callable[[str], dict
             tags = list(dict.fromkeys(t.split("/")[0] for r in src for t in json.loads(r["tags"] or "[]")))[:8]
             newest = max(src, key=lambda r: ts_epoch(r["ts"]))
             result = ad.add(scope=scope, source="dream:%d:%d" % (run_id, n), text=g["text"], ts=newest["ts"],
-                            tags=tags, replace_source=False)
+                            tags=tags, replace_source=False, from_role=merged_from_role(src))
             for i in g["ids"]:
                 ad.supersede(i, result)
                 ad.link(result, i, "replaces")
@@ -504,7 +520,7 @@ def topic_dream(conn, term: str, *, scope: str, scopes: Optional[List[str]] = No
     result = None
     if apply:
         result = ad.add(scope=scope, source="dream-topic:" + term, text=text, ts=rows[-1]["ts"], tags=[term],
-                        replace_source=True)
+                        replace_source=True, from_role=merged_from_role(rows))
         row_ids = {r["id"] for r in rows}
         covered = {i for i in (data.get("covered") or []) if isinstance(i, int) and i in row_ids}
         allowed = can_link or (lambda src_scope, dst_scope, rel: src_scope == dst_scope)

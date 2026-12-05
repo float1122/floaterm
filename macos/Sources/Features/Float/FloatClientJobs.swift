@@ -1,10 +1,12 @@
 import Foundation
 import Darwin
 import CoreFoundation
+import os
 
 /// Owns only fresh exec children; no pane identity, owner-input recording, or retries.
 final class FloatClientJobs: @unchecked Sendable {
     static let shared = FloatClientJobs()
+    private static let logger = Logger(subsystem: "do.float.term", category: "client-jobs")
     static let names: Set<String> = ["client_exec_start", "client_exec_status", "client_exec_cancel"]
     static let defaultTimeout: TimeInterval = 300
     static let geminiPromptLimit = 131_072
@@ -18,20 +20,32 @@ final class FloatClientJobs: @unchecked Sendable {
 
     """
 
-    /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model:
-    /// `approval_policy="never"` makes every action that needs approval fail (the job ends `blocked`), and
+    /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model,
+    /// and they cannot write: `-s read-only` makes the sandbox refuse every write (the model sees
+    /// "Operation not permitted" and the turn goes on), and `approval_policy="never"` means nothing is ever
+    /// escalated for approval; a refused action is reported back to the model, the job does not stop.
     /// `--ignore-user-config` keeps the user's config.toml, with every MCP server it defines (such as a
     /// logged-in browser), out of the run; auth still comes from CODEX_HOME. Never `--approve-for-me`.
-    /// Flags verified against codex-cli 0.173.0 `exec --help`.
+    /// Flags verified against codex-cli 0.173.0 (`exec --help`, and a read-only run refusing `touch`).
     static func browseArguments(cwd: String) -> [String] {
         ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
-         "-s", "workspace-write", "-C", cwd, "-"]
+         "-s", "read-only", "-C", cwd, "-"]
     }
 
+    static let codeDirectoryRefusal = "cwd must not be /, the home folder, a folder outside home "
+        + "(such as /opt/homebrew, /usr/local, /Users/Shared, another user's home or /Volumes), "
+        + "a hidden folder directly under home (~/.*), ~/Library, "
+        + "or a client launcher folder (~/.local/bin, PATH entries), or anything inside them"
+
     /// Code jobs get a workspace-write sandbox rooted at cwd, so cwd must be a project checkout and never
-    /// a folder whose files run or authenticate things later. Symlinks are resolved before every check;
-    /// the resolved path is what the job uses.
-    static func codeDirectory(_ path: String, home: String) throws -> String {
+    /// a folder whose files run or authenticate things later. Allowlist: cwd and its git repository root
+    /// sit strictly below the home folder, outside every hidden folder directly under home (~/.*) and
+    /// ~/Library, and outside every folder `FloatShell` searches for client launchers (PATH is `searchPath`).
+    /// Home and the protected folders are matched by device and inode, so aliases such as the firmlink
+    /// /System/Volumes/Data/Users/... cannot slip past a string compare. Symlinks are resolved first; the job
+    /// uses the resolved path rebuilt on the resolved home.
+    static func codeDirectory(_ path: String, home: String,
+                              searchPath: String = ProcessInfo.processInfo.environment["PATH"] ?? "") throws -> String {
         guard path.hasPrefix("/"), !path.contains("\0"), let resolved = realPath(path) else {
             throw InputError.invalid("cwd must be an existing absolute directory")
         }
@@ -39,33 +53,58 @@ final class FloatClientJobs: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: resolved, isDirectory: &directory), directory.boolValue else {
             throw InputError.invalid("cwd must be an existing absolute directory")
         }
-        let homes = Set([realPath(home), URL(fileURLWithPath: home).standardizedFileURL.path].compactMap { $0 })
-            .filter { $0 != "/" && !$0.isEmpty }
-        let protected = homes.flatMap { home in ["Library", ".config", ".codex", ".ssh"].map { home + "/" + $0 } }
-        let refused = resolved == "/"
-            || homes.contains { $0 == resolved || $0.hasPrefix(resolved + "/") }
-            || protected.contains { resolved == $0 || resolved.hasPrefix($0 + "/") }
-        guard !refused else {
-            throw InputError.invalid("cwd must not be /, the home folder or one of its ancestors, "
-                                     + "or inside ~/Library, ~/.config, ~/.codex or ~/.ssh")
+        let parts = resolved.split(separator: "/").map(String.init)
+        func prefix(_ depth: Int) -> String { "/" + parts.prefix(depth).joined(separator: "/") }
+        guard home.hasPrefix("/"), let homeID = fileID(home), let homeDepth = (0...parts.count).reversed()
+            .first(where: { fileID(prefix($0)) == homeID }), homeDepth > 0, homeDepth < parts.count else {
+            throw InputError.invalid(codeDirectoryRefusal)
         }
-        guard isInsideGitWorkTree(resolved) else {
-            throw InputError.invalid("cwd must be inside a git work tree")
+        let top = parts[homeDepth]
+        let library = fileID(home + "/Library")
+        guard !top.hasPrefix("."), top.caseInsensitiveCompare("Library") != .orderedSame,
+              library == nil || fileID(prefix(homeDepth + 1)) != library else {
+            throw InputError.invalid(codeDirectoryRefusal)
         }
-        return resolved
+        let launchers = Set(FloatShell.clientSearchDirectories(home: home, path: searchPath).compactMap(fileID))
+        guard !((homeDepth + 1)...parts.count).contains(where: { depth in
+            fileID(prefix(depth)).map { launchers.contains($0) } == true
+        }) else {
+            throw InputError.invalid(codeDirectoryRefusal)
+        }
+        // Pure file checks (no git process, so no repository config runs). The repository root is the
+        // nearest folder holding a real .git, searched from cwd up to, never including, home.
+        guard !parts[homeDepth...].contains(where: { $0.caseInsensitiveCompare(".git") == .orderedSame }),
+              ((homeDepth + 1)...parts.count).reversed().contains(where: { hasGitMarker(prefix($0)) }) else {
+            throw InputError.invalid("cwd must be inside a git work tree whose root is below the home folder")
+        }
+        return (realPath(home) ?? home) + "/" + parts[homeDepth...].joined(separator: "/")
     }
 
-    /// Pure file checks (no git process, so no repository config runs): the folder or an ancestor holds
-    /// `.git`, and the folder is not inside a `.git` directory itself.
-    static func isInsideGitWorkTree(_ resolved: String) -> Bool {
-        guard !resolved.split(separator: "/").contains(".git") else { return false }
-        var url = URL(fileURLWithPath: resolved, isDirectory: true)
-        while true {
-            if FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) { return true }
-            let parent = url.deletingLastPathComponent()
-            if parent.path == url.path || url.path == "/" { return false }
-            url = parent
+    struct FileID: Hashable {
+        let device: Int64
+        let inode: UInt64
+    }
+
+    /// Device and inode of a path (symlinks followed), or nil when it does not exist.
+    static func fileID(_ path: String) -> FileID? {
+        var info = Darwin.stat()
+        // fstatat, not stat(): in Swift `stat(...)` resolves to the struct initializer.
+        guard fstatat(AT_FDCWD, path, &info, 0) == 0 else { return nil }
+        return FileID(device: Int64(info.st_dev), inode: UInt64(info.st_ino))
+    }
+
+    /// A real repository marker in `folder`: a `.git` directory (not a link) holding HEAD, or a `.git` regular
+    /// file whose first line starts with `gitdir:` (worktrees, submodules). An empty file or folder is not one.
+    static func hasGitMarker(_ folder: String) -> Bool {
+        let git = folder + "/.git"
+        guard let type = (try? FileManager.default.attributesOfItem(atPath: git))?[.type] as? FileAttributeType else {
+            return false
         }
+        if type == .typeDirectory { return FileManager.default.fileExists(atPath: git + "/HEAD") }
+        guard type == .typeRegular, let handle = FileHandle(forReadingAtPath: git) else { return false }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 512)) ?? Data()
+        return String(decoding: head, as: UTF8.self).hasPrefix("gitdir:")
     }
 
     static func realPath(_ path: String) -> String? {
@@ -181,8 +220,10 @@ final class FloatClientJobs: @unchecked Sendable {
     /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
     /// repository, and browse work needs no code checkout. Never skips that check.
     static func prepareBrowseDirectory(at url: URL) throws -> String {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         let path = url.standardizedFileURL.path
+        try secureBrowseDirectory(path)
         guard !FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path) else { return path }
         let git = Process()
         git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -193,6 +234,32 @@ final class FloatClientJobs: @unchecked Sendable {
         git.waitUntilExit()
         guard git.terminationStatus == 0 else { throw InputError.invalid("Could not prepare the browse folder") }
         return path
+    }
+
+    /// The browse folder itself (lstat, so a link is refused) must be a directory owned by this user;
+    /// its mode is forced to 0700.
+    static func secureBrowseDirectory(_ path: String) throws {
+        var info = Darwin.stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
+            throw InputError.invalid("The browse folder must be a real folder owned by this user")
+        }
+        if info.st_mode & 0o7777 != 0o700 {
+            guard chmod(path, 0o700) == 0 else { throw InputError.invalid("Could not secure the browse folder") }
+        }
+    }
+
+    /// Names in the browse folder other than its `.git`, such as an AGENTS.md planted for the next job.
+    /// Names are shown as data: printable ASCII only, each and the list bounded.
+    static func foreignBrowseEntries(_ path: String) throws -> [String] {
+        let names = try FileManager.default.contentsOfDirectory(atPath: path).filter { $0 != ".git" }.sorted()
+        let shown: [String] = names.prefix(10).map { name in
+            var safe = ""
+            safe.unicodeScalars.append(contentsOf: name.unicodeScalars.prefix(64).map { scalar -> Unicode.Scalar in
+                scalar.value >= 0x20 && scalar.value < 0x7F ? scalar : "?"
+            })
+            return safe
+        }
+        return shown + (names.count > 10 ? ["\(names.count - 10) more"] : [])
     }
 
     static func defaultBrowseDirectory() throws -> String {
@@ -256,6 +323,15 @@ final class FloatClientJobs: @unchecked Sendable {
             guard cwd.hasPrefix("/"), !cwd.contains("\0"),
                   FileManager.default.fileExists(atPath: cwd, isDirectory: &directory), directory.boolValue else {
                 throw InputError.invalid("Could not prepare the browse folder")
+            }
+            try Self.secureBrowseDirectory(cwd)
+            // Codex reads instruction files (AGENTS.md and the like) from its cwd; the folder holds only .git.
+            // Foreign files are reported, never deleted: the job is refused until someone removes them.
+            let foreign = try Self.foreignBrowseEntries(cwd)
+            guard foreign.isEmpty else {
+                Self.logger.error("browse job refused: foreign files in browse folder: \(foreign.joined(separator: ", "), privacy: .public)")
+                throw InputError.invalid("Browse job refused: the browse folder holds files Floaterm did not put there ("
+                                         + foreign.joined(separator: ", ") + "). Remove them, then retry.")
             }
         } else {
             guard let requested else { throw InputError.invalid("cwd is required for code jobs") }

@@ -184,3 +184,37 @@ def test_total_daily_cap_counts_every_scope():
                   "VALUES (?, ?, 'm', 1, 1, 1, 0.3, 0)", (store._now_iso(), sc))
     out = dream.run(c, "controller", apply=True, daily_cap=1.0, total_cap=0.5, complete=topic_reply("x", []))
     assert not out["ok"] and "전체" in out["error"]
+
+
+def test_merged_from_role_keeps_job_provenance():
+    rows = [{"from_role": None}, {"from_role": "exec-job:api:app-1"}, {"from_role": "owner"}]
+    assert dream.merged_from_role(rows) == "exec-job:api:app-1"
+    assert dream.merged_from_role([{"from_role": "owner"}, {"from_role": "appb"}]) == "appb"
+    assert dream.merged_from_role([{"from_role": "owner"}, {"from_role": "owner"}]) == "owner"
+    assert dream.merged_from_role([{"from_role": "owner"}, {"from_role": None}]) is None
+    assert dream.merged_from_role([]) is None
+
+
+def test_dream_merge_keeps_the_exec_job_label():
+    c = db()
+    plain = store.add(c, scope="controller", source="d1", text="배포 시작 합성", ts=OLD).id
+    job = store.add(c, scope="controller", source="d2", text="배포 끝 합성 abc123", ts=OLD,
+                    from_role="exec-job:api:app-1").id
+    reply = {"drop": [], "merge": [{"ids": [plain, job], "text": "배포 끝 합성 abc123 (시작→끝)", "reason": "이어짐"}]}
+    fake = lambda prompt: {"text": json.dumps(reply, ensure_ascii=False), "input_tokens": 10, "output_tokens": 5}
+    assert dream.run(c, "controller", complete=fake, apply=True, now=NOW)["ok"]
+    new = c.execute("SELECT result_id FROM dream_log WHERE applied=1 AND action='merge'").fetchone()[0]
+    row = dict(c.execute("SELECT * FROM memories WHERE id=?", (new,)).fetchone())
+    assert row["from_role"] == "exec-job:api:app-1"
+    assert store.untrusted_source(row) == "exec-job:api:app-1"
+
+
+def test_topic_dream_keeps_the_exec_job_label():
+    c = db()
+    store.add(c, scope="controller", source="a", text="대시보드 수집 코드 커밋 3233552", ts=OLD)
+    store.add(c, scope="controller", source="j", text="대시보드 앱C 점수 표시: 서버 숫자 −10 라이브 (9761a55)", ts=OLD,
+              from_role="exec-job:controller")
+    out = dream.topic_dream(c, "대시보드", scope="controller", apply=True, now=NOW,
+                            complete=topic_reply("앱C는 대시보드 점수을 ÷2 −10으로 표시(라이브)", []))
+    row = c.execute("SELECT from_role FROM memories WHERE id=?", (out["result_id"],)).fetchone()
+    assert row["from_role"] == "exec-job:controller"

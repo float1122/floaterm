@@ -6,11 +6,23 @@ for the window. The bundle is stored as the raw conversation (the reference memo
 question/reply verbatim). No summary line: reference engines summarise with an LLM,
 which mem does not call.
 """
+import re
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional
 
 from . import config
 from .clean import Event
+
+# Every character str.splitlines() breaks on; a body may only break lines with "\n".
+_LINE_BREAKS = re.compile(r"\r\n?|[\x0b\x0c\x1c\x1d\x1e\x85  ]")
+_LINE_OPENS_LABEL = re.compile(r"(?m)^([ \t]*)\[")
+
+
+def escape_body(body: str) -> str:
+    """A body line after the first that opens with `[` would read as a new speaker turn (a forged `[오너] …`
+    inside a job's reply); it gets a backslash, `\\[오너] …`, so it stays visible but is never a label."""
+    first, sep, rest = _LINE_BREAKS.sub("\n", body).partition("\n")
+    return first + sep + _LINE_OPENS_LABEL.sub(lambda m: m.group(1) + "\\[", rest)
 
 DEFAULT_WINDOW = float(config.OWNER_DEFAULTS["bundle_window_sec"])
 # Transcript turns: a Claude reply can take many minutes after the owner's message, so an
@@ -51,7 +63,8 @@ class Bundle:
             body = e.text.strip()
             if body.startswith(tag):
                 body = body[len(tag):].strip()  # floaterm-alert already prefixes its own label
-            lines.append("%s %s" % (tag, body))
+            # the owner's own lines stay verbatim (owner-word checks compare them exactly)
+            lines.append("%s %s" % (tag, body if e.speaker == "owner" else escape_body(body)))
         return "\n".join(lines)
 
 
