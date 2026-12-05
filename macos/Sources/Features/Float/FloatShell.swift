@@ -118,17 +118,63 @@ enum FloatShell {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = ["-lic", "command -v claude; print -r -- \"\(loginPathMarker)$PATH\""]
+        process.standardError = FileHandle.nullDevice
+        guard let result = runCollectingOutput(process, timeout: lookupTimeout) else { return (nil, nil) }
+        return loginLookupResult(output: String(decoding: result.output, as: UTF8.self), timedOut: result.timedOut)
+    }
+
+    /// Runs `process` with stdout on a pipe and collects it until the process itself exits; past `timeout`
+    /// it is terminated (`timedOut` is then true). Nil when it cannot start. It waits for the process, never
+    /// for end-of-file: a daemon started from an rc file (ssh-agent, gpg-agent) inherits stdout and can hold
+    /// the pipe open forever, which used to leave the login PATH `loading` for good. The pipe is read while
+    /// the process runs, so output larger than the pipe buffer never blocks it.
+    static func runCollectingOutput(_ process: Process, timeout: TimeInterval) -> (output: Data, timedOut: Bool)? {
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return (nil, nil) }
-        let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + lookupTimeout, execute: killer)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        do { try process.run() } catch { return nil }
+        let reader = pipe.fileHandleForReading
+        defer { try? reader.close() }
+        let fd = reader.fileDescriptor
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        var output = Data()
+        let size = 16_384
+        var buffer = [UInt8](repeating: 0, count: size)
+        /// Reads what is in the pipe now; true at end-of-file.
+        func drain() -> Bool {
+            while true {
+                let count = read(fd, &buffer, size)
+                if count > 0 { output.append(buffer, count: count); continue }
+                if count < 0 && errno == EINTR { continue }
+                return count == 0
+            }
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var terminatedAt: Date?
+        var killed = false
+        var atEnd = false
+        while process.isRunning {
+            if atEnd {
+                usleep(100_000)
+            } else {
+                var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&poller, 1, 100)
+                atEnd = drain()
+            }
+            if let terminatedAt {
+                // An interactive shell may ignore SIGTERM; it must still end so the lookup can be retried.
+                if !killed && Date().timeIntervalSince(terminatedAt) >= 1 {
+                    kill(process.processIdentifier, SIGKILL)
+                    killed = true
+                }
+            } else if Date() >= deadline {
+                process.terminate()
+                terminatedAt = Date()
+            }
+        }
+        // Exited: everything it wrote is already in the pipe; whoever still holds the pipe is ignored.
+        if !atEnd { _ = drain() }
         process.waitUntilExit()
-        killer.cancel()
-        return loginLookupResult(output: String(decoding: data, as: UTF8.self),
-                                 timedOut: process.terminationReason == .uncaughtSignal)
+        return (output, process.terminationReason == .uncaughtSignal)
     }
 
     /// Pure: the lookup answer. A shell stopped by a signal (the timeout) never yields a PATH, since its

@@ -134,7 +134,9 @@ final class FloatClientJobsTests: XCTestCase {
         XCTAssertEqual(FloatClientJobs.browseArguments(cwd: cwd),
                        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
                         "-c", "default_permissions=\"floaterm_browse\"", "-c", profile, "-C", cwd, "-"])
-        XCTAssertTrue(profile.hasPrefix("permissions.floaterm_browse.filesystem={\":root\"=\"read\", "), profile)
+        XCTAssertTrue(profile.hasPrefix("permissions.floaterm_browse.filesystem={\":minimal\"=\"read\", \"/usr\"=\"read\", "),
+                      profile)
+        XCTAssertFalse(profile.contains(":root"), profile)
         let script = try fixture(#"""
         [ "$#" -eq 12 ] || exit 21
         [ "$1" = exec ] && [ "$2" = --json ] && [ "$3" = --ignore-user-config ] || exit 22
@@ -1201,33 +1203,53 @@ struct FloatExecJobSecurityTests {
         // The read-only permission profile, never -s (it would replace the profile and its denied reads).
         #expect(!arguments.contains("-s"))
         #expect(arguments.contains("default_permissions=\"floaterm_browse\""))
-        #expect(arguments.contains { $0.hasPrefix("permissions.floaterm_browse.filesystem={\":root\"=\"read\"") })
+        #expect(arguments.contains { $0.hasPrefix("permissions.floaterm_browse.filesystem={\":minimal\"=\"read\"") })
+        #expect(!arguments.contains { $0.contains(":root") })
         #expect(!arguments.contains { $0.contains("\"write\"") })
         #expect(!arguments.contains("workspace-write"))
         #expect(FloatClientJobs.browsePreamble.isEmpty == false)
     }
 
-    /// P-MED-1: the browse profile denies the whole real home folder and reopens only the browse folder (cwd);
-    /// ssh keys, the Codex auth file and the shell rc stay denied by link and realpath (a link may point
-    /// out of home, where `:root` would read it).
-    @Test func browseProfileDeniesHomeAndReopensOnlyTheBrowseFolder() throws {
+    /// MED-1 / L-6 / P-MED-1: the browse profile reads only system folders (`:minimal` plus a fixed allowlist)
+    /// and the browse folder (cwd). Home is not on the list, so nothing in it is readable, yet it is not
+    /// denied either: a deny also hides the folder's metadata and `/bin/sh` (posix `cd`) then fails with
+    /// "Not a directory" inside the browse folder. /Volumes, /Users/Shared, /private/tmp (`:minimal` opens it
+    /// read-write) and /private/var/folders are denied outright. Secrets keep their named denies, by link and
+    /// realpath (a link may point into an allowlisted folder), except a name on the path to cwd.
+    @Test func browseProfileReadsOnlySystemFoldersAndTheBrowseFolder() throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent("exec-security-browse-home", isDirectory: true).path
         try fm.createDirectory(atPath: home + "/dotfiles", withIntermediateDirectories: true)
         try fm.createDirectory(atPath: home + "/support/codex-browse", withIntermediateDirectories: true)
         fm.createFile(atPath: home + "/dotfiles/zshrc", contents: Data())
         try? fm.createSymbolicLink(atPath: home + "/.zshrc", withDestinationPath: home + "/dotfiles/zshrc")
+        // A second link to the same file: its realpath is listed once (TOML refuses a duplicate key).
+        try? fm.createSymbolicLink(atPath: home + "/.zprofile", withDestinationPath: home + "/dotfiles/zshrc")
         let real = try #require(FloatClientJobs.realPath(home))
         let denied = FloatClientJobs.browseDeniedReads(home: home, codexHome: nil)
-        #expect(denied == [real, real + "/.ssh", real + "/.codex/auth.json", real + "/.zshrc", real + "/dotfiles/zshrc"])
+        #expect(denied == ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/folders",
+                           real + "/.ssh", real + "/.config", real + "/.aws", real + "/.netrc", real + "/.gnupg",
+                           real + "/.docker", real + "/.kube", real + "/.git-credentials", real + "/.gitconfig",
+                           real + "/.npmrc", real + "/.zshrc", real + "/dotfiles/zshrc", real + "/.zshenv",
+                           real + "/.zprofile", real + "/.zlogin", real + "/.bashrc", real + "/.bash_profile",
+                           real + "/.profile", real + "/Library/Keychains", real + "/.codex/auth.json"])
+        // The home folder itself is never denied (its metadata must stay visible for `cd`).
+        #expect(!denied.contains(real))
+        #expect(!denied.contains(home))
         #expect(FloatClientJobs.browseDeniedReads(home: home, codexHome: "/elsewhere/codex-home").contains("/elsewhere/codex-home/auth.json"))
         // A relative CODEX_HOME is ignored in favour of ~/.codex.
         #expect(FloatClientJobs.browseDeniedReads(home: home, codexHome: "relative").contains(real + "/.codex/auth.json"))
         let profile = try #require(FloatClientJobs.browseArguments(cwd: "/fixture/browse", home: home)
             .first { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
-        #expect(profile == "permissions.floaterm_browse.filesystem={\":root\"=\"read\", \"" + real + "\"=\"deny\", \""
-                + real + "/.ssh\"=\"deny\", \"" + real + "/.codex/auth.json\"=\"deny\", \"" + real + "/.zshrc\"=\"deny\", \""
-                + real + "/dotfiles/zshrc\"=\"deny\", \"/fixture/browse\"=\"read\"}")
+        let reads = [":minimal", "/usr", "/bin", "/sbin", "/System", "/Library", "/Applications", "/opt/homebrew",
+                     "/private/etc", "/private/var/select", "/dev"]
+        #expect(FloatClientJobs.browseSystemReads == Array(reads.dropFirst()))
+        #expect(profile == "permissions.floaterm_browse.filesystem={"
+                + (reads.map { "\"" + $0 + "\"=\"read\"" } + denied.map { "\"" + $0 + "\"=\"deny\"" }
+                   + ["\"/fixture/browse\"=\"read\""]).joined(separator: ", ") + "}")
+        #expect(!profile.contains(":root"))
+        #expect(!profile.contains("\"/Users\""))
+        #expect(!profile.contains("\"" + real + "\""))
         // The browse folder under home is reopened read-only, under its given path and its realpath.
         let cwd = home + "/support/codex-browse"
         #expect(cwd != real + "/support/codex-browse")
@@ -1239,6 +1261,33 @@ struct FloatExecJobSecurityTests {
         // Quotes and backslashes in a path stay inside the TOML string.
         let odd = FloatClientJobs.browseArguments(cwd: "/x", home: "/no\"such\\home").joined(separator: " ")
         #expect(odd.contains("\"/no\\\"such\\\\home/.ssh\"=\"deny\""))
+    }
+
+    /// L-6: a named deny on the path to the browse folder would hide that folder's metadata and break `cd`
+    /// in `/bin/sh`, so it is dropped (the folders around it stay unreadable: home is not on the allowlist).
+    /// The shared denies stay even above cwd: /private/tmp must never become writable.
+    @Test func browseDeniesSkipThePathToTheBrowseFolder() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent("exec-security-browse-chain", isDirectory: true).path
+        try fm.createDirectory(atPath: home + "/.config/floaterm/codex-browse", withIntermediateDirectories: true)
+        let real = try #require(FloatClientJobs.realPath(home))
+        let cwd = home + "/.config/floaterm/codex-browse"
+        let denied = FloatClientJobs.browseDeniedReads(home: home, codexHome: nil, cwd: cwd)
+        #expect(!denied.contains(real + "/.config"))
+        #expect(denied.contains(real + "/.ssh"))
+        #expect(denied.contains(real + "/Library/Keychains"))
+        #expect(Array(denied.prefix(4)) == ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/folders"])
+        let profile = try #require(FloatClientJobs.browseArguments(cwd: cwd, home: home)
+            .first { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
+        #expect(!profile.contains("\"" + real + "/.config\""))
+        #expect(profile.contains("\"" + real + "/.config/floaterm/codex-browse\"=\"read\""))
+        // A name that only starts like a folder on the path is still denied.
+        let near = FloatClientJobs.browseDeniedReads(home: home, codexHome: nil, cwd: real + "/.configs/x")
+        #expect(near.contains(real + "/.config"))
+        // Every key appears once, whatever the overlap between cwd and the denies.
+        let keys = profile.dropFirst("permissions.floaterm_browse.filesystem={".count).dropLast()
+            .components(separatedBy: ", ").map { $0.components(separatedBy: "\"=\"").first ?? "" }
+        #expect(Set(keys).count == keys.count)
     }
 
     /// C4: a file planted in the browse folder (AGENTS.md and the like) refuses the job and stays in place.

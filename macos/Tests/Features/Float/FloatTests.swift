@@ -1294,6 +1294,46 @@ struct FloatShellPathTests {
         #expect(searched == ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/usr/bin/codex",
                              "/Users/x/.local/bin/codex"])
     }
+
+    /// L-8: a daemon started from an rc file inherits stdout and holds the pipe open after the shell exits.
+    /// The lookup waits for the shell, not for end-of-file, so it ends and keeps what the shell printed.
+    @Test func loginOutputEndsWhenTheShellExitsWhileAChildHoldsThePipe() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "printf 'FLOATTERM_LOGIN_PATH=/usr/bin\\n'; sleep 5 &"]
+        process.standardError = FileHandle.nullDevice
+        let started = Date()
+        let result = try #require(FloatShell.runCollectingOutput(process, timeout: 4))
+        #expect(Date().timeIntervalSince(started) < 3)
+        #expect(String(decoding: result.output, as: UTF8.self) == "FLOATTERM_LOGIN_PATH=/usr/bin\n")
+        #expect(!result.timedOut)
+    }
+
+    /// L-8: a shell that never exits is stopped at the timeout; its partial output is kept and flagged.
+    @Test func loginOutputStopsAShellThatNeverExits() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "printf partial; exec sleep 30"]
+        process.standardError = FileHandle.nullDevice
+        let started = Date()
+        let result = try #require(FloatShell.runCollectingOutput(process, timeout: 0.5))
+        #expect(Date().timeIntervalSince(started) < 3)
+        #expect(String(decoding: result.output, as: UTF8.self) == "partial")
+        #expect(result.timedOut)
+        #expect(FloatShell.loginLookupResult(output: "/x/claude\nFLOATTERM_LOGIN_PATH=/usr/bin\n",
+                                             timedOut: result.timedOut).path == nil)
+    }
+
+    /// Output larger than a pipe buffer is read while the shell runs, so the shell never blocks on a full pipe.
+    @Test func loginOutputLargerThanThePipeBufferIsReadWhole() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "head -c 200000 /dev/zero | tr '\\000' a"]
+        process.standardError = FileHandle.nullDevice
+        let result = try #require(FloatShell.runCollectingOutput(process, timeout: 4))
+        #expect(result.output.count == 200_000)
+        #expect(!result.timedOut)
+    }
 }
 
 struct FloatProcessArgsTests {
