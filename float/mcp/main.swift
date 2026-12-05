@@ -484,6 +484,15 @@ let tools: [[String: Any]] = [
         "state": ["type": "string", "enum": ["accepted", "working", "done", "blocked"], "description": "State for status"],
         "type": ["type": "string", "enum": ["reply", "status", "decline"], "description": "Reply kind"],
      ], required: ["id", "type"])],
+    ["name": "mobile_invite_create", "description": "[controller only] Open a phone pairing invite, the same as Settings ▸ 「폰 연결」. Returns url (open it on the phone, or show it as a QR) and expiresAt (10 min, one use). Same rules as the settings tab: Tailscale address only, device cap, wrong-code lockouts. Opening a new invite drops any earlier one. The url holds the one-time code: give it only to the 오너, never put it in notes·logs·to-dos.",
+     "inputSchema": ["type": "object", "properties": [String: Any]()]],
+    ["name": "mobile_pair_pending", "description": "[controller only] The phone pairing waiting for the 오너's check: pairing (id), sas (6 digits shown on the phone too), name (device name the phone sent), expiresAt, ownerSaysSame (null until answered). Show sas to the 오너 to compare with the phone screen; never write it anywhere else. Empty when nothing waits or it expired.",
+     "inputSchema": ["type": "object", "properties": [String: Any]()]],
+    ["name": "mobile_pair_answer", "description": "[controller only] Answer a waiting phone pairing, the same as Settings ▸ 「같아」/「달라」. same=true only when the 오너 said the 6 digits match; false throws the pairing away. Unknown or expired pairing → error, nothing changes.",
+     "inputSchema": schema([
+        "pairing": ["type": "string", "description": "pairing from mobile_pair_pending"],
+        "same": ["type": "boolean", "description": "true = the 오너 said the digits match, false = they differ"],
+     ], required: ["pairing", "same"])],
 ]
 // END GENERATED TOOLS
 

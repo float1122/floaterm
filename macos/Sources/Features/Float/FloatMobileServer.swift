@@ -526,8 +526,29 @@ final class FloatMobileServer {
         changed()
     }
 
+    /// A pairing waiting for the owner's comparison, as the controller tools show it. `sas` is the six digits.
+    struct PendingInfo: Equatable {
+        let pairing: String
+        let sas: String
+        let name: String
+        let expiresAt: Date
+        let ownerSaysSame: Bool?
+    }
+
+    /// The pairing that waits for the owner's answer, if it has not expired. Never recorded anywhere.
+    func pendingPairings() -> [PendingInfo] {
+        let now = env.now()
+        return locked {
+            guard let pending, now < pending.expiresAt else { return [] }
+            return [PendingInfo(pairing: pending.pairing, sas: pending.sas, name: pending.name,
+                                expiresAt: pending.expiresAt, ownerSaysSame: pending.ownerSaysSame)]
+        }
+    }
+
     /// The owner compared the six digits: same → the phone's next finish saves it; different → thrown away.
-    func ownerAnswer(pairing: String, same: Bool) {
+    /// False (nothing changed) when no live pairing has that id.
+    @discardableResult
+    func ownerAnswer(pairing: String, same: Bool) -> Bool {
         let now = env.now()
         let ok = locked { () -> Bool in
             guard var current = pending, current.pairing == pairing, now < current.expiresAt else { return false }
@@ -540,9 +561,10 @@ final class FloatMobileServer {
             }
             return true
         }
-        guard ok else { return }
+        guard ok else { return false }
         if !same { env.record("mobile_pair_failed", ["reason": "sas_mismatch"]) }
         changed()
+        return true
     }
 
     func setPort(_ port: UInt16) -> Result<Void, Failure> {

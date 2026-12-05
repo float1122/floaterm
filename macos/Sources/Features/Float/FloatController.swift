@@ -321,6 +321,7 @@ enum FloatControllerTools {
         .union(FloatPaneRoleTools.names)
         .union(FloatRemoteTools.names)
         .union(FloatPeerTools.names)
+        .union(FloatMobileTools.names)
 
     static func handles(_ tool: String) -> Bool {
         names.contains(tool)
@@ -372,6 +373,8 @@ enum FloatControllerTools {
             FloatRemoteTools.run(tool: tool, args: args, completion: completion)
         case _ where FloatPeerTools.names.contains(tool):
             FloatPeerTools.run(tool: tool, args: args, completion: completion)
+        case _ where FloatMobileTools.names.contains(tool):
+            FloatMobileTools.run(tool: tool, args: args, completion: completion)
         default:
             completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
         }
