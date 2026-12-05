@@ -53,7 +53,7 @@ struct FloatProxyDecisionSettingsSection: View {
                     value: $draft.settings.timeoutMinutes, in: 1...60)
             Text("답 없으면 실행해도 되는 종류 (고른 것만) / Kinds that may run on silence (only those picked)")
                 .font(.caption)
-            ForEach(FloatProxyDecision.plainCategories.sorted(), id: \.self) { category in
+            ForEach(FloatProxyDecision.safeCategories.sorted(), id: \.self) { category in
                 Toggle(category, isOn: Binding(
                     get: { draft.settings.autoCategories.contains(category) },
                     set: { on in
@@ -63,6 +63,11 @@ struct FloatProxyDecisionSettingsSection: View {
                     }))
             }
             Text("자동 실행 안 함 (항상) / Never auto-run: " + FloatProxyDecision.defaultCategories.joined(separator: ", "))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("늘 오너 답을 기다림 / Always wait for the owner: "
+                 + FloatProxyDecision.plainCategories.subtracting(FloatProxyDecision.safeCategories).sorted()
+                    .joined(separator: ", "))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             TextField("추가 단어 (쉼표로) / Extra hold words (comma-separated)", text: $draft.keywordsText)

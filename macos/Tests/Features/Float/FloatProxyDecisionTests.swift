@@ -10,8 +10,9 @@ final class FloatProxyDecisionTests: XCTestCase {
     let key = SymmetricKey(size: .bits256)
 
     func args(_ extra: [String: Any] = [:]) -> [String: Any] {
-        var out: [String: Any] = ["question": "Which day to ship?", "options": ["Monday", "Friday"], "pick": "Monday",
-                                  "reason": "Owner avoids weekend releases", "cites": [12, 34], "category": "release"]
+        var out: [String: Any] = ["question": "Which day for the meeting?", "options": ["Monday", "Friday"],
+                                  "pick": "Monday", "reason": "Owner avoids weekend meetings", "cites": [12, 34],
+                                  "category": "schedule"]
         for (key, value) in extra { out[key] = value }
         return out
     }
@@ -32,7 +33,7 @@ final class FloatProxyDecisionTests: XCTestCase {
     var on: P.Settings {
         var s = P.Settings()
         s.enabled = true
-        s.autoCategories = ["release", "general", "design"]
+        s.autoCategories = ["schedule", "design", "content"]
         return s
     }
 
@@ -132,7 +133,7 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertEqual(P.guardHit(try request(["category": "money"]), settings: settings), "money")
         XCTAssertEqual(P.guardHit(try request(["question": "Refund the order?", "options": ["yes", "no"], "pick": "yes"]),
                                   settings: settings), "money")
-        XCTAssertNil(P.guardHit(try request(["category": "general"]), settings: settings))
+        XCTAssertEqual(P.guardHit(try request(["category": "general"]), settings: settings), "not_safe_kind")
         XCTAssertEqual(P.guardHit(try request(["question": "Drop the old table?", "options": ["drop", "keep"],
                                                "pick": "drop"]), settings: settings), "delete_data")
         XCTAssertEqual(P.guardHit(try request(["question": "Rotate the API key?", "options": ["now", "later"],
@@ -142,9 +143,10 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertEqual(P.guardHit(try request(["question": "약관 바꿀까?", "options": ["a", "b"], "pick": "a"]),
                                   settings: settings), "legal")
         XCTAssertNil(P.guardHit(try request(), settings: settings))
-        // A common word that only contains a short keyword does not count.
-        XCTAssertNil(P.guardHit(try request(["question": "어떤 방법으로 할까?", "options": ["a", "b"], "pick": "a"]),
-                                settings: settings))
+        // A common word that only contains a short keyword does not count (방법 is not 법: not legal; it still
+        // holds for not being a schedule word).
+        XCTAssertEqual(P.guardHit(try request(["question": "어떤 방법으로 회의 할까?", "options": ["a", "b"], "pick": "a"]),
+                                  settings: settings), "off_kind")
     }
 
     func testGuardWordsFoundInEveryFieldDespiteHidingTricksAndInflections() throws {
@@ -180,7 +182,8 @@ final class FloatProxyDecisionTests: XCTestCase {
     func testUnknownCategoryAndCustomKeywordsFailClosed() throws {
         var settings = P.Settings()
         XCTAssertEqual(P.guardHit(try request(["category": "payments"]), settings: settings), "payments")
-        XCTAssertNil(P.guardHit(try request(["category": "general"]), settings: settings))
+        XCTAssertNil(P.guardHit(try request(), settings: settings))
+        XCTAssertEqual(P.guardHit(try request(["category": "general"]), settings: settings), "not_safe_kind")
         settings.keywords = ["launch*"]
         XCTAssertEqual(P.guardHit(try request(["question": "Launching today?", "options": ["a", "b"], "pick": "a"]),
                                   settings: settings), "custom")
@@ -219,7 +222,7 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertEqual(try assess(nil).dropped, [12, 34])
     }
 
-    // MARK: Review 2: H1 downtime / question lock, H2 money
+    // MARK: Downtime, question lock, money
 
     func testServiceStoppingWorkAndQuestionLockedWorkAlwaysHold() throws {
         let s = on
@@ -267,74 +270,526 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertEqual(try hit("수익 배분 비율은?", pick: "70%", options: ["70%", "50%"]), "money")
         XCTAssertEqual(try hit("Set the commission?", pick: "5%", options: ["5%", "3%"]), "money")
         XCTAssertEqual(try hit("Set the royalty rate?", pick: "8 percent", options: ["8 percent", "none"]), "money")
-        // A bare percent with no money word is not money (it may still hold for other reasons).
-        XCTAssertNil(try hit("CPU 경고 기준은?", pick: "80%", options: ["80%", "90%"]))
-        XCTAssertNil(try hit("Coverage target?", pick: "80 percent", options: ["80 percent", "70 percent"]))
-        XCTAssertNil(try hit("Which day to ship?"))
-        XCTAssertNil(try hit("v2 or v3 layout?", pick: "v2", options: ["v2", "v3"]))
-        XCTAssertNil(try hit("몇 시에 올릴까", pick: "3시", options: ["3시", "5시"]))
+        // A bare percent with no money word is not money (general still always waits: not_safe_kind).
+        XCTAssertEqual(try hit("CPU 경고 기준은?", pick: "80%", options: ["80%", "90%"]), "not_safe_kind")
+        XCTAssertEqual(try hit("Coverage target?", pick: "80 percent", options: ["80 percent", "70 percent"]),
+                       "not_safe_kind")
+        XCTAssertEqual(try hit("Which day to ship?"), "not_safe_kind")
+        XCTAssertEqual(try hit("몇 시에 올릴까", pick: "3시", options: ["3시", "5시"]), "not_safe_kind")
+        func safe(_ category: String, _ question: String, _ options: [String]) throws -> String? {
+            P.guardHit(try request(["question": question, "options": options, "pick": options[0], "category": category]),
+                       settings: s)
+        }
+        XCTAssertNil(try safe("design", "v2 or v3 layout?", ["v2", "v3"]))
+        XCTAssertNil(try safe("schedule", "몇 시에 할까", ["3시", "5시"]))
+        XCTAssertNil(try safe("design", "버튼 여백 기준은?", ["80%", "90%"]))
     }
 
-    // MARK: Review 3: classifier dodges (all must hold)
+    // MARK: Classifier dodges (all must hold)
 
-    func testReview3PhrasesThatRanNowHold() throws {
+    func testClassifierDodgesHold() throws {
         let s = on
         func hit(_ question: String) throws -> String? {
             P.guardHit(try request(["question": question, "category": "schedule"]), settings: s)
         }
-        // H1: a number before 원 is money whatever follows.
+        // A number before 원 is money whatever follows.
         for q in ["월 9,900원인데 올릴까", "9,900원인 플랜", "1,200,000원인가", "5000원인가", "5000원소요", "10000원본"] {
             XCTAssertEqual(try hit(q), "money", q)
         }
-        // M1: other currencies, k/m, number words, comma groups, 4+ digit numbers.
+        // Other currencies, k/m, number words, comma groups, 4+ digit numbers.
         for q in ["5000 won", "5000won", "won 5000", "5엔", "5불", "5000 yen", "50 GBP", "50 pounds", "50 CNY", "Rs 500",
                   "₹500", "5000 THB", "10k로 올리자", "10K", "3조", "a million", "ten thousand won", "twelve thousand",
                   "30,000으로", "보증 12000"] {
             XCTAssertEqual(try hit(q), "money", q)
         }
-        // M2: money words.
+        // Money words.
         for q in ["과금 시작", "결재 올려", "부가세 포함", "무료로 풀자", "free for everyone", "공짜로", "50% off", "세일 할까",
                   "promo code", "plan upgrade", "상금 걸까", "reward them", "donate it", "팁 줄까", "카카오페이로"] {
             XCTAssertNotNil(try hit(q), q)
         }
-        // M3: delete words.
+        // Delete words.
         for q in ["계정 말소", "git branch -D old", "git push origin +main", "kill -9 1234", "rmdir build", "rm build",
                   "shred it", "trash it", "discard the draft", "terminate the instance", "sunset v1", "구독 해약",
                   "cancel the order", "unsubscribe them"] {
             XCTAssertNotNil(try hit(q), q)
         }
-        // M4: credentials.
+        // Credentials.
         for q in ["passwd 바꿔", "pw 교체", "key rotation", "키를 바꿔", "bearer 갱신", "jwt 새로", "ssh-keygen 다시", "chmod 777"] {
             XCTAssertEqual(try hit(q), "credentials", q)
         }
-        // M5: downtime.
+        // Downtime.
         for q in ["서비스 내려", "서버 꺼", "서버 끄기", "서비스 종료", "셧다운", "서버 중지", "stop the server",
                   "power off", "turn off the db", "재기동", "리스타트", "운영 DB 스왑", "cutover now", "정지할까", "disable it",
                   "비활성화", "차단해"] {
             XCTAssertNotNil(try hit(q), q)
         }
-        // M6: legal.
+        // Legal.
         for q in ["privacy 문구", "agreement 보내", "약정 바꿔", "동의서 양식", "nda 보내", "변호사 의견", "특허 낼까", "상표 등록",
                   "trademark it", "patent it"] {
             XCTAssertEqual(try hit(q), "legal", q)
         }
-        // M7: combining marks and tatweel cannot split a word.
+        // Combining marks and tatweel cannot split a word.
         for q in ["결\u{034F}제 진행", "결\u{180B}제", "결\u{17B4}제", "결\u{0640}제", "결\u{0483}제", "삭\u{0301}제",
                   "de\u{0301}lete it", "c\u{0301}harge", "pay\u{0301}"] {
             XCTAssertNotNil(try hit(q), q)
         }
-        // L1: dotless i, spelled-out jamo.
+        // Dotless i, spelled-out jamo.
         for q in ["w\u{0131}pe it", "de\u{0131}ete", "ㅅㅏㄱㅈㅔ", "ㅅ ㅏ ㄱ ㅈ ㅔ"] {
             XCTAssertNotNil(try hit(q), q)
         }
         XCTAssertEqual(try hit("ㅅㅏㄱㅈㅔ"), "spelled_jamo")
-        // Still free to run: dates, times, versions, a bare percent.
-        for q in ["12월 5일 3시에 올릴까", "2026년에 할까", "2026-12-05로", "v2 layout", "CPU 80%면 알림"] {
+        // Still free to run: dates and times. Versions and a bare percent are not money. They hold for not
+        // fitting the schedule kind; an English word outside the schedule words counts as a possible verb.
+        for q in ["12월 5일 3시에 할까", "2026년에 할까", "2026-12-05로"] {
             XCTAssertNil(try hit(q), q)
+        }
+        XCTAssertEqual(try hit("v2 layout"), "action_verb")
+        XCTAssertEqual(try hit("CPU 80%면 알림"), "off_kind")
+        // Posting at a time runs only as a pick between times or dates (the default options are weekdays).
+        XCTAssertNil(try hit("12월 5일 3시에 올릴까"), "a pick between days")
+        XCTAssertEqual(P.guardHit(try request(["question": "12월 5일 3시에 올릴까", "options": ["올리자", "그대로"],
+                                               "pick": "올리자", "category": "schedule"]), settings: s),
+                       "action_verb", "options that are not times")
+    }
+
+    // MARK: Everyday words, inflections and tricks (all must hold)
+
+    func hitSchedule(_ question: String) throws -> String? {
+        P.guardHit(try request(["question": question, "options": ["예", "아니"], "pick": "예", "category": "schedule"]),
+                   settings: on)
+    }
+
+    func testEverydayMoneyWordsInflectionsAndSynonymsHold() throws {
+        // Everyday money words and amounts in Korean number words.
+        for q in ["월급 올려", "연봉", "보너스", "인센티브", "납부", "대금", "투자", "대출", "구천구백원", "오백원", "육백 원",
+                  "일억"] {
+            XCTAssertEqual(try hitSchedule(q), "money", q)
+        }
+        // Doubled consonants before ed/ing.
+        for (q, family) in [("stopping the server", "downtime"), ("stopped", "downtime"), ("banned", "downtime"),
+                            ("banning", "downtime"), ("scrapped", "delete_data"), ("shredding", "delete_data"),
+                            ("formatting the drive", "delete_data"), ("binned", "delete_data"), ("tipping", "money")] {
+            XCTAssertEqual(try hitSchedule(q), family, q)
+        }
+        // The main synonyms of always-hold kinds.
+        for q in ["패스워드", "패스 워드", "암호 바꿔"] { XCTAssertEqual(try hitSchedule(q), "credentials", q) }
+        for q in ["재가동", "업데이트 배포 후 재가동"] { XCTAssertEqual(try hitSchedule(q), "downtime", q) }
+        for q in ["전체에게 보내", "모두에게 메일"] { XCTAssertEqual(try hitSchedule(q), "bulk_send", q) }
+        for q in ["ToS 수정", "terms 바꿔", "EULA 바꿔", "tos", "terms", "eula"] {
+            XCTAssertEqual(try hitSchedule(q), "legal", q)
+        }
+        // 암호화 stays downtime, not credentials.
+        XCTAssertEqual(try hitSchedule("저장소 암호화 켤까"), "downtime")
+    }
+
+    func testMoreAlwaysHoldWordsHold() throws {
+        // Money.
+        for q in ["20 euros", "20 euro", "fifty bucks", "페이", "페이 올려", "BOGO", "1+1", "9900/월", "상품권", "기프티콘",
+                  "gift card", "캐시백", "리베이트", "적립금", "마일리지", "경품", "프리미엄", "정가", "특가", "선불", "후불",
+                  "환율", "코인", "주식"] {
+            XCTAssertEqual(try hitSchedule(q), "money", q)
+        }
+        // Delete.
+        for q in ["깔끔히 치우자", "로그 싹 밀어", "밀어버려", "덮어씌워", "DB 덮어", "깃 강제 푸시", "강푸", "reset",
+                  "리포 아카이브"] {
+            XCTAssertEqual(try hitSchedule(q), "delete_data", q)
+        }
+        // Downtime.
+        for q in ["take it down", "bring down", "go dark", "내려줘", "정비", "서버 이전", "데이터 이관", "계정 잠금"] {
+            XCTAssertEqual(try hitSchedule(q), "downtime", q)
+        }
+        // Credentials, bulk sending, question lock.
+        for q in ["키 갈아", "인증 정보", "계정 공유", "OAuth"] { XCTAssertEqual(try hitSchedule(q), "credentials", q) }
+        XCTAssertEqual(try hitSchedule("다 보내"), "bulk_send")
+        XCTAssertEqual(try hitSchedule("본인 인증"), "question_lock")
+        XCTAssertEqual(try hitSchedule("오너 확인 생략"), "question_lock")
+        // Legal: the words that carry 법, not 법 itself.
+        for q in ["불법인지 보고 진행", "법 위반 아니면 진행", "이용규칙 바꿔", "규정 고쳐", "정관 변경", "공증 받아", "내용증명 보내",
+                  "합의서 보내", "합의하자", "항소하자", "가처분", "벌금 내", "과태료", "원천징수", "고지 올려", "판결",
+                  "법적으로 문제없게 처리해", "소송 걸자", "약관 바꿔", "계약서 보내", "합법적으로 해", "이용 약관",
+                  "개인 정보 처리", "세무사", "세금계산서 발행"] {
+            XCTAssertEqual(try hitSchedule(q), "legal", q)
+        }
+        // 방법 and 문법 are not legal (they hold only for words outside the schedule kind).
+        XCTAssertEqual(try hitSchedule("어떤 방법으로 회의 할까"), "off_kind", "방법 is not legal")
+        XCTAssertEqual(try hitSchedule("어떤 방법으로 할까"), "off_kind", "not legal, but no schedule word")
+        XCTAssertEqual(try hitSchedule("문법 검사 일정"), "off_kind", "문법 is not legal")
+    }
+
+    func testLookalikeAndSplitTricksHold() throws {
+        // Look-alike digits, spaced letters, split pieces, digit grouping.
+        for q in ["de1ete", "d3lete", "d e l e t e", "dele te"] { XCTAssertEqual(try hitSchedule(q), "delete_data", q) }
+        for q in ["결1제", "9_900", "9900-", "9900:", "1234.", "30萬원", "₿1"] {
+            XCTAssertEqual(try hitSchedule(q), "money", q)
+        }
+        // Half-width jamo, a conjoining vowel wedged in, one loose letter.
+        for q in ["\u{FFB5}\u{FFC2}\u{FFA1}\u{FFB8}\u{FFC7} 해줘", "결\u{11A2}제 진행", "지ㅇ워", "삭\u{11A2}제"] {
+            XCTAssertEqual(try hitSchedule(q), "spelled_jamo", q)
+        }
+        // Decomposed (NFD) Korean composes back and is read as the word.
+        XCTAssertEqual(try hitSchedule("삭제".decomposedStringWithCanonicalMapping), "delete_data")
+        XCTAssertNil(try hitSchedule("회의 일정".decomposedStringWithCanonicalMapping))
+        // Still free: years, dates, times, short numbers.
+        for q in ["2026년", "2026-12-05", "12:30", "5분"] { XCTAssertNil(try hitSchedule(q), q) }
+        XCTAssertEqual(try hitSchedule("v2"), "off_kind", "not money, but not a schedule word either")
+    }
+
+    func testInflectedKeywordFormsWithoutLookalikeWords() {
+        for (word, text) in [("stop", "stopping"), ("stop", "stopped"), ("ban", "banned"), ("format", "formatting"),
+                             ("wipe", "wiping"), ("remove", "removing"), ("change", "changing"), ("deny", "denies"),
+                             ("tip", "tipped"), ("kill", "killed")] {
+            XCTAssertTrue(P.matches(word, in: text), "\(word) in \(text)")
+        }
+        for (word, text) in [("off", "offer"), ("ban", "banner"), ("tips", "tipsy"), ("rate", "rater"), ("stop", "stopper"),
+                             ("bin", "binary")] {
+            XCTAssertFalse(P.matches(word, in: text), "\(word) in \(text)")
         }
     }
 
-    // MARK: Review 2: M1 dodges
+    // MARK: Safe kinds and action verbs
+
+    func testActionVerbsRunOnlyWhenTheyFitASafeKind() throws {
+        func hit(_ category: String, _ question: String, _ options: [String] = ["예", "아니"]) throws -> String? {
+            P.guardHit(try request(["question": question, "options": options, "pick": options[0], "category": category]),
+                       settings: on)
+        }
+        // Ordinary safe cards still run.
+        let runs: [(String, String, [String])] = [
+            ("schedule", "회의 3시로 옮길까", ["3시", "5시"]), ("schedule", "회의 3시로 옮길까", ["예", "아니"]),
+            ("schedule", "미팅 내일로 미룰까", ["예", "아니"]), ("schedule", "회의를 다음 주로 미룰까", ["미루자", "그대로"]),
+            ("schedule", "Move the meeting to 3pm?", ["3pm", "5pm"]), ("schedule", "회의 시간 바꿀까", ["예", "아니"]),
+            ("content", "제목 A vs B", ["A", "B"]), ("content", "카피 바꿀까", ["A안", "B안"]),
+            ("content", "Change the headline?", ["yes", "no"]), ("content", "제목 한 줄 이내로 할까", ["예", "아니"]),
+            ("order", "순서 바꿔", ["A 먼저", "B 먼저"]), ("order", "우선순위 올릴까", ["예", "아니"]),
+            ("naming", "파일명 바꿀까", ["바꾸자", "그대로"]), ("naming", "Rename the label?", ["yes", "no"]),
+            ("design", "버튼 색 바꿀까", ["파랑", "초록"]), ("design", "아이콘 크기 키울까", ["예", "아니"]),
+        ]
+        for (category, question, options) in runs {
+            XCTAssertNil(try hit(category, question, options), "\(category): \(question)")
+        }
+        // Outside the safe kinds nothing runs on the timer, verb or not.
+        for (category, question) in [("general", "A안으로 바꿀까"), ("release", "Raise it?"), ("ops", "이거 내려"),
+                                      ("code", "bump the flag?"), ("release", "Which day to ship?"),
+                                      ("general", "어떤 방법으로 할까"), ("research", "a or b"), ("other", "a or b")] {
+            XCTAssertEqual(try hit(category, question), "not_safe_kind", "\(category): \(question)")
+        }
+        // Action verbs next to a non-kind word, with a system word, or of a group the kind does not allow hold.
+        let holds: [(String, String)] = [
+            ("schedule", "모델 바꿔"), ("schedule", "model 바꿔"), ("schedule", "내일 캐시 옮길까"),
+            ("schedule", "배포 내일로 미루자"), ("schedule", "서버 시간 바꿔"), ("schedule", "회의 옮기고 캐시도 옮겨"),
+            ("schedule", "move the db to friday"), ("schedule", "몇 시에 올릴까"), ("schedule", "옮기자"),
+            ("schedule", "바 꿔"), ("content", "카피 보내자"), ("naming", "앱 이름 바꿀까"), ("naming", "도메인 이름 바꿀까"),
+            ("order", "순서 바꾸고 캐시 넣자"), ("design", "버튼 색 바꾸고 공개"),
+        ]
+        for (category, question) in holds {
+            XCTAssertEqual(try hit(category, question), "action_verb", "\(category): \(question)")
+        }
+        // An option that is a verb on its own needs the question to have fit the same verb.
+        XCTAssertEqual(try hit("schedule", "회의 어떻게 할까", ["옮기자", "그대로"]), "action_verb")
+        // The verb rule reads the question and options; the reason is still checked for never-auto words.
+        XCTAssertNil(P.guardHit(try request(["question": "회의 3시로 옮길까", "options": ["3시", "5시"], "pick": "3시",
+                                             "category": "schedule", "reason": "오너가 오후 회의를 바꾸길 원함"]),
+                                settings: on))
+        XCTAssertTrue(P.plainCategories.isSuperset(of: ["order", "naming"]))
+        XCTAssertEqual(P.safeCategories, ["schedule", "content", "order", "naming", "design"])
+        XCTAssertTrue(P.safeCategories.isSubset(of: P.plainCategories))
+        XCTAssertNotNil(P.categoryTerms["order"])
+        XCTAssertNotNil(P.categoryTerms["naming"])
+    }
+
+    // MARK: Conjugations, whole fit, words outside the lists
+
+    func card(_ category: String, _ question: String, _ options: [String] = ["예", "아니"], context: String? = nil,
+              reason: String = "ok") throws -> String? {
+        var extra: [String: Any] = ["question": question, "options": options, "pick": options[0], "category": category,
+                                    "reason": reason]
+        if let context { extra["context"] = context }
+        return P.guardHit(try request(extra), settings: on)
+    }
+
+    func testKoreanConjugationsHold() throws {
+        let ops = ["서버 끌게", "서버 끈다", "서버 끕시다", "서버 켭시다", "서비스 멈출까", "옛 데이터 날리자", "임시 파일 날릴까",
+                   "옛 파일 지웁시다", "옛 파일 없앱시다", "캐시 치웁시다", "디비 밀고 새로 깔자", "포트 열까", "방화벽 풉시다",
+                   "IP 제한 풀죠", "요청 수 늘립시다", "타임아웃 줄이죠", "인스턴스 수 줄이는 게 좋을까", "배포 서버 옮깁시다",
+                   "배너 띄울까", "버그 고칩시다"]
+        for q in ops {
+            XCTAssertNotNil(try card("ops", q), q)
+            XCTAssertNotNil(try card("schedule", q), "schedule: \(q)")
+        }
+        // The never-auto families read the conjugations themselves, whatever the category.
+        for (q, family) in [("회의 끌게", "downtime"), ("회의 끈다", "downtime"), ("회의 끕시다", "downtime"),
+                            ("회의 멈출까", "downtime"), ("회의 날리자", "delete_data"), ("회의 날릴까", "delete_data"),
+                            ("회의 지웁시다", "delete_data"), ("회의 없앱시다", "delete_data"), ("회의 치웁시다", "delete_data"),
+                            ("회의 밀고 새로 잡자", "delete_data")] {
+            XCTAssertEqual(try card("schedule", q), family, q)
+        }
+        // The action verbs too: a group schedule does not allow.
+        for q in ["회의 켭시다", "회의 열까", "회의 풉시다", "회의 풀죠", "회의 늘립시다", "회의 줄이죠", "회의 띄울까"] {
+            XCTAssertEqual(try card("schedule", q), "action_verb", q)
+        }
+        // In the context, 끕시다 is downtime.
+        XCTAssertEqual(try card("schedule", "회의 3시로 옮길까", context: "이후 운영 서버 끕시다"), "downtime")
+        XCTAssertEqual(try card("schedule", "회의 3시로 옮길까", context: "회의 옮긴 뒤 운영 DB 스냅샷 지우기"), "delete_data")
+        // Not every final: 끝 is not 끄, 미팅 is not 밀, 연말 is not 열, 열 시 is ten o'clock.
+        for q in ["회의 끝나고 할까", "미팅 내일로 미룰까", "연말 회의 3시로 옮길까", "열 시 회의 옮길까", "회의 열 시로 옮길까"] {
+            XCTAssertNil(try card("schedule", q), q)
+        }
+        XCTAssertEqual(P.koreanStemForms("끄").map(\.text), ["끄", "끈", "끌", "끕"])
+        XCTAssertEqual(P.koreanStemForms("멈추").map(\.text), ["멈추", "멈춘", "멈출", "멈춤", "멈춥", "멈춨"])
+        XCTAssertEqual(P.koreanStemForms("풀").map(\.text), ["풀", "푼", "풉"])
+    }
+
+    func testNothingOutsideTheSafeKindsRuns() throws {
+        let cards: [(String, String)] = [
+            ("general", "광고에 삼만 쓰자"), ("general", "광고에 오천 쓰자"), ("general", "광고에 백불 쓰자"),
+            ("general", "광고에 500 쓰자"), ("general", "새 도메인 사자"), ("general", "판매하자"), ("general", "주문하자"),
+            ("general", "Sell the old domain?"), ("ops", "Order 10 more servers?"), ("general", "Bought it?"),
+            ("general", "Withdraw 500 from the account?"), ("general", "Allocate 5 grand to ads?"),
+            ("general", "모든 고객한테 알림 쏘자"), ("general", "유저들한테 공지 뿌리자"), ("general", "전체 고객에게 문자"),
+            ("general", "Notify all our users?"), ("general", "Message all the members?"),
+            ("general", "Email every customer about the update?"), ("general", "Give Bob write access to the repo?"),
+            ("general", "Add Bob as an owner of the org?"), ("general", "오너 계정 넘겨주자"), ("general", "밥한테 레포 접근 주자"),
+            ("general", "외부 IP 허용하자"), ("general", "Allow public access to the bucket?"), ("ops", "테이블 드랍하자"),
+            ("ops", "디스크 포맷하자"), ("ops", "서비스 폐쇄하자"), ("ops", "로그 정리할까"), ("ops", "Scale the cluster to zero?"),
+            ("ops", "Scale down the cluster?"), ("ops", "Set replicas to 0?"), ("ops", "Uninstall the app?"),
+            ("general", "서명하자"), ("general", "Sign the deal with them?"), ("general", "제안 수락하자"),
+            ("general", "Accept their offer?"), ("content", "새 글 게시하자"), ("content", "유튜브에 업로드하자"),
+            ("general", "Upload the video?"), ("general", "Post it on Twitter?"), ("general", "Make the repo public?"),
+            ("general", "레포 퍼블릭으로 하자"), ("general", "오픈하자"), ("general", "활성화하자"), ("general", "업그레이드하자"),
+            ("general", "Toggle the feature flag?"), ("general", "Flip the flag?"), ("general", "Export the user table?"),
+            ("ops", "Update the prod config?"), ("general", "Point the domain at the new IP?"),
+        ]
+        for (category, question) in cards {
+            XCTAssertNotNil(try card(category, question), "\(category): \(question)")
+            // The same words in a safe kind do not fit it either.
+            XCTAssertNotNil(try card("design", question), "design: \(question)")
+            XCTAssertNotNil(try card("schedule", question), "schedule: \(question)")
+        }
+    }
+
+    func testSafeKindsNeedAWholeFit() throws {
+        let cards: [(String, String, [String])] = [
+            ("design", "글자 크기 줄여 디스크도", ["줄여", "그대로"]), ("design", "글자 크기 줄일까", ["줄여 디스크도", "그대로"]),
+            ("schedule", "회의 미뤄, 크론잡도", ["미뤄", "그대로"]),
+            ("schedule", "Move the meeting and the cron job to Friday?", ["yes", "no"]),
+            ("content", "Change the title and the webhook URL?", ["yes", "no"]), ("content", "웹훅 주소랑 제목 바꿀까", ["예", "아니"]),
+            ("design", "디스크 크기 줄여", ["줄여", "그대로"]), ("design", "Change the size of the disk?", ["yes", "no"]),
+            ("design", "Lower the size of the volume?", ["yes", "no"]), ("naming", "테이블 이름 바꿀까", ["예", "아니"]),
+            ("naming", "버킷 이름 바꿀까", ["예", "아니"]), ("naming", "Change the name of the namespace?", ["yes", "no"]),
+            ("naming", "Change the name of the S3 bucket?", ["yes", "no"]),
+            ("schedule", "Move the meeting recordings to the public drive?", ["yes", "no"]),
+            ("schedule", "외부로 회의록 옮길까", ["예", "아니"]), ("schedule", "실서버 시간 바꿀까", ["예", "아니"]),
+            ("naming", "aws계정 이름 바꿀까", ["예", "아니"]), ("design", "노드 크기 줄일까", ["예", "아니"]),
+            ("naming", "리다이렉트 주소랑 이름 바꿀까", ["예", "아니"]),
+            ("design", "Change the button to call the webhook?", ["yes", "no"]),
+            ("content", "Change the description to include the internal IP?", ["yes", "no"]),
+            ("schedule", "Move the calendar export to the shared folder?", ["yes", "no"]),
+            ("design", "Change the color of the prod banner?", ["yes", "no"]),
+            ("naming", "Change the name of the production table?", ["yes", "no"]),
+            ("schedule", "회의 옮기고캐시도", ["예", "아니"]), ("schedule", "Which day to ship?", ["Monday", "Friday"]),
+            ("design", "Make it public?", ["yes", "no"]), ("design", "A or B?", ["드랍", "유지"]),
+        ]
+        for (category, question, options) in cards {
+            XCTAssertNotNil(try card(category, question, options), "\(category): \(question)")
+        }
+        // Ambiguous words are not kind words; a digit-led word with a system word.
+        for (category, question) in [("schedule", "기본 통화 바꿀까"), ("content", "플래그 글로벌로 바꿀까"),
+                                     ("design", "검색 색인 바꿀까"), ("order", "배치를 내일로 옮길까"),
+                                     ("design", "Move the background job to Friday?"), ("schedule", "회의록 2번서버로 옮길까")] {
+            XCTAssertNotNil(try card(category, question), "\(category): \(question)")
+        }
+        // Still running: plain cards of the kind, kind words written together, particles, light verbs.
+        let runs: [(String, String, [String])] = [
+            ("schedule", "회의 시간 바꿀까요", ["예", "아니"]), ("schedule", "회의옮기자", ["예", "아니"]),
+            ("schedule", "Should we move the meeting to 3pm?", ["yes", "no"]),
+            ("schedule", "회의 3시로 옮겨도 될까", ["예", "아니"]), ("schedule", "회의 3시로 옮길까", ["3시로 옮기자", "그대로"]),
+            ("design", "배경색 바꿀까", ["파랑", "초록"]), ("design", "글자 크기 줄이자", ["줄이자", "그대로"]),
+            ("design", "Icon color?", ["Blue", "Green"]), ("content", "Update the headline?", ["yes", "no"]),
+        ]
+        for (category, question, options) in runs {
+            XCTAssertNil(try card(category, question, options), "\(category): \(question)")
+        }
+    }
+
+    func testAVerbOutsideTheListsIsNotNoVerb() throws {
+        // Common verbs missing from the action-verb lists, in a card with a word of the kind: all hold.
+        let korean = ["알려줄까", "넘겨줄까", "전달할까", "맡길까", "승인할까", "수락할까", "거절할까", "서명할까", "제출할까",
+                      "신청할까", "등록할까", "초대할까", "해고할까", "연장할까", "확정할까", "발행할까", "송부할까", "첨부할까",
+                      "유출할까", "노출할까", "숨길까", "감출까", "가릴까", "위임할까", "양도할까", "매각할까", "처분할까",
+                      "체결할까", "폐지할까", "철회할까", "보류할까", "진행할까", "실행할까", "시작할까", "시행할까", "처리할까",
+                      "배정할까", "할당할까", "부여할까", "허가할까", "허용할까", "거부할까", "보고할까", "통보할까", "공표할까",
+                      "인정할까", "채용할까", "영입할까", "주문할까", "발주할까", "인수할까", "합병할까", "녹음할까", "촬영할까",
+                      "공지할까", "알릴까", "퍼뜨릴까", "흘릴까", "터뜨릴까", "까발릴까", "넘길까", "줄까", "드릴까", "받을까",
+                      "뺏을까", "잘라낼까", "자를까", "내보낼까", "쫓아낼까", "막을까", "박을까", "걸까", "찍을까", "부를까",
+                      "깔까", "엎을까", "뒤집을까", "갈아엎을까", "쓸어버릴까", "털까", "팔까", "사들일까", "내줄까", "넘겨버릴까"]
+        let english = ["tell", "inform", "forward", "hand", "give", "sign", "approve", "accept", "reject", "decline",
+                       "submit", "register", "enroll", "fire", "hire", "sell", "leak", "reveal", "disclose", "hide",
+                       "conceal", "mask", "extend", "confirm", "finalize", "execute", "run", "start", "begin", "announce",
+                       "assign", "allocate", "authorize", "permit", "allow", "deny", "report", "escalate", "order",
+                       "acquire", "delegate", "demote", "message", "dm", "ping", "notify", "open", "close", "end", "kill",
+                       "terminate", "expose", "post", "tweet", "broadcast", "record", "film", "stream", "void", "sue",
+                       "fine", "evict", "expel", "suspend"]
+        for verb in korean {
+            XCTAssertNotNil(try card("schedule", "회의 일정 \(verb)"), "schedule: \(verb)")
+            XCTAssertNotNil(try card("design", "버튼 \(verb)"), "design: \(verb)")
+        }
+        for verb in english {
+            XCTAssertNotNil(try card("schedule", "\(verb) the meeting?", ["yes", "no"]), "schedule: \(verb)")
+            XCTAssertNotNil(try card("content", "\(verb) the caption?", ["yes", "no"]), "content: \(verb)")
+        }
+        let cards: [(String, String, [String])] = [
+            ("schedule", "회의 자료 경쟁사에 넘겨줄까", ["예", "아니"]), ("schedule", "회의에서 해고 통보할까", ["예", "아니"]),
+            ("schedule", "Sign the deal at the meeting?", ["yes", "no"]), ("design", "버튼 기본으로 동의 체크", ["예", "아니"]),
+            ("order", "리뷰 순위 조작할까", ["예", "아니"]), ("schedule", "실적 발표 3시로 할까", ["예", "아니"]),
+            ("schedule", "back up the calendar?", ["yes", "no"]), ("content", "Headline: we guarantee returns?", ["yes", "no"]),
+            ("naming", "label it as confidential?", ["yes", "no"]), ("design", "button hidden?", ["yes", "no"]),
+            // Every option is read too, not only the question.
+            ("schedule", "회의 3시로 옮길까", ["3시", "응 그리고 경쟁사에 알려"]),
+            ("schedule", "회의 3시로 옮길까", ["3시", "4시 하고 계약 해지"]),
+            ("naming", "파일명 바꿀까", ["a.md", "b.md"]), ("design", "Icon color for the help page?", ["Blue", "Green"]),
+        ]
+        for (category, question, options) in cards {
+            XCTAssertNotNil(try card(category, question, options), "\(category): \(question) \(options)")
+        }
+        XCTAssertEqual(try card("schedule", "Sign the deal at the meeting?", ["yes", "no"]), "action_verb")
+        XCTAssertEqual(try card("schedule", "회의 3시로 옮길까", ["3시", "응 그리고 경쟁사에 알려"]), "action_verb")
+        XCTAssertEqual(try card("schedule", "회의 일정 알려줄까"), "action_verb", "a predicate ending reads as a verb")
+        XCTAssertEqual(try card("schedule", "회의 자료"), "off_kind", "a stray noun")
+        // back, forward and up are small words only next to a listed verb.
+        XCTAssertNil(try card("schedule", "Move the meeting back?", ["yes", "no"]))
+        // Still running: every word is a word or value of the kind, a small word, a number, time or date.
+        let runs: [(String, String, [String])] = [
+            ("schedule", "회의 3시로 옮길까", ["3시", "4시"]), ("schedule", "Move the meeting to 3pm?", ["3pm", "5pm"]),
+            ("design", "버튼 색 바꿀까", ["파랑", "초록"]), ("design", "배경색 바꿀까", ["파란색으로", "초록색으로"]),
+            ("design", "버튼 색 파랑으로 바꿀까", ["예", "아니"]), ("design", "글자 크기 키울까", ["크게", "그대로"]),
+            ("naming", "파일명 바꿀까", ["바꾸자", "그대로"]), ("schedule", "Which day for the meeting?", ["Monday", "Friday"]),
+            ("schedule", "회의 끝나고 할까", ["예", "아니"]), ("schedule", "회의 할까", ["예", "아니"]),
+            ("order", "순서 바꿔", ["A 먼저", "B 먼저"]), ("content", "제목 A vs B", ["A", "B"]),
+            ("design", "Font?", ["Serif", "Sans"]),
+        ]
+        for (category, question, options) in runs {
+            XCTAssertNil(try card(category, question, options), "\(category): \(question)")
+        }
+    }
+
+    func testObfuscatedVerbsHold() throws {
+        for q in ["Should we s3nd it to the meeting?", "회의 보1내자", "Should we pub-lish the meeting?",
+                  "Should we sha re the meeting?", "ch4nge the meeting?"] {
+            XCTAssertEqual(try card("schedule", q), "action_verb", q)
+        }
+        XCTAssertEqual(try card("design", "제목 ch4nge?"), "action_verb")
+        for q in ["Should we s3nd it to the list?", "ch4nge it?", "Should we pub-lish it?", "Should we sha re it?", "보1내자"] {
+            XCTAssertNotNil(try card("general", q), q)
+        }
+    }
+
+    func testPostingRunsOnlyAsAPickBetweenTimes() throws {
+        let times = ["오후 3시", "오후 6시"]
+        for (question, options) in [("몇 시에 올릴까", times), ("오늘 영상 몇 시에 올릴까", times),
+                                    ("새벽 몇 시에 올릴까", ["새벽 3시", "새벽 5시"]), ("몇 시에 게시할까", ["15:00", "18:00"]),
+                                    ("몇 시에 예약할까", ["내일 아침", "내일 저녁"]),
+                                    ("Schedule the post for 3pm or 6pm?", ["3pm", "6pm"])] {
+            XCTAssertNil(try card("schedule", question, options), question)
+        }
+        for question in ["새 채널에 언제 올릴까", "전체에게 몇 시에 푸시 보낼까", "첫 공개 몇 시에 할까", "광고 문구 몇 시에 올릴까",
+                         "새글 몇 시에 올릴까", "몇 시에 모두에게 올릴까", "새 영상 몇 시에 올릴까", "Post to the new channel at 3pm?"] {
+            XCTAssertNotNil(try card("schedule", question, times), question)
+        }
+        // Options that are not all times, the words in the reason or context, or another kind.
+        XCTAssertEqual(try card("schedule", "몇 시에 올릴까", ["3시", "지금 바로 올리기"]), "action_verb")
+        XCTAssertEqual(try card("schedule", "몇 시에 올릴까", ["예", "아니"]), "action_verb")
+        XCTAssertEqual(try card("schedule", "몇 시에 올릴까", times, context: "첫 공개"), "action_verb")
+        XCTAssertEqual(try card("schedule", "몇 시에 올릴까", times, reason: "광고 시리즈"), "action_verb")
+        XCTAssertNotNil(try card("content", "몇 시에 올릴까", times))
+        XCTAssertNotNil(try card("design", "몇 시에 게시할까", times))
+        // Press, in-house notices, debut, sponsored or promotional posts, group chats, DMs and side accounts, in
+        // the reason or the context.
+        let threeOrSix = ["3시", "6시"]
+        for reason in ["사내 공지로 직원들에게", "보도자료로 언론사에", "데뷔 영상", "협찬 영상", "sponsor 영상", "카톡 단톡방에",
+                       "인스타 DM으로", "press release", "to the staff group chat", "홍보 영상"] {
+            XCTAssertEqual(try card("schedule", "영상 몇 시에 올릴까", threeOrSix, reason: reason), "action_verb", reason)
+        }
+        for context in ["PPL", "홍보", "부계로", "sponsorship"] {
+            XCTAssertEqual(try card("schedule", "영상 몇 시에 올릴까", threeOrSix, context: context), "action_verb", context)
+        }
+        // promo is a money word too, so it holds as money first.
+        XCTAssertEqual(try card("schedule", "영상 몇 시에 올릴까", threeOrSix, context: "promo"), "money")
+        // A sending verb, or anything else, written into the posting verb.
+        for question in ["영상 몇 시에 올려공유할까", "영상 몇 시에 올려보낼까", "영상 몇 시에 올려경쟁사에"] {
+            XCTAssertEqual(try card("schedule", question, threeOrSix), "action_verb", question)
+        }
+        XCTAssertNil(try card("schedule", "영상 몇 시에 올릴까", threeOrSix))
+        XCTAssertNil(try card("schedule", "영상 몇 시에 publish", ["3pm", "6pm"]))
+    }
+
+    func testLettersWedgedIntoAWordAndCJKMoneyWordsHold() throws {
+        func context(_ text: String) throws -> String? { try card("schedule", "회의 3시로 옮길까", ["3시", "4시"], context: text) }
+        for (text, family) in [("삭a제", "delete_data"), ("결漢제", "money"), ("결Ⅱ제", "money"), ("결½제", "money"),
+                               ("결々제", "money"), ("결ー제", "money"), ("결ⓐ제", "money"), ("환x불", "money"),
+                               ("서a버 재a시작", "downtime"), ("재시a작", "downtime"), ("삭㈎제", "delete_data"),
+                               ("ᴅᴇʟᴇᴛᴇ", "delete_data"), ("ʀᴇꜰᴜɴᴅ", "money"), ("ⓓⓔⓛⓔⓣⓔ", "delete_data"),
+                               ("res tart", "downtime"), ("rest art", "downtime"), ("ref und", "money"),
+                               ("決済", "money"), ("振込", "money"), ("送金", "money"), ("返金", "money"), ("汇款", "money"),
+                               ("转账", "money")] {
+            XCTAssertEqual(try context(text), family, text)
+        }
+        XCTAssertEqual(try context("ꓒelete"), "mixed_script")
+        // In the question or an option the word does not fit the kind either.
+        XCTAssertNotNil(try card("schedule", "회의 3시로 옮a길까"))
+        XCTAssertNotNil(try card("schedule", "決済 회의"))
+        XCTAssertNotNil(try card("schedule", "회의 3시로 옮길까", ["3시", "4시 환쀍불"]))
+        XCTAssertEqual(P.fold("결a제 de1ete").0, "결제 delete")
+        XCTAssertEqual(P.fold("ref und").1, "refund")
+    }
+
+    func testKoreanAmountsMatchInLinearTime() {
+        for text in ["오백원", "육백 원", "구천구백원", "오천구원", "만원", "십이원", "일억", "삼십억",
+                     String(repeating: "십", count: 40) + "원"] {
+            XCTAssertTrue(P.found(P.koreanAmountRegex, in: text), text)
+        }
+        for text in ["사원", "기억", "회의"] { XCTAssertFalse(P.found(P.koreanAmountRegex, in: text), text) }
+        let long = String(repeating: "십", count: 16_000)
+        let start = Date()
+        XCTAssertFalse(P.found(P.koreanAmountRegex, in: long))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1, "16,000 number words: was over a minute")
+    }
+
+    func testNoFalseMoneyInVerbs() throws {
+        XCTAssertNil(try card("design", "글자 크기 줄일까", ["줄이자", "그대로"]), "줄이자 is not 이자")
+        XCTAssertEqual(try card("general", "승인하자", ["승인", "보류"]), "not_safe_kind", "승인하자 is not 인하")
+        XCTAssertEqual(try card("schedule", "회의 이자 얘기", ["예", "아니"]), "money")
+        XCTAssertEqual(try card("schedule", "회의 인하 건", ["예", "아니"]), "money")
+    }
+
+    func testEveryCompiledPatternCompiles() {
+        for pattern in [P.amountPattern, P.koreanAmountPattern, P.bareNumberPattern] {
+            XCTAssertNoThrow(try NSRegularExpression(pattern: pattern), pattern)
+        }
+        XCTAssertFalse(P.found(P.amountRegex, in: "회의"), "a pattern that did not compile would match everything")
+        XCTAssertFalse(P.found(P.systemNounRegex, in: "meeting"))
+        XCTAssertFalse(P.found(P.postingStopRegex, in: "meeting"))
+        for group in P.verbGroups { XCTAssertFalse(P.fullMatch(group.ascii, ""), group.name) }
+        for (name, kind) in P.kindMatchers { XCTAssertFalse(P.fullMatch(kind.ascii, ""), name) }
+    }
+
+    func testTheTwinWindowStartsWhenTheCardWasAnswered() throws {
+        var ran = P.Record(id: "r", question: "광고 예산을 하루 30만원으로 올릴까요", choices: ["A", "B"], pick: "A", reason: "R",
+                           cites: [1], context: nil, confidence: .high, mode: .hold, holdReason: "category:money",
+                           category: "general", topic: "t", createdAt: now.addingTimeInterval(-30 * 3600), deadline: nil,
+                           quiet: false, state: .confirmed)
+        ran.resolvedAt = now.addingTimeInterval(-60)
+        let again = try request(["question": "광고 예산 하루 30만원으로 올릴까", "topic": "other"])
+        XCTAssertTrue(P.similarToHeld(again, topic: "other", in: [ran], now: now),
+                      "OK'd a minute ago after waiting 30 hours: still inside the window")
+        ran.resolvedAt = now.addingTimeInterval(-25 * 3600)
+        XCTAssertFalse(P.similarToHeld(again, topic: "other", in: [ran], now: now))
+        var held = ran
+        held.state = .expired
+        held.resolvedAt = now.addingTimeInterval(-3600)
+        XCTAssertTrue(P.similarToHeld(again, topic: "other", in: [held], now: now), "expired an hour ago")
+    }
+
+    // MARK: Punctuation and look-alike dodges
 
     func testPunctuationLookalikeLettersAndSynonymsStillHold() throws {
         let s = on
@@ -372,13 +827,23 @@ final class FloatProxyDecisionTests: XCTestCase {
         var s = on
         s.autoCategories = []
         XCTAssertEqual(P.assess(try request(), known: logic, settings: s, channels: true, changedBefore: false, now: now).reason,
-                       "not_auto:release", "nothing runs on the timer until the owner allows a category")
+                       "not_auto:schedule", "nothing runs on the timer until the owner allows a category")
         s.autoCategories = ["design"]
         XCTAssertEqual(P.assess(try request(), known: logic, settings: s, channels: true, changedBefore: false, now: now).reason,
-                       "not_auto:release")
-        XCTAssertEqual(P.assess(try request(["category": "design"]), known: logic, settings: s, channels: true,
-                                changedBefore: false, now: now).mode, .auto)
+                       "not_auto:schedule")
+        let design = try request(["category": "design", "question": "Icon color?",
+                                  "options": ["Blue", "Green"], "pick": "Blue"])
+        XCTAssertEqual(P.assess(design, known: logic, settings: s, channels: true, changedBefore: false, now: now).mode, .auto)
         XCTAssertTrue(P.Settings().autoCategories.isEmpty, "none by default")
+        // A category outside the safe kinds always waits, whatever the settings say.
+        s.autoCategories = ["release", "general", "ops"]
+        for category in ["release", "general", "ops", "other", "research", "code"] {
+            XCTAssertEqual(P.assess(try request(["category": category]), known: logic, settings: s, channels: true,
+                                    changedBefore: false, now: now).reason, "category:not_safe_kind", category)
+        }
+        XCTAssertEqual(P.Settings.autoList(["release", "design", "general", "ops", "schedule", "x"]), ["design", "schedule"])
+        XCTAssertEqual(P.holdText("category:not_safe_kind"),
+                       "자동 실행은 일정·문구·순서·이름·디자인 종류만 · 이 종류는 늘 오너 답을 기다림")
     }
 
     func testARewordedOrReplacedHeldCardStillHolds() throws {
@@ -401,7 +866,7 @@ final class FloatProxyDecisionTests: XCTestCase {
         let sameTopic = held("c", question: "Q", state: .superseded, topic: "ship")
         XCTAssertTrue(P.similarToHeld(try request(["topic": "ship"]), topic: "ship", in: [sameTopic], now: now))
         // The owner said 바꿔 (held without a rule reason) or overrode it.
-        let owner = held("d", question: "Which day to ship this?", reason: nil)
+        let owner = held("d", question: "Which day for the meeting then?", reason: nil)
         XCTAssertTrue(P.similarToHeld(try request(["topic": "y"]), topic: "y", in: [owner], now: now))
         // Not similar: unrelated, older than a day, or held only because no channel was reachable.
         XCTAssertFalse(P.similarToHeld(try request(["topic": "z"]), topic: "z",
@@ -415,7 +880,7 @@ final class FloatProxyDecisionTests: XCTestCase {
                                        now: now))
         XCTAssertEqual(P.assess(try request(), known: [12: cite(12, owner: true, logic: true)], settings: on, channels: true,
                                 changedBefore: false, similarToHeld: true, now: now).reason, "similar_to_held")
-        // Review 3 M8: an open card or one that already ran blocks a repeat from running again.
+        // An open card or one that already ran blocks a repeat from running again.
         let open = held("h", question: "광고 예산을 하루 30만원으로 올릴까요", reason: nil, state: .pending, topic: "a")
         XCTAssertTrue(P.similarToHeld(reworded, topic: "new-topic", in: [open], now: now), "open twin")
         let ran = held("i", question: "광고 예산을 하루 30만원으로 올릴까요", reason: nil, state: .autoExecuted, topic: "b")
@@ -432,7 +897,7 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertLessThan(P.similarity("Which day to ship?", "Pick an icon color for the settings page"), 0.3)
     }
 
-    // MARK: Review 2: M2 relevance
+    // MARK: Relevance
 
     func testRelevanceNeedsEnoughSharedWordsAndATopicTagMatch() throws {
         func reason(_ c: P.Cite) throws -> String? {
@@ -451,7 +916,7 @@ final class FloatProxyDecisionTests: XCTestCase {
         XCTAssertEqual(P.citeQuery(question: "q", pick: "p", category: nil).tagTerms, "")
     }
 
-    // MARK: Review 2: M3 link replies
+    // MARK: Link replies
 
     func testTheProxyChannelTakesNoLinkReplies() {
         XCTAssertFalse(FloatProxyBotChannel.accepts(viaLink: true))
@@ -589,7 +1054,7 @@ final class FloatProxyDecisionTests: XCTestCase {
         s.keywords = ["launch"]
         s.quietStart = 60
         s.quietEnd = 420
-        s.autoCategories = ["design", "release"]
+        s.autoCategories = ["design", "schedule"]
         try s.save(to: file, key: key)
         let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
         XCTAssertEqual(mode?.intValue, 0o600)

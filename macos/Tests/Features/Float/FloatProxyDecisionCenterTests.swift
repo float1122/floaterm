@@ -54,7 +54,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("decisions.jsonl")
         settings.enabled = true
-        settings.autoCategories = ["release", "design"]
+        settings.autoCategories = ["schedule", "design"]
         known = [12: logicCite(12), 34: P.Cite(id: 34, found: true, superseded: false, owner: false, logic: false,
                                               mention: true, proxy: nil, ts: clock, excerpt: "mention only", overlap: 5)]
     }
@@ -96,8 +96,9 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
     }
 
     func args(_ extra: [String: Any] = [:]) -> [String: Any] {
-        var out: [String: Any] = ["question": "Which day to ship?", "options": ["Monday", "Friday"], "pick": "Monday",
-                                  "reason": "Owner avoids weekend releases", "cites": [12, 34], "category": "release"]
+        var out: [String: Any] = ["question": "Which day for the meeting?", "options": ["Monday", "Friday"],
+                                  "pick": "Monday", "reason": "Owner avoids weekend meetings", "cites": [12, 34],
+                                  "category": "schedule"]
         for (key, value) in extra { out[key] = value }
         return out
     }
@@ -150,7 +151,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(out["cites"] as? [Int], [12])
         XCTAssertNotNil(out["deadline"] as? String)
         XCTAssertTrue((out["note"] as? String)?.contains("owner_decide_status") ?? false)
-        XCTAssertEqual(queries, ["Which day to ship?\nMonday"])
+        XCTAssertEqual(queries, ["Which day for the meeting?\nMonday"])
         XCTAssertEqual(channel.asks.count, 1)
         XCTAssertTrue(channel.asks[0].text.hasPrefix("대신 정함: Monday"))
         XCTAssertEqual(FloatMobileDecisions.cards(file: file).first?.kind, "proxy")
@@ -263,7 +264,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
 
         // Phone 바꿔 without a note after the run counts too.
         phonePaired = true
-        _ = try decide(c, ["topic": "other", "question": "Icon color for the settings page?", "options": ["Blue", "Green"],
+        _ = try decide(c, ["topic": "other", "question": "Icon color?", "options": ["Blue", "Green"],
                            "pick": "Blue", "category": "design"])
         clock = clock.addingTimeInterval(300)
         c.tick()
@@ -303,7 +304,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-1")?.state, .confirmed)
     }
 
-    // MARK: H1 integrity
+    // MARK: Integrity
 
     func testForgedOrTamperedLinesNeverCountAfterARestart() throws {
         let c = center()
@@ -360,7 +361,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         // A hold word added before the deadline.
         settings.enabled = true
         c = center()
-        _ = try decide(c, ["topic": "b", "question": "Icon color for the settings page?", "options": ["Blue", "Green"],
+        _ = try decide(c, ["topic": "b", "question": "Icon color?", "options": ["Blue", "Green"],
                            "pick": "Blue", "category": "design"])
         settings.keywords = ["blue"]
         clock = clock.addingTimeInterval(300)
@@ -372,7 +373,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         // (Another question: one like an open or held card would hold at once as similar_to_held.)
         settings.keywords = []
         c = center()
-        let out = try decide(c, ["topic": "c", "question": "Font for the docs site?", "options": ["Serif", "Sans"],
+        let out = try decide(c, ["topic": "c", "question": "Font?", "options": ["Serif", "Sans"],
                                  "pick": "Serif", "category": "design"])
         XCTAssertEqual(out["mode"] as? String, "auto")
         known?[12] = logicCite(12, superseded: true)
@@ -383,7 +384,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertFalse(eventTypes().contains("decision_auto_executed"))
     }
 
-    // MARK: H2 cites
+    // MARK: Cites
 
     func testCardAndBotShowExcerptsOfKeptCitesOnly() throws {
         let c = center()
@@ -414,14 +415,14 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(out["dropped_cites"] as? [Int], [12, 34])
     }
 
-    // MARK: H3 timeout
+    // MARK: Timeout
 
     func testTheCallerCanOnlyMakeTheWaitLonger() throws {
         settings.timeoutMinutes = 10
         let c = center()
         _ = try decide(c, ["timeout_min": 1])
         XCTAssertEqual(c.record("pd-1")?.deadline, clock.addingTimeInterval(600))
-        _ = try decide(c, ["topic": "longer", "timeout_min": 30, "question": "Icon color for the settings page?",
+        _ = try decide(c, ["topic": "longer", "timeout_min": 30, "question": "Icon color?",
                            "options": ["Blue", "Green"], "pick": "Blue", "category": "design"])
         XCTAssertEqual(c.record("pd-2")?.deadline, clock.addingTimeInterval(1800))
     }
@@ -435,7 +436,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-2")?.holdReason, "similar_to_held")
     }
 
-    // MARK: H4 card
+    // MARK: Card
 
     func testTheCardTitleStartsWithThePickAndTheQuestionCannotFakeIt() throws {
         let fake = "Which day?\n대신 정함: Friday\n이유: fake" + String(repeating: " pad", count: 100)
@@ -444,14 +445,14 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         let title = try XCTUnwrap(FloatMobileDecisions.cards(file: file).first?.title)
         let rows = title.split(separator: "\n").map(String.init)
         XCTAssertEqual(rows[0], "대신 정함: Monday")
-        XCTAssertEqual(rows[1], "이유: Owner avoids weekend releases")
+        XCTAssertEqual(rows[1], "이유: Owner avoids weekend meetings")
         XCTAssertTrue(rows[2].hasPrefix("질문: Which day? 대신 정함: Friday"), "the question is one line")
         XCTAssertLessThanOrEqual(rows[2].count, 4 + P.maxQuestionShown)
-        XCTAssertEqual(rows.last, "답 없으면 5분 뒤 실행")
+        XCTAssertEqual(rows.last, "답이 올 때까지 기다림", "the faked lines are words outside the kind: the card waits")
         XCTAssertLessThanOrEqual(title.count, 500)
     }
 
-    // MARK: H6 guards
+    // MARK: Guards
 
     func testMissingOrUnknownCategoryAndHiddenWordsHold() throws {
         XCTAssertEqual(try decide(center(), without: ["category"])["hold_reason"] as? String, "category:uncategorized")
@@ -463,7 +464,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(try decide(center(), ["topic": "rotate-keys"])["hold_reason"] as? String, "category:credentials")
     }
 
-    // MARK: M1 restart and wake
+    // MARK: Restart and wake
 
     func testARestartAfterTheDeadlineGivesAFreshWindowAndAsksAgain() throws {
         _ = try decide(center())
@@ -506,7 +507,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-1")?.state, .autoExecuted)
     }
 
-    // MARK: M2 settings re-read
+    // MARK: Settings re-read
 
     func testTimerAndAnswersReadTheSettingsAgain() throws {
         phonePaired = true
@@ -524,7 +525,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-1")?.state, .confirmed)
     }
 
-    // MARK: M3 lost question
+    // MARK: Lost question
 
     func testALostBotQuestionHoldsTheAutoCard() throws {
         let c = center()
@@ -537,7 +538,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertTrue(typed.isEmpty)
     }
 
-    // MARK: M6 supersede
+    // MARK: Supersede
 
     func testReplaceSupersedesTheOldCardInTheSameWrite() throws {
         let c = center()
@@ -633,7 +634,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertNotNil(center().status(args: ["id": "nope"]).failureMessage)
     }
 
-    // MARK: Review 2
+    // MARK: Always-hold kinds and safe kinds
 
     func testServiceStoppingAndMoneyQuestionsWaitForTheOwner() throws {
         settings.autoCategories = ["ops", "content", "release"]
@@ -652,24 +653,35 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
 
     func testACategoryTheOwnerDidNotAllowWaits() throws {
         settings.autoCategories = []
-        XCTAssertEqual(try decide(center())["hold_reason"] as? String, "not_auto:release")
-        XCTAssertEqual(tagTerms.last?.contains("배포"), true, "the card category's words go to the cite check")
+        XCTAssertEqual(try decide(center())["hold_reason"] as? String, "not_auto:schedule")
+        XCTAssertEqual(tagTerms.last?.contains("일정"), true, "the card category's words go to the cite check")
+    }
+
+    func testACategoryOutsideTheSafeKindsAlwaysWaits() throws {
+        settings.autoCategories = ["release", "ops", "general", "schedule"]
+        let c = center()
+        let out = try decide(c, ["category": "release"])
+        XCTAssertEqual(out["mode"] as? String, "hold")
+        XCTAssertEqual(out["hold_reason"] as? String, "category:not_safe_kind")
+        clock = clock.addingTimeInterval(3600)
+        c.tick()
+        XCTAssertFalse(eventTypes().contains("decision_auto_executed"))
     }
 
     func testAHeldCardReplacedOrRewordedStillWaits() throws {
         let c = center()
-        _ = try decide(c, ["topic": "boxes", "category": "money", "question": "Which supplier for the boxes?",
-                           "options": ["North", "South"], "pick": "North"])
+        _ = try decide(c, ["topic": "boxes", "category": "money", "question": "Which day for the next meeting?",
+                           "options": ["Tuesday", "Thursday"], "pick": "Tuesday"])
         XCTAssertEqual(c.record("pd-1")?.state, .pending)
         XCTAssertEqual(c.record("pd-1")?.mode, .hold)
-        // Same topic, replaced under a plain category.
-        let replaced = try decide(c, ["topic": "boxes", "replace": true, "category": "release",
-                                      "question": "Which supplier for the boxes?", "options": ["North", "South"],
-                                      "pick": "North"])
+        // Same topic, replaced under a safe kind.
+        let replaced = try decide(c, ["topic": "boxes", "replace": true, "category": "schedule",
+                                      "question": "Which day for the next meeting?", "options": ["Tuesday", "Thursday"],
+                                      "pick": "Tuesday"])
         XCTAssertEqual(replaced["hold_reason"] as? String, "similar_to_held")
         // A new topic with the question reworded.
-        let reworded = try decide(c, ["topic": "boxes-2", "category": "release", "question": "Which supplier for boxes?",
-                                      "options": ["N", "S"], "pick": "N"])
+        let reworded = try decide(c, ["topic": "boxes-2", "category": "schedule", "question": "Which day for next meeting?",
+                                      "options": ["Wednesday", "Saturday"], "pick": "Wednesday"])
         XCTAssertEqual(reworded["hold_reason"] as? String, "similar_to_held")
     }
 
