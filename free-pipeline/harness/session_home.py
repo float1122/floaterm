@@ -1,8 +1,10 @@
 """Prepare a free session's HOME before entering the sandbox."""
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
+import logging
 import os
 import re
 import secrets
@@ -38,17 +40,28 @@ def _open_dir(stack: ExitStack, parent: int, path: Path, *, create: bool = True)
     return fd
 
 
+def _rename_exclusive(source: int, destination: int, old_name: str, new_name: str) -> None:
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename = libc.renameatx_np
+        no_replace = 0x00000004  # RENAME_EXCL
+    else:
+        rename = getattr(libc, "renameat2", None)
+        if rename is None:
+            raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP), new_name)
+        no_replace = 1  # RENAME_NOREPLACE
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    if rename(source, os.fsencode(old_name), destination, os.fsencode(new_name), no_replace) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), new_name)
+
+
 def _rename_new(directory: int, temporary: str, name: str) -> None:
     # Standard rename can overwrite a .gitconfig created by another process.
     if sys.platform == "darwin":
-        import ctypes
-
-        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename_excl = 0x00000004
-        if rename(directory, os.fsencode(temporary), directory, os.fsencode(name), rename_excl) != 0:
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error), name)
+        _rename_exclusive(directory, directory, temporary, name)
     else:
         os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
 
@@ -132,7 +145,10 @@ def _legacy_session_is_running(homes: int, old_name: str) -> bool:
 
 
 def _migrate_home(parent: int, config_fd: int, config: Path, repo: Path) -> None:
-    canonical = repo.resolve()
+    try:
+        canonical = repo.resolve()
+    except OSError:
+        return
     old_name = canonical.name
     if old_name in ("", "_harness", config.parent.name):
         return
@@ -148,19 +164,41 @@ def _migrate_home(parent: int, config_fd: int, config: Path, repo: Path) -> None
             source = _open_dir(stack, old_config_fd, legacy_config / "projects", create=False)
             if os.listdir(source) != [project]:
                 return
-            history = os.open(project, DIR_FLAGS, dir_fd=source)
-            stack.callback(os.close, history)
-            if not _history_is_safe(history) or _legacy_session_is_running(parent, old_name):
+            if _legacy_session_is_running(parent, old_name):
                 return
-            if not os.path.samestat(os.fstat(history), os.lstat(project, dir_fd=source)):
-                return
-            destination = _open_dir(stack, config_fd, config / "projects")
+            staging_path = config.parent.parent / f".migrate-{secrets.token_hex(8)}"
+            os.mkdir(staging_path.name, 0o700, dir_fd=parent)
         except OSError:
             return
+
+        staged = False
         try:
-            os.lstat(project, dir_fd=destination)
-        except FileNotFoundError:
-            os.rename(project, project, src_dir_fd=source, dst_dir_fd=destination)
+            staging = _open_dir(stack, parent, staging_path, create=False)
+            os.rename(project, project, src_dir_fd=source, dst_dir_fd=staging)
+            staged = True
+            history = os.open(project, DIR_FLAGS, dir_fd=staging)
+            stack.callback(os.close, history)
+            if not _history_is_safe(history):
+                return
+            if not os.path.samestat(os.fstat(history), os.lstat(project, dir_fd=staging)):
+                return
+            destination = _open_dir(stack, config_fd, config / "projects")
+            _rename_exclusive(staging, destination, project, project)
+            staged = False
+        except OSError:
+            pass
+        finally:
+            if staged:
+                try:
+                    _rename_exclusive(staging, source, project, project)
+                    staged = False
+                except OSError:
+                    logging.getLogger(__name__).warning("Legacy history retained in staging at %r", str(staging_path))
+            if not staged:
+                try:
+                    os.rmdir(staging_path.name, dir_fd=parent)
+                except OSError:
+                    pass
 
 
 def prepare_home(fake_home: Path, repo: Path | None = None) -> None:

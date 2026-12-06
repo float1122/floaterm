@@ -515,6 +515,46 @@ def test_session_home_keeps_existing_destination(tmp_path):
     assert not (fake / project / "history.jsonl").exists()
 
 
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_session_home_checks_history_in_private_staging(tmp_path, monkeypatch, unsafe):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    legacy = homes / "proj" / project
+    legacy.mkdir(parents=True)
+    (legacy / "history.jsonl").write_text("{}\n")
+    if unsafe:
+        (legacy / "link").symlink_to("history.jsonl")
+
+    check_history = session_home._history_is_safe
+    checked = []
+
+    def check_staged_history(fd):
+        assert not legacy.exists()
+        staging, = homes.glob(".migrate-*")
+        assert staging.stat().st_mode & 0o077 == 0
+        assert os.path.samestat(os.fstat(fd), (staging / project.name).stat())
+        result = check_history(fd)
+        checked.append(result)
+        return result
+
+    monkeypatch.setattr(session_home, "_history_is_safe", check_staged_history)
+    session_home.prepare_home(fake, repo)
+
+    assert checked == [not unsafe]
+    assert not list(homes.glob(".migrate-*"))
+    if unsafe:
+        assert (legacy / "history.jsonl").read_text() == "{}\n"
+        assert (legacy / "link").is_symlink()
+        assert not (fake / project).exists()
+    else:
+        assert not legacy.exists()
+        assert (fake / project / "history.jsonl").read_text() == "{}\n"
+
+
 # 8. All session state is keyed by physical checkout path.
 def test_each_repo_gets_its_own_fake_home(tmp_path):
     a = tmp_path / "x" / "a" / "proj"
