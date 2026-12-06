@@ -150,6 +150,20 @@ enum FloatPresetLauncher {
         return prefix + token + memory + trimmed + "\n"
     }
 
+    /// Runs the transient command, then leaves the user in their login shell like a Claude pane does.
+    /// `trap : INT` keeps the wrapper alive when Ctrl-C ends the engine; a handler (unlike an ignore)
+    /// is reset to default in the engine, so the engine still receives Ctrl-C.
+    static let transientCommand = #"/bin/sh -c 'line=$FLOATTERM_ALT_ENGINE_COMMAND; shell=${FLOATTERM_RETURN_SHELL:-/bin/zsh}; unset FLOATTERM_ALT_ENGINE_COMMAND FLOATTERM_RETURN_SHELL; trap : INT; /bin/sh -c "exec $line"; trap - INT; exec "$shell" -l'"#
+
+    /// The account's login shell from the user database; GUI launches may lack $SHELL.
+    static func userShell() -> String {
+        if let entry = getpwuid(getuid()), let shell = entry.pointee.pw_shell {
+            let path = String(cString: shell)
+            if path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) { return path }
+        }
+        return "/bin/zsh"
+    }
+
     /// - Parameter pane: split next to this pane instead of the focused one.
     /// - Parameter transient: run the quoted command in the surface without recording it for restoration.
     /// - Returns: the surface the preset started in, or nil when none could be created.
@@ -169,8 +183,8 @@ enum FloatPresetLauncher {
             // Bypass shell line editing and keep argv out of Ghostty's subprocess command log.
             // The wrapper removes its transport variable before starting the engine.
             surface.environmentVariables["FLOATTERM_ALT_ENGINE_COMMAND"] = preset.command
-            surface.command = #"/bin/sh -c 'line=$FLOATTERM_ALT_ENGINE_COMMAND; unset FLOATTERM_ALT_ENGINE_COMMAND; exec /bin/sh -c "exec $line"'"#
-            surface.waitAfterCommand = true
+            surface.environmentVariables["FLOATTERM_RETURN_SHELL"] = userShell()
+            surface.command = transientCommand
             config = surface
             tokenInjected = false
         } else {

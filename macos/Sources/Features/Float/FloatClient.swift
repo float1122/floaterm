@@ -176,8 +176,18 @@ enum FloatClientAdapters {
             return []
         }
 
-        static func render(executable: String, arguments: [String]) -> String {
-            ([executable] + arguments).map(FloatClaudeBridge.shellQuoted).joined(separator: " ")
+        static func render(executable: String, arguments: [String], literalPrefixCount: Int = 0) -> String {
+            ([executable] + arguments).enumerated().map { index, word in
+                if index < literalPrefixCount, !word.isEmpty, word.utf8.allSatisfy({
+                    switch $0 {
+                    case 43, 45...57, 65...90, 95, 97...122: true // +, -./, digits, letters, _
+                    default: false
+                    }
+                }) {
+                    return word
+                }
+                return FloatClaudeBridge.shellQuoted(word)
+            }.joined(separator: " ")
         }
 
         /// Parse shell words without evaluating substitutions, globbing, or operators.

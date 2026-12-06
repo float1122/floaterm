@@ -10,7 +10,7 @@ enum FloatAPIDispatch {
         "pane_send_text",
         "preset_launch", "pane_open", "pane_close", "pane_set_role", "pane_resume", "sessions_restore_all",
         "preset_create", "presets_reload",
-        "client_exec_start", "client_exec_status", "client_exec_cancel",
+        "client_exec_start", "client_exec_status", "client_exec_cancel", "job_view",
         "remote_send", "remote_replies", "remote_cdp",
         "peers_list", "peer_invite", "peer_join", "peer_confirm", "peer_remove", "peer_send", "peer_presets",
         "peer_inbox", "peer_reply",

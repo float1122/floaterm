@@ -5,9 +5,9 @@ import os
 
 /// Owns only fresh exec children; no pane identity, owner-input recording, or retries.
 final class FloatClientJobs: @unchecked Sendable {
-    static let shared = FloatClientJobs()
+    static let shared = FloatClientJobs(logDirectory: FloatClientJobLog.Directory(base: FloatPaths.supportDirectory))
     private static let logger = Logger(subsystem: "do.float.term", category: "client-jobs")
-    static let names: Set<String> = ["client_exec_start", "client_exec_status", "client_exec_cancel"]
+    static let names: Set<String> = ["client_exec_start", "client_exec_status", "client_exec_cancel", "job_view"]
     static let defaultTimeout: TimeInterval = 300
     static let geminiPromptLimit = 131_072
     static let maximumTimeout: TimeInterval = 1800
@@ -434,6 +434,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var malformedEvents = 0
         var threadID: String?
         var exitStatus: Int32?
+        var log: String?
         /// Memory speaker for the prompt (`exec-job:<caller>`); never part of the JSON answer.
         var promptSpeaker = "exec-job:unknown"
 
@@ -450,6 +451,7 @@ final class FloatClientJobs: @unchecked Sendable {
             ]
             if let threadID { row["thread_id"] = threadID }
             if let alternative { row["alternative"] = alternative }
+            if let log { row["log"] = log }
             guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return "{}" }
             return String(decoding: data, as: UTF8.self)
         }
@@ -475,6 +477,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var geminiOverflow = false
         var sessionsRoot: URL?
         var memoryScheduled = false
+        var log: FloatClientJobLog?
         /// The cwd a code job asked for, checked again right before it starts.
         var requestedCwd: String?
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String, promptSpeaker: String) {
@@ -505,6 +508,7 @@ final class FloatClientJobs: @unchecked Sendable {
     private let home: String
     private let loginPath: @Sendable () -> String?
     private let refreshLoginPath: @Sendable () -> Void
+    private let logDirectory: FloatClientJobLog.Directory?
 
     /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
     /// repository, and browse work needs no code checkout. Never skips that check.
@@ -573,7 +577,7 @@ final class FloatClientJobs: @unchecked Sendable {
              FloatMemoryCLI.run(args, ownerToken: ownerToken)
          }, memoryRollout: @escaping @Sendable (Snapshot, URL) -> URL? = { job, root in
              FloatClientJobs.rollout(for: job, sessionsRoot: root)
-         }) {
+         }, logDirectory: FloatClientJobLog.Directory? = nil) {
         self.memoryRollout = memoryRollout
         self.memoryEnabled = memoryEnabled
         self.memoryFeed = memoryFeed
@@ -589,6 +593,7 @@ final class FloatClientJobs: @unchecked Sendable {
         self.home = home
         self.loginPath = loginPath
         self.refreshLoginPath = refreshLoginPath
+        self.logDirectory = logDirectory
     }
 
     enum InputError: LocalizedError {
@@ -649,6 +654,10 @@ final class FloatClientJobs: @unchecked Sendable {
             lock.unlock()
             throw InputError.invalid("Job store full (256 jobs); restart the app to clear it")
         }
+        if let logDirectory {
+            job.log = logDirectory.create(id: job.result.id, kind: kind, client: client)
+            if job.log == nil { Self.logger.warning("Could not create client job log") }
+        }
         jobs[job.result.id] = job
         queue.append(job.result.id)
         let snapshot = job.result
@@ -663,7 +672,15 @@ final class FloatClientJobs: @unchecked Sendable {
         var snapshot = job.result
         snapshot.stdout = bounded(String(decoding: job.output, as: UTF8.self))
         snapshot.stderr = bounded(String(decoding: job.errors, as: UTF8.self))
+        if job.log != nil { snapshot.log = logDirectory?.existingLog(id: id)?.path }
         return snapshot
+    }
+
+    func viewLog(_ id: String) -> Result<URL, FloatJobViewTools.Refusal> {
+        lock.lock(); defer { lock.unlock() }
+        guard let job = jobs[id] else { return .failure(.unknownJob) }
+        guard job.log != nil, let url = logDirectory?.existingLog(id: id) else { return .failure(.noLog) }
+        return .success(url)
     }
 
     @discardableResult func cancel(_ id: String) -> Snapshot? {
@@ -686,6 +703,8 @@ final class FloatClientJobs: @unchecked Sendable {
 
     private func stopLocked(_ job: Job, state: State) {
         guard job.result.state == .queued || job.result.state == .running else { return }
+        // These jobs have no child to drain and will not reach finishLocked.
+        if job.process == nil { job.log?.finish(outcome: state, exit: nil) }
         job.result.state = state
         job.result.endedAt = Date()
         job.prompt = Data()
@@ -846,6 +865,7 @@ final class FloatClientJobs: @unchecked Sendable {
             }
             job.result.endedAt = Date()
         }
+        job.log?.finish(outcome: job.result.state, exit: status)
         scheduleMemoryLocked(job)
         active -= 1
         scheduleLocked()
@@ -962,12 +982,14 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     private func appendSafe(_ text: String, job: Job, isError: Bool) {
-        let safe = Data((FloatRedact.redact(text) + "\n").utf8)
+        let redacted = FloatRedact.redact(text) + "\n"
+        let safe = Data(redacted.utf8)
         if isError {
             job.errors.append(safe); job.errors = Data(job.errors.suffix(cap))
         } else {
             job.output.append(safe); job.output = Data(job.output.suffix(cap))
         }
+        job.log?.append(redacted)
     }
 
     private func refusalMessage(_ text: String) -> String? {
@@ -1094,11 +1116,155 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 }
 
+/// A bounded transcript of the same redacted records fed to the in-memory tails.
+/// Accessed under the job store's lock.
+final class FloatClientJobLog {
+    static func validID(_ id: String) -> Bool {
+        id.utf8.count == 36 && UUID(uuidString: id) != nil
+    }
+
+    static func terminalSafe(_ text: String) -> String {
+        var safe = ""
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            // C0 except \t and \n, DEL, and C1 (e.g. U+009B CSI), so no control reaches the viewing pane.
+            case 0...8, 11...31, 127...159:
+                safe += String(format: "<U+%04X>", scalar.value)
+            default:
+                safe.unicodeScalars.append(scalar)
+            }
+        }
+        return safe
+    }
+
+    struct Directory {
+        let url: URL
+        let cap: Int
+        let keep: Int
+
+        init(base: URL, cap: Int = 2 * 1024 * 1024, keep: Int = 50) {
+            url = base.resolvingSymlinksInPath().appendingPathComponent("client-jobs", isDirectory: true)
+            self.cap = cap
+            self.keep = keep
+        }
+
+        func create(id: String, kind: String, client: String) -> FloatClientJobLog? {
+            guard FloatClientJobLog.validID(id) else { return nil }
+            let started = ISO8601DateFormatter().string(from: Date())
+            let header = "# job \(id) kind=\(kind) client=\(client) started \(started)\n"
+            let footer = "# job \(id) timed_out exit=-2147483648\n"
+            guard cap >= header.utf8.count + footer.utf8.count + FloatClientJobLog.marker.count else { return nil }
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            } catch { return nil }
+            if mkdir(url.path, 0o700) != 0, errno != EEXIST { return nil }
+            guard let directory = openDirectory() else { return nil }
+            defer { close(directory) }
+            guard fchmod(directory, 0o700) == 0 else { return nil }
+            let name = id + ".log"
+            let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return nil }
+            guard fchmod(fd, 0o600) == 0 else {
+                close(fd)
+                _ = unlinkat(directory, name, 0)
+                return nil
+            }
+            let log = FloatClientJobLog(id: id, handle: FileHandle(fileDescriptor: fd, closeOnDealloc: true),
+                                        budget: cap - footer.utf8.count - FloatClientJobLog.marker.count)
+            log.write(Data(header.utf8))
+            prune(in: directory)
+            return log
+        }
+
+        func existingLog(id: String) -> URL? {
+            guard FloatClientJobLog.validID(id), let directory = openDirectory() else { return nil }
+            defer { close(directory) }
+            let name = id + ".log"
+            guard regularFile(name, in: directory) != nil else { return nil }
+            return url.appendingPathComponent(name)
+        }
+
+        private func openDirectory() -> Int32? {
+            let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            var info = Darwin.stat()
+            guard fstat(fd, &info) == 0, info.st_uid == getuid() else {
+                close(fd)
+                return nil
+            }
+            return fd
+        }
+
+        private func regularFile(_ name: String, in directory: Int32) -> Darwin.stat? {
+            var info = Darwin.stat()
+            guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return info
+        }
+
+        private func prune(in directory: Int32) {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return }
+            let logs = names.compactMap { name -> (name: String, info: Darwin.stat)? in
+                guard name.hasSuffix(".log"), FloatClientJobLog.validID(String(name.dropLast(4))),
+                      let info = regularFile(name, in: directory) else { return nil }
+                return (name, info)
+            }.sorted {
+                ($0.info.st_mtimespec.tv_sec, $0.info.st_mtimespec.tv_nsec, $0.name)
+                    > ($1.info.st_mtimespec.tv_sec, $1.info.st_mtimespec.tv_nsec, $1.name)
+            }
+            for log in logs.dropFirst(keep) { _ = unlinkat(directory, log.name, 0) }
+        }
+    }
+
+    private static let marker = Data("# log truncated\n".utf8)
+    private let id: String
+    private let budget: Int
+    private var handle: FileHandle?
+    private var bytes = 0
+    private var truncated = false
+
+    private init(id: String, handle: FileHandle, budget: Int) {
+        self.id = id
+        self.handle = handle
+        self.budget = budget
+    }
+
+    func append(_ redacted: String) {
+        guard !truncated, handle != nil else { return }
+        let data = Data(Self.terminalSafe(redacted).utf8)
+        if data.count <= budget - bytes {
+            write(data)
+        } else {
+            truncated = true
+            write(Self.marker)
+        }
+    }
+
+    func finish(outcome: FloatClientJobs.State, exit: Int32?) {
+        let code = exit.map { String($0) } ?? "null"
+        write(Data("# job \(id) \(outcome.rawValue) exit=\(code)\n".utf8))
+        try? handle?.close()
+        handle = nil
+    }
+
+    private func write(_ data: Data) {
+        guard let handle else { return }
+        do {
+            try handle.write(contentsOf: data)
+            bytes += data.count
+        } catch {
+            try? handle.close()
+            self.handle = nil
+        }
+    }
+}
+
 /// Called only behind FloatControllerTools' authenticated controller gate.
 enum FloatClientExecTools {
     /// `caller`: the authenticated caller (controller pane ID or `api:<id>`); it labels the prompt in memory.
     static func run(tool: String, args: [String: Any], jobs: FloatClientJobs = .shared, caller: String? = nil)
         -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+        if tool == "job_view" { return .success(.init(text: FloatJobViewTools.open(args, jobs: jobs))) }
         do {
             let snapshot: FloatClientJobs.Snapshot
             if tool == "client_exec_start" {
@@ -1133,6 +1299,54 @@ enum FloatClientExecTools {
         } catch {
             // Fixed text: a system error's description can carry file paths.
             return .failure(.init(message: "Could not start or read the job"))
+        }
+    }
+}
+
+enum FloatJobViewTools {
+    enum Refusal: String, Error {
+        case invalidJobID = "invalid_job_id"
+        case unknownJob = "unknown_job"
+        case noLog = "no_log"
+        case invalidTarget = "invalid_target"
+    }
+
+    struct Request {
+        let preset: FloatPreset
+        let target: FloatControllerLaunchTarget
+        let transient = true
+    }
+
+    static func command(for log: URL) -> String {
+        let flags = ["-n", "+1", "-F"]
+        return FloatClientAdapters.LaunchAdapter.render(executable: "/usr/bin/tail", arguments: flags + [log.path],
+                                                       literalPrefixCount: 1 + flags.count)
+    }
+
+    static func parse(_ args: [String: Any], profileID: @autoclosure () -> String,
+                      lookup: (String) -> Result<URL, Refusal>) -> Result<Request, Refusal> {
+        guard let id = args["job_id"] as? String, FloatClientJobLog.validID(id) else { return .failure(.invalidJobID) }
+        guard let target = FloatControllerLaunchTarget.parse(args["target"]) else { return .failure(.invalidTarget) }
+        return lookup(id).map { log in
+            let preset = FloatPreset(name: "job " + id.prefix(8), command: command(for: log),
+                                     folder: log.deletingLastPathComponent().path, profileID: profileID(), client: .custom)
+            return Request(preset: preset, target: target)
+        }
+    }
+
+    /// Main thread only. The viewer owns only its tail process.
+    static func open(_ args: [String: Any], jobs: FloatClientJobs) -> String {
+        let id = args["job_id"] as? String
+        switch parse(args, profileID: FloatProfileStore.shared.designated.id, lookup: jobs.viewLog) {
+        case .failure(let refusal):
+            return FloatControllerTools.json(["status": "refused", "reason": refusal.rawValue,
+                                              "job_id": id as Any? ?? NSNull()])
+        case .success(let request):
+            let pane = FloatPresetLauncher.launch(request.preset, target: request.target.launcherTarget,
+                                                  transient: request.transient)
+            return FloatControllerTools.json(["status": pane == nil ? "launched" : "opened",
+                                              "paneID": pane?.id.uuidString as Any? ?? NSNull(),
+                                              "job_id": id as Any? ?? NSNull()])
         }
     }
 }

@@ -983,6 +983,33 @@ final class FloatAPIOwnerAskTests: XCTestCase {
         XCTAssertTrue(text.contains("인자 timeout_seconds: 600"), "no argument is left out")
     }
 
+    func testJobViewAsksAndShowsJobIDAndTailCommand() throws {
+        let tool = Self.tool("job_view")
+        XCTAssertTrue(FloatAPIRegistry.isForcedAsk(tool: "job_view", scope: tool.scope, args: [:]))
+        let text = try XCTUnwrap(FloatAPIOwnerAsk.summary(
+            app: Self.app, tool: tool, args: ["job_id": "AAAA0000-0000-0000-0000-000000000001"],
+            jobLog: URL(fileURLWithPath: "/tmp/FloatTerm/client-jobs/AAAA0000-0000-0000-0000-000000000001.log"),
+            scrub: FloatAPIOwnerAsk.liveScrub))
+        XCTAssertTrue(text.contains("작업: AAAA0000-0000-0000-0000-000000000001"))
+        XCTAssertTrue(text.contains("명령: /usr/bin/tail -n +1 -F '/tmp/FloatTerm/client-jobs/AAAA0000-0000-0000-0000-000000000001.log'"))
+        XCTAssertTrue(text.contains("열 곳(target): tab"))
+    }
+
+    func testHTTPJobMetadataSurvivesOutputMasking() throws {
+        let status = FloatAPIService.toolText(
+            #"{"log":"/tmp/FloatTerm/client-jobs/AAAA0000-0000-0000-0000-000000000001.log","stdout":"AAAA0000-0000-0000-0000-000000000001"}"#,
+            tool: "client_exec_status", scrub: { FloatRedact.redact($0) })
+        let row = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(status.utf8)) as? [String: String])
+        XCTAssertEqual(row["log"], "/tmp/FloatTerm/client-jobs/AAAA0000-0000-0000-0000-000000000001.log")
+        XCTAssertEqual(row["stdout"], "[REDACTED]")
+        let view = FloatAPIService.toolText(
+            #"{"status":"opened","job_id":"AAAA0000-0000-0000-0000-000000000001","paneID":"AAAA0000-0000-0000-0000-000000000002"}"#,
+            tool: "job_view", scrub: { FloatRedact.redact($0) })
+        let opened = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(view.utf8)) as? [String: String])
+        XCTAssertEqual(opened["job_id"], "AAAA0000-0000-0000-0000-000000000001")
+        XCTAssertEqual(opened["paneID"], "AAAA0000-0000-0000-0000-000000000002")
+    }
+
     // M3: a peer message shows its body; remote and pane_open show every argument.
     func testSummaryShowsPeerBodyRemoteHostAndEveryPaneOpenArgument() throws {
         let peer = try XCTUnwrap(FloatAPIOwnerAsk.summary(app: Self.app, tool: Self.tool("peer_send"),

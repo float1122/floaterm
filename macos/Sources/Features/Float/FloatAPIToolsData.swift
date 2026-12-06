@@ -1285,7 +1285,7 @@ enum FloatAPIToolsData {
     {
       "name": "client_exec_status",
       "scope": "exec",
-      "description": "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.",
+      "description": "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. log is the absolute path of the job log when available. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1307,6 +1307,32 @@ enum FloatAPIToolsData {
         "properties": {
           "job_id": {
             "type": "string"
+          }
+        },
+        "required": [
+          "job_id"
+        ]
+      }
+    },
+    {
+      "name": "job_view",
+      "scope": "exec",
+      "description": "[controller only] Follow a job's redacted log in a pane. Closing the pane leaves the job running.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "tab",
+              "window",
+              "split_right",
+              "split_down"
+            ],
+            "description": "Where to open (default tab)"
           }
         },
         "required": [

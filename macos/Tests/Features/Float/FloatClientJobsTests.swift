@@ -608,6 +608,132 @@ final class FloatClientJobsTests: XCTestCase {
             XCTAssertTrue(refused)
         }
     }
+
+    private func jobLogBase() throws -> URL {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        return base.resolvingSymlinksInPath()
+    }
+
+    func testJobLogTerminalSafeText() {
+        XCTAssertEqual(FloatClientJobLog.terminalSafe("a\u{1B}[31mb\n"), "a<U+001B>[31mb\n")
+        XCTAssertEqual(FloatClientJobLog.terminalSafe("a\tb"), "a\tb")
+        XCTAssertEqual(FloatClientJobLog.terminalSafe("\u{07}"), "<U+0007>")
+        XCTAssertEqual(FloatClientJobLog.terminalSafe("a\u{9B}31mb\u{7F}"), "a<U+009B>31mb<U+007F>")
+        XCTAssertEqual(FloatClientJobLog.terminalSafe("한글 é"), "한글 é")
+    }
+
+    func testJobLogIDValidation() {
+        XCTAssertTrue(FloatClientJobLog.validID("AAAA0000-0000-0000-0000-000000000001"))
+        XCTAssertFalse(FloatClientJobLog.validID("../x"))
+        XCTAssertFalse(FloatClientJobLog.validID("a/b"))
+        XCTAssertFalse(FloatClientJobLog.validID(""))
+    }
+
+    func testJobStatusIncludesRedactedLogWithHeaderAndFooter() throws {
+        let script = try fixture(#"printf 'a\033[31mb\n' >&2; printf 'MY_PASSWORD=secret123\n'"#)
+        let base = try jobLogBase()
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, loginPath: FloatExecJobFixture.loginPath,
+                                   executable: { script }, gitDirectory: { nil },
+                                   logDirectory: .init(base: base))
+        let job = try jobs.start(client: "codex", cwd: cwd, prompt: "look")
+        let result = try wait(jobs, job.id)
+        let path = try XCTUnwrap(result.log)
+        XCTAssertEqual(path, base.path + "/client-jobs/\(job.id).log")
+        let url = URL(fileURLWithPath: path)
+        XCTAssertEqual(try jobs.viewLog(job.id).get(), url)
+        let log = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(log.hasPrefix("# job \(job.id) kind=code client=codex started "))
+        XCTAssertTrue(log.contains("a<U+001B>[31mb\n"))
+        XCTAssertTrue(result.stderr.contains("a\u{1B}[31mb\n"))
+        XCTAssertFalse(log.contains("secret123"))
+        XCTAssertTrue(log.contains("[REDACTED]"))
+        XCTAssertTrue(log.hasSuffix("# job \(job.id) succeeded exit=0\n"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
+        XCTAssertEqual(json["log"] as? String, path)
+        let file = try FileManager.default.attributesOfItem(atPath: path)
+        let folder = try FileManager.default.attributesOfItem(atPath: url.deletingLastPathComponent().path)
+        XCTAssertEqual((file[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual((folder[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+    }
+
+    func testJobLogCapWritesOneMarkerAndStopsOutput() throws {
+        let directory = FloatClientJobLog.Directory(base: try jobLogBase(), cap: 192)
+        let log = try XCTUnwrap(directory.create(id: "AAAA0000-0000-0000-0000-000000000001", kind: "code", client: "codex"))
+        log.append("first\n")
+        log.append("01234567890123456789012345678901234567890123456789012345678901234567890123456789\n")
+        log.append("last\n")
+        log.finish(outcome: .succeeded, exit: 0)
+        let url = try XCTUnwrap(directory.existingLog(id: "AAAA0000-0000-0000-0000-000000000001"))
+        let contents = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertLessThanOrEqual(contents.utf8.count, 192)
+        XCTAssertEqual(Array(contents.split(separator: "\n").dropFirst()), [
+            "first", "# log truncated", "# job AAAA0000-0000-0000-0000-000000000001 succeeded exit=0",
+        ])
+    }
+
+    func testJobLogPruneKeepsNewestAndIgnoresOtherNamesAndSymlinks() throws {
+        let directory = FloatClientJobLog.Directory(base: try jobLogBase(), keep: 3)
+        let files = FileManager.default
+        try files.createDirectory(at: directory.url, withIntermediateDirectories: false)
+        let oldest = directory.url.appendingPathComponent("AAAA0000-0000-0000-0000-000000000001.log")
+        let second = directory.url.appendingPathComponent("AAAA0000-0000-0000-0000-000000000002.log")
+        let third = directory.url.appendingPathComponent("AAAA0000-0000-0000-0000-000000000003.log")
+        let unrelated = directory.url.appendingPathComponent("notes.log")
+        for (file, seconds) in [(oldest, 1.0), (second, 2.0), (third, 3.0), (unrelated, 0.0)] {
+            try Data("fixture\n".utf8).write(to: file)
+            try files.setAttributes([.modificationDate: Date(timeIntervalSince1970: seconds)], ofItemAtPath: file.path)
+        }
+        let link = directory.url.appendingPathComponent("AAAA0000-0000-0000-0000-000000000004.log")
+        try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        XCTAssertNil(directory.create(id: "AAAA0000-0000-0000-0000-000000000002", kind: "code", client: "codex"))
+        XCTAssertNil(directory.create(id: "AAAA0000-0000-0000-0000-000000000004", kind: "code", client: "codex"))
+        XCTAssertNil(directory.existingLog(id: "AAAA0000-0000-0000-0000-000000000004"))
+        let newest = try XCTUnwrap(directory.create(id: "AAAA0000-0000-0000-0000-000000000005", kind: "code", client: "codex"))
+        newest.finish(outcome: .succeeded, exit: 0)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.url.path).sorted(), [
+            "AAAA0000-0000-0000-0000-000000000002.log",
+            "AAAA0000-0000-0000-0000-000000000003.log",
+            "AAAA0000-0000-0000-0000-000000000004.log",
+            "AAAA0000-0000-0000-0000-000000000005.log",
+            "notes.log",
+        ])
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), unrelated.path)
+    }
+
+    func testJobViewRefusals() {
+        let jobs = FloatClientJobs()
+        switch FloatJobViewTools.parse([:], profileID: "default", lookup: jobs.viewLog) {
+        case .failure(let reason): XCTAssertEqual(reason.rawValue, "invalid_job_id")
+        case .success: XCTFail("Missing job ID was accepted")
+        }
+        switch FloatJobViewTools.parse(["job_id": "AAAA0000-0000-0000-0000-000000000001"],
+                                       profileID: "default", lookup: jobs.viewLog) {
+        case .failure(let reason): XCTAssertEqual(reason.rawValue, "unknown_job")
+        case .success: XCTFail("Unknown job was accepted")
+        }
+        switch FloatJobViewTools.parse(["job_id": "AAAA0000-0000-0000-0000-000000000001"],
+                                       profileID: "default", lookup: { _ in .failure(.noLog) }) {
+        case .failure(let reason): XCTAssertEqual(reason.rawValue, "no_log")
+        case .success: XCTFail("Missing log was accepted")
+        }
+    }
+
+    func testJobViewParsesTransientCustomPreset() throws {
+        let directory = FloatClientJobLog.Directory(base: try jobLogBase())
+        let log = try XCTUnwrap(directory.create(id: "AAAA0000-0000-0000-0000-000000000001", kind: "code", client: "codex"))
+        let view = try FloatJobViewTools.parse(["job_id": "AAAA0000-0000-0000-0000-000000000001"], profileID: "default") { id in
+            directory.existingLog(id: id).map { .success($0) } ?? .failure(.noLog)
+        }.get()
+        XCTAssertTrue(view.transient)
+        XCTAssertEqual(view.target, .tab)
+        XCTAssertEqual(view.preset.client, .custom)
+        XCTAssertEqual(view.preset.profileID, "default")
+        XCTAssertEqual(view.preset.name, "job AAAA0000")
+        XCTAssertEqual(view.preset.folder, directory.url.path)
+        XCTAssertEqual(view.preset.command, "/usr/bin/tail -n +1 -F '\(directory.url.path)/AAAA0000-0000-0000-0000-000000000001.log'")
+        log.finish(outcome: .succeeded, exit: 0)
+    }
 }
 
 

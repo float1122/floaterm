@@ -299,13 +299,18 @@ let tools: [[String: Any]] = [
         "prompt": ["type": "string"],
         "timeout_seconds": ["type": "number", "exclusiveMinimum": 0, "maximum": 1800],
      ], required: ["client", "prompt"])],
-    ["name": "client_exec_status", "description": "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.",
+    ["name": "client_exec_status", "description": "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. log is the absolute path of the job log when available. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.",
      "inputSchema": schema([
         "job_id": ["type": "string"],
      ], required: ["job_id"])],
     ["name": "client_exec_cancel", "description": "[controller only] Cancel a queued or running job. Signals only its managed child; never retries.",
      "inputSchema": schema([
         "job_id": ["type": "string"],
+     ], required: ["job_id"])],
+    ["name": "job_view", "description": "[controller only] Follow a job's redacted log in a pane. Closing the pane leaves the job running.",
+     "inputSchema": schema([
+        "job_id": ["type": "string"],
+        "target": ["type": "string", "enum": ["tab", "window", "split_right", "split_down"], "description": "Where to open (default tab)"],
      ], required: ["job_id"])],
     ["name": "pane_send_text", "description": "[controller only] Type one line + Enter into a resting (done/idle) pane's Claude. Pane working or waiting on a question → refused. One line, ≤500 chars. Log keeps only the char count. Codex panes (done, or running with force): every send first reads the screen fresh and needs Codex at an empty input line at the bottom with no approval question (else codex_screen_unreadable / codex_screen_scrolled / codex_approval_on_screen / codex_not_at_input); then the text is pasted without Enter, and Enter is pressed only once the pasted text is seen in the input line, re-read for up to about 1.5 s, so the call can take that long. Refusals after the paste leave the text in the input line: codex_paste_not_confirmed (text not seen) or codex_approval_after_paste (an approval question appeared). codex_send_in_flight: an earlier send to that pane is still being confirmed. codex_force_rate_limited: at most 3 forced sends per 60 s per pane.",
      "inputSchema": schema([

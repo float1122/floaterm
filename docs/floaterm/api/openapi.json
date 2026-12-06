@@ -852,7 +852,7 @@
     },
     "/v1/tools/client_exec_status" : {
       "post" : {
-        "description" : "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
+        "description" : "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. log is the absolute path of the job log when available. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
         "operationId" : "client_exec_status",
         "requestBody" : {
           "content" : {
@@ -1125,6 +1125,105 @@
         "summary" : "[controller only] Remote host list (~/.config/floaterm/hosts.json): name, ssh(~/.ssh/config alias), os, capabilities(pa…",
         "x-floaterm-danger" : false,
         "x-floaterm-scope" : "read"
+      }
+    },
+    "/v1/tools/job_view" : {
+      "post" : {
+        "description" : "[controller only] Follow a job's redacted log in a pane. Closing the pane leaves the job running.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
+        "operationId" : "job_view",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "properties" : {
+                  "job_id" : {
+                    "type" : "string"
+                  },
+                  "target" : {
+                    "description" : "Where to open (default tab)",
+                    "enum" : [
+                      "tab",
+                      "window",
+                      "split_right",
+                      "split_down"
+                    ],
+                    "type" : "string"
+                  }
+                },
+                "required" : [
+                  "job_id"
+                ],
+                "type" : "object"
+              }
+            }
+          },
+          "required" : false
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ToolResult"
+                }
+              }
+            },
+            "description" : "Tool result (ok=false carries the tool's own error)"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Missing, unknown, expired or revoked token"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Scope not granted, owner said no, or Host/Origin refused"
+          },
+          "404" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "No such tool (or not available over the API)"
+          },
+          "429" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Rate limited or too many failed tokens"
+          },
+          "501" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Reserved tool, not available yet"
+          }
+        },
+        "summary" : "[controller only] Follow a job's redacted log in a pane.",
+        "x-floaterm-danger" : true,
+        "x-floaterm-scope" : "exec"
       }
     },
     "/v1/tools/list_get" : {

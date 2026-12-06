@@ -637,7 +637,7 @@ enum FloatAPIOwnerAsk {
     /// name. Described things (pane title and role, preset, dialog) must be plain too, and masking must leave them
     /// as they are: the owner never allows a call over a `[REDACTED]` they could not read.
     static func summary(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any] = [:], pane: PaneInfo? = nil,
-                        preset: PresetInfo? = nil, prompt: PromptInfo? = nil,
+                        preset: PresetInfo? = nil, prompt: PromptInfo? = nil, jobLog: URL? = nil,
                         scrub: (String) -> String = { $0 }) -> String? {
         guard cannotShow(tool: tool.name, args: args, scrub: scrub) == nil else { return nil }
         // An argument the tool does not take is never shown in place of one it does (review L-A1).
@@ -677,6 +677,10 @@ enum FloatAPIOwnerAsk {
         case "client_exec_start":
             lines.append("폴더: \(value("cwd") ?? "(기본)") · 종류: \(value("kind") ?? "?") · 클라이언트: \(value("client") ?? "?")")
             lines.append("프롬프트: " + (value("prompt") ?? "(없음)"))
+        case "job_view":
+            let command = jobLog.map { describe(FloatJobViewTools.command(for: $0)) } ?? "(로그 없음)"
+            lines.append("작업: \(value("job_id") ?? "?") · 명령: " + command)
+            lines.append("열 곳(target): " + (value("target") ?? "tab"))
         case "peer_send":
             lines.append("피어: \(value("alias") ?? "?") · 제목: \(value("title") ?? "(없음)")")
             lines.append("본문: " + (value("body") ?? "(없음)"))
@@ -774,9 +778,15 @@ enum FloatAPIOwnerAsk {
         } else {
             preset = presetInfo(tool: tool.name, args: args)
         }
+        let jobLog: URL?
+        if tool.name == "job_view", let id = args["job_id"] as? String {
+            jobLog = try? FloatClientJobs.shared.viewLog(id).get()
+        } else {
+            jobLog = nil
+        }
         guard let summary = summary(app: app, tool: tool, args: args, pane: paneInfo(args: args),
                                     preset: preset, prompt: promptInfo(tool: tool.name, args: args),
-                                    scrub: liveScrub)
+                                    jobLog: jobLog, scrub: liveScrub)
         else { return done(.cannotShow, args) }
         let inApp = FloatOwnerQuestion.InApp(title: "연결된 앱 확인 / Connected app", message: summary,
                                              buttons: ["허락 / Allow"], neutralButton: "거절 / Deny")

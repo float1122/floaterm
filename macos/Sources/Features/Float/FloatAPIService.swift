@@ -403,7 +403,7 @@ final class FloatAPIService {
                 switch result {
                 case .success(let output):
                     audit(app: app, tool: tool.name, outcome: "ok", reason: nil)
-                    var body: [String: Any] = ["ok": true, "text": deps.scrub(output.text)]
+                    var body: [String: Any] = ["ok": true, "text": Self.toolText(output.text, tool: tool.name, scrub: deps.scrub)]
                     if let path = output.imagePath, let png = deps.readImage(path) { body["image"] = png.base64EncodedString() }
                     reply(.json(200, body))
                 case .failure(let error):
@@ -431,6 +431,24 @@ final class FloatAPIService {
                 reply(.json(200, ["ok": false, "error": deps.scrub(message)]))
             }
         }
+    }
+
+    /// Preserve app-owned job metadata after the usual masking of tool output.
+    static func toolText(_ text: String, tool: String, scrub: (String) -> String) -> String {
+        let masked = scrub(text)
+        guard tool == "client_exec_status" || tool == "job_view",
+              let original = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+              var row = (try? JSONSerialization.jsonObject(with: Data(masked.utf8))) as? [String: Any] else { return masked }
+        if tool == "client_exec_status" {
+            guard let log = original["log"] as? String else { return masked }
+            row["log"] = log
+        } else {
+            for key in ["job_id", "paneID"] {
+                if let id = original[key] as? String, FloatClientJobLog.validID(id) { row[key] = id }
+            }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return masked }
+        return String(decoding: data, as: UTF8.self)
     }
 
     // MARK: Audit
