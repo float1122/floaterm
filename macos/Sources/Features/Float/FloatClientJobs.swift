@@ -21,8 +21,11 @@ final class FloatClientJobs: @unchecked Sendable {
     """
 
     /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model,
-    /// and they cannot write: the `floaterm_browse` permission profile has no write entry, so the sandbox
-    /// refuses every write (the model sees "Operation not permitted" and the turn goes on). Reads are an
+    /// and they cannot write files: the `floaterm_browse` permission profile has no write entry, and the
+    /// places Codex's `:minimal` set opens read-write (/private/tmp, /private/var/tmp) are denied, so the
+    /// only writable paths left are /dev/null and /dev/zero, plus /dev/ptmx, which only hands out a new pty
+    /// of the command's own (the model sees "Operation not permitted" for the rest and the turn goes on).
+    /// Terminal devices are denied too (`browseTerminalDenies`). Reads are an
     /// allowlist, never `:root`: Codex's `:minimal` platform set (what any process needs to start) plus the
     /// system folders in `browseSystemReads`, and the browse folder itself (`browseReadableRoots`, the job's
     /// cwd). Home, other users, /Volumes and the rest of the disk are simply not listed, so they are not
@@ -30,23 +33,28 @@ final class FloatClientJobs: @unchecked Sendable {
     /// (posix logical `cd`, which stats every ancestor of $PWD) then fails with "Not a directory" inside the
     /// browse folder; unlisted paths keep their metadata (stat works, open and listing are refused), as
     /// under the old `:root` profile. `browseDeniedReads` adds explicit denies on top: places `:minimal`
-    /// or a link could open (it opens /private/tmp read-write), and secrets by name and realpath. Codex
-    /// resolves overlapping entries by specificity ("more specific entries override broader entries"; deny
-    /// wins only on the same path), so the cwd entry reopens just that folder. Codex itself (auth from
+    /// or a link could open (it opens /private/tmp and /private/var/tmp read-write), terminal devices, and
+    /// secrets by name and realpath. Codex resolves overlapping entries by specificity ("more specific
+    /// entries override broader entries"; deny wins only on the same path), so the cwd entry reopens just
+    /// that folder. Codex itself (auth from
     /// CODEX_HOME, session files) runs outside the sandbox; only the commands the model runs are limited.
     /// Checked with `codex sandbox` (codex-cli 0.173.0, no model call): cwd reads and `sh` `cd .`/`cd sub`/
     /// `cd ..`/`cd <abs cwd>` work; ~/.ssh, ~/Documents, ~/.gitconfig, home listing, /Volumes, /Users/Shared,
-    /// /private/tmp, /private/var/folders and the /System/Volumes/Data aliases of home are refused; every
-    /// write is refused; ls, cat, grep, date, python3, curl and Homebrew node run. Tools that need home or a
-    /// writable temp folder (the /usr/bin/git xcrun shim, gh) do not run, as since home was first denied;
-    /// read-only git works through `browseShellEnvironment` (the real git, no user or system git config).
+    /// /private/tmp, /private/var/tmp, /var/tmp, /private/var/folders, /opt/homebrew/var and the
+    /// /System/Volumes/Data aliases of home are refused; writes outside /dev/null, /dev/zero and /dev/ptmx
+    /// are refused; another terminal's /dev/ttys* (opened before or after the job started) can be neither
+    /// read nor written; KEY/TOKEN/PASSWORD variables of the caller do not reach commands; ls, cat, grep,
+    /// date, python3, curl, Homebrew node and Homebrew python3 run. Tools that need home or a writable temp
+    /// folder (the /usr/bin/git xcrun shim, gh) do not run, as since home was first denied; read-only git
+    /// works through `browseShellEnvironment` (the real git, no user or system git config).
     /// `approval_policy="never"` means nothing is ever escalated for approval; a refused action is reported
     /// back to the model, the job does not stop. `--ignore-user-config` keeps the user's config.toml, with
     /// every MCP server it defines (such as a logged-in browser), out of the run. Never `--approve-for-me`.
     /// Verified against codex-cli 0.173.0 (earlier deny-list profile): `exec` refused `touch` and `cat` of a
     /// denied file; `-s read-only` must not be added, because it replaces the profile and the denied file
     /// became readable again. A custom profile has `network.enabled` false by default, so shell network
-    /// stays off. Residual risk: system folders stay readable (/Library, /Applications, /opt/homebrew).
+    /// stays off. Residual risk: system folders stay readable (/Library, /Applications, Homebrew's program
+    /// folders).
     static func browseArguments(cwd: String, home: String = NSHomeDirectory(), codexHome: String? = nil,
                                 path: String? = nil, gitDirectory: String? = nil) -> [String] {
         func quoted(_ text: String) -> String {
@@ -58,7 +66,10 @@ final class FloatClientJobs: @unchecked Sendable {
             + browseDeniedReads(home: home, codexHome: codexHome, cwd: cwd).map { ($0, "deny") }
             + browseReadableRoots(cwd: cwd).map { ($0, "read") }
         let entries = planned.filter { seen.insert($0.0).inserted }.map { quoted($0.0) + "=\"" + $0.1 + "\"" }
-        let shell = browseShellEnvironment(path: path, gitDirectory: gitDirectory)
+        // Commands start from Codex's core environment (HOME, LOGNAME, PATH, SHELL, USER, USERNAME, TMPDIR),
+        // not the app's: no keys, tokens or sockets by any name. Codex itself keeps the full environment.
+        let shell = ["-c", "shell_environment_policy.inherit=\"core\""]
+            + browseShellEnvironment(path: path, gitDirectory: gitDirectory)
             .flatMap { ["-c", "shell_environment_policy.set.\($0.key)=" + quoted($0.value)] }
         return ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
                 "-c", "default_permissions=\"\(browsePermissionProfile)\"",
@@ -69,13 +80,15 @@ final class FloatClientJobs: @unchecked Sendable {
     static let browsePermissionProfile = "floaterm_browse"
 
     /// Environment Codex gives the browse job's commands (`shell_environment_policy.set`, applied to every
-    /// command it runs, on top of the inherited one), so read-only git works in the browse folder: git
-    /// status, log, diff, show. Git reads no global config (~/.gitconfig and ~/.config stay denied, and git
-    /// would stop on the refused open) and no system config (Xcode's names the keychain credential helper);
-    /// the per-user ignore and attributes files under ~/.config are switched off the same way, and optional
-    /// index locks are skipped (nothing is writable). No write entry or temp folder is needed for this.
+    /// command it runs, on top of the core environment `browseArguments` asks for), so read-only git works
+    /// in the browse folder: git status, log, diff, show. Git reads no global config (~/.gitconfig and
+    /// ~/.config stay denied, and git would stop on the refused open) and no system config (Xcode's names
+    /// the keychain credential helper); the per-user ignore and attributes files under ~/.config are
+    /// switched off the same way, and optional index locks are skipped (nothing is writable). No write
+    /// entry or temp folder is needed for this.
     /// With `gitDirectory` (see `browseGitDirectory`) PATH gets that folder before /usr/bin, whose git is an
-    /// xcrun shim that cannot run sandboxed (no user temp folder for its cache); without it PATH is inherited.
+    /// xcrun shim that cannot run sandboxed (no user temp folder for its cache); without it PATH is the
+    /// caller's (the core environment keeps PATH).
     /// Verified with `codex sandbox` (codex-cli 0.173.0, no model call), which applies the same policy.
     static func browseShellEnvironment(path: String?, gitDirectory: String?) -> [(key: String, value: String)] {
         let git: [(key: String, value: String)] = [
@@ -129,13 +142,28 @@ final class FloatClientJobs: @unchecked Sendable {
     }()
 
     /// System folders a browse job's tools read, on top of Codex's `:minimal` set. Missing ones are harmless.
-    static let browseSystemReads = ["/usr", "/bin", "/sbin", "/System", "/Library", "/Applications", "/opt/homebrew",
+    /// Homebrew only by its program folders (brew tools and their libraries): /opt/homebrew itself also holds
+    /// var (database files, service logs) and etc, which stay unlisted.
+    static let browseSystemReads = ["/usr", "/bin", "/sbin", "/System", "/Library", "/Applications",
+                                    "/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/Cellar",
+                                    "/opt/homebrew/Caskroom", "/opt/homebrew/opt", "/opt/homebrew/lib",
+                                    "/opt/homebrew/libexec", "/opt/homebrew/share", "/opt/homebrew/Frameworks",
                                     "/private/etc", "/private/var/select", "/dev"]
 
-    /// Shared places that hold other projects, users or sessions; denied even though they are not on the
-    /// allowlist, because `:minimal` opens /private/tmp (read and write) and a later allowlist change must
-    /// not reopen the rest. Kept even when cwd lies inside one (cwd is reopened by its more specific entry).
-    static let browseSharedDenies = ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/folders"]
+    /// Shared places that hold other projects, users, sessions or service data; denied even though they are
+    /// not on the allowlist, because `:minimal` opens /private/tmp and /private/var/tmp (read and write) and a
+    /// later allowlist change must not reopen the rest. Kept even when cwd lies inside one (cwd is reopened by
+    /// its more specific entry). /tmp, /var/tmp and the /System/Volumes/Data aliases resolve to these.
+    static let browseSharedDenies = ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/tmp",
+                                     "/private/var/folders", "/opt/homebrew/var"]
+
+    /// Terminal devices, denied by glob although /dev stays readable (/dev/null, /dev/zero, /dev/urandom):
+    /// every pty slave (/dev/ttys*, including other Floaterm panes, and ones opened after the job starts), the
+    /// legacy tty??/pty?? pairs, serial tty.*/cu.* ports, and the controlling /dev/tty, so a command cannot
+    /// read what is typed in another terminal (passwords, codes) or write escape sequences into it. A
+    /// command's own inherited stdin/stdout/stderr keep working, pty or pipe (the sandbox checks opens by
+    /// path); /dev/ptmx (a new pty of its own) is not denied.
+    static let browseTerminalDenies = ["/dev/tty*", "/dev/pty*", "/dev/cu.*"]
 
     /// Secrets under home, denied by name although home is not on the allowlist: a name may be a link into
     /// an allowlisted folder (the sandbox checks resolved paths, so the realpath is denied too).
@@ -143,11 +171,12 @@ final class FloatClientJobs: @unchecked Sendable {
                                         ".git-credentials", ".gitconfig", ".npmrc", ".zshrc", ".zshenv", ".zprofile",
                                         ".zlogin", ".bashrc", ".bash_profile", ".profile", "Library/Keychains"]
 
-    /// Explicit denies for a browse job: `browseSharedDenies`, then every `browseSecretHomeNames` entry and the
-    /// Codex auth file, each by path and realpath. Home itself is never denied (see `browseArguments`), so a
-    /// file created under home after the job starts is covered too: unlisted, hence unreadable. A secret
-    /// name that is cwd or on the path to it is skipped, since its deny would hide that folder's metadata
-    /// and break `cd` in `/bin/sh`; the folders around it stay unreadable because they are not listed.
+    /// Explicit denies for a browse job: `browseSharedDenies`, `browseTerminalDenies`, then every
+    /// `browseSecretHomeNames` entry and the Codex auth file, each by path and realpath. Home itself is never
+    /// denied (see `browseArguments`), so a file created under home after the job starts is covered too:
+    /// unlisted, hence unreadable. A secret name that is cwd or on the path to it is skipped, since its deny
+    /// would hide that folder's metadata and break `cd` in `/bin/sh`; the folders around it stay unreadable
+    /// because they are not listed.
     static func browseDeniedReads(home: String, codexHome: String?, cwd: String? = nil) -> [String] {
         let base = realPath(home) ?? home
         let codex = codexHome.flatMap { $0.hasPrefix("/") ? $0 : nil } ?? base + "/.codex"
@@ -158,7 +187,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var seen = Set<String>()
         let secrets = (browseSecretHomeNames.map { base + "/" + $0 } + [codex + "/auth.json"])
             .flatMap(withRealPath).filter { !onPathToCwd($0) }
-        return (browseSharedDenies + secrets).filter { seen.insert($0).inserted }
+        return (browseSharedDenies + browseTerminalDenies + secrets).filter { seen.insert($0).inserted }
     }
 
     /// The only folder a browse job reads inside home: its own cwd, by path and realpath.

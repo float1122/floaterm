@@ -131,7 +131,8 @@ final class FloatClientJobsTests: XCTestCase {
 
     func testBrowseArgumentsAndSafetyPreambleOnStdin() throws {
         let profile = FloatClientJobs.browseArguments(cwd: cwd)[8]
-        let shellEnvironment: [String] = FloatClientJobs.browseShellEnvironment(path: nil, gitDirectory: nil)
+        let shellEnvironment: [String] = ["-c", "shell_environment_policy.inherit=\"core\""]
+            + FloatClientJobs.browseShellEnvironment(path: nil, gitDirectory: nil)
             .flatMap { (pair: (key: String, value: String)) -> [String] in
                 let setting: String = "shell_environment_policy.set." + pair.key + "=\"" + pair.value + "\""
                 return ["-c", setting]
@@ -1231,6 +1232,11 @@ struct FloatExecJobSecurityTests {
         #expect(!arguments.contains { $0.contains(":root") })
         #expect(!arguments.contains { $0.contains("\"write\"") })
         #expect(!arguments.contains("workspace-write"))
+        // L-1: commands start from Codex's core environment (HOME, PATH, USER, ...), never the app's
+        // inherited one with its keys, tokens and sockets.
+        let inherit = arguments.firstIndex(of: "shell_environment_policy.inherit=\"core\"")
+        #expect(inherit.map { arguments[$0 - 1] } == "-c")
+        #expect(!arguments.contains { $0.hasPrefix("shell_environment_policy.inherit=") && $0.hasSuffix("\"all\"") })
         #expect(FloatClientJobs.browsePreamble.isEmpty == false)
     }
 
@@ -1251,7 +1257,8 @@ struct FloatExecJobSecurityTests {
         try? fm.createSymbolicLink(atPath: home + "/.zprofile", withDestinationPath: home + "/dotfiles/zshrc")
         let real = try #require(FloatClientJobs.realPath(home))
         let denied = FloatClientJobs.browseDeniedReads(home: home, codexHome: nil)
-        #expect(denied == ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/folders",
+        #expect(denied == ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/tmp", "/private/var/folders",
+                           "/opt/homebrew/var", "/dev/tty*", "/dev/pty*", "/dev/cu.*",
                            real + "/.ssh", real + "/.config", real + "/.aws", real + "/.netrc", real + "/.gnupg",
                            real + "/.docker", real + "/.kube", real + "/.git-credentials", real + "/.gitconfig",
                            real + "/.npmrc", real + "/.zshrc", real + "/dotfiles/zshrc", real + "/.zshenv",
@@ -1265,9 +1272,22 @@ struct FloatExecJobSecurityTests {
         #expect(FloatClientJobs.browseDeniedReads(home: home, codexHome: "relative").contains(real + "/.codex/auth.json"))
         let profile = try #require(FloatClientJobs.browseArguments(cwd: "/fixture/browse", home: home)
             .first { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
-        let reads = [":minimal", "/usr", "/bin", "/sbin", "/System", "/Library", "/Applications", "/opt/homebrew",
-                     "/private/etc", "/private/var/select", "/dev"]
+        // MED-B: Homebrew's program folders only; /opt/homebrew itself (var: databases and logs, etc) is not listed.
+        let reads = [":minimal", "/usr", "/bin", "/sbin", "/System", "/Library", "/Applications",
+                     "/opt/homebrew/bin", "/opt/homebrew/sbin", "/opt/homebrew/Cellar", "/opt/homebrew/Caskroom",
+                     "/opt/homebrew/opt", "/opt/homebrew/lib", "/opt/homebrew/libexec", "/opt/homebrew/share",
+                     "/opt/homebrew/Frameworks", "/private/etc", "/private/var/select", "/dev"]
         #expect(FloatClientJobs.browseSystemReads == Array(reads.dropFirst()))
+        #expect(!FloatClientJobs.browseSystemReads.contains("/opt/homebrew"))
+        #expect(!FloatClientJobs.browseSystemReads.contains {
+            $0.hasPrefix("/opt/homebrew/var") || $0.hasPrefix("/opt/homebrew/etc")
+        })
+        // H-1: other terminals (ttys*, legacy tty??/pty??, serial tty.*/cu.*) and the controlling /dev/tty are
+        // denied by glob; /dev itself stays readable (/dev/null, /dev/zero, /dev/urandom).
+        for terminal in ["/dev/tty*", "/dev/pty*", "/dev/cu.*"] { #expect(denied.contains(terminal)) }
+        #expect(FloatClientJobs.browseTerminalDenies == ["/dev/tty*", "/dev/pty*", "/dev/cu.*"])
+        // MED-A: /private/var/tmp (`:minimal` opens it read and write) is denied like /private/tmp.
+        #expect(FloatClientJobs.browseSharedDenies.contains("/private/var/tmp"))
         #expect(profile == "permissions.floaterm_browse.filesystem={"
                 + (reads.map { "\"" + $0 + "\"=\"read\"" } + denied.map { "\"" + $0 + "\"=\"deny\"" }
                    + ["\"/fixture/browse\"=\"read\""]).joined(separator: ", ") + "}")
@@ -1300,7 +1320,9 @@ struct FloatExecJobSecurityTests {
         #expect(!denied.contains(real + "/.config"))
         #expect(denied.contains(real + "/.ssh"))
         #expect(denied.contains(real + "/Library/Keychains"))
-        #expect(Array(denied.prefix(4)) == ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/folders"])
+        #expect(Array(denied.prefix(9)) == ["/Volumes", "/Users/Shared", "/private/tmp", "/private/var/tmp",
+                                            "/private/var/folders", "/opt/homebrew/var",
+                                            "/dev/tty*", "/dev/pty*", "/dev/cu.*"])
         let profile = try #require(FloatClientJobs.browseArguments(cwd: cwd, home: home)
             .first { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
         #expect(!profile.contains("\"" + real + "/.config\""))
@@ -1350,10 +1372,11 @@ struct FloatExecJobSecurityTests {
         let profile = try #require(arguments.firstIndex { $0.hasPrefix("permissions.floaterm_browse.filesystem=") })
         let sets = Array(arguments[(profile + 1)..<(arguments.count - 3)])
         let environment = FloatClientJobs.browseShellEnvironment(path: "/usr/bin:/bin", gitDirectory: tools)
-        let expected: [String] = environment.flatMap { (pair: (key: String, value: String)) -> [String] in
-            let setting: String = "shell_environment_policy.set." + pair.key + "=\"" + pair.value + "\""
-            return ["-c", setting]
-        }
+        let expected: [String] = ["-c", "shell_environment_policy.inherit=\"core\""]
+            + environment.flatMap { (pair: (key: String, value: String)) -> [String] in
+                let setting: String = "shell_environment_policy.set." + pair.key + "=\"" + pair.value + "\""
+                return ["-c", setting]
+            }
         #expect(sets == expected)
         #expect(sets.contains("shell_environment_policy.set.GIT_CONFIG_GLOBAL=\"/dev/null\""))
         #expect(sets.contains("shell_environment_policy.set.GIT_CONFIG_NOSYSTEM=\"1\""))
