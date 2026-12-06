@@ -23,9 +23,8 @@ final class FloatClientJobs: @unchecked Sendable {
     /// Browse jobs read untrusted web content, so nothing is approved for them, by a person or by a model,
     /// and they cannot write files: the `floaterm_browse` permission profile has no write entry, and the
     /// places Codex's `:minimal` set opens read-write (/private/tmp, /private/var/tmp) are denied, so the
-    /// only writable paths left are /dev/null and /dev/zero, plus /dev/ptmx, which only hands out a new pty
-    /// of the command's own (the model sees "Operation not permitted" for the rest and the turn goes on).
-    /// Terminal devices are denied too (`browseTerminalDenies`). Reads are an
+    /// only writable paths left are /dev/null, /dev/zero and /dev/ptmx. Opening /dev/ptmx succeeds, but
+    /// the new pty's slave (/dev/ttysNNN) matches the /dev/tty* deny (`browseTerminalDenies`). Reads are an
     /// allowlist, never `:root`: Codex's `:minimal` platform set (what any process needs to start) plus the
     /// system folders in `browseSystemReads`, and the browse folder itself (`browseReadableRoots`, the job's
     /// cwd). Home, other users, /Volumes and the rest of the disk are simply not listed, so they are not
@@ -42,11 +41,12 @@ final class FloatClientJobs: @unchecked Sendable {
     /// `cd ..`/`cd <abs cwd>` work; ~/.ssh, ~/Documents, ~/.gitconfig, home listing, /Volumes, /Users/Shared,
     /// /private/tmp, /private/var/tmp, /var/tmp, /private/var/folders, /opt/homebrew/var and the
     /// /System/Volumes/Data aliases of home are refused; writes outside /dev/null, /dev/zero and /dev/ptmx
-    /// are refused; another terminal's /dev/ttys* (opened before or after the job started) can be neither
-    /// read nor written; KEY/TOKEN/PASSWORD variables of the caller do not reach commands; ls, cat, grep,
-    /// date, python3, curl, Homebrew node and Homebrew python3 run. Tools that need home or a writable temp
-    /// folder (the /usr/bin/git xcrun shim, gh) do not run, as since home was first denied; read-only git
-    /// works through `browseShellEnvironment` (the real git, no user or system git config).
+    /// are refused; /dev/ttys* slaves are denied, including those allocated after the job starts, so tools
+    /// such as openpty, script and expect fail. KEY/TOKEN/PASSWORD variables of the caller do not reach
+    /// commands. ls, cat, grep, date, python3, curl and Homebrew python3 run. Homebrew node runs because
+    /// OPENSSL_CONF points to /dev/null, skipping the unreadable config under /opt/homebrew/etc.
+    /// Tools that need home or a writable temp folder (the /usr/bin/git xcrun shim, gh) do not run.
+    /// Read-only git works through `browseShellEnvironment` (the real git, no user or system git config).
     /// `approval_policy="never"` means nothing is ever escalated for approval; a refused action is reported
     /// back to the model, the job does not stop. `--ignore-user-config` keeps the user's config.toml, with
     /// every MCP server it defines (such as a logged-in browser), out of the run. Never `--approve-for-me`.
@@ -91,12 +91,13 @@ final class FloatClientJobs: @unchecked Sendable {
     /// caller's (the core environment keeps PATH).
     /// Verified with `codex sandbox` (codex-cli 0.173.0, no model call), which applies the same policy.
     static func browseShellEnvironment(path: String?, gitDirectory: String?) -> [(key: String, value: String)] {
-        let git: [(key: String, value: String)] = [
+        let environment: [(key: String, value: String)] = [
             ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_OPTIONAL_LOCKS", "0"),
             ("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.excludesFile"), ("GIT_CONFIG_VALUE_0", "/dev/null"),
-            ("GIT_CONFIG_KEY_1", "core.attributesFile"), ("GIT_CONFIG_VALUE_1", "/dev/null")]
-        guard let gitDirectory else { return git }
-        return git + [("PATH", browseShellPath(path, gitDirectory: gitDirectory))]
+            ("GIT_CONFIG_KEY_1", "core.attributesFile"), ("GIT_CONFIG_VALUE_1", "/dev/null"),
+            ("OPENSSL_CONF", "/dev/null")]
+        guard let gitDirectory else { return environment }
+        return environment + [("PATH", browseShellPath(path, gitDirectory: gitDirectory))]
     }
 
     /// PATH for browse commands: the given PATH with `gitDirectory` inserted once, right before the first
@@ -162,7 +163,8 @@ final class FloatClientJobs: @unchecked Sendable {
     /// legacy tty??/pty?? pairs, serial tty.*/cu.* ports, and the controlling /dev/tty, so a command cannot
     /// read what is typed in another terminal (passwords, codes) or write escape sequences into it. A
     /// command's own inherited stdin/stdout/stderr keep working, pty or pipe (the sandbox checks opens by
-    /// path); /dev/ptmx (a new pty of its own) is not denied.
+    /// path). /dev/ptmx opens, but /dev/tty* denies the new pty's /dev/ttysNNN slave, so openpty,
+    /// script and expect fail.
     static let browseTerminalDenies = ["/dev/tty*", "/dev/pty*", "/dev/cu.*"]
 
     /// Secrets under home, denied by name although home is not on the allowlist: a name may be a link into

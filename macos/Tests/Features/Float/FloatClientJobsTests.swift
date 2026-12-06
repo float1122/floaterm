@@ -141,6 +141,8 @@ final class FloatClientJobsTests: XCTestCase {
                        ["exec", "--json", "--ignore-user-config", "-c", "approval_policy=\"never\"",
                         "-c", "default_permissions=\"floaterm_browse\"", "-c", profile]
                        + shellEnvironment + ["-C", cwd, "-"])
+        XCTAssertEqual(Array(FloatClientJobs.browseArguments(cwd: cwd).dropLast(3).suffix(2)),
+                       ["-c", "shell_environment_policy.set.OPENSSL_CONF=\"/dev/null\""])
         XCTAssertTrue(profile.hasPrefix("permissions.floaterm_browse.filesystem={\":minimal\"=\"read\", \"/usr\"=\"read\", "),
                       profile)
         XCTAssertFalse(profile.contains(":root"), profile)
@@ -171,8 +173,9 @@ final class FloatClientJobsTests: XCTestCase {
                                                        gitDirectory: "/Library/Developer/CommandLineTools/usr/bin")
         let expectedEnvironment = expected.dropFirst(9).dropLast(3).enumerated()
             .filter { $0.offset % 2 == 1 }.map { $0.element + ";" }.joined()
-        XCTAssertTrue(expectedEnvironment.contains("shell_environment_policy.set.PATH=\"/opt/homebrew/bin:"
-                                                   + "/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin\";"),
+        XCTAssertTrue(expectedEnvironment.hasSuffix("shell_environment_policy.set.OPENSSL_CONF=\"/dev/null\";"
+                                                    + "shell_environment_policy.set.PATH=\"/opt/homebrew/bin:"
+                                                    + "/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin\";"),
                       expectedEnvironment)
         let jobs = FloatClientJobs(environment: ["EXPECTED_CWD": resolvedBrowse, "EXPECTED_PROFILE": browseProfile,
                                                  "EXPECTED_PROMPT": FloatClientJobs.browsePreamble + "\n" + prompt,
@@ -1340,16 +1343,17 @@ struct FloatExecJobSecurityTests {
     /// system git config (~/.gitconfig stays denied, Xcode's system config names the keychain helper), and
     /// the real git of the active developer folder before /usr/bin, whose xcrun shim cannot run sandboxed.
     @Test func browseShellEnvironmentRunsGitWithoutUserConfig() {
-        let git: [(key: String, value: String)] = [
+        let expected: [(key: String, value: String)] = [
             ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_OPTIONAL_LOCKS", "0"),
             ("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "core.excludesFile"), ("GIT_CONFIG_VALUE_0", "/dev/null"),
-            ("GIT_CONFIG_KEY_1", "core.attributesFile"), ("GIT_CONFIG_VALUE_1", "/dev/null")]
+            ("GIT_CONFIG_KEY_1", "core.attributesFile"), ("GIT_CONFIG_VALUE_1", "/dev/null"),
+            ("OPENSSL_CONF", "/dev/null")]
         func pairs(_ list: [(key: String, value: String)]) -> [String] { list.map { $0.key + "=" + $0.value } }
         // Without a usable git folder PATH is left alone (inherited as before).
-        #expect(pairs(FloatClientJobs.browseShellEnvironment(path: "/usr/bin:/bin", gitDirectory: nil)) == pairs(git))
+        #expect(pairs(FloatClientJobs.browseShellEnvironment(path: "/usr/bin:/bin", gitDirectory: nil)) == pairs(expected))
         let tools = "/Library/Developer/CommandLineTools/usr/bin"
         #expect(pairs(FloatClientJobs.browseShellEnvironment(path: "/opt/homebrew/bin:/usr/bin:/bin", gitDirectory: tools))
-                == pairs(git) + ["PATH=/opt/homebrew/bin:" + tools + ":/usr/bin:/bin"])
+                == pairs(expected) + ["PATH=/opt/homebrew/bin:" + tools + ":/usr/bin:/bin"])
         // Inserted right before /usr/bin, so nothing found earlier on PATH is shadowed; once, even if listed.
         #expect(FloatClientJobs.browseShellPath("/a/bin:" + tools + ":/usr/bin:/bin:/usr/bin", gitDirectory: tools)
                 == "/a/bin:" + tools + ":/usr/bin:/bin:/usr/bin")
@@ -1380,7 +1384,8 @@ struct FloatExecJobSecurityTests {
         #expect(sets == expected)
         #expect(sets.contains("shell_environment_policy.set.GIT_CONFIG_GLOBAL=\"/dev/null\""))
         #expect(sets.contains("shell_environment_policy.set.GIT_CONFIG_NOSYSTEM=\"1\""))
-        #expect(sets.contains("shell_environment_policy.set.PATH=\"" + tools + ":/usr/bin:/bin\""))
+        #expect(Array(sets.suffix(4)) == ["-c", "shell_environment_policy.set.OPENSSL_CONF=\"/dev/null\"",
+                                          "-c", "shell_environment_policy.set.PATH=\"" + tools + ":/usr/bin:/bin\""])
         for secret in [".gitconfig", ".git-credentials", ".config"] {
             #expect(arguments[profile].contains("\"/fixture/home/" + secret + "\"=\"deny\""))
         }
