@@ -2274,7 +2274,7 @@
     },
     "/v1/tools/pane_open" : {
       "post" : {
-        "description" : "[controller only] Open a new pane without a preset: run claude in the chosen folder with the chosen account (profileID) (command: claude and allowed args only). Opens the same way as preset_launch. name = name shown in the pane header (default: folder name). savePreset=true → also save a preset with the same content; once that pane's Claude session ID is caught, the preset command follows as claude --resume <sid> (preset name already exists → refused). Result JSON: status opened(paneID) | launched(paneID null, unconfirmed) | refused(reason), name, folder, profileID, presetID(if saved).\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
+        "description" : "[controller only] Open a new pane without a preset: run claude in the chosen folder with the chosen account (profileID) (command: claude and allowed args only). Opens the same way as preset_launch. name = name shown in the pane header (default: folder name). savePreset=true → also save a preset with the same content; once that pane's Claude session ID is caught, the preset command follows as claude --resume <sid> (preset name already exists → refused). engine = run an owner-approved alternate engine (its attach command from the owner's engine settings) in the folder instead of claude; not saved or restored, no command/savePreset. Result JSON: status opened(paneID) | launched(paneID null, unconfirmed) | refused(reason), name, folder, profileID, presetID(if saved).\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
         "operationId" : "pane_open",
         "requestBody" : {
           "content" : {
@@ -2283,6 +2283,10 @@
                 "properties" : {
                   "command" : {
                     "description" : "claude launch only (default claude). Allowed args: --resume <uuid>, --continue, --model <alnum·-·.>, --permission-mode <default|acceptEdits|plan> (omitted → account settings default mode). Shell special chars·other commands → refused",
+                    "type" : "string"
+                  },
+                  "engine" : {
+                    "description" : "Exact enabled alternate engine name. Incompatible with command or savePreset=true.",
                     "type" : "string"
                   },
                   "folder" : {

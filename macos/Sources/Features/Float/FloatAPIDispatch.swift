@@ -219,6 +219,24 @@ enum FloatAPIDispatch {
                                               roleOf: { FloatPaneRoleStore.shared.role(of: $0) }) {
             return completion(.failure(.init(message: refusal)))
         }
+        if tool == "pane_open", FloatPaneOpenRules.usesEngine(args) {
+            let request: FloatPaneOpenRules.OpenRequest
+            switch FloatPaneOpenRules.parseOpen(args, FloatPaneOpenTools.environment()) {
+            case .failure(let refusal): return completion(.failure(.init(message: refusal.message)))
+            case .success(let parsed): request = parsed
+            }
+            guard let approved = args[FloatAPIOwnerAsk.engineApprovalKey] as? FloatAPIOwnerAsk.PresetInfo,
+                  approved.command.utf8.elementsEqual(request.preset.command.utf8),
+                  approved.folder.utf8.elementsEqual(request.preset.folder.utf8) else {
+                return completion(.failure(.init(message: "alt_engine_approval_changed")))
+            }
+            if let refusal = protectedSessionRefusal(command: request.preset.command, protected: liveProtectedSessions(),
+                                                     folder: folderKey(request.preset.folder),
+                                                     protectedFolders: liveProtectedFolders()) {
+                return completion(.failure(.init(message: refusal)))
+            }
+            return completion(.success(.init(text: FloatPaneOpenTools.open(request, callerPaneID: caller))))
+        }
         // Checked when the call runs (after any owner question), against the panes as they are now.
         if let refusal = liveCommandRefusal(tool: tool, args: args) {
             return completion(.failure(.init(message: refusal)))

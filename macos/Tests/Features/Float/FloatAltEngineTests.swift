@@ -3,6 +3,13 @@ import Testing
 @testable import Ghostty
 
 struct FloatAltEngineTests {
+    private final class MemoryPins: FloatListPinStore {
+        var state: FloatListPinState?
+
+        func load() -> FloatListPinState? { state }
+        func save(_ state: FloatListPinState) { self.state = state }
+    }
+
     private var engine: FloatAltEngine.Engine {
         .init(name: "Free harness", summary: "Alternate coding CLI", howTo: "Start: ./start.sh <repo>", enabled: true)
     }
@@ -20,6 +27,114 @@ struct FloatAltEngineTests {
         #expect(FloatAltEngine.load(from: file).isEmpty)
         let rewritten = try FileManager.default.attributesOfItem(atPath: file.path)
         #expect((rewritten[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    }
+
+    @Test func legacyConfigAndArgvRoundTrip() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("alt-engines.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"engines":[{"name":"Echo","summary":"","howTo":"","enabled":true}]}"#.utf8).write(to: file)
+        var decoded = try #require(try FloatAltEngine.loadChecked(from: file).first)
+        #expect(decoded.attachArgv == nil)
+        #expect(decoded.jobArgv == nil)
+        decoded.attachArgv = ["/bin/echo", "{folder}"]
+        decoded.jobArgv = ["/bin/echo", "{ticket}", "--folder={folder}"]
+        try FloatAltEngine.save([decoded], to: file)
+        #expect(try FloatAltEngine.loadChecked(from: file) == [decoded])
+    }
+
+    @Test func argvPlaceholdersPreserveElements() throws {
+        let rendered = try FloatAltEngine.renderArgv(
+            ["/bin/echo", "{folder}", "--cwd={folder}", "{ticket}", "--id={ticket}", "{unknown}", ""],
+            folder: "/tmp/a b/{ticket}", ticket: "T 42")
+        #expect(rendered == ["/bin/echo", "/tmp/a b/{ticket}", "--cwd=/tmp/a b/{ticket}",
+                             "T 42", "--id=T 42", "{unknown}", ""])
+        #expect(try FloatAltEngine.renderArgv(["/bin/echo", "{ticket}"], folder: "/tmp") == ["/bin/echo", "{ticket}"])
+    }
+
+    @Test(arguments: ["bin/echo", "/bin/floaterm-missing-engine-test", "/bin"])
+    func invalidExecutableIsRefused(_ executable: String) {
+        #expect(throws: FloatAltEngine.ConfigError.invalidExecutable) {
+            try FloatAltEngine.renderArgv([executable, "{folder}"], folder: "/tmp")
+        }
+    }
+
+    @Test func commandPinRejectsChangesAndKeepsOneQuestionOpen() throws {
+        let store = MemoryPins()
+        var questions: [[String]] = []
+        var answer: ((Bool) -> Void)?
+        let pin = FloatAltEngine.makeCommandPin(store: store) { _, commands, reply in
+            questions.append(commands)
+            answer = reply
+        }
+        var configured = engine
+        configured.attachArgv = ["/bin/echo", "{folder}"]
+        configured.jobArgv = ["/bin/echo", "{ticket}"]
+        configured.statusCommand = "/bin/echo ready"
+        #expect(throws: FloatAltEngine.ConfigError.unconfirmed) {
+            try FloatAltEngine.requireConfirmation([configured], pin: pin)
+        }
+        #expect(FloatAltEngine.ConfigError.unconfirmed.localizedDescription ==
+                "alt_engine_unconfirmed: 엔진 설정이 바뀌었어. 설정 ▸ 대체 엔진에서 확인해줘")
+        #expect(throws: FloatAltEngine.ConfigError.unconfirmed) {
+            try FloatAltEngine.requireConfirmation([configured], pin: pin)
+        }
+        #expect(questions == [[
+            #"{"attachArgv":["/bin/echo","{folder}"],"jobArgv":["/bin/echo","{ticket}"],"name":"Free harness","statusCommand":"/bin/echo ready"}"#,
+        ]])
+        let approve = try #require(answer)
+        approve(true)
+        try FloatAltEngine.requireConfirmation([configured], pin: pin)
+        configured.summary = "New summary"
+        configured.howTo = "New instructions"
+        try FloatAltEngine.requireConfirmation([configured], pin: pin)
+        configured.attachArgv = ["/bin/echo", "--cwd={folder}"]
+        #expect(throws: FloatAltEngine.ConfigError.unconfirmed) {
+            try FloatAltEngine.requireConfirmation([configured], pin: pin)
+        }
+        #expect(questions.count == 2)
+    }
+
+    @Test func configuredStatusRequiresPin() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("alt-engines.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var configured = engine
+        configured.statusCommand = "/bin/echo ready"
+        try FloatAltEngine.save([configured], to: file)
+        let pin = FloatAltEngine.makeCommandPin(store: MemoryPins()) { _, _, _ in }
+        #expect(throws: FloatAltEngine.ConfigError.unconfirmed) {
+            try FloatAltEngine.configuredInfo(from: file, status: true, pin: pin) { _ in
+                Issue.record("Unconfirmed status command ran")
+                return ""
+            }
+        }
+        pin.pin(try FloatAltEngine.commandContent([configured]))
+        let text = try FloatAltEngine.configuredInfo(from: file, status: true, pin: pin) { command in
+            #expect(command == "/bin/echo ready")
+            return "ready"
+        }
+        #expect(text.contains(#""status":"ready""#))
+    }
+
+    @Test func symlinkConfigIsRefusedEvenWhenItsContentsArePinned() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = directory.appendingPathComponent("alt-engines.json")
+        let destination = directory.appendingPathComponent("config.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var configured = engine
+        configured.statusCommand = "/bin/echo ready"
+        try FloatAltEngine.save([configured], to: destination)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: destination)
+        let pin = FloatAltEngine.makeCommandPin(store: MemoryPins()) { _, _, _ in }
+        pin.pin(try FloatAltEngine.commandContent([configured]))
+        #expect(throws: FloatAltEngine.ConfigError.unsafeFile) {
+            try FloatAltEngine.configuredInfo(from: file, status: true, pin: pin) { _ in
+                Issue.record("Status command ran from a symlink")
+                return ""
+            }
+        }
     }
 
     @Test func invalidEntriesSkippedIndividually() throws {

@@ -151,21 +151,38 @@ enum FloatPresetLauncher {
     }
 
     /// - Parameter pane: split next to this pane instead of the focused one.
+    /// - Parameter transient: run the quoted command in the surface without recording it for restoration.
     /// - Returns: the surface the preset started in, or nil when none could be created.
     @discardableResult
-    static func launch(_ preset: FloatPreset, target: Target, at pane: Ghostty.SurfaceView? = nil) -> Ghostty.SurfaceView? {
+    static func launch(_ preset: FloatPreset, target: Target, at pane: Ghostty.SurfaceView? = nil,
+                       transient: Bool = false) -> Ghostty.SurfaceView? {
         guard FloatClientAdapters.launch(for: preset.client) != nil else { return nil }
         guard let appDelegate = NSApp.delegate as? AppDelegate else { return nil }
         let ghostty = appDelegate.ghostty
-        let built = configuration(for: preset)
-        let config = built.config
+        let config: Ghostty.SurfaceConfiguration
+        let tokenInjected: Bool
+        if transient {
+            guard preset.client == .custom else { return nil }
+            var surface = Ghostty.SurfaceConfiguration()
+            surface.client = .custom
+            surface.workingDirectory = preset.folder
+            // Bypass shell line editing and keep argv out of Ghostty's subprocess command log.
+            // The wrapper removes its transport variable before starting the engine.
+            surface.environmentVariables["FLOATTERM_ALT_ENGINE_COMMAND"] = preset.command
+            surface.command = #"/bin/sh -c 'line=$FLOATTERM_ALT_ENGINE_COMMAND; unset FLOATTERM_ALT_ENGINE_COMMAND; exec /bin/sh -c "exec $line"'"#
+            surface.waitAfterCommand = true
+            config = surface
+            tokenInjected = false
+        } else {
+            (config, tokenInjected) = configuration(for: preset)
+        }
         let launch = FloatLaunch(
             presetName: preset.name,
-            command: preset.command,
-            profileID: preset.profileID,
+            command: transient ? "" : preset.command,
+            profileID: transient ? nil : preset.profileID,
             homeProfileID: FloatClientAdapters.isNonClaude(preset.client) ? nil : FloatProfileStore.shared.profile(id: preset.profileID).id,
-            tokenInjected: built.tokenInjected,
-            tokenCarried: built.tokenInjected,
+            tokenInjected: tokenInjected,
+            tokenCarried: tokenInjected,
             client: preset.client)
         let keyController = pane?.window?.windowController as? BaseTerminalController
             ?? NSApp.keyWindow?.windowController as? BaseTerminalController

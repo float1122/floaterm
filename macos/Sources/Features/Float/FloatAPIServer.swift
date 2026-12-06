@@ -494,7 +494,11 @@ enum FloatAPIOwnerAsk {
     /// faithfully.
     enum Verdict: Equatable {
         case allowed, denied, cannotShow
+        case refused(String)
     }
+
+    /// Only the in-app dispatcher can attach a typed approval. Incoming HTTP arguments are JSON.
+    static let engineApprovalKey = "_approvedEngine"
 
     /// Pure: only the in-app Allow button (or a paired phone's), or a clear yes to the owner bot. The external
     /// link inbox never approves: any local program — the very apps this guards against — can write it.
@@ -681,8 +685,16 @@ enum FloatAPIOwnerAsk {
         case "remote_cdp", "remote_replies":
             lines.append("호스트: " + (value("host") ?? "?"))
         case "pane_open", "preset_create":
-            if let command = value("command") { lines.append("명령: " + command) }
-            if let folder = value("folder") { lines.append("폴더: " + folder) }
+            if tool.name == "pane_open", let engine = value("engine") {
+                guard let preset else { return nil }
+                lines.append("엔진: " + engine)
+                lines.append("명령: " + describe(preset.command))
+                _ = value("folder")
+                lines.append("폴더: " + describe(preset.folder))
+            } else {
+                if let command = value("command") { lines.append("명령: " + command) }
+                if let folder = value("folder") { lines.append("폴더: " + folder) }
+            }
             if let name = value("name") { lines.append("이름: " + name) }
             if let profile = value("profileID") { lines.append("계정(profileID): " + profile) }
             if let save = value("savePreset") { lines.append("프리셋 저장(savePreset): " + save) }
@@ -750,7 +762,18 @@ enum FloatAPIOwnerAsk {
     /// `done` gets the verdict and, when allowed, the arguments to run with (`pinned`).
     static func ask(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any],
                     done: @escaping (Verdict, _ run: [String: Any]) -> Void) {
-        let preset = presetInfo(tool: tool.name, args: args)
+        let engine = tool.name == "pane_open" && FloatPaneOpenRules.usesEngine(args)
+        let preset: PresetInfo?
+        if engine {
+            switch FloatPaneOpenRules.parseOpen(args, FloatPaneOpenTools.environment()) {
+            case .failure(let refusal): return done(.refused(refusal.message), args)
+            case .success(let request):
+                let launch = request.preset
+                preset = PresetInfo(name: launch.name, command: launch.command, folder: launch.folder, profileID: launch.profileID)
+            }
+        } else {
+            preset = presetInfo(tool: tool.name, args: args)
+        }
         guard let summary = summary(app: app, tool: tool, args: args, pane: paneInfo(args: args),
                                     preset: preset, prompt: promptInfo(tool: tool.name, args: args),
                                     scrub: liveScrub)
@@ -765,6 +788,12 @@ enum FloatAPIOwnerAsk {
                                done: { answer in
                                    // The preset may have changed while the owner looked: run only the one shown (review L-A2).
                                    let settle = {
+                                       if engine, let preset {
+                                           guard isApproval(answer) else { return done(.denied, args) }
+                                           var run = args
+                                           run[engineApprovalKey] = preset
+                                           return done(.allowed, run)
+                                       }
                                        done(verdict(approved: isApproval(answer), shown: preset, now: presetInfo(tool: tool.name, args: args)),
                                             pinned(args, preset: preset))
                                    }

@@ -1643,13 +1643,17 @@ enum FloatAPIToolsData {
     {
       "name": "pane_open",
       "scope": "pane:manage",
-      "description": "[controller only] Open a new pane without a preset: run claude in the chosen folder with the chosen account (profileID) (command: claude and allowed args only). Opens the same way as preset_launch. name = name shown in the pane header (default: folder name). savePreset=true → also save a preset with the same content; once that pane's Claude session ID is caught, the preset command follows as claude --resume <sid> (preset name already exists → refused). Result JSON: status opened(paneID) | launched(paneID null, unconfirmed) | refused(reason), name, folder, profileID, presetID(if saved).",
+      "description": "[controller only] Open a new pane without a preset: run claude in the chosen folder with the chosen account (profileID) (command: claude and allowed args only). Opens the same way as preset_launch. name = name shown in the pane header (default: folder name). savePreset=true → also save a preset with the same content; once that pane's Claude session ID is caught, the preset command follows as claude --resume <sid> (preset name already exists → refused). engine = run an owner-approved alternate engine (its attach command from the owner's engine settings) in the folder instead of claude; not saved or restored, no command/savePreset. Result JSON: status opened(paneID) | launched(paneID null, unconfirmed) | refused(reason), name, folder, profileID, presetID(if saved).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "command": {
             "type": "string",
             "description": "claude launch only (default claude). Allowed args: --resume <uuid>, --continue, --model <alnum·-·.>, --permission-mode <default|acceptEdits|plan> (omitted → account settings default mode). Shell special chars·other commands → refused"
+          },
+          "engine": {
+            "type": "string",
+            "description": "Exact enabled alternate engine name. Incompatible with command or savePreset=true."
           },
           "folder": {
             "type": "string",

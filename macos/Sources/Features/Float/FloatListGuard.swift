@@ -23,7 +23,7 @@ protocol FloatListPinStore: AnyObject {
 /// effect after one in-app confirmation listing the added entries. Until then (and after a "no")
 /// the last confirmed content stays in use, or nothing when none was ever confirmed. The same
 /// content is never asked about twice: an allowed one is remembered as confirmed, a declined one
-/// by its hash. Removing entries needs no question. Thread-safe.
+/// by its hash. Removing entries needs no question unless the list requires an exact pin. Thread-safe.
 final class FloatListGuard {
     enum Decision: Equatable {
         /// Use this content; when `newState` is set, store it (accepted without a question).
@@ -39,12 +39,14 @@ final class FloatListGuard {
     private let readFile: () -> String?
     private let entries: (String) -> [String]
     private let confirm: Confirm
+    private let exact: Bool
     private let now: () -> Date
     private let lock = NSLock()
     private var state: FloatListPinState?
     private var loaded = false
     /// One question per list at a time: while it is open, later changes wait (no alert flood).
     private var asking = false
+    private var pinRevision = 0
     private var lastDeclineAt: Date?
     /// After a "no", new content is not asked about for this long (it stays unused meanwhile), so a
     /// program rewriting the file cannot keep raising alerts.
@@ -52,12 +54,14 @@ final class FloatListGuard {
 
     init(name: String, store: FloatListPinStore, readFile: @escaping () -> String?,
          entries: @escaping (String) -> [String], confirm: @escaping Confirm,
+         exact: Bool = false,
          now: @escaping () -> Date = Date.init) {
         self.name = name
         self.store = store
         self.readFile = readFile
         self.entries = entries
         self.confirm = confirm
+        self.exact = exact
         self.now = now
     }
 
@@ -66,7 +70,8 @@ final class FloatListGuard {
     }
 
     /// Pure: what to use for the file's `text` (nil when missing) given the confirmed `state`.
-    static func decide(text: String?, state: FloatListPinState, entries: (String) -> [String]) -> Decision {
+    static func decide(text: String?, state: FloatListPinState, exact: Bool = false,
+                       entries: (String) -> [String]) -> Decision {
         let confirmed = state.confirmedText ?? ""
         guard let text, !entries(text).isEmpty else {
             // Nothing listed is always safe; forget a confirmed list that is gone.
@@ -76,6 +81,7 @@ final class FloatListGuard {
         let digest = hash(text)
         if digest == state.confirmedHash { return .use(text, newState: nil) }
         if state.declinedHashes.contains(digest) { return .use(confirmed, newState: nil) }
+        if exact { return .ask(fallback: confirmed, added: entries(text), hash: digest) }
         let known = Set(entries(confirmed))
         let added = entries(text).filter { !known.contains($0) }
         guard !added.isEmpty else {
@@ -90,13 +96,14 @@ final class FloatListGuard {
 
     /// The list content to use now. May raise one confirmation for new content (not waited for).
     func current() -> String {
-        let text = readFile()
+        current(text: readFile())
+    }
+
+    /// Evaluates the same snapshot the caller will use, without re-reading its file.
+    func current(text: String?) -> String {
         lock.lock()
-        if !loaded {
-            state = store.load()
-            loaded = true
-        }
-        let decision = Self.decide(text: text, state: state ?? FloatListPinState(), entries: entries)
+        loadIfNeeded()
+        let decision = Self.decide(text: text, state: state ?? FloatListPinState(), exact: exact, entries: entries)
         switch decision {
         case .use(let content, let newState):
             if let newState {
@@ -109,9 +116,17 @@ final class FloatListGuard {
             let cooling = lastDeclineAt.map { now().timeIntervalSince($0) < Self.cooldownAfterDecline } ?? false
             let first = !asking && !cooling
             if first { asking = true }
+            let revision = pinRevision
             lock.unlock()
             if first, let text {
-                confirm(name, added) { [weak self] yes in self?.record(yes, text: text, hash: hash) }
+                confirm(name, added) { [weak self] yes in
+                    guard let self else { return }
+                    self.lock.lock()
+                    defer { self.lock.unlock() }
+                    self.asking = false
+                    guard self.pinRevision == revision else { return }
+                    self.record(yes, text: text, hash: hash)
+                }
             }
             return fallback
         }
@@ -119,6 +134,10 @@ final class FloatListGuard {
 
     /// Marks `text` as confirmed: the owner wrote it in the app (e.g. Settings ▸ 오너 봇 저장).
     func pin(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        loadIfNeeded()
+        pinRevision += 1
         record(true, text: text, hash: Self.hash(text))
     }
 
@@ -137,11 +156,8 @@ final class FloatListGuard {
         loaded = true
     }
 
+    /// Call with `lock` held.
     private func record(_ yes: Bool, text: String, hash: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        loadIfNeeded()
-        asking = false
         if !yes { lastDeclineAt = now() }
         var next = state ?? FloatListPinState()
         if yes {
@@ -184,13 +200,14 @@ extension FloatListGuard {
     /// One alert on the main thread listing the added entries. Never shown in the unit-test host,
     /// where the question just stays open (the new content stays unused).
     static func askOwnerInApp(_ name: String, _ added: [String], title: String = workRootsTitle,
+                              details: String = "추가된 항목",
                               _ answer: @escaping (Bool) -> Void) {
         guard !FloatTerm.isUnitTestHost else { return }
         logger.notice("trust list \(name, privacy: .public) changed: asking the owner")
         DispatchQueue.main.async {
             let alert = NSAlert()
             alert.messageText = title
-            alert.informativeText = "~/.config/floaterm/\(name) 에 추가된 항목:\n\n"
+            alert.informativeText = "~/.config/floaterm/\(name)의 \(details):\n\n"
                 + added.map { "• \($0)" }.joined(separator: "\n")
                 + "\n\n직접 추가한 게 아니면 거부하세요. 거부하면 이 내용은 다시 묻지 않아요."
             alert.alertStyle = .warning
@@ -252,5 +269,63 @@ final class FloatKeychainListPinStore: FloatListPinStore {
         case .failed(let status):
             Self.logger.error("trust list pin unreadable (status \(status, privacy: .public))")
         }
+    }
+}
+
+// MARK: Alternate engine command pins
+
+extension FloatAltEngine {
+    private struct Commands: Codable {
+        let name: String
+        let attachArgv: [String]?
+        let jobArgv: [String]?
+        let statusCommand: String?
+    }
+
+    static let commandPin = makeCommandPin(store: FloatKeychainListPinStore(name: "alt-engines.json")) { name, commands, answer in
+        FloatListGuard.askOwnerInApp(name, commands, title: "대체 엔진 설정이 바뀌었어요. 이 명령을 허용할까요?",
+                                     details: "엔진 이름과 명령", answer)
+    }
+
+    static func makeCommandPin(store: FloatListPinStore, confirm: @escaping FloatListGuard.Confirm) -> FloatListGuard {
+        // Treat the whole command snapshot as one entry so any change requires explicit approval.
+        FloatListGuard(name: "alt-engines.json", store: store, readFile: { nil }, entries: { [$0] },
+                       confirm: { name, entries, answer in
+            let commands = entries.first.flatMap { try? JSONDecoder().decode([Commands].self, from: Data($0.utf8)) } ?? []
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let lines = commands.compactMap { try? encoder.encode($0) }.map { data in
+                String(decoding: data, as: UTF8.self).unicodeScalars.map { scalar in
+                    let text = String(scalar)
+                    return FloatPaneResume.hasControlCharacters(text) ? String(format: "<U+%04X>", scalar.value) : text
+                }.joined()
+            }
+            confirm(name, lines, answer)
+        }, exact: true)
+    }
+
+    static func commandContent(_ engines: [Engine]) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return String(decoding: try encoder.encode(engines.map {
+            Commands(name: $0.name, attachArgv: $0.attachArgv, jobArgv: $0.jobArgv, statusCommand: $0.statusCommand)
+        }), as: UTF8.self)
+    }
+
+    static func requireConfirmation(_ engines: [Engine], pin: FloatListGuard = commandPin) throws {
+        let content = try commandContent(engines)
+        guard !pin.isPinned(content) else { return }
+        _ = pin.current(text: content)
+        throw ConfigError.unconfirmed
+    }
+
+    /// Tool entry point. All status commands use the same snapshot that passed the pin check.
+    static func configuredInfo(from url: URL = file, status: Bool, pin: FloatListGuard = commandPin,
+                               run: (String) -> String) throws -> String {
+        let engines = try loadChecked(from: url)
+        if status, engines.contains(where: { $0.enabled && $0.statusCommand?.isEmpty == false }) {
+            try requireConfirmation(engines, pin: pin)
+        }
+        return info(engines: engines, status: status, run: run)
     }
 }

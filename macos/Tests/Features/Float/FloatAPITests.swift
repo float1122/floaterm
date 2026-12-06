@@ -937,6 +937,18 @@ final class FloatAPIOwnerAskTests: XCTestCase {
         XCTAssertEqual(FloatAPIOwnerAsk.summary(app: Self.app, tool: tool), "Builder (0a1b2c3d) → pane_send_text [pane:input]\n입력: (빈 글)")
     }
 
+    func testEngineApprovalShowsResolvedCommandAndFolder() throws {
+        let tool = Self.tool("pane_open")
+        let args = ["engine": "Echo", "folder": "~/work", "profileID": "default"]
+        let engine = FloatAPIOwnerAsk.PresetInfo(name: "Echo", command: "'/bin/echo' '/Volumes/Work/my repo'",
+                                                 folder: "/Volumes/Work/my repo", profileID: "default")
+        let summary = try XCTUnwrap(FloatAPIOwnerAsk.summary(app: Self.app, tool: tool, args: args, preset: engine))
+        XCTAssertTrue(summary.contains("엔진: Echo"))
+        XCTAssertTrue(summary.contains("명령: '/bin/echo' '/Volumes/Work/my repo'"))
+        XCTAssertTrue(summary.contains("폴더: /Volumes/Work/my repo"))
+        XCTAssertNil(FloatAPIOwnerAsk.summary(app: Self.app, tool: tool, args: args))
+    }
+
     private static let app = FloatAPIApp(id: "0a1b2c3d", name: "Builder", scopes: [], askScopes: [], allowedOrigins: [], createdAt: Date(),
                                          expiresAt: nil, secret: .init(salt: "", hash: "", validUntil: nil), previous: nil, lastUsedAt: nil)
 

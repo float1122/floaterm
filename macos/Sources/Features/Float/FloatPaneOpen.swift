@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// Pure argument rules for pane_open and preset_create (unit-tested).
@@ -16,6 +17,7 @@ enum FloatPaneOpenRules {
         let preset: FloatPreset
         let target: FloatControllerLaunchTarget
         let savePreset: Bool
+        var engineArgv: [String]? = nil
     }
 
     /// What the rules read from the app. Injected so the rules stay pure.
@@ -24,6 +26,11 @@ enum FloatPaneOpenRules {
         var profileExists: (String) -> Bool
         var isDirectory: (String) -> Bool
         var home: String = NSHomeDirectory()
+        var loadEngines: () throws -> [FloatAltEngine.Engine] = { [] }
+        var confirmEngines: ([FloatAltEngine.Engine]) throws -> Void = { _ in
+            throw FloatAltEngine.ConfigError.unconfirmed
+        }
+        var realDirectory: (String) -> String? = FloatPaneOpenRules.realDirectory
     }
 
     /// pane_open: folder and profileID are required; name defaults to the folder name, command to `claude`.
@@ -35,6 +42,13 @@ enum FloatPaneOpenRules {
         guard let savePreset = flag(args["savePreset"]) else {
             return .failure(.init(message: "savePreset 은 true 또는 false 야"))
         }
+        if usesEngine(args) {
+            if savePreset || (args["command"] != nil && !(args["command"] is NSNull)) {
+                return .failure(.init(message: "engine_conflicts_with_command"))
+            }
+            guard let name = args["engine"] as? String else { return .failure(.init(message: "unknown_engine")) }
+            return engineRequest(name: name, args: args, target: target, env: env)
+        }
         let preset: FloatPreset
         switch spec(args, env, nameRequired: false) {
         case .failure(let refusal): return .failure(refusal)
@@ -42,6 +56,47 @@ enum FloatPaneOpenRules {
         }
         if savePreset, let refusal = duplicate(preset.name, in: env.presets) { return .failure(refusal) }
         return .success(.init(preset: preset, target: target, savePreset: savePreset))
+    }
+
+    static func usesEngine(_ args: [String: Any]) -> Bool {
+        guard let value = args["engine"] else { return false }
+        return !(value is NSNull)
+    }
+
+    private static func engineRequest(name: String, args: [String: Any], target: FloatControllerLaunchTarget,
+                                      env: Environment) -> Result<OpenRequest, Refusal> {
+        do {
+            let engines = try env.loadEngines()
+            let matches = engines.filter { $0.enabled && $0.name.utf8.elementsEqual(name.utf8) }
+            guard matches.count == 1, let engine = matches.first else {
+                return .failure(.init(message: "unknown_engine"))
+            }
+            guard let argv = engine.attachArgv else { return .failure(.init(message: "engine_has_no_attach")) }
+            guard let raw = text(args["folder"]), !raw.isEmpty else {
+                return .failure(.init(message: "folder 가 필요해 (절대 경로 또는 ~/...)"))
+            }
+            guard !FloatPaneResume.hasControlCharacters(raw), let absolute = absoluteFolder(raw, home: env.home),
+                  let folder = env.realDirectory(absolute) else {
+                return .failure(.init(message: "folder 는 존재하는 절대 경로 또는 ~/... 로 줘"))
+            }
+            // As with a regular pane_open, callers supply a known profile ID. The custom launcher isolates it.
+            let profileID = try profile(args, env).get()
+            try env.confirmEngines(engines)
+            let rendered = try FloatAltEngine.renderArgv(argv, folder: folder)
+            // A caller-controlled folder may supply arguments, never select the executable.
+            guard let executable = rendered.first, let configured = argv.first,
+                  executable.utf8.elementsEqual(configured.utf8) else {
+                throw FloatAltEngine.ConfigError.invalidExecutable
+            }
+            let command = FloatClientAdapters.LaunchAdapter.render(executable: executable, arguments: Array(rendered.dropFirst()))
+            let preset = FloatPreset(name: engine.name, command: command, folder: folder, profileID: profileID, client: .custom)
+            return .success(.init(preset: preset, target: target, savePreset: false, engineArgv: rendered))
+        } catch let refusal as Refusal {
+            return .failure(refusal)
+        } catch {
+            return .failure(.init(message: (error as? FloatAltEngine.ConfigError)?.localizedDescription
+                                  ?? "alt_engine_invalid_config"))
+        }
     }
 
     /// preset_create: name, folder and profileID are required; command defaults to `claude`. Names must be new.
@@ -57,6 +112,11 @@ enum FloatPaneOpenRules {
     /// The folder as stored in a preset: `~` expanded, standardized, then written `~/...` inside home.
     /// nil when it is not an absolute path.
     static func normalizedFolder(_ raw: String, home: String) -> String? {
+        guard let expanded = absoluteFolder(raw, home: home) else { return nil }
+        return FloatSessionPreset.tildePath((expanded as NSString).standardizingPath, home: home)
+    }
+
+    private static func absoluteFolder(_ raw: String, home: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let expanded: String
         if trimmed == "~" {
@@ -66,8 +126,15 @@ enum FloatPaneOpenRules {
         } else {
             expanded = trimmed
         }
-        guard expanded.hasPrefix("/") else { return nil }
-        return FloatSessionPreset.tildePath((expanded as NSString).standardizingPath, home: home)
+        return expanded.hasPrefix("/") ? expanded : nil
+    }
+
+    static func realDirectory(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        var info = stat()
+        guard stat(resolved, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return String(validatingCString: resolved)
     }
 
     // MARK: Private
@@ -89,11 +156,10 @@ enum FloatPaneOpenRules {
         }
 
         // Login
-        guard let profileID = text(args["profileID"]), !profileID.isEmpty else {
-            return .failure(.init(message: "profileID 가 필요해 (panes_list·presets_list 의 profileID)"))
-        }
-        guard env.profileExists(profileID) else {
-            return .failure(.init(message: "그 계정을 찾을 수 없어 (profileID 확인)"))
+        let profileID: String
+        switch profile(args, env) {
+        case .failure(let refusal): return .failure(refusal)
+        case .success(let id): profileID = id
         }
 
         // Command
@@ -129,6 +195,16 @@ enum FloatPaneOpenRules {
         return .success(FloatPreset(name: name, command: command, folder: folder, profileID: profileID))
     }
 
+    private static func profile(_ args: [String: Any], _ env: Environment) -> Result<String, Refusal> {
+        guard let profileID = text(args["profileID"]), !profileID.isEmpty else {
+            return .failure(.init(message: "profileID 가 필요해 (panes_list·presets_list 의 profileID)"))
+        }
+        guard env.profileExists(profileID) else {
+            return .failure(.init(message: "그 계정을 찾을 수 없어 (profileID 확인)"))
+        }
+        return .success(profileID)
+    }
+
     private static func duplicate(_ name: String, in presets: [FloatPreset]) -> Refusal? {
         guard presets.contains(where: { $0.name == name }) else { return nil }
         return .init(message: "같은 이름의 프리셋 '\(name)' 이 이미 있어 (presets_list 확인, 다른 name 으로)")
@@ -147,7 +223,7 @@ enum FloatPaneOpenRules {
     }
 }
 
-/// The only commands pane_open and preset_create accept: `claude` with an allow-listed set of flags.
+/// Caller-supplied commands in pane_open and preset_create must be `claude` with allow-listed flags.
 /// An MCP caller must never get a shell, so anything else (scripts, pipes, other programs) is refused;
 /// such presets are made by a person in the app's preset manager. Pure rule, unit-tested.
 enum FloatPaneOpenCommand {
@@ -279,21 +355,25 @@ enum FloatPaneOpenTools {
             isDirectory: { path in
                 var isDirectory: ObjCBool = false
                 return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
-            })
+            },
+            loadEngines: { try FloatAltEngine.loadChecked() },
+            confirmEngines: { try FloatAltEngine.requireConfirmation($0) })
     }
 
     /// Opens the pane like preset_launch, then saves it as a preset when asked. Logs no command.
     static func open(_ args: [String: Any], callerPaneID: String) -> String {
-        let store = FloatPresetStore.shared
-        let request: FloatPaneOpenRules.OpenRequest
-        switch FloatPaneOpenRules.parseOpen(args, environment(store: store)) {
+        switch FloatPaneOpenRules.parseOpen(args, environment()) {
         case .failure(let refusal): return verdict("refused", refusal.message)
-        case .success(let parsed): request = parsed
+        case .success(let request): return open(request, callerPaneID: callerPaneID)
         }
-        let created = FloatPresetLauncher.launch(request.preset, target: request.target.launcherTarget)
+    }
+
+    static func open(_ request: FloatPaneOpenRules.OpenRequest, callerPaneID: String) -> String {
+        let created = FloatPresetLauncher.launch(request.preset, target: request.target.launcherTarget,
+                                                 transient: request.engineArgv != nil)
         let paneID = created?.id.uuidString
         if request.savePreset {
-            store.add(request.preset)
+            FloatPresetStore.shared.add(request.preset)
             if let paneID { FloatPaneOpenPresetLink.link(paneID: paneID, presetID: request.preset.id) }
         }
         FloatEvents.record("controller_pane_open", paneID: callerPaneID, fields: [

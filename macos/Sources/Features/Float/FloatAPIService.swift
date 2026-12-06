@@ -425,6 +425,10 @@ final class FloatAPIService {
                 deps.limiter.leave(app: app.id)
                 audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
                 reply(FloatAPIError.tooLongToConfirm.response)
+            case .refused(let message):
+                deps.limiter.leave(app: app.id)
+                audit(app: app, tool: tool.name, outcome: "error", reason: nil)
+                reply(.json(200, ["ok": false, "error": deps.scrub(message)]))
             }
         }
     }
