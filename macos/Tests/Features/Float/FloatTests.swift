@@ -280,6 +280,12 @@ struct FloatClaudeBridgeScriptTests {
         #expect(line.hasSuffix(#"> "$dir/$id.state.tmp" ) && mv -f "$dir/$id.state.tmp" "$dir/$id.state""#))
     }
 
+    @Test func statusLineScriptCreatesMissingUsageDirectoryPrivate() throws {
+        let home = try makeHome()
+        _ = try run(home: home, paneID: "ABC-123", input: "{}")
+        #expect(try permissions(of: usageFile(home, "ABC-123").deletingLastPathComponent()) == 0o700)
+    }
+
     @Test func writesPayloadPerPane() throws {
         let home = try makeHome()
         _ = try run(home: home, paneID: "ABC-123", input: #"{"x":1}"#)
@@ -328,6 +334,14 @@ struct FloatHookTests {
         let home = temporaryURL("home")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         return home
+    }
+
+    @Test func hookScriptCreatesMissingUsageDirectoryPrivate() throws {
+        let home = try home()
+        _ = try runHook(home: home, event: "Stop", input: "{}")
+        let usage = home.appendingPathComponent("Library/Application Support/FloatTerm/usage")
+        let mode = try FileManager.default.attributesOfItem(atPath: usage.path)[.posixPermissions] as? Int
+        #expect(mode == 0o700)
     }
 
     @Test(arguments: [

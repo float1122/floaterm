@@ -81,7 +81,7 @@ enum FloatClaudeBridge {
     #!/bin/sh
     # FloatTerm Claude Code status-line bridge. Remove via FloatTerm settings.
     dir="$HOME/Library/Application Support/FloatTerm/usage"
-    mkdir -p "$dir"
+    mkdir -m 700 -p "$dir"
     id="${FLOATTERM_PANE_ID:-external}"
     case "$id" in *[!A-Za-z0-9-]*|"") id=external ;; esac
     input=$(cat)
@@ -135,7 +135,7 @@ enum FloatClaudeBridge {
     id="${FLOATTERM_PANE_ID:-}"
     case "$id" in ""|*[!A-Za-z0-9-]*) exit 0 ;; esac
     dir="$HOME/Library/Application Support/FloatTerm/usage"
-    mkdir -p "$dir"
+    mkdir -m 700 -p "$dir"
     # Tools in flight "<open calls> <epoch of the last PreToolUse> <epoch>" (FloatQuietRunning). Parallel calls
     # each add one and their PostToolUse takes one off; a turn or session boundary clears the count.
     flight() {
