@@ -94,6 +94,10 @@ enum FloatTodoMineTools {
             }
             next = FloatTodoRules.setNote(next, to: note, by: .session, now: now)
         }
+        if current.status != .done, next.status == .done,
+           let refusal = FloatTodoRules.doneGateRefusal(title: current.title, note: (args["note"] as? String) ?? current.note) {
+            return refuse(refusal)
+        }
         guard next != current else { return .success(json(["ok": true, "todo": FloatTodoTools.row(current, live: live)])) }
         guard store.replace(next) else { return refuse("to-do 목록을 저장하지 못했어") }
         FloatTodoTools.recordEvents(old: current, new: next, by: .session, sessionID: sessionID, live: live, now: now)

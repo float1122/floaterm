@@ -237,6 +237,10 @@ enum FloatTodoTools {
             }
             next = FloatTodoRules.setNote(next, to: note, by: caller.by, now: now)
         }
+        if (caller.by == .controller || caller.by == .session), current.status != .done, next.status == .done,
+           let refusal = FloatTodoRules.doneGateRefusal(title: current.title, note: (args["note"] as? String) ?? current.note) {
+            return refuse(refusal)
+        }
         guard next != current else { return .success(json(["ok": true, "todo": row(current, live: live)])) }
         guard store.replace(next) else { return refuse("to-do 목록을 저장하지 못했어") }
         recordEvents(old: current, new: next, by: caller.by, appID: caller.appID, live: live, now: now)

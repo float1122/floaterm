@@ -278,6 +278,31 @@ enum FloatTodoRules {
     static let maxNote = 500
     static let maxHistory = 200
 
+    static func isFixClass(_ title: String) -> Bool {
+        let english = #"(?i)\b(?:fix|fixes|fixed|bug|bugfix|hotfix|regression)\b"#
+        let korean = ["버그", "오류", "에러", "고침", "고쳐", "고치", "수정", "재발", "회귀"]
+        return title.range(of: english, options: .regularExpression) != nil
+            || korean.contains(where: { title.contains($0) })
+    }
+
+    static func doneGateRefusal(title: String, note: String) -> String? {
+        guard isFixClass(title) else { return nil }
+        let testPath = #"(?i)(?:test|spec).*\.(?:swift|py|ts|tsx|js|jsx|mjs|go|rs|kt|java|dart|rb|sh)\z"#
+        let separators = #"`"'“”‘’()[]{}<>,;:"#
+        let tokens = note.split(whereSeparator: { $0.isWhitespace || separators.contains($0) })
+        if tokens.contains(where: { $0.range(of: testPath, options: .regularExpression) != nil }) { return nil }
+
+        let exceptionFlag = #"(?<![\w-])no-test:"#
+        if let flag = note.range(of: exceptionFlag, options: .regularExpression),
+           note[flag.upperBound...].filter({ !$0.isWhitespace }).count >= 8 {
+            return nil
+        }
+        return """
+            고침 계열 to-do를 done으로 바꾸려면 note에 회귀 테스트 파일 경로를 적어줘 (예: tests/test_x.py).
+            테스트를 못 만드는 경우는 note에 "no-test: <공백 빼고 8자 이상인 이유>"를 적어줘.
+            """
+    }
+
     /// Trimmed title, or nil when empty or too long.
     static func validTitle(_ raw: String) -> String? {
         let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
