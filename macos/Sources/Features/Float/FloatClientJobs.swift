@@ -632,6 +632,29 @@ final class FloatClientJobs: @unchecked Sendable {
         self.refreshLoginPath = refreshLoginPath
         self.logDirectory = logDirectory
         self.handoffEvent = handoffEvent
+        removeOrphanTickets(support: logDirectory?.url.deletingLastPathComponent() ?? FloatPaths.supportDirectory)
+    }
+
+    /// Remove stale orphan handoff tickets left after a crash: regular files named `<uuid>.md` in the
+    /// ticket directory that are not owned by a live job and older than the maximum job timeout plus
+    /// 120 seconds. lstat only, never follow symlinks.
+    private func removeOrphanTickets(support: URL) {
+        let directory = FloatJobHandoff.ticketDirectory(support: support)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let cutoff = Date().addingTimeInterval(-(FloatClientJobs.maximumTimeout + 120))
+        lock.lock()
+        defer { lock.unlock() }
+        for name in names where name.hasSuffix(".md") && name.count > 4 {
+            let id = String(name.dropLast(3))
+            guard UUID(uuidString: id) != nil, jobs[id] == nil else { continue }
+            let path = directory.appendingPathComponent(name).path
+            var info = Darwin.stat()
+            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            let mtime = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
+                + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+            guard mtime < cutoff else { continue }
+            _ = unlink(path)
+        }
     }
 
     enum InputError: LocalizedError {
@@ -811,6 +834,18 @@ final class FloatClientJobs: @unchecked Sendable {
         return env
     }
 
+    /// Allow-listed environment for handoff jobs and their verifier: only PATH, HOME, USER, LOGNAME, SHELL,
+    /// TMPDIR, LANG, TERM and LC_* names survive. No keys, tokens, secrets or pane identifiers leak in.
+    static func handoffEnvironment(_ environment: [String: String]) -> [String: String] {
+        let allow: (String) -> Bool = { key in
+            switch key {
+            case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM": return true
+            default: return key.hasPrefix("LC_")
+            }
+        }
+        return environment.filter { allow($0.key) }
+    }
+
     private func execute(_ id: String) {
         let process = Process()
         let input = Pipe(), output = Pipe(), errors = Pipe()
@@ -855,7 +890,11 @@ final class FloatClientJobs: @unchecked Sendable {
             process.arguments = Self.codeArguments(cwd: job.result.cwd)
         }
         process.currentDirectoryURL = URL(fileURLWithPath: job.result.cwd)
-        let env = Self.childEnvironment(environment, stripSecrets: isGemini || isHandoff)
+        let env: [String: String] = if isHandoff {
+            Self.handoffEnvironment(environment)
+        } else {
+            Self.childEnvironment(environment, stripSecrets: isGemini)
+        }
         process.environment = env
         if !isGemini {
             job.sessionsRoot = URL(fileURLWithPath: env["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex",
@@ -930,7 +969,7 @@ final class FloatClientJobs: @unchecked Sendable {
             process.executableURL = URL(fileURLWithPath: argv[0])
             process.arguments = Array(argv.dropFirst())
             process.currentDirectoryURL = primary.currentDirectoryURL
-            process.environment = primary.environment
+            process.environment = Self.handoffEnvironment(environment)
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = output
             process.standardError = errors

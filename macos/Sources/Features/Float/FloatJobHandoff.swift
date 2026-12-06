@@ -52,11 +52,13 @@ enum FloatJobHandoff {
         }
         let normalized = ticket.precomposedStringWithCompatibilityMapping
         let compacted = normalized.filter { !$0.isWhitespace }
-        // Handoff retains the original opaque-run check, including UUID-shaped strings.
+        // Handoff retains the original opaque-run check, including UUID-shaped strings, plus an opaque
+        // secret split across consecutive opaque lines (LOW-1).
         guard FloatRedact.redact(ticket) == ticket,
               environment.scrub(ticket, false) == ticket,
               normalized.utf8.elementsEqual(ticket.utf8) || environment.scrub(normalized, false) == normalized,
-              environment.scrub(compacted, true) == compacted else {
+              environment.scrub(compacted, true) == compacted,
+              !Self.hasJoinedOpaqueSecret(ticket) else {
             throw FloatClientJobs.InputError.invalid("ticket_has_secret")
         }
         guard !FloatAPIOwnerAsk.hides(ticket) else {
@@ -144,11 +146,18 @@ enum FloatJobHandoff {
     private static let email = try! NSRegularExpression(
         pattern: #"(?i)[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+"#)
     private static let phone = try! NSRegularExpression(
-        pattern: #"(?<![0-9])01[016789][\s-]+[0-9]{3,4}[\s-]+[0-9]{4}(?![0-9])|\+[1-9](?:[ ()-]*[0-9]){7,}"#)
+        pattern: #"(?<![0-9])01[016789][\s.-]*[0-9]{3,4}[\s.-]*[0-9]{4}(?![0-9])|(?<![0-9])0[2-6][0-9]?[\s.-]*[0-9]{3,4}[\s.-]*[0-9]{4}(?![0-9])|\+[1-9](?:[ ()-]*[0-9]){7,}"#)
     private static let ipv4 = try! NSRegularExpression(
         pattern: #"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9]|\.[0-9])"#)
+    private static let ipv6 = try! NSRegularExpression(
+        pattern: #"(?:(?:[0-9A-Fa-f]{1,4}:){1,7}[0-9A-Fa-f]{1,4}|::[0-9A-Fa-f]{0,4}|[0-9A-Fa-f]{1,4}::)"#)
     private static let internalHost = try! NSRegularExpression(
-        pattern: #"(?i)(?<![a-z0-9_.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:local|internal)(?![a-z0-9_-]|\.[a-z0-9])"#)
+        pattern: #"(?i)(?<![a-z0-9_.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:lan|home\.arpa|localhost|local|internal)(?![a-z0-9_-]|\.[a-z0-9])"#)
+    /// A line that may be part of an opaque secret split across lines: only `[A-Za-z0-9_-]`, 8+ chars.
+    private static let opaqueLine = try! NSRegularExpression(pattern: #"^[A-Za-z0-9_-]{8,}$"#)
+    /// A canonical UUID standing alone (8-4-4-4-12 hex).
+    private static let canonicalUUID = try! NSRegularExpression(
+        pattern: #"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"#)
 
     static func containsEmail(_ text: String) -> Bool {
         email.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
@@ -164,9 +173,27 @@ enum FloatJobHandoff {
             let octets = text[range].split(separator: ".").compactMap { UInt8($0) }
             guard octets.count == 4 else { return false }
             switch (octets[0], octets[1]) {
-            case (10, _), (172, 16...31), (192, 168), (127, _), (169, 254): return true
+            case (10, _), (172, 16...31), (192, 168), (127, _), (169, 254), (0, _),
+                  (100, 64...127): return true
             default: return false
             }
+        }
+    }
+
+    static func containsPrivateIPv6(_ text: String) -> Bool {
+        ipv6.matches(in: text, range: NSRange(text.startIndex..., in: text)).contains { match in
+            guard let range = Range(match.range, in: text) else { return false }
+            let raw = text[range]
+            // Normalize: drop leading/trailing colons, split into 16-bit groups.
+            let groups = raw.split(separator: ":").filter { !$0.isEmpty }
+            guard let first = groups.first.flatMap({ UInt16($0, radix: 16) }) else { return false }
+            switch first {
+            case 0xfc00...0xfdff: return true   // unique local fc00::/7
+            case 0xfe80...0xfebf: return true   // link-local fe80::/10
+            default: break
+            }
+            // Loopback ::1 as a whole token.
+            return raw.trimmingCharacters(in: CharacterSet(charactersIn: ":")) == "1"
         }
     }
 
@@ -175,11 +202,37 @@ enum FloatJobHandoff {
     }
 
     private static func containsPrivateInfo(_ text: String) -> Bool {
-        containsEmail(text) || containsPhone(text) || containsPrivateIPv4(text) || containsInternalHost(text)
+        containsEmail(text) || containsPhone(text) || containsPrivateIPv4(text) || containsPrivateIPv6(text)
+            || containsInternalHost(text)
+    }
+
+    /// Joins consecutive lines that consist only of `[A-Za-z0-9_-]` (each 8+ chars, trimmed): when the
+    /// joined run is 32+ chars and is not a canonical UUID, it is an opaque secret split across lines.
+    static func hasJoinedOpaqueSecret(_ text: String) -> Bool {
+        var run = ""
+        func finish() -> Bool {
+            guard run.utf8.count >= 32 else { return false }
+            return canonicalUUID.firstMatch(in: run, range: NSRange(run.startIndex..., in: run)) == nil
+        }
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if opaqueLine.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil {
+                run += trimmed
+            } else if finish() {
+                return true
+            } else {
+                run = ""
+            }
+        }
+        return finish()
+    }
+
+    static func ticketDirectory(support: URL) -> URL {
+        support.appendingPathComponent(ticketDirectory, isDirectory: true)
     }
 
     static func ticketPath(support: URL, id: String) -> String {
-        support.appendingPathComponent(ticketDirectory, isDirectory: true).appendingPathComponent(id + ".md").path
+        ticketDirectory(support: support).appendingPathComponent(id + ".md").path
     }
 
     /// Holds the original directory and file open so cleanup cannot follow a replaced path or reuse an inode.

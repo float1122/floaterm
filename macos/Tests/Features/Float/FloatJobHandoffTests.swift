@@ -62,8 +62,11 @@ final class FloatJobHandoffTests: XCTestCase {
         let root = try folder()
         let env = environment(root: root, argv: ["/usr/bin/true"])
         for ticket in ["Contact demo@example.invalid.", "Call 010-0000-0000.", "Call 010 0000 0000.",
+                       "Call 01000000000.", "Call 010.0000.0000.", "Call 0200000000.",
                        "Call +1 202 555 0100.", "Try 10.20.30.40.", "Try 172.16.2.3.", "Try 192.168.0.20.",
-                       "Try 127.0.0.1.", "Try 169.254.10.20.", "Check fixture.internal.", "Check printer.local."] {
+                       "Try 127.0.0.1.", "Try 169.254.10.20.", "Try 100.64.0.1.", "Try fd00::1.",
+                       "Try fe80::1.", "Try ::1.", "Check fixture.lan.", "Check fixture.home.arpa.",
+                       "Check fixture.localhost.", "Check fixture.internal.", "Check printer.local."] {
             assertRefusal("ticket_has_private_info") {
                 _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": ticket],
                                                environment: env)
@@ -73,6 +76,59 @@ final class FloatJobHandoffTests: XCTestCase {
                                                  "ticket": "Check 192.0.2.1 and 172.32.0.1 at fixture.internal.example."],
                                                 environment: env)
         XCTAssertEqual(plain.ticket, "Check 192.0.2.1 and 172.32.0.1 at fixture.internal.example.")
+    }
+
+    func testTicketRefusesSplitOpaqueSecret() throws {
+        let root = try folder()
+        let env = environment(root: root, argv: ["/usr/bin/true"])
+        // A 48-char fake hex run split 24/24 across two opaque lines.
+        assertRefusal("ticket_has_secret") {
+            _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
+                                             "ticket": "deadbeefdeadbeefdeadbeef\ndeadbeefdeadbeefdeadbeef"],
+                                            environment: env)
+        }
+        // Ordinary prose lines are allowed.
+        let plain = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
+                                                 "ticket": "Review the change.\nCheck the results."],
+                                                environment: env)
+        XCTAssertEqual(plain.ticket, "Review the change.\nCheck the results.")
+        // The joined-line rule alone skips a canonical UUID (prepare still refuses it via the long-run rule).
+        XCTAssertFalse(FloatJobHandoff.hasJoinedOpaqueSecret("11111111-2222-4333-8444-555555555555\nReview"))
+        XCTAssertTrue(FloatJobHandoff.hasJoinedOpaqueSecret("deadbeefdeadbeefdeadbeef\ndeadbeefdeadbeefdeadbeef"))
+    }
+
+    func testHandoffEnvironmentIsAllowListed() {
+        let environment = FloatClientJobs.handoffEnvironment(
+            ["PATH": "/usr/bin:/bin", "HOME": "/tmp/fixture-home", "USER": "fix", "LOGNAME": "fix",
+             "SHELL": "/bin/zsh", "TMPDIR": "/tmp", "LANG": "en_US.UTF-8", "TERM": "xterm-256color",
+             "LC_ALL": "en_US.UTF-8", "LC_CTYPE": "en_US.UTF-8", "GH_PAT": "fixture",
+             "AZURE_CREDENTIALS": "fixture", "DATABASE_URL": "fixture", "SSH_AUTH_SOCK": "fixture",
+             "GPG_AGENT_INFO": "fixture", "FOO_API_KEY": "fixture", "FLOATTERM_PANE_ID": "fix"])
+        XCTAssertEqual(environment, ["PATH": "/usr/bin:/bin", "HOME": "/tmp/fixture-home", "USER": "fix",
+                                     "LOGNAME": "fix", "SHELL": "/bin/zsh", "TMPDIR": "/tmp",
+                                     "LANG": "en_US.UTF-8", "TERM": "xterm-256color", "LC_ALL": "en_US.UTF-8",
+                                     "LC_CTYPE": "en_US.UTF-8"])
+    }
+
+    func testOrphanTicketsAreRemovedAtStart() throws {
+        let support = URL(fileURLWithPath: try folder())
+        let ticketDir = FloatJobHandoff.ticketDirectory(support: support)
+        try FileManager.default.createDirectory(at: ticketDir, withIntermediateDirectories: true)
+        let stale = UUID().uuidString + ".md"
+        try "stale".write(toFile: ticketDir.appendingPathComponent(stale).path, atomically: true,
+                          encoding: .utf8)
+        let old = Date(timeIntervalSinceNow: -(FloatClientJobs.maximumTimeout + 300))
+        try FileManager.default.setAttributes([FileAttributeKey.modificationDate: old],
+                                              ofItemAtPath: ticketDir.appendingPathComponent(stale).path)
+        let fresh = UUID().uuidString + ".md"
+        try "fresh".write(toFile: ticketDir.appendingPathComponent(fresh).path, atomically: true,
+                          encoding: .utf8)
+        try "other".write(toFile: ticketDir.appendingPathComponent("not-a-uuid.md").path, atomically: true,
+                          encoding: .utf8)
+        _ = FloatClientJobs(logDirectory: .init(base: support))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ticketDir.appendingPathComponent(stale).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ticketDir.appendingPathComponent(fresh).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ticketDir.appendingPathComponent("not-a-uuid.md").path))
     }
 
     func testFolderMustBeInsideWorkRootsAndCannotBeHomeOrRoot() throws {
