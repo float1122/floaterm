@@ -276,10 +276,40 @@ struct FloatRemoteRelayTests {
         #expect(events.first?.fields["id"] as? String == todo.id)
         #expect(events.first?.fields["role"] as? String == "builder")
 
-        let accepted = try finish(evidence: " tests/test_x.py")
+        let accepted = try finish(evidence: " tests/test_x.py tests/other.py")
         #expect(accepted["todosRefused"] as? [String] == [])
         #expect(accepted["todosDone"] as? [String] == [todo.id])
         #expect(store.archivedTodo(id: todo.id)?.status == .done)
+        let event = try #require(events.first { $0.type == "remote_todo_done" })
+        #expect(event.fields as? [String: String] == ["host": "studio", "role": "builder", "id": todo.id,
+                                                      "evidence": "tests/test_x.py"])
+    }
+
+    @Test func doneReplyRecordsNoTestEvidenceOnlyForFixTodos() throws {
+        let store = FloatTodoStore(file: tempTodos())
+        let fix = FloatTodoRules.make(title: "Fix login", assignee: .controller, source: nil, by: .controller, now: now)
+        let docs = FloatTodoRules.make(title: "Release notes", assignee: .controller, source: nil, by: .controller, now: now)
+        #expect(store.add(fix))
+        #expect(store.add(docs))
+
+        let lines = try [fix, docs].map { todo in
+            let msg = "완료: builder·no-test: manual verification only·todo \(todo.id.prefix(8))"
+            let line = try JSONSerialization.data(withJSONObject: ["from": "builder", "to": "controller", "msg": msg])
+            return String(decoding: line, as: UTF8.self)
+        }
+        let output = "2\n" + lines.joined(separator: "\n") + "\n"
+        let fetches = [FloatRemoteTools.HostFetch(host: "studio", skip: 0, output: output, error: nil)]
+        var doneEvents: [[String: Any]] = []
+        let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now) {
+            type, _, fields, _ in
+            if type == "remote_todo_done" { doneEvents.append(fields) }
+        }
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        #expect(object["todosDone"] as? [String] == [fix.id, docs.id])
+        let fixEvent = try #require(doneEvents.first { $0["id"] as? String == fix.id })
+        #expect(fixEvent as? [String: String] == ["host": "studio", "role": "builder", "id": fix.id, "evidence": "no-test"])
+        let docsEvent = try #require(doneEvents.first { $0["id"] as? String == docs.id })
+        #expect(docsEvent["evidence"] == nil)
     }
 
     @Test func fixDoneReplyAcceptsTestEvidenceFromStoredNote() throws {

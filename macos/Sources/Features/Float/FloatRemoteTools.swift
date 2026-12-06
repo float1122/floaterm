@@ -223,8 +223,9 @@ enum FloatRemoteTools {
         let from = item["from"] as? String ?? ""
         guard from.isEmpty || from.caseInsensitiveCompare(mark.role) == .orderedSame,
               let current = FloatRemoteRelay.matchTodo(id8: mark.id8, in: store.todos) else { return nil }
-        let fields = ["host": host.name, "role": mark.role, "id": current.id]
-        if FloatTodoRules.doneGateRefusal(title: current.title, detail: current.detail, note: msg + "\n" + current.note) != nil {
+        var fields = ["host": host.name, "role": mark.role, "id": current.id]
+        let gateNote = msg + "\n" + current.note
+        if FloatTodoRules.doneGateRefusal(title: current.title, detail: current.detail, note: gateNote) != nil {
             recorder("remote_todo_done_refused", FloatController.paneID ?? "", fields, now)
             return .refused(current.id)
         }
@@ -234,6 +235,9 @@ enum FloatRemoteTools {
         }
         guard store.replace(next) else { return nil }
         FloatTodoTools.recordEvents(old: current, new: next, by: .controller, live: live, now: now, recorder: recorder)
+        if FloatTodoRules.isFixClass(current.title) || FloatTodoRules.isFixClass(current.detail) {
+            fields["evidence"] = FloatTodoRules.doneGateEvidence(note: gateNote).map { String($0.prefix(200)) }
+        }
         recorder("remote_todo_done", FloatController.paneID ?? "", fields, now)
         return .done(current.id)
     }

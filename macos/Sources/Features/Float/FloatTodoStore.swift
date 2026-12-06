@@ -287,21 +287,28 @@ enum FloatTodoRules {
 
     static func doneGateRefusal(title: String, detail: String = "", note: String) -> String? {
         guard isFixClass(title) || isFixClass(detail) else { return nil }
-        let sourceExtensions = "swift|py|ts|tsx|js|jsx|mjs|go|rs|kt|java|dart|rb|sh"
-        let testPath = #"(?i)(?:(?:^|[/\\_.-])(?:tests?|specs?)(?:[/\\_.-].*)?\.(?:\#(sourceExtensions))|(?-i:Tests?)\.swift)\z"#
-        let separators = #"`"'“”‘’()[]{}<>,;:·"#
-        let tokens = note.split(whereSeparator: { $0.isWhitespace || separators.contains($0) })
-        if tokens.contains(where: { $0.range(of: testPath, options: .regularExpression) != nil }) { return nil }
-
-        let exceptionFlag = #"(?<![\w-])no-test:"#
-        if let flag = note.range(of: exceptionFlag, options: .regularExpression),
-           note[flag.upperBound...].filter({ !$0.isWhitespace }).count >= 8 {
-            return nil
-        }
+        guard doneGateEvidence(note: note) == nil else { return nil }
         return """
             고침 계열 to-do를 done으로 바꾸려면 note에 회귀 테스트 파일 경로를 적어줘 (예: tests/test_x.py).
             테스트를 못 만드는 경우는 note에 "no-test: <공백 빼고 8자 이상인 이유>"를 적어줘.
             """
+    }
+
+    static func doneGateEvidence(note: String) -> String? {
+        let sourceExtensions = "swift|py|ts|tsx|js|jsx|mjs|go|rs|kt|java|dart|rb|sh"
+        let testPath = #"(?i)(?:(?:^|[/\\_.-])(?:tests?|specs?)(?:[/\\_.-].*)?\.(?:\#(sourceExtensions))|(?-i:Tests?)\.swift)\z"#
+        let separators = #"`"'“”‘’()[]{}<>,;:·"#
+        let tokens = note.split(whereSeparator: { $0.isWhitespace || separators.contains($0) })
+        if let token = tokens.first(where: { $0.range(of: testPath, options: .regularExpression) != nil }) {
+            return String(token)
+        }
+
+        let exceptionFlag = #"(?<![\w-])no-test:"#
+        if let flag = note.range(of: exceptionFlag, options: .regularExpression),
+           note[flag.upperBound...].filter({ !$0.isWhitespace }).count >= 8 {
+            return "no-test"
+        }
+        return nil
     }
 
     /// Trimmed title, or nil when empty or too long.
