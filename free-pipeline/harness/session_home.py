@@ -18,6 +18,7 @@ from harness.paths import ROOT
 
 GIT_CONFIG = "[user]\n\tname = free-claude\n\temail = free-claude@localhost\n[init]\n\tdefaultBranch = main\n"
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def _check_dir(path: Path, info: os.stat_result) -> None:
@@ -102,7 +103,10 @@ def _history_is_safe(history: int) -> bool:
             if count > 5000:
                 return False
             info = os.lstat(entry.name, dir_fd=directory)
+            at_root = frame is root
             if stat.S_ISDIR(info.st_mode):
+                if entry.name.lower() == "memory" or (at_root and not SESSION_ID.fullmatch(entry.name)):
+                    return False
                 child = cleanup.enter_context(ExitStack())
                 fd = os.open(entry.name, DIR_FLAGS, dir_fd=directory)
                 child.callback(os.close, fd)
@@ -110,6 +114,8 @@ def _history_is_safe(history: int) -> bool:
                     return False
                 pending.append((fd, child.enter_context(os.scandir(fd)), child))
             elif stat.S_ISREG(info.st_mode):
+                if info.st_nlink != 1 or (at_root and not entry.name.endswith(".jsonl")):
+                    return False
                 size += info.st_size
                 if size > 512 * 1024 * 1024:
                     return False

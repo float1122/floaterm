@@ -353,8 +353,11 @@ def test_session_home_migrates_only_matching_legacy_history(tmp_path):
     project = Path(".claude") / "projects" / f"{prefix}-work-area-proj"
     (old / project).mkdir(parents=True)
     (old / project / "history.jsonl").write_text("{}\n")
-    (old / project / "subagents").mkdir()
-    (old / project / "subagents" / "history.jsonl").write_text("{}\n")
+    session_id = "01234567-89ab-cdef-0123-456789abcdef"
+    (old / project / session_id / "subagents").mkdir(parents=True)
+    (old / project / session_id / "subagents" / "a.jsonl").write_text("{}\n")
+    (old / project / session_id / "tool-results").mkdir()
+    (old / project / session_id / "tool-results" / "x.txt").write_text("tool output\n")
     (old / ".gitconfig").write_text("[init]\n\tdefaultBranch = legacy\n")
     (old / ".zshrc").write_text("legacy rc\n")
     commands = Path(".claude") / "commands" / "x.md"
@@ -370,7 +373,8 @@ def test_session_home_migrates_only_matching_legacy_history(tmp_path):
     assert not (fake / commands).exists()
     assert (fake / project).stat().st_ino == inode
     assert (fake / project / "history.jsonl").read_text() == "{}\n"
-    assert (fake / project / "subagents" / "history.jsonl").read_text() == "{}\n"
+    assert (fake / project / session_id / "subagents" / "a.jsonl").read_text() == "{}\n"
+    assert (fake / project / session_id / "tool-results" / "x.txt").read_text() == "tool output\n"
     assert (old / ".gitconfig").read_text() == "[init]\n\tdefaultBranch = legacy\n"
     assert not (fake / ".zshrc").exists()
     assert (fake / ".gitconfig").read_text() == (
@@ -386,7 +390,7 @@ def test_session_home_leaves_legacy_history_with_unsafe_entry(tmp_path, entry_ty
     fake = homes / repo_id(repo)
     prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
     project = Path(".claude") / "projects" / f"{prefix}-a-proj"
-    subagents = old / project / "subagents"
+    subagents = old / project / "01234567-89ab-cdef-0123-456789abcdef" / "subagents"
     subagents.mkdir(parents=True)
     (old / project / "history.jsonl").write_text("{}\n")
     if entry_type == "symlink":
@@ -399,6 +403,62 @@ def test_session_home_leaves_legacy_history_with_unsafe_entry(tmp_path, entry_ty
     assert (old / project / "history.jsonl").read_text() == "{}\n"
     assert (subagents / "entry").exists()
     assert not (fake / ".claude" / "projects").exists()
+
+
+@pytest.mark.parametrize("entry", [
+    "memory/MEMORY.md",
+    "CLAUDE.md",
+    "settings.json",
+    "extra.JSONL",
+    "01234567-89AB-CDEF-0123-456789ABCDEF/subagents/a.jsonl",
+    "01234567-89ab-cdef-0123-456789abcdef/subagents/MeMoRy/MEMORY.md",
+])
+def test_session_home_leaves_legacy_history_with_non_transcript_entry(tmp_path, entry):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    legacy = homes / "proj" / project
+    extra = legacy / entry
+    extra.parent.mkdir(parents=True)
+    extra.write_text("extra\n")
+    (legacy / "history.jsonl").write_text("{}\n")
+
+    session_home.prepare_home(fake, repo)
+
+    assert (legacy / "history.jsonl").read_text() == "{}\n"
+    assert extra.read_text() == "extra\n"
+    assert not (fake / project).exists()
+    assert not list(homes.glob(".migrate-*"))
+
+
+@pytest.mark.parametrize("entry", [
+    "linked.jsonl",
+    "01234567-89ab-cdef-0123-456789abcdef/tool-results/x.txt",
+])
+def test_session_home_leaves_legacy_history_with_hard_link(tmp_path, entry):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    legacy = homes / "proj" / project
+    linked = legacy / entry
+    linked.parent.mkdir(parents=True)
+    (legacy / "history.jsonl").write_text("{}\n")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("{}\n")
+    os.link(outside, linked)
+
+    session_home.prepare_home(fake, repo)
+
+    assert (legacy / "history.jsonl").read_text() == "{}\n"
+    assert os.path.samestat(outside.stat(), linked.stat())
+    assert not (fake / project).exists()
+    assert not list(homes.glob(".migrate-*"))
 
 
 @pytest.mark.parametrize("session_running", [True, False])
