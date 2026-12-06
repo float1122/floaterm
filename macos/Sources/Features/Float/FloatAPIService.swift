@@ -389,7 +389,9 @@ final class FloatAPIService {
             return reply(FloatAPIError.notAvailable.response)
         }
         let asks = dangerous && FloatAPIRegistry.mustAsk(tool: tool, args: args, app: app)
-        if asks, FloatAPIOwnerAsk.cannotShow(tool: tool.name, args: args, scrub: deps.askScrub ?? deps.scrub) != nil {
+        // The handoff ask validates the engine, folder and ticket before checking its summary.
+        if asks, tool.name != "job_handoff",
+           FloatAPIOwnerAsk.cannotShow(tool: tool.name, args: args, scrub: deps.askScrub ?? deps.scrub) != nil {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
             return reply(FloatAPIError.tooLongToConfirm.response)
         }
@@ -436,10 +438,16 @@ final class FloatAPIService {
     /// Preserve app-owned job metadata after the usual masking of tool output.
     static func toolText(_ text: String, tool: String, scrub: (String) -> String) -> String {
         let masked = scrub(text)
-        guard tool == "client_exec_status" || tool == "job_view",
+        guard ["client_exec_status", "job_view", "job_handoff"].contains(tool)
+                || (tool == "events_since" && text.contains(FloatEvents.altJobDone)),
               let original = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
               var row = (try? JSONSerialization.jsonObject(with: Data(masked.utf8))) as? [String: Any] else { return masked }
-        if tool == "client_exec_status" {
+        if tool == "events_since" {
+            guard let events = original["events"] as? [[String: Any]],
+                  events.contains(where: { $0["type"] as? String == FloatEvents.altJobDone }),
+                  let cleaned = row["events"] as? [[String: Any]], events.count == cleaned.count else { return masked }
+            row["events"] = zip(events, cleaned).map { preserveAltJobID(from: $0.0, in: $0.1) }
+        } else if tool == "client_exec_status" {
             guard let log = original["log"] as? String else { return masked }
             row["log"] = log
         } else {
@@ -560,9 +568,19 @@ final class FloatAPIService {
         } else {
             guard app.scopes.contains("read") else { return nil }
         }
-        let cleaned = scrubbed(sanitized(object), scrub: scrub)
-        guard let encoded = try? JSONSerialization.data(withJSONObject: cleaned, options: [.sortedKeys]) else { return nil }
+        guard let cleaned = scrubbed(sanitized(object), scrub: scrub) as? [String: Any] else { return nil }
+        let event = preserveAltJobID(from: object, in: cleaned)
+        guard let encoded = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys]) else { return nil }
         return (scrub(type), String(decoding: encoded, as: UTF8.self))
+    }
+
+    /// Keep the generated job ID readable so callers can match this event with a status request.
+    private static func preserveAltJobID(from original: [String: Any], in cleaned: [String: Any]) -> [String: Any] {
+        guard original["type"] as? String == FloatEvents.altJobDone,
+              let id = original["job_id"] as? String, FloatClientJobLog.validID(id) else { return cleaned }
+        var row = cleaned
+        row["job_id"] = id
+        return row
     }
 
     /// Fields an app never gets from the event feed, at any depth: account emails and profile names go, a working

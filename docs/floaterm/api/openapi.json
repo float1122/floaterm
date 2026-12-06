@@ -1127,6 +1127,113 @@
         "x-floaterm-scope" : "read"
       }
     },
+    "/v1/tools/job_handoff" : {
+      "post" : {
+        "description" : "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job. Returns job_id; follow it with the existing job tools.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
+        "operationId" : "job_handoff",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "properties" : {
+                  "engine" : {
+                    "description" : "Configured engine name.",
+                    "type" : "string"
+                  },
+                  "folder" : {
+                    "description" : "Absolute or ~ path to an existing directory owned by the user.",
+                    "type" : "string"
+                  },
+                  "ticket" : {
+                    "description" : "Ticket text, 1 to 65536 UTF-8 bytes.",
+                    "type" : "string"
+                  },
+                  "timeout" : {
+                    "default" : 300,
+                    "description" : "Deadline in seconds.",
+                    "exclusiveMinimum" : 0,
+                    "maximum" : 1800,
+                    "type" : "number"
+                  }
+                },
+                "required" : [
+                  "engine",
+                  "folder",
+                  "ticket"
+                ],
+                "type" : "object"
+              }
+            }
+          },
+          "required" : false
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ToolResult"
+                }
+              }
+            },
+            "description" : "Tool result (ok=false carries the tool's own error)"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Missing, unknown, expired or revoked token"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Scope not granted, owner said no, or Host/Origin refused"
+          },
+          "404" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "No such tool (or not available over the API)"
+          },
+          "429" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Rate limited or too many failed tokens"
+          },
+          "501" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Reserved tool, not available yet"
+          }
+        },
+        "summary" : "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job.",
+        "x-floaterm-danger" : true,
+        "x-floaterm-scope" : "exec"
+      }
+    },
     "/v1/tools/job_view" : {
       "post" : {
         "description" : "[controller only] Follow a job's redacted log in a pane. Closing the pane leaves the job running.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",

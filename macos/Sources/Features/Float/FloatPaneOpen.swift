@@ -116,7 +116,7 @@ enum FloatPaneOpenRules {
         return FloatSessionPreset.tildePath((expanded as NSString).standardizingPath, home: home)
     }
 
-    private static func absoluteFolder(_ raw: String, home: String) -> String? {
+    static func absoluteFolder(_ raw: String, home: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let expanded: String
         if trimmed == "~" {

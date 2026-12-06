@@ -62,7 +62,7 @@ enum FloatEventRecord {
 
 /// Append-only events.jsonl (0600). Rotates once the file would pass `maxBytes`,
 /// keeping the previous file as events.jsonl.1.
-final class FloatEventLog {
+final class FloatEventLog: @unchecked Sendable {
     static let shared = FloatEventLog(file: FloatPaths.supportDirectory.appendingPathComponent("events.jsonl"))
     static let defaultMaxBytes: UInt64 = 5 * 1024 * 1024
 
@@ -168,6 +168,8 @@ final class FloatEventLog {
 
 /// Main-thread entry point: builds the common context from live pane state and appends one line.
 enum FloatEvents {
+    static let altJobDone = "alt_job_done"
+
     #if DEBUG
     /// Observe attempted records even when the XCTest host disables the real event feed.
     static var automationRecord: ((String, String) -> Void)?
@@ -187,6 +189,18 @@ enum FloatEvents {
         let context = context(paneID: paneID, profile: profile)
         guard let data = FloatEventRecord.line(type: type, paneID: paneID, context: context, fields: fields, at: now) else { return }
         FloatEventLog.shared.append(data)
+    }
+
+    /// A headless job has no pane context. This can record from a worker queue.
+    static func recordAltJobDone(_ job: FloatClientJobs.Snapshot, log: FloatEventLog? = nil) {
+        guard log != nil || isEnabled else { return }
+        let fields: [String: Any] = [
+            "job_id": job.id, "engine": job.client, "state": job.state.rawValue,
+            "exit": job.exitStatus.map { Int($0) } as Any? ?? NSNull(), "warn": job.warn,
+        ]
+        guard let data = FloatEventRecord.line(type: altJobDone, paneID: "", context: .init(),
+                                               fields: fields, at: Date()) else { return }
+        (log ?? FloatEventLog.shared).append(data)
     }
 
     /// Session, folder and login of a pane. `profile` overrides the login seen in the pane's status line.

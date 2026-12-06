@@ -541,7 +541,7 @@ enum FloatAPIOwnerAsk {
     static let commonArgs: Set<String> = ["timeout_ms"]
     /// Arguments that are typed, run or sent as is; checked first, so a refusal names them.
     static let actedOn: [String: String] = [
-        "pane_send_text": "text", "client_exec_start": "prompt", "remote_send": "msg",
+        "pane_send_text": "text", "client_exec_start": "prompt", "job_handoff": "ticket", "remote_send": "msg",
         "pane_open": "command", "preset_create": "command",
     ]
 
@@ -601,7 +601,12 @@ enum FloatAPIOwnerAsk {
         let first = actedOn[tool]
         let keys = args.keys.sorted { a, b in a == first ? b != first : (b == first ? false : a < b) }
         return keys.first { key in
-            key.count > shownLimit || hides(key) || strings(in: args[key] ?? "").contains { unshowable($0, scrub: scrub) }
+            // The ticket has a separate byte limit and a preview. Check the full text before taking the prefix.
+            if tool == "job_handoff", key == "ticket", let ticket = args[key] as? String {
+                return unreadable(ticket, scrub: scrub)
+            }
+            return key.count > shownLimit || hides(key) ||
+                strings(in: args[key] ?? "").contains { unshowable($0, scrub: scrub) }
         }
     }
 
@@ -638,6 +643,7 @@ enum FloatAPIOwnerAsk {
     /// as they are: the owner never allows a call over a `[REDACTED]` they could not read.
     static func summary(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any] = [:], pane: PaneInfo? = nil,
                         preset: PresetInfo? = nil, prompt: PromptInfo? = nil, jobLog: URL? = nil,
+                        handoff: FloatJobHandoff.Approval? = nil,
                         scrub: (String) -> String = { $0 }) -> String? {
         guard cannotShow(tool: tool.name, args: args, scrub: scrub) == nil else { return nil }
         // An argument the tool does not take is never shown in place of one it does (review L-A1).
@@ -677,6 +683,16 @@ enum FloatAPIOwnerAsk {
         case "client_exec_start":
             lines.append("폴더: \(value("cwd") ?? "(기본)") · 종류: \(value("kind") ?? "?") · 클라이언트: \(value("client") ?? "?")")
             lines.append("프롬프트: " + (value("prompt") ?? "(없음)"))
+        case "job_handoff":
+            guard let handoff, let name = value("engine"), let ticket = args["ticket"] as? String,
+                  handoff.argv.allSatisfy({ !unreadable($0, scrub: scrub) }) else { return nil }
+            shown.formUnion(["folder", "ticket"])
+            lines.append("엔진: " + name)
+            lines.append("폴더: " + describe(handoff.folder))
+            lines.append("명령(argv): " + describe(render(handoff.argv)))
+            let preview = ticket.prefix(FloatJobHandoff.previewLimit)
+            let suffix = preview.endIndex == ticket.endIndex ? "" : " …"
+            lines.append("티켓: " + describe(String(preview)) + suffix)
         case "job_view":
             let command = jobLog.map { describe(FloatJobViewTools.command(for: $0)) } ?? "(로그 없음)"
             lines.append("작업: \(value("job_id") ?? "?") · 명령: " + command)
@@ -766,6 +782,17 @@ enum FloatAPIOwnerAsk {
     /// `done` gets the verdict and, when allowed, the arguments to run with (`pinned`).
     static func ask(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any],
                     done: @escaping (Verdict, _ run: [String: Any]) -> Void) {
+        let handoff: FloatJobHandoff.Approval?
+        if tool.name == "job_handoff" {
+            do {
+                handoff = try FloatJobHandoff.prepare(args).approval
+            } catch {
+                return done(.refused((error as? FloatClientJobs.InputError)?.localizedDescription
+                                     ?? "alt_engine_invalid_config"), args)
+            }
+        } else {
+            handoff = nil
+        }
         let engine = tool.name == "pane_open" && FloatPaneOpenRules.usesEngine(args)
         let preset: PresetInfo?
         if engine {
@@ -786,7 +813,7 @@ enum FloatAPIOwnerAsk {
         }
         guard let summary = summary(app: app, tool: tool, args: args, pane: paneInfo(args: args),
                                     preset: preset, prompt: promptInfo(tool: tool.name, args: args),
-                                    jobLog: jobLog, scrub: liveScrub)
+                                    jobLog: jobLog, handoff: handoff, scrub: liveScrub)
         else { return done(.cannotShow, args) }
         let inApp = FloatOwnerQuestion.InApp(title: "연결된 앱 확인 / Connected app", message: summary,
                                              buttons: ["허락 / Allow"], neutralButton: "거절 / Deny")
@@ -798,6 +825,12 @@ enum FloatAPIOwnerAsk {
                                done: { answer in
                                    // The preset may have changed while the owner looked: run only the one shown (review L-A2).
                                    let settle = {
+                                       if let handoff {
+                                           guard isApproval(answer) else { return done(.denied, args) }
+                                           var run = args
+                                           run[engineApprovalKey] = handoff
+                                           return done(.allowed, run)
+                                       }
                                        if engine, let preset {
                                            guard isApproval(answer) else { return done(.denied, args) }
                                            var run = args

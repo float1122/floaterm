@@ -299,6 +299,13 @@ let tools: [[String: Any]] = [
         "prompt": ["type": "string"],
         "timeout_seconds": ["type": "number", "exclusiveMinimum": 0, "maximum": 1800],
      ], required: ["client", "prompt"])],
+    ["name": "job_handoff", "description": "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job. Returns job_id; follow it with the existing job tools.",
+     "inputSchema": schema([
+        "engine": ["type": "string", "description": "Configured engine name."],
+        "folder": ["type": "string", "description": "Absolute or ~ path to an existing directory owned by the user."],
+        "ticket": ["type": "string", "description": "Ticket text, 1 to 65536 UTF-8 bytes."],
+        "timeout": ["type": "number", "default": 300, "description": "Deadline in seconds.", "exclusiveMinimum": 0, "maximum": 1800],
+     ], required: ["engine", "folder", "ticket"])],
     ["name": "client_exec_status", "description": "[controller only] Read a job's bounded redacted agent output, state, timestamps and exit status. log is the absolute path of the job log when available. approvals contains recent redacted approval events and, for browse jobs, each completed action item verbatim without its result payload (bounded, newest kept); approval_count counts detected events. Code jobs return an empty approvals array and zero count. Exact approval event names are UNVERIFIED.",
      "inputSchema": schema([
         "job_id": ["type": "string"],

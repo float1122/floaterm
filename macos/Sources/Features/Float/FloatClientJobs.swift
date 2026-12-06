@@ -7,7 +7,7 @@ import os
 final class FloatClientJobs: @unchecked Sendable {
     static let shared = FloatClientJobs(logDirectory: FloatClientJobLog.Directory(base: FloatPaths.supportDirectory))
     private static let logger = Logger(subsystem: "do.float.term", category: "client-jobs")
-    static let names: Set<String> = ["client_exec_start", "client_exec_status", "client_exec_cancel", "job_view"]
+    static let names: Set<String> = ["client_exec_start", "job_handoff", "client_exec_status", "client_exec_cancel", "job_view"]
     static let defaultTimeout: TimeInterval = 300
     static let geminiPromptLimit = 131_072
     static let maximumTimeout: TimeInterval = 1800
@@ -412,7 +412,17 @@ final class FloatClientJobs: @unchecked Sendable {
     /// `item.completed` items such as `mcp_tool_call`.
     static let actionItemTypes: Set<String> = ["mcp_tool_call", "command_execution", "file_change", "web_search"]
 
-    enum State: String { case queued, running, succeeded, failed, blocked, cancelled, timed_out }
+    enum State: String { case queued, running, succeeded, failed, blocked, blocked_in, blocked_out, cancelled, timed_out }
+
+    static func handoffOutcome(_ exit: Int32?) -> (state: State, warn: Bool) {
+        switch exit {
+        case 0: (.succeeded, false)
+        case 1: (.succeeded, true)
+        case 3: (.blocked_in, false)
+        case 4: (.blocked_out, false)
+        default: (.failed, false)
+        }
+    }
 
     struct Snapshot {
         let id: String
@@ -435,6 +445,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var threadID: String?
         var exitStatus: Int32?
         var log: String?
+        var warn = false
         /// Memory speaker for the prompt (`exec-job:<caller>`); never part of the JSON answer.
         var promptSpeaker = "exec-job:unknown"
 
@@ -452,6 +463,10 @@ final class FloatClientJobs: @unchecked Sendable {
             if let threadID { row["thread_id"] = threadID }
             if let alternative { row["alternative"] = alternative }
             if let log { row["log"] = log }
+            if kind == "handoff" {
+                row["engine"] = client
+                if warn { row["warn"] = true }
+            }
             guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return "{}" }
             return String(decoding: data, as: UTF8.self)
         }
@@ -478,6 +493,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var sessionsRoot: URL?
         var memoryScheduled = false
         var log: FloatClientJobLog?
+        var handoff: (configuredArgv: [String], renderedArgv: [String], environment: FloatJobHandoff.Environment)?
         /// The cwd a code job asked for, checked again right before it starts.
         var requestedCwd: String?
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String, promptSpeaker: String) {
@@ -509,6 +525,7 @@ final class FloatClientJobs: @unchecked Sendable {
     private let loginPath: @Sendable () -> String?
     private let refreshLoginPath: @Sendable () -> Void
     private let logDirectory: FloatClientJobLog.Directory?
+    private let handoffEvent: @Sendable (Snapshot) -> Void
 
     /// Dedicated empty folder for browse jobs: Codex refuses to run outside a git
     /// repository, and browse work needs no code checkout. Never skips that check.
@@ -577,7 +594,8 @@ final class FloatClientJobs: @unchecked Sendable {
              FloatMemoryCLI.run(args, ownerToken: ownerToken)
          }, memoryRollout: @escaping @Sendable (Snapshot, URL) -> URL? = { job, root in
              FloatClientJobs.rollout(for: job, sessionsRoot: root)
-         }, logDirectory: FloatClientJobLog.Directory? = nil) {
+         }, logDirectory: FloatClientJobLog.Directory? = nil,
+         handoffEvent: @escaping @Sendable (Snapshot) -> Void = { FloatEvents.recordAltJobDone($0) }) {
         self.memoryRollout = memoryRollout
         self.memoryEnabled = memoryEnabled
         self.memoryFeed = memoryFeed
@@ -594,6 +612,7 @@ final class FloatClientJobs: @unchecked Sendable {
         self.loginPath = loginPath
         self.refreshLoginPath = refreshLoginPath
         self.logDirectory = logDirectory
+        self.handoffEvent = handoffEvent
     }
 
     enum InputError: LocalizedError {
@@ -649,20 +668,46 @@ final class FloatClientJobs: @unchecked Sendable {
         let job = Job(client: client, cwd: kind == "browse" ? URL(fileURLWithPath: cwd).standardizedFileURL.path : cwd,
                       prompt: prompt, timeout: seconds, kind: kind, promptSpeaker: Self.promptSpeaker(caller: caller))
         if kind == "code" { job.requestedCwd = requested }
+        return try enqueue(job)
+    }
+
+    func startHandoff(_ args: [String: Any], caller: String? = nil, environment: FloatJobHandoff.Environment = .init())
+        throws -> Snapshot {
+        let request = try FloatJobHandoff.prepare(args, environment: environment)
+        if let caller, FloatAPIDispatch.isAPICaller(caller) {
+            guard let approved = args[FloatAPIOwnerAsk.engineApprovalKey] as? FloatJobHandoff.Approval,
+                  approved.matches(request.approval) else {
+                throw InputError.invalid("alt_engine_approval_changed")
+            }
+        }
+        let job = Job(client: request.engine, cwd: request.folder, prompt: request.ticket, timeout: request.timeout,
+                      kind: "handoff", promptSpeaker: Self.promptSpeaker(caller: caller))
+        let ticket = FloatJobHandoff.ticketPath(folder: request.folder, id: job.result.id)
+        let rendered = try FloatJobHandoff.renderArgv(request.argv, folder: request.folder, ticket: ticket)
+        job.handoff = (request.argv, rendered, environment)
+        return try enqueue(job) {
+            try FloatJobHandoff.writeTicket(job.prompt, folder: request.folder, id: job.result.id)
+        }
+    }
+
+    private func enqueue(_ job: Job, prepare: () throws -> Void = {}) throws -> Snapshot {
         lock.lock()
+        defer { lock.unlock() }
         guard jobs.count < 256 else {
-            lock.unlock()
             throw InputError.invalid("Job store full (256 jobs); restart the app to clear it")
         }
+        try prepare()
         if let logDirectory {
-            job.log = logDirectory.create(id: job.result.id, kind: kind, client: client)
+            let client = job.result.kind == "handoff"
+                ? FloatClientJobLog.terminalSafe(FloatRedact.redact(FloatAltEngine.oneLine(job.result.client)))
+                : job.result.client
+            job.log = logDirectory.create(id: job.result.id, kind: job.result.kind, client: client)
             if job.log == nil { Self.logger.warning("Could not create client job log") }
         }
         jobs[job.result.id] = job
         queue.append(job.result.id)
         let snapshot = job.result
         scheduleLocked()
-        lock.unlock()
         return snapshot
     }
 
@@ -704,10 +749,12 @@ final class FloatClientJobs: @unchecked Sendable {
     private func stopLocked(_ job: Job, state: State) {
         guard job.result.state == .queued || job.result.state == .running else { return }
         // These jobs have no child to drain and will not reach finishLocked.
-        if job.process == nil { job.log?.finish(outcome: state, exit: nil) }
+        let hasChild = job.process != nil
+        if !hasChild { job.log?.finish(outcome: state, exit: nil) }
         job.result.state = state
         job.result.endedAt = Date()
         job.prompt = Data()
+        if !hasChild, job.handoff != nil { handoffEvent(job.result) }
         guard let process = job.process, process.isRunning else { return }
         process.terminate()
         DispatchQueue.global().asyncAfter(deadline: .now() + grace) { [self] in
@@ -726,10 +773,14 @@ final class FloatClientJobs: @unchecked Sendable {
         guard let job = jobs[id], job.result.state == .running else {
             active -= 1; scheduleLocked(); lock.unlock(); return
         }
-        let isGemini = job.result.client == "gemini"
-        guard let path = (isGemini ? geminiExecutable() : executable()), path.path.hasPrefix("/"),
+        let isHandoff = job.handoff != nil
+        let isGemini = !isHandoff && job.result.client == "gemini"
+        let handoffExecutable = job.handoff.flatMap { $0.renderedArgv.first }.map { URL(fileURLWithPath: $0) }
+        guard let path = isHandoff ? handoffExecutable : (isGemini ? geminiExecutable() : executable()),
+              path.path.hasPrefix("/"),
               FileManager.default.isExecutableFile(atPath: path.path) else {
-            job.result.message = isGemini ? "Antigravity executable (agy) not found" : "Codex executable not found"
+            job.result.message = isHandoff ? "alt_engine_invalid_executable"
+                : (isGemini ? "Antigravity executable (agy) not found" : "Codex executable not found")
             finishLocked(job, status: nil); lock.unlock(); return
         }
         // A queued code job may wait minutes; a folder on its path can be swapped for a link meanwhile.
@@ -742,16 +793,19 @@ final class FloatClientJobs: @unchecked Sendable {
             }
         }
         process.executableURL = path
-        process.arguments = job.result.kind == "browse"
-            ? Self.browseArguments(cwd: job.result.cwd, home: home, codexHome: environment["CODEX_HOME"],
-                                   path: environment["PATH"], gitDirectory: browseGit)
-            : Self.codeArguments(cwd: job.result.cwd)
-        if isGemini {
+        if let handoff = job.handoff {
+            process.arguments = Array(handoff.renderedArgv.dropFirst())
+        } else if isGemini {
             // Verified with agy 1.5.23: `plan` only drafts a plan and waits for approval, while
             // `accept-edits` with --sandbox edits files and completes in print mode.
             // Text stdin is not documented; keep the prompt as one argv element.
             process.arguments = ["-p", String(decoding: job.prompt, as: UTF8.self),
                                  "--output-format", "json", "--mode", "accept-edits", "--sandbox"]
+        } else if job.result.kind == "browse" {
+            process.arguments = Self.browseArguments(cwd: job.result.cwd, home: home, codexHome: environment["CODEX_HOME"],
+                                                     path: environment["PATH"], gitDirectory: browseGit)
+        } else {
+            process.arguments = Self.codeArguments(cwd: job.result.cwd)
         }
         process.currentDirectoryURL = URL(fileURLWithPath: job.result.cwd)
         var env = FloatClientAdapters.isolatedEnvironment(environment)
@@ -771,8 +825,24 @@ final class FloatClientJobs: @unchecked Sendable {
         process.standardOutput = output
         process.standardError = errors
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        let prompt = isGemini ? Data() : job.prompt
+        // The handoff prompt is already in the ticket provided by argv.
+        let prompt = isGemini || isHandoff ? Data() : job.prompt
         job.prompt = Data()
+        if let handoff = job.handoff {
+            do {
+                let argv = try FloatJobHandoff.confirmedArgv(job.result.client, environment: handoff.environment)
+                guard FloatJobHandoff.sameArgv(argv, handoff.configuredArgv) else {
+                    throw InputError.invalid("alt_engine_approval_changed")
+                }
+                guard let folder = FloatJobHandoff.ownedFolder(job.result.cwd),
+                      folder.utf8.elementsEqual(job.result.cwd.utf8) else {
+                    throw InputError.invalid("invalid_folder")
+                }
+            } catch {
+                job.result.message = (error as? InputError)?.localizedDescription ?? "alt_engine_invalid_config"
+                finishLocked(job, status: nil); lock.unlock(); return
+            }
+        }
         do { try launcher(process) } catch {
             job.result.message = bounded(error.localizedDescription)
             finishLocked(job, status: nil); lock.unlock(); return
@@ -841,15 +911,20 @@ final class FloatClientJobs: @unchecked Sendable {
         job.pending = Data()
         job.errorPending = Data()
         job.process = nil
-        finishLocked(job, status: process.terminationStatus)
+        finishLocked(job, status: process.terminationStatus, exited: process.terminationReason == .exit)
         lock.unlock()
     }
 
-    private func finishLocked(_ job: Job, status: Int32?) {
+    private func finishLocked(_ job: Job, status: Int32?, exited: Bool = true) {
         job.result.exitStatus = status
         job.result.stdout = bounded(String(decoding: job.output, as: UTF8.self))
         job.result.stderr = bounded(String(decoding: job.errors, as: UTF8.self))
-        if job.result.state == .running {
+        if job.result.state == .running, job.handoff != nil {
+            let outcome = Self.handoffOutcome(exited ? status : nil)
+            job.result.state = outcome.state
+            job.result.warn = outcome.warn
+            job.result.endedAt = Date()
+        } else if job.result.state == .running {
             let refusal = job.blockedMessage ?? refusalMessage(job.result.stderr)
             if let refusal {
                 job.result.state = .blocked
@@ -866,6 +941,7 @@ final class FloatClientJobs: @unchecked Sendable {
             job.result.endedAt = Date()
         }
         job.log?.finish(outcome: job.result.state, exit: status)
+        if job.handoff != nil { handoffEvent(job.result) }
         scheduleMemoryLocked(job)
         active -= 1
         scheduleLocked()
@@ -874,7 +950,7 @@ final class FloatClientJobs: @unchecked Sendable {
     /// Called only after the child exits and both output pipes have been drained.
     /// Browse jobs are never fed: their output carries untrusted page text.
     private func scheduleMemoryLocked(_ job: Job) {
-        guard job.result.client == "codex", job.result.kind == "code", !job.memoryScheduled,
+        guard job.result.client == "codex", job.result.kind != "browse", !job.memoryScheduled,
               job.result.threadID != nil, let root = job.sessionsRoot else { return }
         job.memoryScheduled = true
         let snapshot = job.result
@@ -924,7 +1000,8 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     private func consume(_ data: Data, job: Job, isError: Bool) {
-        if job.result.client == "gemini", !isError {
+        let isGemini = job.handoff == nil && job.result.client == "gemini"
+        if isGemini, !isError {
             if !job.geminiOverflow, job.geminiJSON.count + data.count <= cap { job.geminiJSON.append(data) }
             else { job.geminiOverflow = true }
         }
@@ -947,11 +1024,11 @@ final class FloatClientJobs: @unchecked Sendable {
                 if pending.count < cap { pending.append(byte) }
                 else {
                     // Never expose a fragment whose secret prefix may have been dropped.
-                    if (isError || job.result.client == "gemini"),
-                       (job.result.client == "gemini"
+                    if job.handoff == nil, (isError || isGemini),
+                       (isGemini
                         ? geminiRefusal(String(decoding: pending, as: UTF8.self))
                         : refusalMessage(String(decoding: pending, as: UTF8.self))) != nil {
-                        job.blockedMessage = job.result.client == "gemini"
+                        job.blockedMessage = isGemini
                             ? "Approval/interaction refusal in overlong line (message truncated)"
                             : "Approval/interaction refusal in overlong stderr line (message truncated)"
                     }
@@ -969,6 +1046,11 @@ final class FloatClientJobs: @unchecked Sendable {
 
     private func collectLine(_ data: Data, job: Job, isError: Bool) {
         let text = String(decoding: data, as: UTF8.self)
+        if job.handoff != nil {
+            if !isError, job.result.client == "codex" { parse(data, job: job) }
+            appendSafe(text, job: job, isError: isError)
+            return
+        }
         recordApproval(data, job: job)
         if isError {
             if let refusal = refusalMessage(text) { job.blockedMessage = bounded(refusal) }
@@ -1267,7 +1349,9 @@ enum FloatClientExecTools {
         if tool == "job_view" { return .success(.init(text: FloatJobViewTools.open(args, jobs: jobs))) }
         do {
             let snapshot: FloatClientJobs.Snapshot
-            if tool == "client_exec_start" {
+            if tool == "job_handoff" {
+                snapshot = try jobs.startHandoff(args, caller: caller)
+            } else if tool == "client_exec_start" {
                 guard let client = args["client"] as? String, let prompt = args["prompt"] as? String else {
                     throw FloatClientJobs.InputError.invalid("client and prompt are required")
                 }
