@@ -22,11 +22,12 @@ def _check_dir(path: Path, info: os.stat_result) -> None:
         raise PermissionError(f"{path}: expected a directory owned by the current user (no symlinks)")
 
 
-def _open_dir(stack: ExitStack, parent: int, path: Path) -> int:
-    try:
-        os.mkdir(path.name, dir_fd=parent)
-    except FileExistsError:
-        pass
+def _open_dir(stack: ExitStack, parent: int, path: Path, *, create: bool = True) -> int:
+    if create:
+        try:
+            os.mkdir(path.name, dir_fd=parent)
+        except FileExistsError:
+            pass
     try:
         fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     except OSError as e:
@@ -71,32 +72,32 @@ def _write_file(directory: int, name: str, content: str, *, only_if_missing: boo
             pass
 
 
-def _migrate_home(parent: int, new_name: str, repo: Path) -> None:
+def _migrate_home(parent: int, config_fd: int, config: Path, repo: Path) -> None:
     canonical = repo.resolve()
     old_name = canonical.name
-    if old_name in ("", "_harness", new_name):
-        return
-    try:
-        os.lstat(new_name, dir_fd=parent)
-    except FileNotFoundError:
-        pass
-    else:
+    if old_name in ("", "_harness", config.parent.name):
         return
 
     # Claude Code names a project dir by replacing every non-alphanumeric path character with "-".
     project = re.sub(r"[^A-Za-z0-9]", "-", str(canonical))
+    legacy = config.parent.parent / old_name
+    legacy_config = legacy / ".claude"
     with ExitStack() as stack:
         try:
-            _check_dir(Path(old_name), os.lstat(old_name, dir_fd=parent))
-            directory = parent
-            for name in (old_name, ".claude", "projects"):
-                directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-                stack.callback(os.close, directory)
-            if not stat.S_ISDIR(os.lstat(project, dir_fd=directory).st_mode):
+            old_home_fd = _open_dir(stack, parent, legacy, create=False)
+            old_config_fd = _open_dir(stack, old_home_fd, legacy_config, create=False)
+            source = _open_dir(stack, old_config_fd, legacy_config / "projects", create=False)
+            if os.listdir(source) != [project]:
                 return
+            history = os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source)
+            stack.callback(os.close, history)
+            destination = _open_dir(stack, config_fd, config / "projects")
         except OSError:
             return
-        os.rename(old_name, new_name, src_dir_fd=parent, dst_dir_fd=parent)
+        try:
+            os.lstat(project, dir_fd=destination)
+        except FileNotFoundError:
+            os.rename(project, project, src_dir_fd=source, dst_dir_fd=destination)
 
 
 def prepare_home(fake_home: Path, repo: Path | None = None) -> None:
@@ -109,8 +110,6 @@ def prepare_home(fake_home: Path, repo: Path | None = None) -> None:
         stack.callback(os.close, parent)
         # Serialize migration and home creation across concurrent launches.
         fcntl.flock(parent, fcntl.LOCK_EX)
-        if repo is not None:
-            _migrate_home(parent, fake_home.name, repo)
         home = _open_dir(stack, parent, fake_home)
         for path in (config, tmp):
             try:
@@ -120,6 +119,8 @@ def prepare_home(fake_home: Path, repo: Path | None = None) -> None:
             _check_dir(path, info)
         config_fd = _open_dir(stack, home, config)
         _open_dir(stack, home, tmp)
+        if repo is not None:
+            _migrate_home(parent, config_fd, config, repo)
 
         instructions = (ROOT / "session" / "CLAUDE.md").read_text(encoding="utf-8")
         _write_file(config_fd, "CLAUDE.md", instructions.replace("__HOME__", str(Path.home())))

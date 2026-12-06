@@ -331,7 +331,7 @@ def test_session_home_does_not_follow_dangling_gitconfig(tmp_path):
     assert gitconfig.readlink() == outside and not outside.exists()
 
 
-def test_session_home_migrates_matching_legacy_home(tmp_path):
+def test_session_home_migrates_only_matching_legacy_history(tmp_path):
     repo = tmp_path / "work.area" / "proj"
     repo.mkdir(parents=True)
     homes = tmp_path / "homes"
@@ -341,16 +341,22 @@ def test_session_home_migrates_matching_legacy_home(tmp_path):
     project = Path(".claude") / "projects" / f"{prefix}-work-area-proj"
     (old / project).mkdir(parents=True)
     (old / project / "history.jsonl").write_text("{}\n")
-    inode = old.stat().st_ino
+    commands = Path(".claude") / "commands" / "x.md"
+    (old / commands.parent).mkdir()
+    (old / commands).write_text("legacy command\n")
+    inode = (old / project).stat().st_ino
 
     session_home.prepare_home(fake, repo)
 
-    assert not old.exists()
-    assert fake.stat().st_ino == inode
+    assert old.is_dir()
+    assert not (old / project).exists()
+    assert (old / commands).read_text() == "legacy command\n"
+    assert not (fake / commands).exists()
+    assert (fake / project).stat().st_ino == inode
     assert (fake / project / "history.jsonl").read_text() == "{}\n"
 
 
-def test_session_home_migrates_legacy_home_with_underscore_and_space(tmp_path):
+def test_session_home_migrates_legacy_history_with_underscore_and_space(tmp_path):
     repo = tmp_path / "my_work" / "proj x"
     repo.mkdir(parents=True)
     homes = tmp_path / "homes"
@@ -362,46 +368,52 @@ def test_session_home_migrates_legacy_home_with_underscore_and_space(tmp_path):
 
     session_home.prepare_home(fake, repo)
 
-    assert not old.exists()
+    assert old.is_dir()
+    assert not (old / project).exists()
     assert (fake / project).is_dir()
 
 
-def test_session_home_leaves_legacy_home_for_different_checkout(tmp_path):
+def test_session_home_leaves_legacy_history_when_another_project_exists(tmp_path):
     repo = tmp_path / "a" / "proj"
     repo.mkdir(parents=True)
     homes = tmp_path / "homes"
     old = homes / "proj"
     fake = homes / repo_id(repo)
     prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = old / ".claude" / "projects" / f"{prefix}-a-proj"
+    project.mkdir(parents=True)
     other_project = old / ".claude" / "projects" / f"{prefix}-b-proj"
-    other_project.mkdir(parents=True)
+    other_project.mkdir()
     history = other_project / "history.jsonl"
     history.write_text("{}\n")
 
     session_home.prepare_home(fake, repo)
 
+    assert project.is_dir()
     assert history.read_text() == "{}\n"
     assert (fake / ".claude" / "settings.json").is_file()
     assert not (fake / ".claude" / "projects").exists()
 
 
-def test_session_home_leaves_symlinked_legacy_home(tmp_path):
+@pytest.mark.parametrize("relative", [".", ".claude", ".claude/projects", "project"])
+def test_session_home_leaves_symlinked_legacy_history_path(tmp_path, relative):
     repo = tmp_path / "a" / "proj"
     repo.mkdir(parents=True)
     homes = tmp_path / "homes"
-    homes.mkdir()
     old = homes / "proj"
     fake = homes / repo_id(repo)
     outside = tmp_path / "outside"
     prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
-    project = outside / ".claude" / "projects" / f"{prefix}-a-proj"
-    project.mkdir(parents=True)
-    old.symlink_to(outside, target_is_directory=True)
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    link = project if relative == "project" else Path(relative)
+    (outside / project.relative_to(link)).mkdir(parents=True)
+    (old / link).parent.mkdir(parents=True)
+    (old / link).symlink_to(outside, target_is_directory=True)
 
     session_home.prepare_home(fake, repo)
 
-    assert old.readlink() == outside
-    assert project.is_dir()
+    assert (old / link).readlink() == outside
+    assert (outside / project.relative_to(link)).is_dir()
     assert (fake / ".claude" / "settings.json").is_file()
     assert not (fake / ".claude" / "projects").exists()
 
@@ -413,16 +425,17 @@ def test_session_home_keeps_existing_destination(tmp_path):
     old = homes / "proj"
     fake = homes / repo_id(repo)
     prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
-    project = old / ".claude" / "projects" / f"{prefix}-a-proj"
-    project.mkdir(parents=True)
-    fake.mkdir()
-    inode = fake.stat().st_ino
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    (old / project).mkdir(parents=True)
+    (old / project / "history.jsonl").write_text("{}\n")
+    (fake / project).mkdir(parents=True)
+    inode = (fake / project).stat().st_ino
 
     session_home.prepare_home(fake, repo)
 
-    assert project.is_dir()
-    assert fake.stat().st_ino == inode
-    assert not (fake / ".claude" / "projects").exists()
+    assert (old / project / "history.jsonl").read_text() == "{}\n"
+    assert (fake / project).stat().st_ino == inode
+    assert not (fake / project / "history.jsonl").exists()
 
 
 # 8. All session state is keyed by physical checkout path.
