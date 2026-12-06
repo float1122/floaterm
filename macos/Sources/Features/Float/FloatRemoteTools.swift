@@ -172,7 +172,8 @@ enum FloatRemoteTools {
     /// Parses the fetched lines (scrubbed), closes to-dos named by done lines from that host's own roles, and
     /// builds the tool answer. Main thread (to-do store, event feed).
     static func finishReplies(_ fetches: [HostFetch], config: FloatRemoteHostsConfig, scrub: (String) -> String,
-                              store: FloatTodoStore, live: [FloatLiveSession], now: Date) -> String {
+                              store: FloatTodoStore, live: [FloatLiveSession], now: Date,
+                              recorder: FloatTodoTools.Recorder = FloatTodoTools.recordEvent) -> String {
         var replies: [[String: Any]] = []
         var next: [String: Int] = [:]
         var errors: [String: String] = [:]
@@ -194,7 +195,9 @@ enum FloatRemoteTools {
             replies += batch.items
             guard let host = config.host(named: fetch.host) else { continue }
             for item in batch.items {
-                if let id = closeTodo(item, host: host, store: store, live: live, now: now) { done.append(id) }
+                if let id = closeTodo(item, host: host, store: store, live: live, now: now, recorder: recorder) {
+                    done.append(id)
+                }
             }
         }
         var body: [String: Any] = ["replies": replies, "next": next, "todosDone": done, "notice": notice]
@@ -205,21 +208,25 @@ enum FloatRemoteTools {
 
     /// A done line ("완료: <role>·…·todo <id8>") whose role belongs to this host closes that open to-do.
     private static func closeTodo(_ item: [String: Any], host: FloatRemoteHost, store: FloatTodoStore,
-                                  live: [FloatLiveSession], now: Date) -> String? {
+                                  live: [FloatLiveSession], now: Date, recorder: FloatTodoTools.Recorder) -> String? {
         guard item["invalid"] == nil, let msg = item["msg"] as? String,
               let mark = FloatRemoteRelay.doneMark(in: msg),
               host.roles.contains(where: { $0.caseInsensitiveCompare(mark.role) == .orderedSame }) else { return nil }
         let from = item["from"] as? String ?? ""
         guard from.isEmpty || from.caseInsensitiveCompare(mark.role) == .orderedSame,
               let current = FloatRemoteRelay.matchTodo(id8: mark.id8, in: store.todos) else { return nil }
+        let fields = ["host": host.name, "role": mark.role, "id": current.id]
+        if FloatTodoRules.doneGateRefusal(title: current.title, detail: current.detail, note: msg) != nil {
+            recorder("remote_todo_done_refused", FloatController.paneID ?? "", fields, now)
+            return nil
+        }
         var next = FloatTodoRules.setStatus(current, to: .done, by: .controller, now: now)
         if next.note.isEmpty {
             next = FloatTodoRules.setNote(next, to: "remote \(host.name)/\(mark.role)", by: .controller, now: now)
         }
         guard store.replace(next) else { return nil }
-        FloatTodoTools.recordEvents(old: current, new: next, by: .controller, live: live, now: now)
-        FloatEvents.record("remote_todo_done", paneID: FloatController.paneID ?? "",
-                           fields: ["host": host.name, "role": mark.role, "id": current.id], now: now)
+        FloatTodoTools.recordEvents(old: current, new: next, by: .controller, live: live, now: now, recorder: recorder)
+        recorder("remote_todo_done", FloatController.paneID ?? "", fields, now)
         return current.id
     }
 

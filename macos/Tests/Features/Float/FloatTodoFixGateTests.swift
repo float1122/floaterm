@@ -23,15 +23,21 @@ final class FloatTodoFixGateTests: XCTestCase {
 
     func testFixGateAcceptsTestPathsAndExplicitExceptions() {
         for note in ["", "Tests passed", "src/main.swift", "tests/Test.swift.bak", "no-test: 짧음",
-                     "no-test: 1 2 3 4 5 6 7", "not-no-test: documented behavior"] {
+                     "no-test: 1 2 3 4 5 6 7", "not-no-test: documented behavior",
+                     "latest.py", "inspect.py", "respect.js", "contest.ts", "Contest.swift"] {
             XCTAssertNotNil(FloatTodoRules.doneGateRefusal(title: "Fix login", note: note), note)
         }
-        for note in [testPath, "테스트는 (tests/test_x.py)에 있어", "Ran `src/a.spec.ts`.",
+        for note in [testPath, "테스트는 (tests/test_x.py)에 있어", "Ran `src/a.spec.ts`.", "LoginTests.swift",
                      "foo_test.go", "test/entry.dart", "SPEC.MJS", "no-test: 문서만 바꿈 테스트 대상 없음",
                      "no-test: 1 2 3 4 5 6 7 8", "no-test:\n문서만 바꿈 테스트 대상 없음"] {
             XCTAssertNil(FloatTodoRules.doneGateRefusal(title: "Fix login", note: note), note)
         }
         XCTAssertNil(FloatTodoRules.doneGateRefusal(title: "Write documentation", note: ""))
+    }
+
+    func testFixGateAlsoClassifiesTheDetail() {
+        XCTAssertNotNil(FloatTodoRules.doneGateRefusal(title: "Review login", detail: "버그 재발", note: ""))
+        XCTAssertNil(FloatTodoRules.doneGateRefusal(title: "Review login", detail: "Check the docs", note: ""))
     }
 
     func testControllerRefusesDoneWithoutEvidenceAndAcceptsSameCallNote() throws {

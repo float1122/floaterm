@@ -249,6 +249,36 @@ struct FloatRemoteRelayTests {
         #expect(store.todo(id: other.id)?.status != .done)
     }
 
+    @Test(arguments: [("Fix login", ""), ("Review login", "버그 재발")])
+    func fixDoneReplyRequiresTestEvidence(title: String, detail: String) throws {
+        let store = FloatTodoStore(file: tempTodos())
+        let todo = FloatTodoRules.make(title: title, detail: detail, assignee: .controller,
+                                       source: nil, by: .controller, now: now)
+        #expect(store.add(todo))
+        var events: [(type: String, fields: [String: Any])] = []
+
+        func finish(evidence: String) throws -> [String] {
+            let msg = "완료: builder·login\(evidence)·todo \(todo.id.prefix(8))"
+            let line = try JSONSerialization.data(withJSONObject: ["from": "builder", "to": "controller", "msg": msg])
+            let output = "1\n\(String(decoding: line, as: UTF8.self))\n"
+            let fetches = [FloatRemoteTools.HostFetch(host: "studio", skip: 0, output: output, error: nil)]
+            let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now) {
+                type, _, fields, _ in events.append((type, fields))
+            }
+            let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+            return try #require(object["todosDone"] as? [String])
+        }
+
+        #expect(try finish(evidence: "") == [])
+        #expect(store.todo(id: todo.id) == todo)
+        #expect(events.map(\.type) == ["remote_todo_done_refused"])
+        #expect(events.first?.fields["id"] as? String == todo.id)
+        #expect(events.first?.fields["role"] as? String == "builder")
+
+        #expect(try finish(evidence: " tests/test_x.py") == [todo.id])
+        #expect(store.archivedTodo(id: todo.id)?.status == .done)
+    }
+
     @Test func doneFromARoleOfAnotherHostIsIgnored() throws {
         let store = FloatTodoStore(file: tempTodos())
         let todo = FloatTodoRules.make(id: "1A2B3C4D-1111-2222-3333-444455556666", title: "t", assignee: .controller,

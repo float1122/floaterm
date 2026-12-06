@@ -238,7 +238,8 @@ enum FloatTodoTools {
             next = FloatTodoRules.setNote(next, to: note, by: caller.by, now: now)
         }
         if (caller.by == .controller || caller.by == .session), current.status != .done, next.status == .done,
-           let refusal = FloatTodoRules.doneGateRefusal(title: current.title, note: (args["note"] as? String) ?? current.note) {
+           let refusal = FloatTodoRules.doneGateRefusal(title: current.title, detail: current.detail,
+                                                        note: (args["note"] as? String) ?? current.note) {
             return refuse(refusal)
         }
         guard next != current else { return .success(json(["ok": true, "todo": row(current, live: live)])) }

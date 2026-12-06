@@ -285,10 +285,11 @@ enum FloatTodoRules {
             || korean.contains(where: { title.contains($0) })
     }
 
-    static func doneGateRefusal(title: String, note: String) -> String? {
-        guard isFixClass(title) else { return nil }
-        let testPath = #"(?i)(?:test|spec).*\.(?:swift|py|ts|tsx|js|jsx|mjs|go|rs|kt|java|dart|rb|sh)\z"#
-        let separators = #"`"'“”‘’()[]{}<>,;:"#
+    static func doneGateRefusal(title: String, detail: String = "", note: String) -> String? {
+        guard isFixClass(title) || isFixClass(detail) else { return nil }
+        let sourceExtensions = "swift|py|ts|tsx|js|jsx|mjs|go|rs|kt|java|dart|rb|sh"
+        let testPath = #"(?i)(?:(?:^|[/\\_.-])(?:tests?|specs?)(?:[/\\_.-].*)?\.(?:\#(sourceExtensions))|(?-i:Tests?)\.swift)\z"#
+        let separators = #"`"'“”‘’()[]{}<>,;:·"#
         let tokens = note.split(whereSeparator: { $0.isWhitespace || separators.contains($0) })
         if tokens.contains(where: { $0.range(of: testPath, options: .regularExpression) != nil }) { return nil }
 
