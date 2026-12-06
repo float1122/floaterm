@@ -15,6 +15,7 @@ from harness import sandbox
 from harness.paths import ROOT
 
 GIT_CONFIG = "[user]\n\tname = free-claude\n\temail = free-claude@localhost\n[init]\n\tdefaultBranch = main\n"
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 def _check_dir(path: Path, info: os.stat_result) -> None:
@@ -29,7 +30,7 @@ def _open_dir(stack: ExitStack, parent: int, path: Path, *, create: bool = True)
         except FileExistsError:
             pass
     try:
-        fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        fd = os.open(path.name, DIR_FLAGS, dir_fd=parent)
     except OSError as e:
         raise OSError(f"{path}: cannot open directory without following symlinks: {e.strerror}") from e
     stack.callback(os.close, fd)
@@ -72,6 +73,64 @@ def _write_file(directory: int, name: str, content: str, *, only_if_missing: boo
             pass
 
 
+def _history_is_safe(history: int) -> bool:
+    count = size = 0
+    with ExitStack() as cleanup:
+        root = cleanup.enter_context(ExitStack())
+        pending = [(history, root.enter_context(os.scandir(history)), root)]
+        while pending:
+            directory, entries, frame = pending[-1]
+            entry = next(entries, None)
+            if entry is None:
+                pending.pop()
+                frame.close()
+                continue
+            count += 1
+            if count > 5000:
+                return False
+            info = os.lstat(entry.name, dir_fd=directory)
+            if stat.S_ISDIR(info.st_mode):
+                child = cleanup.enter_context(ExitStack())
+                fd = os.open(entry.name, DIR_FLAGS, dir_fd=directory)
+                child.callback(os.close, fd)
+                if not os.path.samestat(info, os.fstat(fd)):
+                    return False
+                pending.append((fd, child.enter_context(os.scandir(fd)), child))
+            elif stat.S_ISREG(info.st_mode):
+                size += info.st_size
+                if size > 512 * 1024 * 1024:
+                    return False
+            else:
+                return False
+    return True
+
+
+def _legacy_session_is_running(homes: int, old_name: str) -> bool:
+    with ExitStack() as stack:
+        data = os.open("..", DIR_FLAGS, dir_fd=homes)
+        stack.callback(os.close, data)
+        try:
+            fd = os.open(f"qa-broker-{old_name}.pids", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=data)
+        except FileNotFoundError:
+            return False
+        stack.callback(os.close, fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return True
+        pids = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+        for line in pids:
+            for value in line.split():
+                try:
+                    pid = int(value)
+                    if pid > 0:
+                        os.kill(pid, 0)
+                        return True
+                except PermissionError:
+                    return True
+                except (ProcessLookupError, ValueError, OverflowError):
+                    continue
+    return False
+
+
 def _migrate_home(parent: int, config_fd: int, config: Path, repo: Path) -> None:
     canonical = repo.resolve()
     old_name = canonical.name
@@ -89,8 +148,12 @@ def _migrate_home(parent: int, config_fd: int, config: Path, repo: Path) -> None
             source = _open_dir(stack, old_config_fd, legacy_config / "projects", create=False)
             if os.listdir(source) != [project]:
                 return
-            history = os.open(project, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source)
+            history = os.open(project, DIR_FLAGS, dir_fd=source)
             stack.callback(os.close, history)
+            if not _history_is_safe(history) or _legacy_session_is_running(parent, old_name):
+                return
+            if not os.path.samestat(os.fstat(history), os.lstat(project, dir_fd=source)):
+                return
             destination = _open_dir(stack, config_fd, config / "projects")
         except OSError:
             return
@@ -106,8 +169,9 @@ def prepare_home(fake_home: Path, repo: Path | None = None) -> None:
     tmp = fake_home / "tmp"
     with ExitStack() as stack:
         fake_home.parent.mkdir(parents=True, exist_ok=True)
-        parent = os.open(fake_home.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.open(fake_home.parent, DIR_FLAGS)
         stack.callback(os.close, parent)
+        _check_dir(fake_home.parent, os.fstat(parent))
         # Serialize migration and home creation across concurrent launches.
         fcntl.flock(parent, fcntl.LOCK_EX)
         home = _open_dir(stack, parent, fake_home)

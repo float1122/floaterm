@@ -295,6 +295,18 @@ def test_session_home_replaces_settings_symlink(tmp_path):
     assert json.loads(settings.read_text()) == sandbox.settings()
 
 
+def test_session_home_refuses_homes_owned_by_another_user(tmp_path, monkeypatch):
+    homes = tmp_path / "homes"
+    homes.mkdir()
+    fake = homes / "proj"
+    monkeypatch.setattr(os, "getuid", lambda: homes.stat().st_uid + 1)
+
+    with pytest.raises(PermissionError, match=r"/homes: expected a directory owned by the current user"):
+        session_home.prepare_home(fake)
+
+    assert not fake.exists()
+
+
 def test_session_home_writes_fresh_files(tmp_path, monkeypatch):
     fake = tmp_path / "homes" / "proj"
     real_home = tmp_path / "real-home"
@@ -341,6 +353,10 @@ def test_session_home_migrates_only_matching_legacy_history(tmp_path):
     project = Path(".claude") / "projects" / f"{prefix}-work-area-proj"
     (old / project).mkdir(parents=True)
     (old / project / "history.jsonl").write_text("{}\n")
+    (old / project / "subagents").mkdir()
+    (old / project / "subagents" / "history.jsonl").write_text("{}\n")
+    (old / ".gitconfig").write_text("[init]\n\tdefaultBranch = legacy\n")
+    (old / ".zshrc").write_text("legacy rc\n")
     commands = Path(".claude") / "commands" / "x.md"
     (old / commands.parent).mkdir()
     (old / commands).write_text("legacy command\n")
@@ -354,6 +370,67 @@ def test_session_home_migrates_only_matching_legacy_history(tmp_path):
     assert not (fake / commands).exists()
     assert (fake / project).stat().st_ino == inode
     assert (fake / project / "history.jsonl").read_text() == "{}\n"
+    assert (fake / project / "subagents" / "history.jsonl").read_text() == "{}\n"
+    assert (old / ".gitconfig").read_text() == "[init]\n\tdefaultBranch = legacy\n"
+    assert not (fake / ".zshrc").exists()
+    assert (fake / ".gitconfig").read_text() == (
+        "[user]\n\tname = free-claude\n\temail = free-claude@localhost\n[init]\n\tdefaultBranch = main\n")
+
+
+@pytest.mark.parametrize("entry_type", ["symlink", "fifo"])
+def test_session_home_leaves_legacy_history_with_unsafe_entry(tmp_path, entry_type):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    old = homes / "proj"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    subagents = old / project / "subagents"
+    subagents.mkdir(parents=True)
+    (old / project / "history.jsonl").write_text("{}\n")
+    if entry_type == "symlink":
+        (subagents / "entry").symlink_to(old / project / "history.jsonl")
+    else:
+        os.mkfifo(subagents / "entry")
+
+    session_home.prepare_home(fake, repo)
+
+    assert (old / project / "history.jsonl").read_text() == "{}\n"
+    assert (subagents / "entry").exists()
+    assert not (fake / ".claude" / "projects").exists()
+
+
+@pytest.mark.parametrize("session_running", [True, False])
+def test_session_home_migrates_only_when_legacy_session_has_exited(tmp_path, monkeypatch, session_running):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    old = homes / "proj"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-a-proj"
+    (old / project).mkdir(parents=True)
+    (old / project / "history.jsonl").write_text("{}\n")
+    pids = tmp_path / "qa-broker-proj.pids"
+    if session_running:
+        pids.write_text(f"{os.getpid()}\n")
+    else:
+        def kill_dead_pid(pid, signal):
+            assert (pid, signal) == (2147483647, 0)
+            raise ProcessLookupError
+
+        pids.write_text("2147483647\n")
+        monkeypatch.setattr(os, "kill", kill_dead_pid)
+
+    session_home.prepare_home(fake, repo)
+
+    if session_running:
+        assert (old / project / "history.jsonl").read_text() == "{}\n"
+        assert not (fake / ".claude" / "projects").exists()
+    else:
+        assert not (old / project).exists()
+        assert (fake / project / "history.jsonl").read_text() == "{}\n"
 
 
 def test_session_home_migrates_legacy_history_with_underscore_and_space(tmp_path):
