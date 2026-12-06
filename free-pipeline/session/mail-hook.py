@@ -30,19 +30,12 @@ def entries(repo: str) -> list:
 
 
 def main() -> int:
-    try:
-        event = json.load(sys.stdin)
-    except ValueError:
-        event = {}
-    # pinned to the launch repo (FLH_REPO from start-free-claude.sh); a cd elsewhere cannot swap the mailbox
-    if os.environ.get("FLH_REPO"):
-        repo = os.path.realpath(os.environ["FLH_REPO"])
-    else:
-        # sessions launched before FLH_REPO existed: accept the event cwd only when it is the repo
-        # this fake HOME was made for (homes/<repo basename>), i.e. the launch repo
-        repo = os.path.realpath(event.get("cwd") or ".")
-        if os.path.basename(repo) != os.path.basename(os.path.expanduser("~")):
-            return 0
+    sys.stdin.read()
+    # The launcher pins the mailbox to the launch repo even after a tool changes cwd.
+    launch_repo = os.environ.get("FLH_REPO")
+    if not launch_repo:
+        return 0
+    repo = os.path.realpath(launch_repo)
     all_entries = entries(repo)
     if not all_entries:
         return 0

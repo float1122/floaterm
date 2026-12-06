@@ -16,7 +16,7 @@ from pathlib import Path
 from harness.paths import DATA_DIR, ROOT
 
 HOME = Path.home()
-FAKE_HOME = DATA_DIR / "homes" / "_harness"   # harness-run tests; sessions get homes/<repo>
+FAKE_HOME = DATA_DIR / "homes" / "_harness"   # harness-run tests; sessions get homes/<repo-id>
 RO_DIR = DATA_DIR / "ro"   # gate + wait-mail: readable, never writable from the sandbox
 PY_BIN = DATA_DIR / "py" / "bin"
 SECRET_DIRS = [HOME / ".config", HOME / ".ssh", HOME / ".aws", HOME / ".gnupg", HOME / ".claude",

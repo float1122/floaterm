@@ -8,7 +8,7 @@
 # - Starts the router if it is down.
 # - The claude process gets a clean environment: only PATH/HOME/TERM/LANG, the router URL,
 #   the router's local bearer key and the model names. No production keys, no ~/.config/keys.
-# - It runs with an isolated HOME per repo (~/.local/share/free-llm/homes/<repo>), so the main sessions'
+# - It runs with an isolated HOME per repo (~/.local/share/free-llm/homes/<repo-id>), so the main sessions'
 #   ~/.claude CLAUDE.md, rules, hooks and MCP servers are not loaded; session/CLAUDE.md is.
 # - It runs under macOS sandbox-exec (session/sandbox.sb.in): no reads of the real home except the
 #   repo, fake HOME, claude install and shared Python env; outbound network only to the router port.
@@ -24,7 +24,6 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 DATA_DIR="$HOME/.local/share/free-llm"
-FAKE_HOME=""                         # set per repo below: isolated HOME, one per repo
 RO_DIR="$DATA_DIR/ro"                # gate + watcher, read-only inside the sandbox
 OUTBOX="$ROOT/mailbox/to-control-room.md"
 
@@ -53,19 +52,19 @@ while IFS= read -r line; do
   esac
 done < "$ROOT/config/blocked-repos.txt"
 
-# one HOME per repo, so concurrent sessions cannot touch each other's config, state or tools
-FAKE_HOME="$DATA_DIR/homes/$(basename "$repo")"
-CC_CONFIG="$FAKE_HOME/.claude"
 "$ROOT/bin/router.sh" start >/dev/null
 token="$(cd "$ROOT" && .venv/bin/python -c 'from harness.router_api import unified_key; print(unified_key())')"
 
-mkdir -p "$CC_CONFIG" "$(dirname "$OUTBOX")"
-sed "s|__HOME__|$HOME|g" "$ROOT/session/CLAUDE.md" > "$CC_CONFIG/CLAUDE.md"   # __HOME__ -> real home (read-only tools path)
-(cd "$ROOT" && .venv/bin/python -m harness.sandbox settings) > "$CC_CONFIG/settings.json"   # absolute-path denies
-profile="$DATA_DIR/session-$(basename "$repo")-$$.sb"   # per launch: concurrent sessions never share one
+# one HOME per repo, so concurrent sessions cannot touch each other's config, state or tools
+repo_id="$(cd "$ROOT" && .venv/bin/python -m harness.repo_id "$repo")"
+FAKE_HOME="$DATA_DIR/homes/$repo_id"
+CC_CONFIG="$FAKE_HOME/.claude"
+(cd "$ROOT" && .venv/bin/python -m harness.session_home "$FAKE_HOME" "$repo")
+
+mkdir -p "$(dirname "$OUTBOX")"
+profile="$DATA_DIR/session-$repo_id-$$.sb"   # per launch: concurrent sessions never share one
 (cd "$ROOT" && .venv/bin/python -m harness.sandbox render "$repo" "$port" "$FAKE_HOME") > "$profile"
 touch "$OUTBOX"
-mkdir -p "$FAKE_HOME/tmp"
 # what the launcher runs or the session trusts lives in RO_DIR, which the sandbox cannot write;
 # refreshed from the harness repo on every launch
 mkdir -p "$RO_DIR"
@@ -74,18 +73,16 @@ install -m 0444 "$ROOT/session/wait-mail.py" "$RO_DIR/wait-mail.py"
 install -m 0444 "$ROOT/session/mail-hook.py" "$RO_DIR/mail-hook.py"
 install -m 0444 "$ROOT/session/qa-browser.py" "$RO_DIR/qa-browser.py"
 (cd "$ROOT" && .venv/bin/python -c 'import sys; from pathlib import Path; from harness.relay import ensure_mailbox; ensure_mailbox(Path(sys.argv[1]))' "$repo")
-[ -f "$FAKE_HOME/.gitconfig" ] || printf '[user]\n\tname = free-claude\n\temail = free-claude@localhost\n[init]\n\tdefaultBranch = main\n' > "$FAKE_HOME/.gitconfig"
 
 # QA browser broker (outside the sandbox): serves REPO/.qa/requests with a fresh, offline headless
 # Chrome. One broker per repo; it exits once every session pid listed for the repo is gone. exec below
 # keeps this shell's pid ($$) for the whole session, so $$ is the session pid.
-qa_name="$(basename "$repo")"
-qa_pids="$DATA_DIR/qa-broker-$qa_name.pids"; qa_pid="$DATA_DIR/qa-broker-$qa_name.pid"
+qa_pids="$DATA_DIR/qa-broker-$repo_id.pids"; qa_pid="$DATA_DIR/qa-broker-$repo_id.pid"
 echo $$ >> "$qa_pids"
 if ! { [ -f "$qa_pid" ] && kill -0 "$(cat "$qa_pid")" 2>/dev/null; }; then
   echo $$ > "$qa_pids"
   # all fds detached, so a caller reading this script's stdout/stderr never waits on the broker
-  (cd "$ROOT" && exec nohup .venv/bin/python -m harness.qa_broker serve "$repo" --watch-pid $$) </dev/null >/dev/null 2>&1 &
+  (cd "$ROOT" && export FLH_DATA_DIR="$DATA_DIR" && exec nohup .venv/bin/python -m harness.qa_broker serve "$repo" --watch-pid $$) </dev/null >/dev/null 2>&1 &
   echo $! > "$qa_pid"
 fi
 

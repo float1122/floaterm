@@ -2,7 +2,7 @@
 # Keep a free-model Claude Code session in a detached GNU screen (/usr/bin/screen), so the
 # controller can restart it and type into it without the user.
 #
-#   free-session.sh start   <repo>          start screen "free-<basename>" unless it exists
+#   free-session.sh start   <repo>          start screen "free-<repo-id>" unless it exists
 #   free-session.sh restart <repo>          quit that one screen session, then start
 #   free-session.sh send    <repo> "<text>" type one line (no newlines, <=500 chars) + Enter
 #   free-session.sh status  <repo>          running or not + last 15 lines of the screen (redacted;
@@ -11,7 +11,7 @@
 #   free-session.sh stop    <repo>          quit that one screen session
 #
 # The session runs <free-pipeline>/start-free-claude.sh <repo> (router + qa broker + sandbox).
-# Only the screen session with the exact name free-<basename> is touched; it is addressed by
+# Only the screen session with the exact name free-<repo-id> is touched; it is addressed by
 # its "pid.name" id, never by prefix. No pkill/killall.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -87,7 +87,8 @@ case "$cmd" in
   -h|--help|"") sed -n '2,15p' "$0"; exit 0 ;;
 esac
 repo="$(resolve_repo "${1:-}")"; shift
-name="free-$(basename "$repo")"
+repo_id="$(cd "$ROOT" && .venv/bin/python -m harness.repo_id "$repo")"
+name="free-$repo_id"
 case "$cmd" in
   start)   start "$repo" "$name" ;;
   restart) stop "$name"; start "$repo" "$name" ;;

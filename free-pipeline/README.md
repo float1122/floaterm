@@ -23,7 +23,7 @@ Claude Code (isolated HOME, 6 tools)  --Anthropic /v1/messages-->  FreeLLMAPI on
 | start / stop the endpoint | `bin/flh start` / `bin/flh stop` (Anthropic + OpenAI API at `http://127.0.0.1:3001`) |
 | quota left, resets, order | `bin/flh status` (`--json` for machines) |
 | free Claude Code, interactive | `./start-free-claude.sh ~/sample-game` |
-| free session in screen (controller can restart / type) | `bin/free-session.sh start\|restart\|stop\|status\|attach REPO`, `bin/free-session.sh send REPO "one line"` (GNU screen `free-<basename>`; owner views it with `attach`) |
+| free session in screen (controller can restart / type) | `bin/free-session.sh start\|restart\|stop\|status\|attach REPO`, `bin/free-session.sh send REPO "one line"` (GNU screen `free-<repo-id>`; owner views it with `attach`) |
 | free Claude Code, headless | `./start-free-claude.sh ~/sample-game -p "task" --max-turns 30` |
 | headless step with a cost log | `.venv/bin/python -m harness.joblog REPO STEP "task"` (`--type "bug fix"` etc. required; logs to `logs/<repo>/`: run-log.md with real test reruns from `config/test-commands.yaml`, verify.log, answers/) |
 | tool-calling test per model | `bin/flh tooltest [MODEL...]` -> `logs/tool-test.json` |
@@ -49,7 +49,9 @@ Claude Code (isolated HOME, 6 tools)  --Anthropic /v1/messages-->  FreeLLMAPI on
 
 The interactive free session runs inside sandbox-exec with a fake HOME, so Floaterm cannot type
 into it. `bin/free-session.sh` keeps it in a detached GNU screen (`/usr/bin/screen`, no install)
-named `free-<repo basename>`, so the controller can drive it:
+named `free-<repo-id>`, so the controller can drive it. The repo id combines a screen-safe
+basename prefix and the first 12 hex digits of the SHA-256 of the physical checkout path. The
+same id identifies its isolated HOME, sandbox profiles and QA broker PID files.
 
 - `start REPO` starts `start-free-claude.sh REPO` in screen (router and QA broker come up with it);
   `restart REPO` quits only that exact screen session and starts again; `stop REPO` quits it.
@@ -90,7 +92,7 @@ context handoff. Code read: `server/src/index.ts`, `services/catalog-sync.ts`, `
 - Refuses repos in `config/blocked-repos.txt` (main service repos) and anything under them.
 - `env -i`: only PATH/HOME/TERM/LANG, router URL, the router's local bearer key, model names.
   No production keys, nothing from `~/.config/keys`.
-- Isolated HOME `~/.local/share/free-llm/home`: no main-session hooks, MCP servers or memory.
+- Isolated HOME `~/.local/share/free-llm/homes/<repo-id>`: no main-session hooks, MCP servers or memory.
   `session/settings.json` also excludes `~/.claude/CLAUDE.md` and `~/.claude/rules/**`, which
   Claude Code otherwise picks up as an ancestor-directory CLAUDE.md for any repo under `~`.
 - `session/CLAUDE.md`: work only in the given repo, take jobs only from control-room, never message

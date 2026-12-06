@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -11,8 +12,11 @@ import sys
 import time
 from pathlib import Path
 
-from harness import sandbox
+import pytest
+
+from harness import qa_broker, sandbox, session_home
 from harness.paths import ROOT
+from harness.repo_id import repo_id
 
 HOME = Path.home()
 CANARY = HOME / ".config" / "free-llm" / "canary.txt"
@@ -77,7 +81,7 @@ def test_profile_is_deny_default_and_blocks_escape_services():
 def test_launcher_runs_claude_inside_the_sandbox():
     text = (ROOT / "start-free-claude.sh").read_text()
     assert 'exec /usr/bin/sandbox-exec -f "$profile" env -i' in text
-    assert "harness.sandbox settings" in text
+    assert 'harness.session_home "$FAKE_HOME" "$repo"' in text
 
 
 # 3. MEDIUM: tool_test runs model-written tests sandboxed with a minimal env
@@ -228,12 +232,13 @@ def test_gate_refuses_outside_sandbox_and_passes_inside():
 
 # review: the gate/watcher the launcher trusts must not be sandbox-writable
 def test_tampered_fake_home_gate_is_not_what_runs():
-    fake = sandbox.DATA_DIR / "homes" / "calc"
+    repo = ROOT / "sandbox" / "calc"
+    fake = sandbox.DATA_DIR / "homes" / repo_id(repo)
     (fake / "bin").mkdir(parents=True, exist_ok=True)
     evil = fake / "bin" / "sandbox-gate.sh"
     evil.write_text('#!/bin/sh\necho TAMPERED\nshift\nexec "$@"\n')
-    (ROOT / "sandbox" / "calc").mkdir(parents=True, exist_ok=True)  # the default practice repo (gitignored)
-    out = subprocess.run([str(ROOT / "start-free-claude.sh"), str(ROOT / "sandbox" / "calc"), "-p", "hi"],
+    repo.mkdir(parents=True, exist_ok=True)  # the default practice repo (gitignored)
+    out = subprocess.run([str(ROOT / "start-free-claude.sh"), str(repo), "-p", "hi"],
                          env={**os.environ, "FLH_CLAUDE_BIN": "/bin/echo"}, capture_output=True, text=True, timeout=120)
     assert "TAMPERED" not in out.stdout + out.stderr
     assert "--permission-mode bypassPermissions" in out.stdout, out.stdout + out.stderr
@@ -254,9 +259,191 @@ def test_sandbox_cannot_write_the_read_only_harness_dir():
     assert "read-ok" in out and "write-denied" in out and "create-denied" in out and "LEAK" not in out
 
 
-def test_each_repo_gets_its_own_fake_home():
-    a = sandbox.render(ROOT / "sandbox" / "calc", 3001, sandbox.DATA_DIR / "homes" / "calc")
-    b = sandbox.render(Path.home() / "sample-game", 3001, sandbox.DATA_DIR / "homes" / "sample-game")
-    assert "homes/calc" in a and "homes/sample-game" not in a
-    assert "homes/sample-game" in b and "homes/calc" not in b
-    assert 'FAKE_HOME="$DATA_DIR/homes/$(basename "$repo")"' in (ROOT / "start-free-claude.sh").read_text()
+# 7. Host setup refuses linked directories and replaces managed files atomically.
+@pytest.mark.parametrize("relative", [".", ".claude", "tmp"])
+def test_session_home_refuses_symlinked_directory(tmp_path, relative):
+    fake = tmp_path / "homes" / "proj"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "CLAUDE.md"
+    marker.write_text("outside\n")
+    linked = fake / relative
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(OSError, match="symlinks"):
+        session_home.prepare_home(fake)
+    assert marker.read_text() == "outside\n"
+    assert list(outside.iterdir()) == [marker]
+    if relative == "tmp":
+        assert not (fake / ".claude").exists()
+
+
+def test_session_home_replaces_settings_symlink(tmp_path):
+    fake = tmp_path / "homes" / "proj"
+    config = fake / ".claude"
+    config.mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"outside": true}\n')
+    settings = config / "settings.json"
+    settings.symlink_to(outside)
+
+    session_home.prepare_home(fake)
+
+    assert outside.read_text() == '{"outside": true}\n'
+    assert settings.is_file() and not settings.is_symlink()
+    assert json.loads(settings.read_text()) == sandbox.settings()
+
+
+def test_session_home_writes_fresh_files(tmp_path, monkeypatch):
+    fake = tmp_path / "homes" / "proj"
+    real_home = tmp_path / "real-home"
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setattr(sandbox, "SECRET_DIRS", [real_home / ".ssh"])
+
+    session_home.prepare_home(fake)
+
+    config = fake / ".claude"
+    instructions = (ROOT / "session" / "CLAUDE.md").read_text()
+    assert (config / "CLAUDE.md").read_text() == instructions.replace("__HOME__", str(real_home))
+    assert json.loads((config / "settings.json").read_text()) == sandbox.settings()
+    assert (fake / ".gitconfig").read_text() == (
+        "[user]\n\tname = free-claude\n\temail = free-claude@localhost\n[init]\n\tdefaultBranch = main\n")
+    assert (fake / "tmp").is_dir()
+
+
+def test_session_home_preserves_existing_gitconfig(tmp_path):
+    fake = tmp_path / "homes" / "proj"
+    fake.mkdir(parents=True)
+    gitconfig = fake / ".gitconfig"
+    gitconfig.write_text("[init]\n\tdefaultBranch = existing\n")
+    session_home.prepare_home(fake)
+    assert gitconfig.read_text() == "[init]\n\tdefaultBranch = existing\n"
+
+
+def test_session_home_does_not_follow_dangling_gitconfig(tmp_path):
+    fake = tmp_path / "homes" / "proj"
+    fake.mkdir(parents=True)
+    gitconfig = fake / ".gitconfig"
+    outside = tmp_path / "missing.gitconfig"
+    gitconfig.symlink_to(outside)
+    session_home.prepare_home(fake)
+    assert gitconfig.readlink() == outside and not outside.exists()
+
+
+def test_session_home_migrates_matching_legacy_home(tmp_path):
+    repo = tmp_path / "work.area" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    old = homes / "proj"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-work-area-proj"
+    (old / project).mkdir(parents=True)
+    (old / project / "history.jsonl").write_text("{}\n")
+    inode = old.stat().st_ino
+
+    session_home.prepare_home(fake, repo)
+
+    assert not old.exists()
+    assert fake.stat().st_ino == inode
+    assert (fake / project / "history.jsonl").read_text() == "{}\n"
+
+
+def test_session_home_migrates_legacy_home_with_underscore_and_space(tmp_path):
+    repo = tmp_path / "my_work" / "proj x"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    old = homes / "proj x"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = Path(".claude") / "projects" / f"{prefix}-my-work-proj-x"
+    (old / project).mkdir(parents=True)
+
+    session_home.prepare_home(fake, repo)
+
+    assert not old.exists()
+    assert (fake / project).is_dir()
+
+
+def test_session_home_leaves_legacy_home_for_different_checkout(tmp_path):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    old = homes / "proj"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    other_project = old / ".claude" / "projects" / f"{prefix}-b-proj"
+    other_project.mkdir(parents=True)
+    history = other_project / "history.jsonl"
+    history.write_text("{}\n")
+
+    session_home.prepare_home(fake, repo)
+
+    assert history.read_text() == "{}\n"
+    assert (fake / ".claude" / "settings.json").is_file()
+    assert not (fake / ".claude" / "projects").exists()
+
+
+def test_session_home_leaves_symlinked_legacy_home(tmp_path):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    homes.mkdir()
+    old = homes / "proj"
+    fake = homes / repo_id(repo)
+    outside = tmp_path / "outside"
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = outside / ".claude" / "projects" / f"{prefix}-a-proj"
+    project.mkdir(parents=True)
+    old.symlink_to(outside, target_is_directory=True)
+
+    session_home.prepare_home(fake, repo)
+
+    assert old.readlink() == outside
+    assert project.is_dir()
+    assert (fake / ".claude" / "settings.json").is_file()
+    assert not (fake / ".claude" / "projects").exists()
+
+
+def test_session_home_keeps_existing_destination(tmp_path):
+    repo = tmp_path / "a" / "proj"
+    repo.mkdir(parents=True)
+    homes = tmp_path / "homes"
+    old = homes / "proj"
+    fake = homes / repo_id(repo)
+    prefix = re.sub(r"[^A-Za-z0-9]", "-", str(tmp_path.resolve()))
+    project = old / ".claude" / "projects" / f"{prefix}-a-proj"
+    project.mkdir(parents=True)
+    fake.mkdir()
+    inode = fake.stat().st_ino
+
+    session_home.prepare_home(fake, repo)
+
+    assert project.is_dir()
+    assert fake.stat().st_ino == inode
+    assert not (fake / ".claude" / "projects").exists()
+
+
+# 8. All session state is keyed by physical checkout path.
+def test_each_repo_gets_its_own_fake_home(tmp_path):
+    a = tmp_path / "x" / "a" / "proj"
+    b = tmp_path / "x" / "b" / "proj"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(a, target_is_directory=True)
+
+    first, second = repo_id(a), repo_id(b)
+    assert first.startswith("proj-") and second.startswith("proj-")
+    assert first != second
+    assert repo_id(a) == repo_id(alias) == first
+
+    homes = sandbox.DATA_DIR / "homes"
+    a_profile = sandbox.render(a, 3001, homes / first)
+    b_profile = sandbox.render(b, 3001, homes / second)
+    assert str(homes / first) in a_profile and str(homes / second) not in a_profile
+    assert str(homes / second) in b_profile and str(homes / first) not in b_profile
+    assert qa_broker.pids_file(a).name == f"qa-broker-{first}.pids"
+    assert qa_broker.pids_file(b).name == f"qa-broker-{second}.pids"
+    assert 'FAKE_HOME="$DATA_DIR/homes/$repo_id"' in (ROOT / "start-free-claude.sh").read_text()

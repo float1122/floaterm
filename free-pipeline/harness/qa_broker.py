@@ -47,6 +47,7 @@ from pathlib import Path
 
 from harness.paths import DATA_DIR, ROOT
 from harness.relay import Refused
+from harness.repo_id import repo_id
 
 CHROME = os.environ.get("FLH_CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 QA = ".qa"
@@ -627,7 +628,7 @@ def _alive(pid: int) -> bool:
 
 
 def pids_file(repo: Path) -> Path:
-    return DATA_DIR / f"qa-broker-{Path(os.path.realpath(repo)).name}.pids"
+    return DATA_DIR / f"qa-broker-{repo_id(repo)}.pids"
 
 
 def serve(repo: Path, watch_pid: int) -> None:
