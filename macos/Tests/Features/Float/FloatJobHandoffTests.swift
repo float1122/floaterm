@@ -9,10 +9,11 @@ final class FloatJobHandoffTests: XCTestCase {
         return try XCTUnwrap(FloatClientJobs.realPath(url.path))
     }
 
-    private func environment(argv: [String]?, verifyArgv: [String]? = nil,
-                             confirmed: Bool = true, enabled: Bool = true) -> FloatJobHandoff.Environment {
-        FloatJobHandoff.Environment(loadEngines: {
-            [.init(name: "alternate", summary: "Alternate engine", howTo: "", enabled: enabled,
+    private func environment(root: String, argv: [String]?, verifyArgv: [String]? = ["/usr/bin/true"],
+                             confirmed: Bool = true, enabled: Bool = true,
+                             name: String = "alternate") -> FloatJobHandoff.Environment {
+        FloatJobHandoff.Environment(workRoots: [root], loadEngines: {
+            [.init(name: name, summary: "Alternate engine", howTo: "", enabled: enabled,
                    jobArgv: argv, verifyArgv: verifyArgv)]
         }, confirmEngines: { _ in
             if !confirmed { throw FloatAltEngine.ConfigError.unconfirmed }
@@ -21,8 +22,9 @@ final class FloatJobHandoffTests: XCTestCase {
 
     func testTicketRefusesSecretsAndInvisibleCharactersBeforeWriting() throws {
         let root = try folder()
-        let env = environment(argv: ["/bin/echo"])
-        let jobs = FloatClientJobs()
+        let support = URL(fileURLWithPath: try folder())
+        let env = environment(root: root, argv: ["/bin/echo"])
+        let jobs = FloatClientJobs(logDirectory: .init(base: support))
         assertRefusal("ticket_has_secret") {
             _ = try jobs.startHandoff(["engine": "alternate", "folder": root,
                                        "ticket": "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz12"], environment: env)
@@ -31,10 +33,82 @@ final class FloatJobHandoffTests: XCTestCase {
             _ = try jobs.startHandoff(["engine": "alternate", "folder": root,
                                        "ticket": "Before\u{202E}after"], environment: env)
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root + "/.float-tickets"))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: support.path).isEmpty)
         let plain = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
-                                                "ticket": "Review the change.\nCheck the results."], environment: env)
-        XCTAssertEqual(plain.ticket, "Review the change.\nCheck the results.")
+                                                "ticket": "Review the change.\nCheck the results and then summarize findings."], environment: env)
+        XCTAssertEqual(plain.ticket, "Review the change.\nCheck the results and then summarize findings.")
+    }
+
+    func testTicketRefusesRegistryValuesAndSplitOrNormalizedTokens() throws {
+        let root = try folder()
+        var env = environment(root: root, argv: ["/usr/bin/true"])
+        env.scrub = { text, compacted in
+            let registry = FloatSecretRegistry()
+            registry.record(origin: "https://example.invalid", value: "fixture lavender phrase")
+            return FloatAPIOwnerAsk.scrub(text, registry: registry, compacted: compacted)
+        }
+        for ticket in ["Use fixture lavender phrase for the test.",
+                       "Use fixture laven\tder phrase for the test.",
+                       "Do not use ghp_abcdefghijk\nlmnopqrstuvwxyz12 in the test.",
+                       "Check ｇｈｐ＿abcdefghijklmnopqrstuvwxyz12 in the test."] {
+            assertRefusal("ticket_has_secret") {
+                _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": ticket],
+                                               environment: env)
+            }
+        }
+    }
+
+    func testTicketRefusesPrivateInfo() throws {
+        let root = try folder()
+        let env = environment(root: root, argv: ["/usr/bin/true"])
+        for ticket in ["Contact demo@example.invalid.", "Call 010-0000-0000.", "Call 010 0000 0000.",
+                       "Call +1 202 555 0100.", "Try 10.20.30.40.", "Try 172.16.2.3.", "Try 192.168.0.20.",
+                       "Try 127.0.0.1.", "Try 169.254.10.20.", "Check fixture.internal.", "Check printer.local."] {
+            assertRefusal("ticket_has_private_info") {
+                _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": ticket],
+                                               environment: env)
+            }
+        }
+        let plain = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
+                                                 "ticket": "Check 192.0.2.1 and 172.32.0.1 at fixture.internal.example."],
+                                                environment: env)
+        XCTAssertEqual(plain.ticket, "Check 192.0.2.1 and 172.32.0.1 at fixture.internal.example.")
+    }
+
+    func testFolderMustBeInsideWorkRootsAndCannotBeHomeOrRoot() throws {
+        let home = try folder()
+        let root = try folder()
+        let project = root + "/project"
+        let outside = root + "-outside"
+        try FileManager.default.createDirectory(atPath: project, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(atPath: project + "/escape", withDestinationPath: outside)
+        var env = environment(root: root, argv: ["/usr/bin/true"])
+        env.home = home
+        env.workRoots = [root, home, "/"]
+        let valid = try FloatJobHandoff.prepare(["engine": "alternate", "folder": project, "ticket": "Review"],
+                                               environment: env)
+        XCTAssertEqual(valid.folder, project)
+        for path in [outside, project + "/escape"] {
+            assertRefusal("folder_not_in_work_roots") {
+                _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": path, "ticket": "Review"],
+                                               environment: env)
+            }
+        }
+        for path in ["~", "/"] {
+            assertRefusal("folder_too_broad") {
+                _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": path, "ticket": "Review"],
+                                               environment: env)
+            }
+        }
+    }
+
+    func testHandoffChildEnvironmentStripsSecretNames() {
+        let environment = FloatClientJobs.childEnvironment(
+            ["FOO_API_KEY": "fixture", "GH_TOKEN": "fixture", "fixture_secret": "fixture",
+             "PasswordFixture": "fixture", "PATH": "/usr/bin:/bin", "HOME": "/tmp/fixture-home",
+             "FLOATTERM_PANE_ID": "fixture"], stripSecrets: true)
+        XCTAssertEqual(environment, ["PATH": "/usr/bin:/bin", "HOME": "/tmp/fixture-home"])
     }
 
     private func assertRefusal(_ reason: String, file: StaticString = #filePath, line: UInt = #line,
@@ -48,67 +122,71 @@ final class FloatJobHandoffTests: XCTestCase {
         let root = try folder()
         assertRefusal("unknown_engine") {
             _ = try FloatJobHandoff.prepare(["engine": "missing", "folder": "relative", "ticket": ""],
-                                           environment: environment(argv: nil, confirmed: false))
+                                           environment: environment(root: root, argv: nil, confirmed: false))
         }
         assertRefusal("unknown_engine") {
             _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": "Do the work"],
-                                           environment: environment(argv: ["/bin/echo"], enabled: false))
+                                           environment: environment(root: root, argv: ["/bin/echo"], enabled: false))
         }
         assertRefusal("engine_has_no_job") {
             _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": "relative", "ticket": ""],
-                                           environment: environment(argv: nil, confirmed: false))
+                                           environment: environment(root: root, argv: nil, confirmed: false))
         }
         assertRefusal("engine_has_no_job") {
             _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": "Do the work"],
-                                           environment: environment(argv: []))
+                                           environment: environment(root: root, argv: []))
         }
         assertRefusal("alt_engine_unconfirmed: 엔진 설정이 바뀌었어. 설정 ▸ 대체 엔진에서 확인해줘") {
             _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": "relative", "ticket": ""],
-                                           environment: environment(argv: ["/bin/echo"], confirmed: false))
+                                           environment: environment(root: root, argv: ["/bin/echo"], confirmed: false))
         }
         assertRefusal("invalid_folder") {
             _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root + "/missing", "ticket": ""],
-                                           environment: environment(argv: ["/bin/echo"]))
+                                           environment: environment(root: root, argv: ["/bin/echo"]))
         }
         for ticket in ["", String(repeating: "a", count: 65_537), "before\0after"] {
             assertRefusal("invalid_ticket") {
                 _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": ticket],
-                                               environment: environment(argv: ["/bin/echo"]))
+                                               environment: environment(root: root, argv: ["/bin/echo"]))
             }
         }
         let valid = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
                                                 "ticket": String(repeating: "é", count: 32_768), "timeout": 1800],
-                                               environment: environment(argv: ["/bin/echo"]))
+                                               environment: environment(root: root, argv: ["/bin/echo"]))
         XCTAssertEqual(valid.ticket.utf8.count, 65_536)
         XCTAssertEqual(valid.timeout, 1800)
     }
 
     func testSymlinkTicketDirectoryIsRefused() throws {
         let root = try folder()
+        let support = URL(fileURLWithPath: try folder())
         let elsewhere = try folder()
-        try FileManager.default.createSymbolicLink(atPath: root + "/.float-tickets", withDestinationPath: elsewhere)
-        let jobs = FloatClientJobs()
+        try FileManager.default.createSymbolicLink(atPath: support.path + "/handoff-tickets", withDestinationPath: elsewhere)
+        let jobs = FloatClientJobs(logDirectory: .init(base: support))
         assertRefusal("unsafe_ticket_dir") {
             _ = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Do the work"],
-                                      environment: environment(argv: ["/bin/echo", "{ticket}"]))
+                                      environment: environment(root: root, argv: ["/bin/echo", "{ticket}"]))
         }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: elsewhere).isEmpty)
     }
 
     func testExclusiveTicketFilePermissionsAndContent() throws {
-        let root = try folder()
-        let id = "11111111-2222-4333-8444-555555555555"
-        let path = root + "/.float-tickets/11111111-2222-4333-8444-555555555555.md"
-        try FloatJobHandoff.writeTicket(Data("Review the change.\n".utf8), folder: root, id: id)
+        let support = URL(fileURLWithPath: try folder())
+        let path = support.path + "/handoff-tickets/11111111-2222-4333-8444-555555555555.md"
+        var ticket: FloatJobHandoff.Ticket? = try FloatJobHandoff.writeTicket(
+            Data("Review the change.\n".utf8), support: support, id: "11111111-2222-4333-8444-555555555555")
+        XCTAssertNotNil(ticket)
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data("Review the change.\n".utf8))
         let file = try FileManager.default.attributesOfItem(atPath: path)
-        let directory = try FileManager.default.attributesOfItem(atPath: root + "/.float-tickets")
+        let directory = try FileManager.default.attributesOfItem(atPath: support.path + "/handoff-tickets")
         XCTAssertEqual(file[.posixPermissions] as? Int, 0o600)
         XCTAssertEqual(directory[.posixPermissions] as? Int, 0o700)
         assertRefusal("ticket_write_failed") {
-            try FloatJobHandoff.writeTicket(Data("Different ticket".utf8), folder: root, id: id)
+            _ = try FloatJobHandoff.writeTicket(Data("Different ticket".utf8), support: support, id: "11111111-2222-4333-8444-555555555555")
         }
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data("Review the change.\n".utf8))
+        ticket = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
     }
 
     func testArgvRendersResolvedFolderAndTicketPath() throws {
@@ -116,10 +194,11 @@ final class FloatJobHandoffTests: XCTestCase {
         let elsewhere = try folder()
         try FileManager.default.createSymbolicLink(atPath: elsewhere + "/work", withDestinationPath: root)
         let request = try FloatJobHandoff.prepare(["engine": "alternate", "folder": elsewhere + "/work", "ticket": "Review"],
-                                                 environment: environment(argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"]))
-        let ticket = FloatJobHandoff.ticketPath(folder: request.folder, id: "11111111-2222-4333-8444-555555555555")
+                                                 environment: environment(root: root, argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"]))
+        let ticket = FloatJobHandoff.ticketPath(support: URL(fileURLWithPath: elsewhere),
+                                                id: "11111111-2222-4333-8444-555555555555")
         XCTAssertEqual(try FloatJobHandoff.renderArgv(request.argv, folder: request.folder, ticket: ticket),
-                       ["/bin/echo", "run", root, "--attach", root + "/.float-tickets/11111111-2222-4333-8444-555555555555.md"])
+                       ["/bin/echo", "run", root, "--attach", elsewhere + "/handoff-tickets/11111111-2222-4333-8444-555555555555.md"])
     }
 
     func testHandoffExitMapping() {
@@ -148,15 +227,16 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertTrue(FloatClientJobs.verifyOutcome(0, warn: true).warn)
     }
 
-    func testSuccessfulHandoffRunsOptionalVerifierBeforeItsOnlyEvent() throws {
+    func testSuccessfulHandoffRunsVerifierBeforeItsOnlyEvent() throws {
         let root = try folder()
         let support = URL(fileURLWithPath: try folder())
         let eventLog = FloatEventLog(file: support.appendingPathComponent("events.jsonl"))
         let jobs = FloatClientJobs(gitDirectory: { nil }, logDirectory: .init(base: support),
                                    handoffEvent: { FloatEvents.recordAltJobDone($0, log: eventLog) })
         let job = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Review the change.", "timeout": 5],
-                                       environment: environment(argv: ["/bin/sh", "-c", "echo job"],
-                                                                verifyArgv: ["/bin/sh", "-c", "echo verify; exit 4"]))
+                                       environment: environment(root: root, argv: ["/bin/sh", "-c", "echo job"],
+                                                                verifyArgv: ["/bin/sh", "-c", "test -f \"$1\" || exit 2; echo verify; exit 4",
+                                                                             "verify", "{ticket}"]))
         let deadline = Date().addingTimeInterval(5)
         while jobs.status(job.id)?.endedAt == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
         XCTAssertEqual(jobs.status(job.id)?.state, .blocked_out)
@@ -169,15 +249,33 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertEqual(event["job_id"] as? String, job.id)
         XCTAssertEqual(event["state"] as? String, "blocked_out")
 
-        let unverified = try jobs.startHandoff(
-            ["engine": "alternate", "folder": root, "ticket": "Review the change.", "timeout": 5],
-            environment: environment(argv: ["/bin/sh", "-c", "echo job"]))
-        let unverifiedDeadline = Date().addingTimeInterval(5)
-        while jobs.status(unverified.id)?.endedAt == nil, Date() < unverifiedDeadline { Thread.sleep(forTimeInterval: 0.01) }
-        XCTAssertEqual(jobs.status(unverified.id)?.state, .succeeded)
-        let unverifiedLog = try String(contentsOf: jobs.viewLog(unverified.id).get(), encoding: .utf8)
-        XCTAssertTrue(unverifiedLog.contains("\njob\n"))
-        XCTAssertFalse(unverifiedLog.contains("# verify"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: support.path + "/handoff-tickets/" + job.id + ".md"))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root).isEmpty)
+    }
+
+    func testHandoffWithoutVerifierRefusesBeforeWritingOrShowingSummary() throws {
+        let root = try folder()
+        let support = URL(fileURLWithPath: try folder())
+        let jobs = FloatClientJobs(gitDirectory: { nil }, logDirectory: .init(base: support))
+        let env = environment(root: root, argv: ["/bin/echo", "{ticket}"], verifyArgv: nil)
+        assertRefusal("no_verifier") {
+            _ = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Review the change."],
+                                      environment: env)
+        }
+        let tool = FloatAPITool(name: "job_handoff", scope: "exec", mcp: true, description: "Start a handoff",
+                                inputSchema: [:], isPrivate: false)
+        let refused = expectation(description: "Owner ask refuses immediately")
+        FloatAPIOwnerAsk.ask(app: app, tool: tool,
+                             args: ["engine": "alternate", "folder": root, "ticket": "Review the change."],
+                             handoffEnvironment: env) { verdict, _ in
+            guard case .refused("no_verifier") = verdict else {
+                return XCTFail("Expected no_verifier")
+            }
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 1)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: support.path).isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root).isEmpty)
     }
 
     func testHandoffFinishesWithOutputLogAndOneEvent() throws {
@@ -187,7 +285,7 @@ final class FloatJobHandoffTests: XCTestCase {
         let jobs = FloatClientJobs(gitDirectory: { nil }, logDirectory: .init(base: support),
                                    handoffEvent: { FloatEvents.recordAltJobDone($0, log: eventLog) })
         let job = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Review the change.", "timeout": 5],
-                                       caller: "controller-pane", environment: environment(argv: ["/bin/sh", "-c", "echo hi; exit 4"]))
+                                       caller: "controller-pane", environment: environment(root: root, argv: ["/bin/sh", "-c", "echo hi; exit 4"]))
         let deadline = Date().addingTimeInterval(5)
         while jobs.status(job.id)?.endedAt == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
         let result = try XCTUnwrap(jobs.status(job.id))
@@ -199,7 +297,8 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertEqual(jobs.cancel(job.id)?.state, .blocked_out)
         let log = try String(contentsOf: jobs.viewLog(job.id).get(), encoding: .utf8)
         XCTAssertTrue(log.hasSuffix("# job \(job.id) blocked_out exit=4\n"))
-        XCTAssertEqual(try String(contentsOfFile: root + "/.float-tickets/" + job.id + ".md", encoding: .utf8), "Review the change.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: support.path + "/handoff-tickets/" + job.id + ".md"))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root).isEmpty)
         let page = eventLog.read(since: 0, limit: 10)
         XCTAssertEqual(page.lines.count, 1)
         let line = try XCTUnwrap(page.lines.first)
@@ -223,13 +322,33 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertEqual((try json(reply)["events"] as? [[String: Any]])?.first?["job_id"] as? String, job.id)
     }
 
+    func testCodexHandoffNeverSchedulesMemory() throws {
+        let root = try folder()
+        let support = URL(fileURLWithPath: try folder())
+        let memory = expectation(description: "Handoff must not feed memory")
+        memory.isInverted = true
+        let jobs = FloatClientJobs(gitDirectory: { nil }, memoryEnabled: { true }, memoryFeed: { _, _ in
+            memory.fulfill()
+        }, memoryRollout: { _, root in root }, logDirectory: .init(base: support), handoffEvent: { _ in })
+        let env = environment(root: root, argv: [
+            "/bin/echo", #"{"type":"thread.started","thread_id":"12345678-abcd-1234-abcd-123456789abc"}"#,
+        ], name: "codex")
+        let job = try jobs.startHandoff(["engine": "codex", "folder": root, "ticket": "Review", "timeout": 5],
+                                       environment: env)
+        let deadline = Date().addingTimeInterval(5)
+        while jobs.status(job.id)?.endedAt == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(jobs.status(job.id)?.state, .succeeded)
+        XCTAssertEqual(jobs.status(job.id)?.threadID, "12345678-abcd-1234-abcd-123456789abc")
+        wait(for: [memory], timeout: 0.2)
+    }
+
     func testOwnerSummaryUsesResolvedFolderArgvAndWholeTicket() throws {
         let root = try folder()
         let elsewhere = try folder()
         try FileManager.default.createSymbolicLink(atPath: elsewhere + "/work", withDestinationPath: root)
         let ticket = "Review the change. " + String(repeating: "Read this. ", count: 50) + "\nLast paragraph"
         let args: [String: Any] = ["engine": "alternate", "folder": elsewhere + "/work", "ticket": ticket, "timeout": 12]
-        let env = environment(argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"],
+        let env = environment(root: root, argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"],
                               verifyArgv: ["/bin/echo", "verify", "{ticket}"])
         let request = try FloatJobHandoff.prepare(args, environment: env)
         let tool = FloatAPITool(name: "job_handoff", scope: "exec", mcp: true, description: "Start a handoff",
@@ -249,7 +368,7 @@ final class FloatJobHandoffTests: XCTestCase {
             var approved = args
             approved["_approvedEngine"] = request.approval
             _ = try FloatClientJobs().startHandoff(approved, caller: "api:12345678", environment: environment(
-                argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"], verifyArgv: ["/bin/echo", "changed"]))
+                root: root, argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"], verifyArgv: ["/bin/echo", "changed"]))
         }
     }
 

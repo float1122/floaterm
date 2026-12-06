@@ -1000,7 +1000,7 @@ final class FloatAPIOwnerAskTests: XCTestCase {
             #"{"log":"/tmp/FloatTerm/client-jobs/AAAA0000-0000-0000-0000-000000000001.log","stdout":"AAAA0000-0000-0000-0000-000000000001"}"#,
             tool: "client_exec_status", scrub: { FloatRedact.redact($0) })
         let row = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(status.utf8)) as? [String: String])
-        XCTAssertEqual(row["log"], "/tmp/FloatTerm/client-jobs/AAAA0000-0000-0000-0000-000000000001.log")
+        XCTAssertEqual(row["log"], "AAAA0000-0000-0000-0000-000000000001.log")
         XCTAssertEqual(row["stdout"], "[REDACTED]")
         let view = FloatAPIService.toolText(
             #"{"status":"opened","job_id":"AAAA0000-0000-0000-0000-000000000001","paneID":"AAAA0000-0000-0000-0000-000000000002"}"#,

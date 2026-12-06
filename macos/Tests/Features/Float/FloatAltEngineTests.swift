@@ -46,6 +46,14 @@ struct FloatAltEngineTests {
         #expect(try FloatAltEngine.loadChecked(from: file) == [decoded])
     }
 
+    @Test func enabledChangesPinnedCommandContent() throws {
+        var disabled = engine
+        disabled.enabled = false
+        let content = try FloatAltEngine.commandContent([disabled])
+        #expect(content.contains(#""enabled":false"#))
+        #expect(try FloatAltEngine.commandContent([engine]) != content)
+    }
+
     @Test func verifyArgvChangesPinnedCommandContent() throws {
         var configured = engine
         configured.verifyArgv = ["/bin/echo", "{ticket}"]
@@ -93,7 +101,7 @@ struct FloatAltEngineTests {
             try FloatAltEngine.requireConfirmation([configured], pin: pin)
         }
         #expect(questions == [[
-            #"{"attachArgv":["/bin/echo","{folder}"],"jobArgv":["/bin/echo","{ticket}"],"name":"Free harness","statusCommand":"/bin/echo ready"}"#,
+            #"{"attachArgv":["/bin/echo","{folder}"],"enabled":true,"jobArgv":["/bin/echo","{ticket}"],"name":"Free harness","statusCommand":"/bin/echo ready"}"#,
         ]])
         let approve = try #require(answer)
         approve(true)

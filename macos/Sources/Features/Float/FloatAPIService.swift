@@ -437,8 +437,24 @@ final class FloatAPIService {
 
     /// Preserve app-owned job metadata after the usual masking of tool output.
     static func toolText(_ text: String, tool: String, scrub: (String) -> String) -> String {
+        if tool == "client_exec_status" {
+            guard var row = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return "{}" }
+            if let log = row["log"] as? String { row["log"] = (log as NSString).lastPathComponent }
+            guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return "{}" }
+            let masked = scrub(String(decoding: data, as: UTF8.self))
+            guard let log = row["log"] as? String, log.hasSuffix(".log"),
+                  FloatClientJobLog.validID(String(log.dropLast(4))),
+                  var cleaned = (try? JSONSerialization.jsonObject(with: Data(masked.utf8))) as? [String: Any] else {
+                return masked
+            }
+            cleaned["log"] = log
+            guard let cleanData = try? JSONSerialization.data(withJSONObject: cleaned, options: [.sortedKeys]) else {
+                return masked
+            }
+            return String(decoding: cleanData, as: UTF8.self)
+        }
         let masked = scrub(text)
-        guard ["client_exec_status", "job_view", "job_handoff"].contains(tool)
+        guard ["job_view", "job_handoff"].contains(tool)
                 || (tool == "events_since" && text.contains(FloatEvents.altJobDone)),
               let original = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
               var row = (try? JSONSerialization.jsonObject(with: Data(masked.utf8))) as? [String: Any] else { return masked }
@@ -447,9 +463,6 @@ final class FloatAPIService {
                   events.contains(where: { $0["type"] as? String == FloatEvents.altJobDone }),
                   let cleaned = row["events"] as? [[String: Any]], events.count == cleaned.count else { return masked }
             row["events"] = zip(events, cleaned).map { preserveAltJobID(from: $0.0, in: $0.1) }
-        } else if tool == "client_exec_status" {
-            guard let log = original["log"] as? String else { return masked }
-            row["log"] = log
         } else {
             for key in ["job_id", "paneID"] {
                 if let id = original[key] as? String, FloatClientJobLog.validID(id) { row[key] = id }

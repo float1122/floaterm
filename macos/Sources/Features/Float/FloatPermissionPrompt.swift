@@ -116,8 +116,18 @@ enum FloatRedact {
     private static let longRunKeepingUUIDs = try! NSRegularExpression(
         pattern: #"\b(?![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{32,}\b"#)
 
-    static func redact(_ text: String, keepUUIDs: Bool = false) -> String {
-        let patterns = FloatSecretDetector.rules.map(\.regex) + extra + [keepUUIDs ? longRunKeepingUUIDs : longRun]
+    // Compaction removes word boundaries next to provider-specific tokens embedded in prose.
+    private static let compactedRules = FloatSecretDetector.rules.map { rule in
+        let tokenRules: Set<String> = ["jwt", "anthropic", "openai", "toss", "stripe", "aws_key_id", "github", "slack", "google"]
+        guard tokenRules.contains(rule.id) else { return rule.regex }
+        let pattern = rule.regex.pattern.replacingOccurrences(of: #"\b"#, with: "")
+        return try! NSRegularExpression(pattern: pattern, options: rule.regex.options)
+    }
+
+    static func redact(_ text: String, keepUUIDs: Bool = false, compacted: Bool = false) -> String {
+        // Joining prose can create artificial long runs. The typed rules still apply.
+        let patterns = compacted ? compactedRules + extra
+            : FloatSecretDetector.rules.map(\.regex) + extra + [keepUUIDs ? longRunKeepingUUIDs : longRun]
         let masked = patterns.reduce(text) { current, regex in
             regex.stringByReplacingMatches(in: current, range: NSRange(current.startIndex..., in: current), withTemplate: mask)
         }

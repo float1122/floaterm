@@ -503,6 +503,7 @@ final class FloatClientJobs: @unchecked Sendable {
         var memoryScheduled = false
         var log: FloatClientJobLog?
         var handoff: Handoff?
+        var ticket: FloatJobHandoff.Ticket?
         var verifyTimedOut = false
         /// The cwd a code job asked for, checked again right before it starts.
         var requestedCwd: String?
@@ -518,7 +519,8 @@ final class FloatClientJobs: @unchecked Sendable {
     private struct Handoff {
         let argv: [String]
         let renderedArgv: [String]
-        let verifyArgv: [String]?
+        let verifyArgv: [String]
+        let ticketPath: String
         let environment: FloatJobHandoff.Environment
     }
 
@@ -699,15 +701,19 @@ final class FloatClientJobs: @unchecked Sendable {
         }
         let job = Job(client: request.engine, cwd: request.folder, prompt: request.ticket, timeout: request.timeout,
                       kind: "handoff", promptSpeaker: Self.promptSpeaker(caller: caller))
-        let ticket = FloatJobHandoff.ticketPath(folder: request.folder, id: job.result.id)
-        let rendered = try FloatJobHandoff.renderArgv(request.argv, folder: request.folder, ticket: ticket)
-        if let verifyArgv = request.verifyArgv {
-            _ = try FloatJobHandoff.renderArgv(verifyArgv, folder: request.folder, ticket: ticket)
+        let support = logDirectory?.url.deletingLastPathComponent() ?? FloatPaths.supportDirectory
+        let ticket = FloatJobHandoff.ticketPath(support: support, id: job.result.id)
+        let ticketDirectory = URL(fileURLWithPath: ticket).deletingLastPathComponent()
+        guard !Self.isLeadingPart(Self.comparableComponents(request.folder),
+                                  of: Self.comparableComponents(ticketDirectory.path)) else {
+            throw InputError.invalid("folder_too_broad")
         }
+        let rendered = try FloatJobHandoff.renderArgv(request.argv, folder: request.folder, ticket: ticket)
+        _ = try FloatJobHandoff.renderArgv(request.verifyArgv, folder: request.folder, ticket: ticket)
         job.handoff = Handoff(argv: request.argv, renderedArgv: rendered, verifyArgv: request.verifyArgv,
-                              environment: environment)
+                              ticketPath: ticket, environment: environment)
         return try enqueue(job) {
-            try FloatJobHandoff.writeTicket(job.prompt, folder: request.folder, id: job.result.id)
+            job.ticket = try FloatJobHandoff.writeTicket(job.prompt, support: support, id: job.result.id)
         }
     }
 
@@ -723,7 +729,7 @@ final class FloatClientJobs: @unchecked Sendable {
                 ? FloatClientJobLog.terminalSafe(FloatRedact.redact(FloatAltEngine.oneLine(job.result.client)))
                 : job.result.client
             job.log = logDirectory.create(id: job.result.id, kind: job.result.kind, client: client,
-                                         hasVerifier: job.handoff?.verifyArgv != nil)
+                                         hasVerifier: job.handoff != nil)
             if job.log == nil { Self.logger.warning("Could not create client job log") }
         }
         jobs[job.result.id] = job
@@ -772,7 +778,10 @@ final class FloatClientJobs: @unchecked Sendable {
         guard job.result.state == .queued || job.result.state == .running else { return }
         // These jobs have no child to drain and will not reach finishLocked.
         let hasChild = job.process != nil
-        if !hasChild { job.log?.finish(outcome: state, exit: nil) }
+        if !hasChild {
+            job.ticket = nil
+            job.log?.finish(outcome: state, exit: nil)
+        }
         job.result.state = state
         job.result.endedAt = Date()
         job.prompt = Data()
@@ -788,6 +797,18 @@ final class FloatClientJobs: @unchecked Sendable {
             // Never signal a PID after waitUntilExit has reaped this child.
             if job.process === process, process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
         }
+    }
+
+    static func childEnvironment(_ environment: [String: String], stripSecrets: Bool) -> [String: String] {
+        var env = FloatClientAdapters.isolatedEnvironment(environment)
+        // Exec children have no authority to impersonate a pane MCP helper.
+        for key in env.keys.filter({ $0.hasPrefix("FLOATTERM_") }) { env.removeValue(forKey: key) }
+        if stripSecrets {
+            for key in env.keys.filter({ key in
+                ["KEY", "TOKEN", "SECRET", "PASSWORD"].contains(where: key.uppercased().contains)
+            }) { env.removeValue(forKey: key) }
+        }
+        return env
     }
 
     private func execute(_ id: String) {
@@ -834,14 +855,7 @@ final class FloatClientJobs: @unchecked Sendable {
             process.arguments = Self.codeArguments(cwd: job.result.cwd)
         }
         process.currentDirectoryURL = URL(fileURLWithPath: job.result.cwd)
-        var env = FloatClientAdapters.isolatedEnvironment(environment)
-        // Exec children have no authority to impersonate a pane MCP helper.
-        for key in env.keys.filter({ $0.hasPrefix("FLOATTERM_") }) { env.removeValue(forKey: key) }
-        if isGemini {
-            for key in env.keys.filter({ key in
-                ["KEY", "TOKEN", "SECRET", "PASSWORD"].contains(where: key.uppercased().contains)
-            }) { env.removeValue(forKey: key) }
-        }
+        let env = Self.childEnvironment(environment, stripSecrets: isGemini || isHandoff)
         process.environment = env
         if !isGemini {
             job.sessionsRoot = URL(fileURLWithPath: env["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex",
@@ -870,7 +884,7 @@ final class FloatClientJobs: @unchecked Sendable {
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + job.timeout) { [self] in
             lock.lock(); defer { lock.unlock() }
-            if job.process === process, job.handoff?.verifyArgv == nil || process.isRunning {
+            if job.process === process, job.handoff == nil || process.isRunning {
                 stopLocked(job, state: .timed_out)
             }
         }
@@ -883,8 +897,8 @@ final class FloatClientJobs: @unchecked Sendable {
         let outcome = Self.handoffOutcome(exited ? status : nil)
         var verification: (state: State, warn: Bool, message: String?)?
         if job.result.state == .running, outcome.state == .succeeded,
-           let handoff = job.handoff, let verifyArgv = handoff.verifyArgv {
-            let exit = verifyLocked(verifyArgv, handoff: handoff, job: job, after: process)
+           let handoff = job.handoff {
+            let exit = verifyLocked(handoff, job: job, after: process)
             verification = Self.verifyOutcome(exit, warn: outcome.warn)
         }
         job.process = nil
@@ -895,24 +909,24 @@ final class FloatClientJobs: @unchecked Sendable {
     private func validateHandoff(_ handoff: Handoff, job: Job) throws {
         let engine = try FloatJobHandoff.confirmedEngine(job.result.client, environment: handoff.environment)
         guard FloatJobHandoff.sameArgv(engine.argv, handoff.argv),
-              FloatJobHandoff.sameOptionalArgv(engine.verifyArgv, handoff.verifyArgv) else {
+              FloatJobHandoff.sameArgv(engine.verifyArgv, handoff.verifyArgv) else {
             throw InputError.invalid("alt_engine_approval_changed")
         }
-        guard let folder = FloatJobHandoff.ownedFolder(job.result.cwd),
-              folder.utf8.elementsEqual(job.result.cwd.utf8) else {
+        let folder = try FloatJobHandoff.checkedFolder(job.result.cwd, environment: handoff.environment)
+        guard folder.utf8.elementsEqual(job.result.cwd.utf8) else {
             throw InputError.invalid("invalid_folder")
         }
     }
 
     /// Called with the lock held. Releases it while waiting for the verifier and its output.
-    private func verifyLocked(_ configured: [String], handoff: Handoff, job: Job, after primary: Process) -> Int32? {
+    private func verifyLocked(_ handoff: Handoff, job: Job, after primary: Process) -> Int32? {
         let process = Process()
         let output = Pipe(), errors = Pipe()
         job.log?.beginVerification()
         do {
             try validateHandoff(handoff, job: job)
-            let ticket = FloatJobHandoff.ticketPath(folder: job.result.cwd, id: job.result.id)
-            let argv = try FloatJobHandoff.renderArgv(configured, folder: job.result.cwd, ticket: ticket)
+            let argv = try FloatJobHandoff.renderArgv(handoff.verifyArgv, folder: job.result.cwd,
+                                                     ticket: handoff.ticketPath)
             process.executableURL = URL(fileURLWithPath: argv[0])
             process.arguments = Array(argv.dropFirst())
             process.currentDirectoryURL = primary.currentDirectoryURL
@@ -1031,6 +1045,7 @@ final class FloatClientJobs: @unchecked Sendable {
             }
             job.result.endedAt = Date()
         }
+        job.ticket = nil
         job.log?.finish(outcome: job.result.state, exit: status)
         if job.handoff != nil { handoffEvent(job.result) }
         scheduleMemoryLocked(job)
@@ -1039,9 +1054,9 @@ final class FloatClientJobs: @unchecked Sendable {
     }
 
     /// Called only after the child exits and both output pipes have been drained.
-    /// Browse jobs are never fed: their output carries untrusted page text.
+    /// Only Codex code jobs feed memory.
     private func scheduleMemoryLocked(_ job: Job) {
-        guard job.result.client == "codex", job.result.kind != "browse", !job.memoryScheduled,
+        guard job.result.client == "codex", job.result.kind == "code", !job.memoryScheduled,
               job.result.threadID != nil, let root = job.sessionsRoot else { return }
         job.memoryScheduled = true
         let snapshot = job.result
@@ -1339,7 +1354,8 @@ final class FloatClientJobLog {
             defer { close(directory) }
             guard fchmod(directory, 0o700) == 0 else { return nil }
             let name = id + ".log"
-            let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK
+            let fd = openat(directory, name, flags, 0o600)
             guard fd >= 0 else { return nil }
             guard fchmod(fd, 0o600) == 0 else {
                 close(fd)
@@ -1389,7 +1405,22 @@ final class FloatClientJobLog {
                 ($0.info.st_mtimespec.tv_sec, $0.info.st_mtimespec.tv_nsec, $0.name)
                     > ($1.info.st_mtimespec.tv_sec, $1.info.st_mtimespec.tv_nsec, $1.name)
             }
-            for log in logs.dropFirst(keep) { _ = unlinkat(directory, log.name, 0) }
+            var remaining = logs.count
+            for log in logs.reversed() where remaining > keep {
+                if removeClosedLog(log.name, in: directory) { remaining -= 1 }
+            }
+        }
+
+        private func removeClosedLog(_ name: String, in directory: Int32) -> Bool {
+            let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            // Take the same lock the writer holds until finish, including while a verifier drains.
+            var info = Darwin.stat()
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0, fstat(fd, &info) == 0,
+                  let entry = regularFile(name, in: directory),
+                  entry.st_dev == info.st_dev, entry.st_ino == info.st_ino else { return false }
+            return unlinkat(directory, name, 0) == 0
         }
     }
 

@@ -651,6 +651,10 @@ final class FloatClientJobsTests: XCTestCase {
         XCTAssertTrue(log.hasSuffix("# job \(job.id) succeeded exit=0\n"))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.json.utf8)) as? [String: Any])
         XCTAssertEqual(json["log"] as? String, path)
+        let controller = try FloatClientExecTools.run(tool: "client_exec_status", args: ["job_id": job.id],
+                                                       jobs: jobs, caller: "controller-pane").get()
+        let controllerRow = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(controller.text.utf8)) as? [String: Any])
+        XCTAssertEqual(controllerRow["log"] as? String, path)
         let file = try FileManager.default.attributesOfItem(atPath: path)
         let folder = try FileManager.default.attributesOfItem(atPath: url.deletingLastPathComponent().path)
         XCTAssertEqual((file[.posixPermissions] as? NSNumber)?.intValue, 0o600)
@@ -699,6 +703,27 @@ final class FloatClientJobsTests: XCTestCase {
             "notes.log",
         ])
         XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), unrelated.path)
+    }
+
+    func testJobLogPruneKeepsTheOldestLogWhileItsWriterIsActive() throws {
+        let directory = FloatClientJobLog.Directory(base: try jobLogBase(), keep: 2)
+        let running = try XCTUnwrap(directory.create(id: "AAAA0000-0000-0000-0000-000000000001",
+                                                     kind: "handoff", client: "alternate", hasVerifier: true))
+        let path = try XCTUnwrap(directory.existingLog(id: "AAAA0000-0000-0000-0000-000000000001"))
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: path.path)
+        let completed = try XCTUnwrap(directory.create(id: "AAAA0000-0000-0000-0000-000000000002",
+                                                       kind: "code", client: "codex"))
+        completed.finish(outcome: .succeeded, exit: 0)
+        let newest = try XCTUnwrap(directory.create(id: "AAAA0000-0000-0000-0000-000000000003",
+                                                    kind: "code", client: "codex"))
+        newest.finish(outcome: .succeeded, exit: 0)
+        XCTAssertEqual(directory.existingLog(id: "AAAA0000-0000-0000-0000-000000000001"), path)
+        XCTAssertNil(directory.existingLog(id: "AAAA0000-0000-0000-0000-000000000002"))
+        running.beginVerification()
+        running.append("verify output\n")
+        running.finish(outcome: .succeeded, exit: 0)
+        let log = try String(contentsOf: path, encoding: .utf8)
+        XCTAssertTrue(log.contains("# verify\nverify output\n"))
     }
 
     func testJobViewRefusals() {

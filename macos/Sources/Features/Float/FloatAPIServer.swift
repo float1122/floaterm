@@ -570,9 +570,21 @@ enum FloatAPIOwnerAsk {
 
     /// The question's mask: the secret registry, then FloatRedact, with canonical UUID tokens kept (a session,
     /// pane, preset or profile id is never a secret by its shape alone). Main thread or not.
-    static let liveScrub: (String) -> String = { text in
-        let run = { FloatMobileText.redact(text, scrub: FloatSecretRegistry.shared.scrub, keepUUIDs: true).text }
+    static let liveScrub: (String) -> String = { scrub($0) }
+
+    static func scrub(_ text: String, compacted: Bool = false) -> String {
+        let run = { scrub(text, registry: FloatSecretRegistry.shared, compacted: compacted) }
         return Thread.isMainThread ? run() : DispatchQueue.main.sync(execute: run)
+    }
+
+    static func scrub(_ text: String, registry: FloatSecretRegistry, compacted: Bool) -> String {
+        FloatMobileText.redact(text, scrub: { value in
+            let masked = registry.scrub(value)
+            guard compacted, masked == value else { return masked }
+            let secrets = registry.secrets.map { $0.precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace } }
+                .filter { $0.count >= FloatSecretRegistry.minMaskedSecretLength }
+            return FloatSecretSource.scrub(value, secrets: secrets)
+        }, keepUUIDs: true, compacted: compacted).text
     }
 
     /// Pure: exactly a UUID (a pane, preset or profile id). The secret mask's long-run rule would hide it, and a
@@ -687,11 +699,9 @@ enum FloatAPIOwnerAsk {
             lines.append("엔진: " + name)
             lines.append("폴더: " + describe(handoff.folder))
             lines.append("명령(argv): " + describe(render(handoff.argv)))
-            if let configured = handoff.verifyArgv {
-                let verifyArgv = FloatAltEngine.substituteArgv(configured, folder: handoff.folder)
-                guard verifyArgv.allSatisfy({ !unreadable($0, scrub: scrub) }) else { return nil }
-                lines.append("검증 명령(argv): " + describe(render(verifyArgv)))
-            }
+            let verifyArgv = FloatAltEngine.substituteArgv(handoff.verifyArgv, folder: handoff.folder)
+            guard verifyArgv.allSatisfy({ !unreadable($0, scrub: scrub) }) else { return nil }
+            lines.append("검증 명령(argv): " + describe(render(verifyArgv)))
             lines.append("티켓: " + ticket)
         case "job_view":
             let command = jobLog.map { describe(FloatJobViewTools.command(for: $0)) } ?? "(로그 없음)"
@@ -781,11 +791,12 @@ enum FloatAPIOwnerAsk {
     /// Main thread.
     /// `done` gets the verdict and, when allowed, the arguments to run with (`pinned`).
     static func ask(app: FloatAPIApp, tool: FloatAPITool, args: [String: Any],
+                    handoffEnvironment: FloatJobHandoff.Environment = .init(),
                     done: @escaping (Verdict, _ run: [String: Any]) -> Void) {
         let handoff: FloatJobHandoff.Approval?
         if tool.name == "job_handoff" {
             do {
-                handoff = try FloatJobHandoff.prepare(args).approval
+                handoff = try FloatJobHandoff.prepare(args, environment: handoffEnvironment).approval
             } catch {
                 return done(.refused((error as? FloatClientJobs.InputError)?.localizedDescription
                                      ?? "alt_engine_invalid_config"), args)
