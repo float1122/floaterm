@@ -1129,7 +1129,7 @@
     },
     "/v1/tools/job_handoff" : {
       "post" : {
-        "description" : "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job. Returns job_id; follow it with the existing job tools.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
+        "description" : "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job. If the engine has a verifier, run it after a successful job before reporting the final state. Returns job_id; follow it with the existing job tools.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
         "operationId" : "job_handoff",
         "requestBody" : {
           "content" : {
@@ -1145,12 +1145,12 @@
                     "type" : "string"
                   },
                   "ticket" : {
-                    "description" : "Ticket text, 1 to 65536 UTF-8 bytes.",
+                    "description" : "Ticket text, 1 to 65536 UTF-8 bytes. Secrets and invisible control characters are refused. HTTP owner approval can show at most 1000 characters.",
                     "type" : "string"
                   },
                   "timeout" : {
                     "default" : 300,
-                    "description" : "Deadline in seconds.",
+                    "description" : "Deadline in seconds for the job command. A configured verifier has a separate 120-second deadline.",
                     "exclusiveMinimum" : 0,
                     "maximum" : 1800,
                     "type" : "number"

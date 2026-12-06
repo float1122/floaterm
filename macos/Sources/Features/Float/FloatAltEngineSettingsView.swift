@@ -6,17 +6,20 @@ struct FloatAltEngineSettingsView: View {
         var engine: FloatAltEngine.Engine
         var attachJSON: String
         var jobJSON: String
+        var verifyJSON: String
 
         init(engine: FloatAltEngine.Engine) {
             self.engine = engine
             attachJSON = Self.encode(engine.attachArgv)
             jobJSON = Self.encode(engine.jobArgv)
+            verifyJSON = Self.encode(engine.verifyArgv)
         }
 
         func editedEngine() throws -> FloatAltEngine.Engine {
             var edited = engine
             edited.attachArgv = try Self.decode(attachJSON)
             edited.jobArgv = try Self.decode(jobJSON)
+            edited.verifyArgv = try Self.decode(verifyJSON)
             return edited
         }
 
@@ -59,7 +62,8 @@ struct FloatAltEngineSettingsView: View {
                             set: { row.engine.statusCommand = $0.isEmpty ? nil : $0 }))
                         TextField("패널 실행 argv (JSON 배열, 선택)", text: $row.attachJSON)
                         TextField("작업 실행 argv (JSON 배열, 선택)", text: $row.jobJSON)
-                        Text("첫 항목은 실행 파일의 절대 경로야. 인자에 {folder}를 쓸 수 있고, 작업 argv에는 {ticket}도 쓸 수 있어.")
+                        TextField("작업 검증 argv (JSON 배열, 선택)", text: $row.verifyJSON)
+                        Text("첫 항목은 실행 파일의 절대 경로야. 인자에 {folder}를 쓸 수 있고, 작업 실행·검증 argv에는 {ticket}도 쓸 수 있어.")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("이름 1–40자 · 설명 120자 · 사용법 600자 · 상태 명령 200자")
                             .font(.caption).foregroundStyle(.secondary)

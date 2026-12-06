@@ -601,11 +601,7 @@ enum FloatAPIOwnerAsk {
         let first = actedOn[tool]
         let keys = args.keys.sorted { a, b in a == first ? b != first : (b == first ? false : a < b) }
         return keys.first { key in
-            // The ticket has a separate byte limit and a preview. Check the full text before taking the prefix.
-            if tool == "job_handoff", key == "ticket", let ticket = args[key] as? String {
-                return unreadable(ticket, scrub: scrub)
-            }
-            return key.count > shownLimit || hides(key) ||
+            key.count > shownLimit || hides(key) ||
                 strings(in: args[key] ?? "").contains { unshowable($0, scrub: scrub) }
         }
     }
@@ -684,15 +680,19 @@ enum FloatAPIOwnerAsk {
             lines.append("폴더: \(value("cwd") ?? "(기본)") · 종류: \(value("kind") ?? "?") · 클라이언트: \(value("client") ?? "?")")
             lines.append("프롬프트: " + (value("prompt") ?? "(없음)"))
         case "job_handoff":
-            guard let handoff, let name = value("engine"), let ticket = args["ticket"] as? String,
+            guard let handoff, let name = value("engine"), args["ticket"] is String,
+                  let ticket = value("ticket"),
                   handoff.argv.allSatisfy({ !unreadable($0, scrub: scrub) }) else { return nil }
-            shown.formUnion(["folder", "ticket"])
+            shown.insert("folder")
             lines.append("엔진: " + name)
             lines.append("폴더: " + describe(handoff.folder))
             lines.append("명령(argv): " + describe(render(handoff.argv)))
-            let preview = ticket.prefix(FloatJobHandoff.previewLimit)
-            let suffix = preview.endIndex == ticket.endIndex ? "" : " …"
-            lines.append("티켓: " + describe(String(preview)) + suffix)
+            if let configured = handoff.verifyArgv {
+                let verifyArgv = FloatAltEngine.substituteArgv(configured, folder: handoff.folder)
+                guard verifyArgv.allSatisfy({ !unreadable($0, scrub: scrub) }) else { return nil }
+                lines.append("검증 명령(argv): " + describe(render(verifyArgv)))
+            }
+            lines.append("티켓: " + ticket)
         case "job_view":
             let command = jobLog.map { describe(FloatJobViewTools.command(for: $0)) } ?? "(로그 없음)"
             lines.append("작업: \(value("job_id") ?? "?") · 명령: " + command)

@@ -38,10 +38,22 @@ struct FloatAltEngineTests {
         var decoded = try #require(try FloatAltEngine.loadChecked(from: file).first)
         #expect(decoded.attachArgv == nil)
         #expect(decoded.jobArgv == nil)
+        #expect(decoded.verifyArgv == nil)
         decoded.attachArgv = ["/bin/echo", "{folder}"]
         decoded.jobArgv = ["/bin/echo", "{ticket}", "--folder={folder}"]
+        decoded.verifyArgv = ["/bin/echo", "{folder}", "{ticket}"]
         try FloatAltEngine.save([decoded], to: file)
         #expect(try FloatAltEngine.loadChecked(from: file) == [decoded])
+    }
+
+    @Test func verifyArgvChangesPinnedCommandContent() throws {
+        var configured = engine
+        configured.verifyArgv = ["/bin/echo", "{ticket}"]
+        let content = try FloatAltEngine.commandContent([configured])
+        #expect(content.contains(#""verifyArgv":["/bin/echo","{ticket}"]"#))
+        #expect(try FloatAltEngine.commandContent([engine]) != content)
+        configured.verifyArgv = ["/bin/echo", "{folder}"]
+        #expect(try FloatAltEngine.commandContent([configured]) != content)
     }
 
     @Test func argvPlaceholdersPreserveElements() throws {

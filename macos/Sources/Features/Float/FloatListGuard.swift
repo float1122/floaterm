@@ -279,6 +279,7 @@ extension FloatAltEngine {
         let name: String
         let attachArgv: [String]?
         let jobArgv: [String]?
+        let verifyArgv: [String]?
         let statusCommand: String?
     }
 
@@ -308,7 +309,8 @@ extension FloatAltEngine {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return String(decoding: try encoder.encode(engines.map {
-            Commands(name: $0.name, attachArgv: $0.attachArgv, jobArgv: $0.jobArgv, statusCommand: $0.statusCommand)
+            Commands(name: $0.name, attachArgv: $0.attachArgv, jobArgv: $0.jobArgv,
+                     verifyArgv: $0.verifyArgv, statusCommand: $0.statusCommand)
         }), as: UTF8.self)
     }
 

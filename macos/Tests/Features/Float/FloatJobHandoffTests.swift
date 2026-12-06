@@ -9,12 +9,32 @@ final class FloatJobHandoffTests: XCTestCase {
         return try XCTUnwrap(FloatClientJobs.realPath(url.path))
     }
 
-    private func environment(argv: [String]?, confirmed: Bool = true, enabled: Bool = true) -> FloatJobHandoff.Environment {
+    private func environment(argv: [String]?, verifyArgv: [String]? = nil,
+                             confirmed: Bool = true, enabled: Bool = true) -> FloatJobHandoff.Environment {
         FloatJobHandoff.Environment(loadEngines: {
-            [.init(name: "alternate", summary: "Alternate engine", howTo: "", enabled: enabled, jobArgv: argv)]
+            [.init(name: "alternate", summary: "Alternate engine", howTo: "", enabled: enabled,
+                   jobArgv: argv, verifyArgv: verifyArgv)]
         }, confirmEngines: { _ in
             if !confirmed { throw FloatAltEngine.ConfigError.unconfirmed }
         })
+    }
+
+    func testTicketRefusesSecretsAndInvisibleCharactersBeforeWriting() throws {
+        let root = try folder()
+        let env = environment(argv: ["/bin/echo"])
+        let jobs = FloatClientJobs()
+        assertRefusal("ticket_has_secret") {
+            _ = try jobs.startHandoff(["engine": "alternate", "folder": root,
+                                       "ticket": "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz12"], environment: env)
+        }
+        assertRefusal("invalid_ticket") {
+            _ = try jobs.startHandoff(["engine": "alternate", "folder": root,
+                                       "ticket": "Before\u{202E}after"], environment: env)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root + "/.float-tickets"))
+        let plain = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
+                                                "ticket": "Review the change.\nCheck the results."], environment: env)
+        XCTAssertEqual(plain.ticket, "Review the change.\nCheck the results.")
     }
 
     private func assertRefusal(_ reason: String, file: StaticString = #filePath, line: UInt = #line,
@@ -114,6 +134,52 @@ final class FloatJobHandoffTests: XCTestCase {
         }
     }
 
+    func testVerifyExitMapping() {
+        let expected: [(Int32?, FloatClientJobs.State, Bool, String?)] = [
+            (0, .succeeded, false, nil), (1, .succeeded, true, nil), (4, .blocked_out, false, nil),
+            (2, .failed, false, "verify_failed"), (nil, .failed, false, "verify_failed"),
+        ]
+        for (exit, state, warn, message) in expected {
+            let result = FloatClientJobs.verifyOutcome(exit, warn: false)
+            XCTAssertEqual(result.state, state)
+            XCTAssertEqual(result.warn, warn)
+            XCTAssertEqual(result.message, message)
+        }
+        XCTAssertTrue(FloatClientJobs.verifyOutcome(0, warn: true).warn)
+    }
+
+    func testSuccessfulHandoffRunsOptionalVerifierBeforeItsOnlyEvent() throws {
+        let root = try folder()
+        let support = URL(fileURLWithPath: try folder())
+        let eventLog = FloatEventLog(file: support.appendingPathComponent("events.jsonl"))
+        let jobs = FloatClientJobs(gitDirectory: { nil }, logDirectory: .init(base: support),
+                                   handoffEvent: { FloatEvents.recordAltJobDone($0, log: eventLog) })
+        let job = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Review the change.", "timeout": 5],
+                                       environment: environment(argv: ["/bin/sh", "-c", "echo job"],
+                                                                verifyArgv: ["/bin/sh", "-c", "echo verify; exit 4"]))
+        let deadline = Date().addingTimeInterval(5)
+        while jobs.status(job.id)?.endedAt == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(jobs.status(job.id)?.state, .blocked_out)
+        let log = try String(contentsOf: jobs.viewLog(job.id).get(), encoding: .utf8)
+        XCTAssertTrue(log.contains("\njob\n# verify\nverify\n"))
+        let page = eventLog.read(since: 0, limit: 10)
+        XCTAssertEqual(page.lines.count, 1)
+        let event = try json(XCTUnwrap(page.lines.first))
+        XCTAssertEqual(event["type"] as? String, "alt_job_done")
+        XCTAssertEqual(event["job_id"] as? String, job.id)
+        XCTAssertEqual(event["state"] as? String, "blocked_out")
+
+        let unverified = try jobs.startHandoff(
+            ["engine": "alternate", "folder": root, "ticket": "Review the change.", "timeout": 5],
+            environment: environment(argv: ["/bin/sh", "-c", "echo job"]))
+        let unverifiedDeadline = Date().addingTimeInterval(5)
+        while jobs.status(unverified.id)?.endedAt == nil, Date() < unverifiedDeadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertEqual(jobs.status(unverified.id)?.state, .succeeded)
+        let unverifiedLog = try String(contentsOf: jobs.viewLog(unverified.id).get(), encoding: .utf8)
+        XCTAssertTrue(unverifiedLog.contains("\njob\n"))
+        XCTAssertFalse(unverifiedLog.contains("# verify"))
+    }
+
     func testHandoffFinishesWithOutputLogAndOneEvent() throws {
         let root = try folder()
         let support = URL(fileURLWithPath: try folder())
@@ -157,13 +223,14 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertEqual((try json(reply)["events"] as? [[String: Any]])?.first?["job_id"] as? String, job.id)
     }
 
-    func testOwnerSummaryUsesResolvedFolderArgvAndTicketPrefix() throws {
+    func testOwnerSummaryUsesResolvedFolderArgvAndWholeTicket() throws {
         let root = try folder()
         let elsewhere = try folder()
         try FileManager.default.createSymbolicLink(atPath: elsewhere + "/work", withDestinationPath: root)
-        let ticket = "Review the change. " + String(repeating: "Read this. ", count: 110) + "Last paragraph"
+        let ticket = "Review the change. " + String(repeating: "Read this. ", count: 50) + "\nLast paragraph"
         let args: [String: Any] = ["engine": "alternate", "folder": elsewhere + "/work", "ticket": ticket, "timeout": 12]
-        let env = environment(argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"])
+        let env = environment(argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"],
+                              verifyArgv: ["/bin/echo", "verify", "{ticket}"])
         let request = try FloatJobHandoff.prepare(args, environment: env)
         let tool = FloatAPITool(name: "job_handoff", scope: "exec", mcp: true, description: "Start a handoff",
                                inputSchema: [:], isPrivate: false)
@@ -172,16 +239,23 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertTrue(summary.contains("엔진: alternate"))
         XCTAssertTrue(summary.contains("폴더: " + root))
         XCTAssertTrue(summary.contains("[\"/bin/echo\",\"run\",\"" + root + "\",\"--attach\",\"{ticket}\"]"))
-        XCTAssertTrue(summary.contains("티켓: " + String(ticket.prefix(400)) + " …"))
-        XCTAssertFalse(summary.contains("Last paragraph"))
+        XCTAssertTrue(summary.contains("검증 명령(argv): [\"/bin/echo\",\"verify\",\"{ticket}\"]"))
+        XCTAssertTrue(summary.contains("티켓: Review the change. " + String(repeating: "Read this. ", count: 50)
+                                       + " ⏎ Last paragraph"))
         XCTAssertNil(FloatAPIOwnerAsk.summary(app: app, tool: tool, args: args, handoff: request.approval, scrub: {
             $0.replacingOccurrences(of: "Last paragraph", with: "[REDACTED]")
         }))
         assertRefusal("alt_engine_approval_changed") {
             var approved = args
             approved["_approvedEngine"] = request.approval
-            _ = try FloatClientJobs().startHandoff(approved, caller: "api:12345678", environment: environment(argv: ["/bin/echo", "changed"]))
+            _ = try FloatClientJobs().startHandoff(approved, caller: "api:12345678", environment: environment(
+                argv: ["/bin/echo", "run", "{folder}", "--attach", "{ticket}"], verifyArgv: ["/bin/echo", "changed"]))
         }
+    }
+
+    func testOwnerAskRefusesOverlongTicket() {
+        let ticket = String(repeating: "a", count: FloatAPIOwnerAsk.shownLimit + 1)
+        XCTAssertEqual(FloatAPIOwnerAsk.cannotShow(tool: "job_handoff", args: ["ticket": ticket]), "ticket")
     }
 
     private var app: FloatAPIApp {

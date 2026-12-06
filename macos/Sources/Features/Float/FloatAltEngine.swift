@@ -12,6 +12,7 @@ enum FloatAltEngine {
         var enabled: Bool
         var attachArgv: [String]?
         var jobArgv: [String]?
+        var verifyArgv: [String]?
 
         var isValid: Bool {
             (1...40).contains(name.count) && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

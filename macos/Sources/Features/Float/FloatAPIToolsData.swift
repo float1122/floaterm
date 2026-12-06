@@ -1285,7 +1285,7 @@ enum FloatAPIToolsData {
     {
       "name": "job_handoff",
       "scope": "exec",
-      "description": "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job. Returns job_id; follow it with the existing job tools.",
+      "description": "[controller only] Write a ticket for an owner-confirmed alternate engine and start its headless job. If the engine has a verifier, run it after a successful job before reporting the final state. Returns job_id; follow it with the existing job tools.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1299,14 +1299,14 @@ enum FloatAPIToolsData {
           },
           "ticket": {
             "type": "string",
-            "description": "Ticket text, 1 to 65536 UTF-8 bytes."
+            "description": "Ticket text, 1 to 65536 UTF-8 bytes. Secrets and invisible control characters are refused. HTTP owner approval can show at most 1000 characters."
           },
           "timeout": {
             "type": "number",
             "exclusiveMinimum": 0,
             "maximum": 1800,
             "default": 300,
-            "description": "Deadline in seconds."
+            "description": "Deadline in seconds for the job command. A configured verifier has a separate 120-second deadline."
           }
         },
         "required": [

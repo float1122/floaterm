@@ -4,7 +4,6 @@ import Foundation
 
 enum FloatJobHandoff {
     static let ticketLimit = 65_536
-    static let previewLimit = 400
     private static let ticketDirectory = ".float-tickets"
 
     struct Environment: Sendable {
@@ -17,33 +16,42 @@ enum FloatJobHandoff {
         let engine: String
         let folder: String
         let argv: [String]
+        let verifyArgv: [String]?
         let ticket: String
         let timeout: TimeInterval
 
         var approval: Approval {
-            Approval(folder: folder, argv: FloatAltEngine.substituteArgv(argv, folder: folder))
+            Approval(folder: folder, argv: FloatAltEngine.substituteArgv(argv, folder: folder), verifyArgv: verifyArgv)
         }
     }
 
     struct Approval {
         let folder: String
         let argv: [String]
+        let verifyArgv: [String]?
 
         func matches(_ other: Approval) -> Bool {
             folder.utf8.elementsEqual(other.folder.utf8) && FloatJobHandoff.sameArgv(argv, other.argv)
+                && FloatJobHandoff.sameOptionalArgv(verifyArgv, other.verifyArgv)
         }
     }
 
     static func prepare(_ args: [String: Any], environment: Environment = .init()) throws -> Request {
         let name = args["engine"] as? String ?? ""
-        let argv = try confirmedArgv(name, environment: environment)
+        let engine = try confirmedEngine(name, environment: environment)
         guard let raw = args["folder"] as? String, !raw.utf8.contains(0),
               let absolute = FloatPaneOpenRules.absoluteFolder(raw, home: environment.home),
               let folder = ownedFolder(absolute) else {
             throw FloatClientJobs.InputError.invalid("invalid_folder")
         }
         guard let ticket = args["ticket"] as? String, !ticket.isEmpty,
-              ticket.utf8.count <= ticketLimit, !ticket.utf8.contains(0) else {
+              ticket.utf8.count <= ticketLimit else {
+            throw FloatClientJobs.InputError.invalid("invalid_ticket")
+        }
+        guard FloatRedact.redact(ticket) == ticket else {
+            throw FloatClientJobs.InputError.invalid("ticket_has_secret")
+        }
+        guard !FloatAPIOwnerAsk.hides(ticket) else {
             throw FloatClientJobs.InputError.invalid("invalid_ticket")
         }
         let number = args["timeout"] as? NSNumber
@@ -54,11 +62,13 @@ enum FloatJobHandoff {
                 throw FloatClientJobs.InputError.invalid("timeout must be > 0 and <= 1800")
             }
         }
-        _ = try renderArgv(argv, folder: folder)
-        return Request(engine: name, folder: folder, argv: argv, ticket: ticket, timeout: timeout)
+        _ = try renderArgv(engine.argv, folder: folder)
+        if let verifyArgv = engine.verifyArgv { _ = try renderArgv(verifyArgv, folder: folder) }
+        return Request(engine: name, folder: folder, argv: engine.argv, verifyArgv: engine.verifyArgv,
+                       ticket: ticket, timeout: timeout)
     }
 
-    static func confirmedArgv(_ name: String, environment: Environment) throws -> [String] {
+    static func confirmedEngine(_ name: String, environment: Environment) throws -> (argv: [String], verifyArgv: [String]?) {
         do {
             let engines = try environment.loadEngines()
             let matches = engines.filter { $0.enabled && $0.name.utf8.elementsEqual(name.utf8) }
@@ -69,7 +79,7 @@ enum FloatJobHandoff {
                 throw FloatClientJobs.InputError.invalid("engine_has_no_job")
             }
             try environment.confirmEngines(engines)
-            return argv
+            return (argv, engine.verifyArgv)
         } catch let error as FloatClientJobs.InputError {
             throw error
         } catch {
@@ -80,6 +90,11 @@ enum FloatJobHandoff {
 
     static func sameArgv(_ first: [String], _ second: [String]) -> Bool {
         first.count == second.count && zip(first, second).allSatisfy { $0.0.utf8.elementsEqual($0.1.utf8) }
+    }
+
+    static func sameOptionalArgv(_ first: [String]?, _ second: [String]?) -> Bool {
+        guard let first, let second else { return first == nil && second == nil }
+        return sameArgv(first, second)
     }
 
     static func renderArgv(_ argv: [String], folder: String, ticket: String? = nil) throws -> [String] {

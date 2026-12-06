@@ -424,6 +424,15 @@ final class FloatClientJobs: @unchecked Sendable {
         }
     }
 
+    static func verifyOutcome(_ exit: Int32?, warn: Bool) -> (state: State, warn: Bool, message: String?) {
+        switch exit {
+        case 0: (.succeeded, warn, nil)
+        case 1: (.succeeded, true, nil)
+        case 4: (.blocked_out, warn, nil)
+        default: (.failed, warn, "verify_failed")
+        }
+    }
+
     struct Snapshot {
         let id: String
         let client: String
@@ -493,7 +502,8 @@ final class FloatClientJobs: @unchecked Sendable {
         var sessionsRoot: URL?
         var memoryScheduled = false
         var log: FloatClientJobLog?
-        var handoff: (configuredArgv: [String], renderedArgv: [String], environment: FloatJobHandoff.Environment)?
+        var handoff: Handoff?
+        var verifyTimedOut = false
         /// The cwd a code job asked for, checked again right before it starts.
         var requestedCwd: String?
         init(client: String, cwd: String, prompt: String, timeout: TimeInterval, kind: String, promptSpeaker: String) {
@@ -503,6 +513,13 @@ final class FloatClientJobs: @unchecked Sendable {
             self.prompt = Data((kind == "browse" ? FloatClientJobs.browsePreamble + "\n" + prompt : prompt).utf8)
             self.timeout = timeout
         }
+    }
+
+    private struct Handoff {
+        let argv: [String]
+        let renderedArgv: [String]
+        let verifyArgv: [String]?
+        let environment: FloatJobHandoff.Environment
     }
 
     private let lock = NSLock()
@@ -684,7 +701,11 @@ final class FloatClientJobs: @unchecked Sendable {
                       kind: "handoff", promptSpeaker: Self.promptSpeaker(caller: caller))
         let ticket = FloatJobHandoff.ticketPath(folder: request.folder, id: job.result.id)
         let rendered = try FloatJobHandoff.renderArgv(request.argv, folder: request.folder, ticket: ticket)
-        job.handoff = (request.argv, rendered, environment)
+        if let verifyArgv = request.verifyArgv {
+            _ = try FloatJobHandoff.renderArgv(verifyArgv, folder: request.folder, ticket: ticket)
+        }
+        job.handoff = Handoff(argv: request.argv, renderedArgv: rendered, verifyArgv: request.verifyArgv,
+                              environment: environment)
         return try enqueue(job) {
             try FloatJobHandoff.writeTicket(job.prompt, folder: request.folder, id: job.result.id)
         }
@@ -701,7 +722,8 @@ final class FloatClientJobs: @unchecked Sendable {
             let client = job.result.kind == "handoff"
                 ? FloatClientJobLog.terminalSafe(FloatRedact.redact(FloatAltEngine.oneLine(job.result.client)))
                 : job.result.client
-            job.log = logDirectory.create(id: job.result.id, kind: job.result.kind, client: client)
+            job.log = logDirectory.create(id: job.result.id, kind: job.result.kind, client: client,
+                                         hasVerifier: job.handoff?.verifyArgv != nil)
             if job.log == nil { Self.logger.warning("Could not create client job log") }
         }
         jobs[job.result.id] = job
@@ -755,7 +777,11 @@ final class FloatClientJobs: @unchecked Sendable {
         job.result.endedAt = Date()
         job.prompt = Data()
         if !hasChild, job.handoff != nil { handoffEvent(job.result) }
-        guard let process = job.process, process.isRunning else { return }
+        if let process = job.process { terminateLocked(process, job: job) }
+    }
+
+    private func terminateLocked(_ process: Process, job: Job) {
+        guard process.isRunning else { return }
         process.terminate()
         DispatchQueue.global().asyncAfter(deadline: .now() + grace) { [self] in
             lock.lock(); defer { lock.unlock() }
@@ -830,14 +856,7 @@ final class FloatClientJobs: @unchecked Sendable {
         job.prompt = Data()
         if let handoff = job.handoff {
             do {
-                let argv = try FloatJobHandoff.confirmedArgv(job.result.client, environment: handoff.environment)
-                guard FloatJobHandoff.sameArgv(argv, handoff.configuredArgv) else {
-                    throw InputError.invalid("alt_engine_approval_changed")
-                }
-                guard let folder = FloatJobHandoff.ownedFolder(job.result.cwd),
-                      folder.utf8.elementsEqual(job.result.cwd.utf8) else {
-                    throw InputError.invalid("invalid_folder")
-                }
+                try validateHandoff(handoff, job: job)
             } catch {
                 job.result.message = (error as? InputError)?.localizedDescription ?? "alt_engine_invalid_config"
                 finishLocked(job, status: nil); lock.unlock(); return
@@ -851,8 +870,76 @@ final class FloatClientJobs: @unchecked Sendable {
         lock.unlock()
         DispatchQueue.global().asyncAfter(deadline: .now() + job.timeout) { [self] in
             lock.lock(); defer { lock.unlock() }
-            if job.process === process { stopLocked(job, state: .timed_out) }
+            if job.process === process, job.handoff?.verifyArgv == nil || process.isRunning {
+                stopLocked(job, state: .timed_out)
+            }
         }
+        drain(process, job: job, input: input, output: output, errors: errors, prompt: prompt)
+        lock.lock()
+        if isGemini { parseGeminiDocument(job) }
+        flushOutputLocked(job)
+        let status = process.terminationStatus
+        let exited = process.terminationReason == .exit
+        let outcome = Self.handoffOutcome(exited ? status : nil)
+        var verification: (state: State, warn: Bool, message: String?)?
+        if job.result.state == .running, outcome.state == .succeeded,
+           let handoff = job.handoff, let verifyArgv = handoff.verifyArgv {
+            let exit = verifyLocked(verifyArgv, handoff: handoff, job: job, after: process)
+            verification = Self.verifyOutcome(exit, warn: outcome.warn)
+        }
+        job.process = nil
+        finishLocked(job, status: status, exited: exited, verification: verification)
+        lock.unlock()
+    }
+
+    private func validateHandoff(_ handoff: Handoff, job: Job) throws {
+        let engine = try FloatJobHandoff.confirmedEngine(job.result.client, environment: handoff.environment)
+        guard FloatJobHandoff.sameArgv(engine.argv, handoff.argv),
+              FloatJobHandoff.sameOptionalArgv(engine.verifyArgv, handoff.verifyArgv) else {
+            throw InputError.invalid("alt_engine_approval_changed")
+        }
+        guard let folder = FloatJobHandoff.ownedFolder(job.result.cwd),
+              folder.utf8.elementsEqual(job.result.cwd.utf8) else {
+            throw InputError.invalid("invalid_folder")
+        }
+    }
+
+    /// Called with the lock held. Releases it while waiting for the verifier and its output.
+    private func verifyLocked(_ configured: [String], handoff: Handoff, job: Job, after primary: Process) -> Int32? {
+        let process = Process()
+        let output = Pipe(), errors = Pipe()
+        job.log?.beginVerification()
+        do {
+            try validateHandoff(handoff, job: job)
+            let ticket = FloatJobHandoff.ticketPath(folder: job.result.cwd, id: job.result.id)
+            let argv = try FloatJobHandoff.renderArgv(configured, folder: job.result.cwd, ticket: ticket)
+            process.executableURL = URL(fileURLWithPath: argv[0])
+            process.arguments = Array(argv.dropFirst())
+            process.currentDirectoryURL = primary.currentDirectoryURL
+            process.environment = primary.environment
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = errors
+            try launcher(process)
+        } catch {
+            return nil
+        }
+        job.process = process
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120) { [self] in
+            lock.lock(); defer { lock.unlock() }
+            guard job.process === process, job.result.state == .running, process.isRunning else { return }
+            job.verifyTimedOut = true
+            terminateLocked(process, job: job)
+        }
+        lock.unlock()
+        drain(process, job: job, input: nil, output: output, errors: errors, isVerification: true)
+        lock.lock()
+        flushOutputLocked(job, isVerification: true)
+        return !job.verifyTimedOut && process.terminationReason == .exit ? process.terminationStatus : nil
+    }
+
+    private func drain(_ process: Process, job: Job, input: Pipe?, output: Pipe, errors: Pipe,
+                       prompt: Data = Data(), isVerification: Bool = false) {
         let readers = DispatchGroup()
         for (pipe, isError) in [(output, false), (errors, true)] {
             readers.enter()
@@ -880,7 +967,7 @@ final class FloatClientJobs: @unchecked Sendable {
                     if count > 0 {
                         if exited { postExitBytes += count }
                         lock.lock()
-                        consume(Data(bytes.prefix(count)), job: job, isError: isError)
+                        consume(Data(bytes.prefix(count)), job: job, isError: isError, isVerification: isVerification)
                         lock.unlock()
                     } else if count == 0 { break }
                     else if errno == EAGAIN || errno == EINTR {
@@ -894,35 +981,39 @@ final class FloatClientJobs: @unchecked Sendable {
             }
         }
         // A pipe writer may block on large prompts; keep cancellation and draining independent.
-        DispatchQueue.global(qos: .utility).async {
-            try? input.fileHandleForWriting.write(contentsOf: prompt)
-            try? input.fileHandleForWriting.close()
+        if let input {
+            DispatchQueue.global(qos: .utility).async {
+                try? input.fileHandleForWriting.write(contentsOf: prompt)
+                try? input.fileHandleForWriting.close()
+            }
         }
         process.waitUntilExit()
         readers.wait()
-        lock.lock()
-        if isGemini {
-            parseGeminiDocument(job)
+    }
+
+    private func flushOutputLocked(_ job: Job, isVerification: Bool = false) {
+        if !job.pending.isEmpty, !job.discardingLine {
+            collectLine(job.pending, job: job, isError: false, isVerification: isVerification)
         }
-        if !job.pending.isEmpty, !job.discardingLine { collectLine(job.pending, job: job, isError: false) }
         if !job.errorPending.isEmpty, !job.discardingErrorLine {
-            collectLine(job.errorPending, job: job, isError: true)
+            collectLine(job.errorPending, job: job, isError: true, isVerification: isVerification)
         }
         job.pending = Data()
         job.errorPending = Data()
-        job.process = nil
-        finishLocked(job, status: process.terminationStatus, exited: process.terminationReason == .exit)
-        lock.unlock()
+        job.discardingLine = false
+        job.discardingErrorLine = false
     }
 
-    private func finishLocked(_ job: Job, status: Int32?, exited: Bool = true) {
+    private func finishLocked(_ job: Job, status: Int32?, exited: Bool = true,
+                              verification: (state: State, warn: Bool, message: String?)? = nil) {
         job.result.exitStatus = status
         job.result.stdout = bounded(String(decoding: job.output, as: UTF8.self))
         job.result.stderr = bounded(String(decoding: job.errors, as: UTF8.self))
         if job.result.state == .running, job.handoff != nil {
             let outcome = Self.handoffOutcome(exited ? status : nil)
-            job.result.state = outcome.state
-            job.result.warn = outcome.warn
+            job.result.state = verification?.state ?? outcome.state
+            job.result.warn = verification?.warn ?? outcome.warn
+            if let message = verification?.message { job.result.message = message }
             job.result.endedAt = Date()
         } else if job.result.state == .running {
             let refusal = job.blockedMessage ?? refusalMessage(job.result.stderr)
@@ -999,7 +1090,7 @@ final class FloatClientJobs: @unchecked Sendable {
         return value
     }
 
-    private func consume(_ data: Data, job: Job, isError: Bool) {
+    private func consume(_ data: Data, job: Job, isError: Bool, isVerification: Bool) {
         let isGemini = job.handoff == nil && job.result.client == "gemini"
         if isGemini, !isError {
             if !job.geminiOverflow, job.geminiJSON.count + data.count <= cap { job.geminiJSON.append(data) }
@@ -1017,7 +1108,9 @@ final class FloatClientJobs: @unchecked Sendable {
         if isError { job.errorPending = Data() } else { job.pending = Data() }
         for byte in data {
             if byte == 10 {
-                if !discarding, !pending.isEmpty { collectLine(pending, job: job, isError: isError) }
+                if !discarding, !pending.isEmpty {
+                    collectLine(pending, job: job, isError: isError, isVerification: isVerification)
+                }
                 pending.removeAll(keepingCapacity: true)
                 discarding = false
             } else if !discarding {
@@ -1044,10 +1137,10 @@ final class FloatClientJobs: @unchecked Sendable {
         else { job.pending = pending; job.discardingLine = discarding }
     }
 
-    private func collectLine(_ data: Data, job: Job, isError: Bool) {
+    private func collectLine(_ data: Data, job: Job, isError: Bool, isVerification: Bool) {
         let text = String(decoding: data, as: UTF8.self)
         if job.handoff != nil {
-            if !isError, job.result.client == "codex" { parse(data, job: job) }
+            if !isVerification, !isError, job.result.client == "codex" { parse(data, job: job) }
             appendSafe(text, job: job, isError: isError)
             return
         }
@@ -1230,12 +1323,14 @@ final class FloatClientJobLog {
             self.keep = keep
         }
 
-        func create(id: String, kind: String, client: String) -> FloatClientJobLog? {
+        func create(id: String, kind: String, client: String, hasVerifier: Bool = false) -> FloatClientJobLog? {
             guard FloatClientJobLog.validID(id) else { return nil }
             let started = ISO8601DateFormatter().string(from: Date())
             let header = "# job \(id) kind=\(kind) client=\(client) started \(started)\n"
             let footer = "# job \(id) timed_out exit=-2147483648\n"
-            guard cap >= header.utf8.count + footer.utf8.count + FloatClientJobLog.marker.count else { return nil }
+            let reserve = footer.utf8.count + FloatClientJobLog.marker.count
+                + (hasVerifier ? FloatClientJobLog.verifyMarker.count : 0)
+            guard cap >= header.utf8.count + reserve else { return nil }
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             } catch { return nil }
@@ -1252,7 +1347,7 @@ final class FloatClientJobLog {
                 return nil
             }
             let log = FloatClientJobLog(id: id, handle: FileHandle(fileDescriptor: fd, closeOnDealloc: true),
-                                        budget: cap - footer.utf8.count - FloatClientJobLog.marker.count)
+                                        budget: cap - reserve)
             log.write(Data(header.utf8))
             prune(in: directory)
             return log
@@ -1299,8 +1394,9 @@ final class FloatClientJobLog {
     }
 
     private static let marker = Data("# log truncated\n".utf8)
+    private static let verifyMarker = Data("# verify\n".utf8)
     private let id: String
-    private let budget: Int
+    private var budget: Int
     private var handle: FileHandle?
     private var bytes = 0
     private var truncated = false
@@ -1320,6 +1416,11 @@ final class FloatClientJobLog {
             truncated = true
             write(Self.marker)
         }
+    }
+
+    func beginVerification() {
+        budget += Self.verifyMarker.count
+        write(Self.verifyMarker)
     }
 
     func finish(outcome: FloatClientJobs.State, exit: Int32?) {
