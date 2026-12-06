@@ -196,7 +196,7 @@ enum FloatRemoteTools {
             replies += batch.items
             guard let host = config.host(named: fetch.host) else { continue }
             for item in batch.items {
-                switch closeTodo(item, host: host, store: store, live: live, now: now, recorder: recorder) {
+                switch closeTodo(item, host: host, scrub: scrub, store: store, live: live, now: now, recorder: recorder) {
                 case .done(let id)?: done.append(id)
                 case .refused(let id)?: refused.append(id)
                 case nil: break
@@ -215,7 +215,7 @@ enum FloatRemoteTools {
     }
 
     /// Handles a done line ("완료: <role>·…·todo <id8>") from a role on this host for a matching open to-do.
-    private static func closeTodo(_ item: [String: Any], host: FloatRemoteHost, store: FloatTodoStore,
+    private static func closeTodo(_ item: [String: Any], host: FloatRemoteHost, scrub: (String) -> String, store: FloatTodoStore,
                                   live: [FloatLiveSession], now: Date, recorder: FloatTodoTools.Recorder) -> CloseTodoOutcome? {
         guard item["invalid"] == nil, let msg = item["msg"] as? String,
               let mark = FloatRemoteRelay.doneMark(in: msg),
@@ -235,8 +235,10 @@ enum FloatRemoteTools {
         }
         guard store.replace(next) else { return nil }
         FloatTodoTools.recordEvents(old: current, new: next, by: .controller, live: live, now: now, recorder: recorder)
-        if FloatTodoRules.isFixClass(current.title) || FloatTodoRules.isFixClass(current.detail) {
-            fields["evidence"] = FloatTodoRules.doneGateEvidence(note: gateNote).map { String($0.prefix(200)) }
+        if (FloatTodoRules.isFixClass(current.title) || FloatTodoRules.isFixClass(current.detail)),
+           let evidence = FloatTodoRules.doneGateEvidence(note: gateNote) {
+            fields["evidence"] = FloatTodoRules.doneGateEventEvidence(evidence.value, scrub: scrub)
+            fields["evidenceSource"] = gateNote[..<evidence.start].utf8.count < msg.utf8.count ? "msg" : "note"
         }
         recorder("remote_todo_done", FloatController.paneID ?? "", fields, now)
         return .done(current.id)

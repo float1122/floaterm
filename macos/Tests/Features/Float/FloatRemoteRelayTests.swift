@@ -282,7 +282,84 @@ struct FloatRemoteRelayTests {
         #expect(store.archivedTodo(id: todo.id)?.status == .done)
         let event = try #require(events.first { $0.type == "remote_todo_done" })
         #expect(event.fields as? [String: String] == ["host": "studio", "role": "builder", "id": todo.id,
-                                                      "evidence": "tests/test_x.py"])
+                                                      "evidence": "tests/test_x.py", "evidenceSource": "msg"])
+    }
+
+    private func doneReplyEvent(evidence: String, note: String = "", scrub: (String) -> String = { $0 }) throws -> [String: String] {
+        let store = FloatTodoStore(file: tempTodos())
+        let todo = FloatTodoRules.make(title: "Fix login", assignee: .controller, source: nil, by: .controller, now: now)
+        let noted = FloatTodoRules.setNote(todo, to: note, by: .controller, now: now)
+        try #require(store.add(noted))
+
+        let msg = "완료: builder·\(evidence)·todo \(todo.id.prefix(8))"
+        let line = try JSONSerialization.data(withJSONObject: ["from": "builder", "msg": msg])
+        let output = "1\n\(String(decoding: line, as: UTF8.self))\n"
+        let fetches = [FloatRemoteTools.HostFetch(host: "studio", skip: 0, output: output, error: nil)]
+        var event: [String: String]?
+        _ = FloatRemoteTools.finishReplies(fetches, config: config, scrub: scrub, store: store, live: [], now: now) {
+            type, _, fields, _ in
+            if type == "remote_todo_done" { event = fields as? [String: String] }
+        }
+        return try #require(event)
+    }
+
+    @Test(arguments: [
+        ("/abs/x/tests/test_x.py", "tests/test_x.py"),
+        ("~/private/tests/a.py", "tests/a.py"),
+        ("https://private.example/tests/a.py", "tests/a.py"),
+        ("https://tests/a.py", "a.py"),
+        ("https://tests.py", "path"),
+        (#"\\specs\project\LoginTests.swift"#, "LoginTests.swift"),
+        ("user@private-host/tests/a.py", "tests/a.py"),
+        ("/abs/tests/project/SPECS/a\u{202E}\u{0000}\u{001B}.py", "SPECS/a.py"),
+        ("/abs/x/test_a.py", "test_a.py"),
+        ("tests/a@b.py", "path"),
+        ("tests/a%2fb.py", "path"),
+        ("tests/a%2Fb.py", "path"),
+    ])
+    func doneReplyEvidenceDropsAbsolutePathAndHost(raw: String, expected: String) throws {
+        let event = try doneReplyEvent(evidence: raw, note: "tests/from_note.py")
+        #expect(event["evidence"] == expected)
+        #expect(event["evidenceSource"] == "msg")
+    }
+
+    @Test func doneReplyEvidenceCapKeepsFileNameAndBytes() throws {
+        let giantCharacter = "e" + String(repeating: "\u{0301}", count: 5_000)
+        let boundaryFilename = String(repeating: "é", count: 195) + "a.py"
+        let cases = [
+            (String(repeating: "é", count: 300) + "/tests/a.py", "tests/a.py"),
+            (giantCharacter + "/tests/a.py", "tests/a.py"),
+            ("tests/" + String(repeating: "é", count: 300) + "a.py", String(repeating: "é", count: 196) + "a.py"),
+            ("tests/" + String(repeating: "😀", count: 200) + "a.py", String(repeating: "😀", count: 127) + "a.py"),
+            ("tests/" + giantCharacter + "a.py", "a.py"),
+            ("tests/" + giantCharacter + "/a.py", "a.py"),
+            ("tests/" + boundaryFilename, boundaryFilename),
+        ]
+        for (raw, expected) in cases {
+            let event = try doneReplyEvent(evidence: raw)
+            let evidence = try #require(event["evidence"])
+            #expect(evidence == expected)
+            #expect(evidence.count <= 200)
+            #expect(evidence.utf8.count <= 512)
+        }
+    }
+
+    @Test func doneReplyEvidenceScrubsSecretsInStoredNote() throws {
+        let event = try doneReplyEvent(evidence: "", note: "tests/private-value/a.py") {
+            $0.replacingOccurrences(of: "private-value", with: "•••")
+        }
+        #expect(event["evidence"] == "path")
+        #expect(event["evidenceSource"] == "note")
+    }
+
+    @Test func doneReplyEvidenceSourceFollowsTheCombinedGate() throws {
+        let fromNote = try doneReplyEvent(evidence: "no-test: manual verification only", note: "tests/a.py")
+        #expect(fromNote["evidence"] == "tests/a.py")
+        #expect(fromNote["evidenceSource"] == "note")
+
+        let noteException = try doneReplyEvent(evidence: "", note: "no-test: manual verification only")
+        #expect(noteException["evidence"] == "no-test")
+        #expect(noteException["evidenceSource"] == "note")
     }
 
     @Test func doneReplyRecordsNoTestEvidenceOnlyForFixTodos() throws {
@@ -307,9 +384,11 @@ struct FloatRemoteRelayTests {
         let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
         #expect(object["todosDone"] as? [String] == [fix.id, docs.id])
         let fixEvent = try #require(doneEvents.first { $0["id"] as? String == fix.id })
-        #expect(fixEvent as? [String: String] == ["host": "studio", "role": "builder", "id": fix.id, "evidence": "no-test"])
+        #expect(fixEvent as? [String: String] == ["host": "studio", "role": "builder", "id": fix.id,
+                                                "evidence": "no-test", "evidenceSource": "msg"])
         let docsEvent = try #require(doneEvents.first { $0["id"] as? String == docs.id })
         #expect(docsEvent["evidence"] == nil)
+        #expect(docsEvent["evidenceSource"] == nil)
     }
 
     @Test func fixDoneReplyAcceptsTestEvidenceFromStoredNote() throws {
@@ -320,13 +399,17 @@ struct FloatRemoteRelayTests {
         #expect(store.add(noted))
         let output = "1\n{\"from\":\"builder\",\"msg\":\"완료: builder·login·todo 1a2b3c4d\"}\n"
         let fetches = [FloatRemoteTools.HostFetch(host: "studio", skip: 0, output: output, error: nil)]
-        let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now,
-                                                  recorder: { _, _, _, _ in })
+        var evidenceSource: String?
+        let body = FloatRemoteTools.finishReplies(fetches, config: config, scrub: { $0 }, store: store, live: [], now: now) {
+            type, _, fields, _ in
+            if type == "remote_todo_done" { evidenceSource = fields["evidenceSource"] as? String }
+        }
         let object = try #require(try JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
         #expect(object["todosDone"] as? [String] == [todo.id])
         #expect(object["todosRefused"] as? [String] == [])
         #expect(store.archivedTodo(id: todo.id)?.status == .done)
         #expect(store.archivedTodo(id: todo.id)?.note == "tests/test_x.py")
+        #expect(evidenceSource == "note")
     }
 
     @Test func doneFromARoleOfAnotherHostIsIgnored() throws {

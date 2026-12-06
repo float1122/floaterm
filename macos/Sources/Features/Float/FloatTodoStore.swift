@@ -294,21 +294,58 @@ enum FloatTodoRules {
             """
     }
 
-    static func doneGateEvidence(note: String) -> String? {
+    static func doneGateEvidence(note: String) -> (value: String, start: String.Index)? {
         let sourceExtensions = "swift|py|ts|tsx|js|jsx|mjs|go|rs|kt|java|dart|rb|sh"
         let testPath = #"(?i)(?:(?:^|[/\\_.-])(?:tests?|specs?)(?:[/\\_.-].*)?\.(?:\#(sourceExtensions))|(?-i:Tests?)\.swift)\z"#
         let separators = #"`"'“”‘’()[]{}<>,;:·"#
         let tokens = note.split(whereSeparator: { $0.isWhitespace || separators.contains($0) })
         if let token = tokens.first(where: { $0.range(of: testPath, options: .regularExpression) != nil }) {
-            return String(token)
+            return (String(token), token.startIndex)
         }
 
         let exceptionFlag = #"(?<![\w-])no-test:"#
         if let flag = note.range(of: exceptionFlag, options: .regularExpression),
            note[flag.upperBound...].filter({ !$0.isWhitespace }).count >= 8 {
-            return "no-test"
+            return ("no-test", flag.lowerBound)
         }
         return nil
+    }
+
+    /// Keeps only the path portion safe to include in a remote completion event.
+    static func doneGateEventEvidence(_ evidence: String, scrub: (String) -> String) -> String {
+        if evidence == "no-test" { return evidence }
+
+        let scalars = evidence.unicodeScalars.filter {
+            $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
+        }
+        // The gate splits URLs at the colon, leaving the authority before the path.
+        let hasAuthority = scalars.starts(with: "//".unicodeScalars) || scalars.starts(with: "\\\\".unicodeScalars)
+        let segments = scalars.split { $0 == "/" || $0 == "\\" }.dropFirst(hasAuthority ? 1 : 0)
+        guard let filename = segments.last else { return "path" }
+        let testDirectories = ["test", "tests", "spec", "specs"]
+        let directory = segments.last { testDirectories.contains(String($0).lowercased()) }
+        let path = directory.map { String(scalars[$0.startIndex...]) } ?? String(filename)
+        let pathPrefixes: Set<Unicode.Scalar> = ["/", "\\", "~"]
+
+        guard let first = path.unicodeScalars.first, !pathPrefixes.contains(first),
+              !path.unicodeScalars.contains("@"),
+              path.range(of: "%2F", options: [.caseInsensitive, .literal]) == nil,
+              path.range(of: "://", options: .literal) == nil,
+              scrub(path) == path else { return "path" }
+
+        var start = path.endIndex
+        var bytesLeft = 512
+        for _ in 0..<200 {
+            guard start > path.startIndex else { break }
+            let previous = path.index(before: start)
+            let bytes = path[previous..<start].utf8.count
+            guard bytes <= bytesLeft else { break }
+            bytesLeft -= bytes
+            start = previous
+        }
+        // A cap that lands on a separator should still keep the filename.
+        let suffix = path[start...].drop { $0.unicodeScalars.first.map(pathPrefixes.contains) == true }
+        return suffix.isEmpty ? "path" : String(suffix)
     }
 
     /// Trimmed title, or nil when empty or too long.
