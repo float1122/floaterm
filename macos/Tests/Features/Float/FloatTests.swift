@@ -234,6 +234,52 @@ struct FloatClaudeBridgeScriptTests {
         home.appendingPathComponent("Library/Application Support/FloatTerm/usage/\(id).json")
     }
 
+    private func permissions(of url: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+    }
+
+    @Test func tightensExistingUsageDirectoryPermissions() throws {
+        let directory = temporaryURL("usage")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o755])
+        try #require(permissions(of: directory) == 0o755)
+
+        try FloatClaudeBridge.prepareUsageDirectory(at: directory)
+
+        #expect(try permissions(of: directory) == 0o700)
+    }
+
+    @Test func createsMissingUsageDirectoryWithPrivatePermissions() throws {
+        let directory = temporaryURL("usage")
+        try #require(!FileManager.default.fileExists(atPath: directory.path))
+
+        try FloatClaudeBridge.prepareUsageDirectory(at: directory)
+
+        #expect(try permissions(of: directory) == 0o700)
+    }
+
+    @Test func refusesSymlinkedUsageDirectoryWithoutChangingTargetPermissions() throws {
+        let directory = temporaryURL("usage")
+        let target = directory.deletingLastPathComponent().appendingPathComponent("target", isDirectory: true)
+        let files = FileManager.default
+        try files.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        try #require(permissions(of: target) == 0o755)
+        try files.createSymbolicLink(at: directory, withDestinationURL: target)
+
+        #expect(throws: CocoaError(.fileWriteNoPermission)) {
+            try FloatClaudeBridge.prepareUsageDirectory(at: directory)
+        }
+        #expect(try permissions(of: target) == 0o755)
+    }
+
+    @Test func hookScopesPrivateUmaskToStateWrite() throws {
+        let line = try #require(FloatClaudeBridge.hookScript.split(separator: "\n").first {
+            $0.contains(#"> "$dir/$id.state.tmp""#)
+        })
+        #expect(line.hasPrefix("( umask 077; printf "))
+        #expect(line.hasSuffix(#"> "$dir/$id.state.tmp" ) && mv -f "$dir/$id.state.tmp" "$dir/$id.state""#))
+    }
+
     @Test func writesPayloadPerPane() throws {
         let home = try makeHome()
         _ = try run(home: home, paneID: "ABC-123", input: #"{"x":1}"#)

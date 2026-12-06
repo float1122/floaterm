@@ -72,7 +72,7 @@ enum FloatPreNotice {
         let seq = Int(now.timeIntervalSince1970)
         var typed = false
         do {
-            try FileManager.default.createDirectory(at: usageDirectory, withIntermediateDirectories: true)
+            try FloatClaudeBridge.prepareUsageDirectory(at: usageDirectory)
             try Data((Array(keys.suffix(keptKeys - 1)) + [key]).joined(separator: "\n").utf8).write(to: keysURL, options: .atomic)
             // An idle pane hears it now; the hook then skips the same notice (seen).
             if typeIfIdle, FloatControllerTools.surface(paneID) != nil, FloatControllerTools.liveNudgeRefusal(paneID: paneID) == nil {

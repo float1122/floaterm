@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OSLog
 
@@ -263,17 +264,33 @@ enum FloatClaudeBridge {
       # For StopFailure the message is the error code (e.g. authentication_failed).
       msg=$(printf '%s' "$input" | tr '\\n' ' ' | sed -n 's/.*"error" *: *"\\([a-z_]*\\)".*/\\1/p' | cut -c1-80)
     fi
-    printf '%s %s %s\\n%s\\n' "$state" "$(date +%s)" "$ev" "$msg" > "$dir/$id.state.tmp" && mv -f "$dir/$id.state.tmp" "$dir/$id.state"
+    ( umask 077; printf '%s %s %s\\n%s\\n' "$state" "$(date +%s)" "$ev" "$msg" > "$dir/$id.state.tmp" ) && mv -f "$dir/$id.state.tmp" "$dir/$id.state"
     exit 0
 
     """
+
+    static func prepareUsageDirectory(at directory: URL) throws {
+        let path = directory.path
+        var info = stat()
+        if lstat(path, &info) == -1 && errno == ENOENT {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if (info.st_mode & 0o7777) != 0o700,
+           fchmodat(AT_FDCWD, path, 0o700, AT_SYMLINK_NOFOLLOW) == -1 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
 
     /// - Parameter extraHooks: applied to the hooks after ours, in the same single write (onboarding adds the
     ///   memory hooks here, so settings.json is either fully updated or left as it was).
     static func install(at location: Location = .live,
                         extraHooks: ([String: Any]) -> [String: Any] = { $0 }) throws {
         try FileManager.default.createDirectory(at: location.supportDirectory, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: location.usageDirectory, withIntermediateDirectories: true)
+        try prepareUsageDirectory(at: location.usageDirectory)
         try writeExecutable(script, to: location.scriptURL)
         try writeExecutable(hookScript, to: location.hookScriptURL)
 

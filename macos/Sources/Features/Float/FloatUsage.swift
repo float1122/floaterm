@@ -213,7 +213,12 @@ final class FloatUsageMonitor: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            try FloatClaudeBridge.prepareUsageDirectory(at: directory)
+        } catch {
+            Self.logger.error("usage directory preparation failed: \(error.localizedDescription, privacy: .public)")
+            return
+        }
         queue.async { [weak self] in self?.pruneStaleFiles() }
         scheduleRefresh()
         startWatching()
