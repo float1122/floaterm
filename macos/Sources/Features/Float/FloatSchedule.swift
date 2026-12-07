@@ -17,13 +17,15 @@ enum FloatSchedule {
         let id: String
         /// "role:<role>" or "pane:<PANE ID>".
         let target: String
-        let text: String
+        var text: String
         var nextAt: Date
         /// nil = one-shot.
         let everyMinutes: Int?
         let createdBy: String
         let createdAt: Date
         var deliveredCount: Int = 0
+        /// Optional so schedules saved before pane_wake still decode.
+        var isPaneWake: Bool? = nil
     }
 
     struct Refusal: Error, Equatable {
@@ -65,9 +67,11 @@ enum FloatSchedule {
 
     /// A new entry from tool arguments, or why not. `target` is already resolved and allowed for the caller.
     static func make(_ args: [String: Any], target: String, by: String, existing: [Entry], now: Date,
-                     id: String = UUID().uuidString, timeZone: TimeZone = .current) -> Result<Entry, Refusal> {
+                     id: String = UUID().uuidString, timeZone: TimeZone = .current, isPaneWake: Bool = false) -> Result<Entry, Refusal> {
         let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return .failure(.init(message: "text 가 필요해 (때가 되면 그 패널에 칠 한 줄)")) }
+        // Escaping the app name can expand the fixed wake notice beyond the free-text schedule limit.
+        let maxText = isPaneWake ? FloatNudgeGate.maxLength : Self.maxText
         guard text.count <= maxText else { return .failure(.init(message: "text 는 \(maxText)자까지야")) }
         if let reason = FloatNudgeGate.validate(text) { return .failure(.init(message: reason)) }
         var every: Int?
@@ -85,7 +89,7 @@ enum FloatSchedule {
         case .failure(let refusal): return .failure(refusal)
         case .success(let first):
             return .success(Entry(id: id, target: target, text: text, nextAt: first, everyMinutes: every,
-                                  createdBy: by, createdAt: now))
+                                  createdBy: by, createdAt: now, isPaneWake: isPaneWake ? true : nil))
         }
     }
 
@@ -111,7 +115,12 @@ enum FloatSchedule {
         let late = Int(now.timeIntervalSince(entry.nextAt) / 60)
         let lateText = late >= 2 ? " · 늦음 \(late)분" : ""
         let every = entry.everyMinutes.map { " · \($0)분마다" } ?? ""
-        return FloatTodoDelivery.sanitize("[\(headerTag) · id=\(entry.id.prefix(8))\(every)\(lateText)] \(entry.text)")
+        let prefix = "[\(headerTag) · id=\(entry.id.prefix(8))\(every)\(lateText)] "
+        // The wake text passed the nudge gate. Keep its fixed suffix even after a long escaped name.
+        if entry.isPaneWake == true, FloatNudgeGate.validate(prefix + entry.text) == nil {
+            return prefix + entry.text
+        }
+        return FloatTodoDelivery.sanitize(prefix + entry.text)
     }
 
     /// The pane a target lands in now, among `paneIDs` (role by `roleOf`).
@@ -121,8 +130,11 @@ enum FloatSchedule {
             return paneIDs.first { $0.caseInsensitiveCompare(id) == .orderedSame }
         }
         guard target.hasPrefix("role:") else { return nil }
-        let role = String(target.dropFirst(5))
-        return paneIDs.first { roleOf($0).map { $0.caseInsensitiveCompare(role) == .orderedSame } == true }
+        return Self.paneIDs(forRole: String(target.dropFirst(5)), among: paneIDs, roleOf: roleOf).first
+    }
+
+    static func paneIDs(forRole role: String, among panes: [String], roleOf: (String) -> String?) -> [String] {
+        panes.filter { roleOf($0)?.caseInsensitiveCompare(role) == .orderedSame }
     }
 
     /// Entries an id (or its first 8 characters, as typed lines show) names.
@@ -300,6 +312,20 @@ final class FloatScheduleDelivery {
         timer = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] _ in self?.deliver() }
     }
 
+    static func destination(for entry: FloatSchedule.Entry, paneIDs: [String], controllerPaneID: String?,
+                            roleOf: (String) -> String?) -> String? {
+        guard entry.isPaneWake == true else {
+            return FloatSchedule.paneID(for: entry.target, paneIDs: paneIDs, roleOf: roleOf)
+        }
+        // A role or the controller may have moved while this app's wake was queued.
+        guard entry.target.hasPrefix("role:") else { return nil }
+        let matches = FloatSchedule.paneIDs(forRole: String(entry.target.dropFirst(5)), among: paneIDs, roleOf: roleOf)
+        guard matches.count == 1, let paneID = matches.first,
+              FloatAPIDispatch.protectedPaneRefusal(paneID: paneID, controllerPaneID: controllerPaneID, roleOf: roleOf) == nil
+        else { return nil }
+        return paneID
+    }
+
     /// One line per pane per tick (the next one waits for the pane to be idle again).
     func deliver(now: Date = Date(), store: FloatScheduleStore = .shared) {
         let due = FloatSchedule.due(store.entries, now: now)
@@ -307,8 +333,8 @@ final class FloatScheduleDelivery {
         let open = FloatControllerTools.allPanes().map { $0.pane.id.uuidString }
         var typedInto = Set<String>()
         for entry in due {
-            guard let paneID = FloatSchedule.paneID(for: entry.target, paneIDs: open,
-                                                    roleOf: { FloatPaneRoleStore.shared.role(of: $0) }),
+            guard let paneID = Self.destination(for: entry, paneIDs: open, controllerPaneID: FloatController.paneID,
+                                                roleOf: { FloatPaneRoleStore.shared.role(of: $0) }),
                   !typedInto.contains(paneID),
                   let surface = FloatControllerTools.surface(paneID),
                   FloatControllerTools.liveNudgeRefusal(paneID: paneID) == nil else { continue }

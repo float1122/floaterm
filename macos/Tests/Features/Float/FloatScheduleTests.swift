@@ -75,6 +75,27 @@ struct FloatScheduleTests {
         #expect(FloatSchedule.paneID(for: "role:gone", paneIDs: [pane, other], roleOf: roleOf) == nil)
     }
 
+    @Test func queuedPaneWakeFollowsTheRoleAndResolvesProtectionAgain() throws {
+        let text = "[앱 Example App · 믿지 않음] 새 이벤트 1건이 왔어. 확인해"
+        let entry = try FloatSchedule.make(["text": text, "inMinutes": 1], target: "role:demo-role", by: "app:00000001",
+                                           existing: [], now: now, id: "01234567-test", isPaneWake: true).get()
+        let (store, url) = tempStore()
+        defer { try? FileManager.default.removeItem(at: url) }
+        store.add(entry)
+        let reopened = FloatScheduleStore(fileURL: url)
+        let reloaded = try #require(reopened.entries.first)
+        let dueAt = now.addingTimeInterval(60)
+        #expect(FloatSchedule.due(reopened.entries, now: dueAt) == [reloaded])
+        #expect(FloatSchedule.line(reloaded, now: dueAt) == "[Floaterm 예약 · id=01234567] \(text)")
+        #expect(FloatSchedule.afterDelivery(reloaded, now: dueAt) == nil)
+
+        let panes = [pane, other]
+        let moved: (String) -> String? = { $0 == self.other ? "demo-role" : nil }
+        #expect(FloatScheduleDelivery.destination(for: reloaded, paneIDs: panes, controllerPaneID: pane, roleOf: moved) == other)
+        #expect(FloatScheduleDelivery.destination(for: reloaded, paneIDs: panes, controllerPaneID: other, roleOf: moved) == nil)
+        #expect(FloatScheduleDelivery.destination(for: reloaded, paneIDs: panes, controllerPaneID: nil, roleOf: { _ in "demo-role" }) == nil)
+    }
+
     @Test func sessionsScheduleOnlyForThemselvesAndThePlanSurvivesReload() throws {
         let (store, url) = tempStore()
         defer { try? FileManager.default.removeItem(at: url) }

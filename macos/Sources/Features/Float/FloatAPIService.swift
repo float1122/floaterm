@@ -435,8 +435,20 @@ final class FloatAPIService {
         }
     }
 
-    /// Preserve app-owned job metadata after the usual masking of tool output.
+    /// Preserve generated job and schedule identifiers after masking tool output.
     static func toolText(_ text: String, tool: String, scrub: (String) -> String) -> String {
+        if tool == "pane_wake",
+           let original = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+           let id = (original["schedule"] as? [String: Any])?["id"] as? String, UUID(uuidString: id) != nil,
+           var cleaned = scrubbed(original, scrub: scrub) as? [String: Any],
+           var schedule = cleaned["schedule"] as? [String: Any] {
+            // The schedule ID is generated here. The app name and tag still pass through the secret scrub.
+            schedule["id"] = id
+            cleaned["schedule"] = schedule
+            if let data = try? JSONSerialization.data(withJSONObject: cleaned, options: [.sortedKeys]) {
+                return String(decoding: data, as: UTF8.self)
+            }
+        }
         if tool == "client_exec_status" {
             guard var row = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return "{}" }
             if let log = row["log"] as? String { row["log"] = (log as NSString).lastPathComponent }

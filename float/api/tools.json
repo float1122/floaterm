@@ -32,6 +32,11 @@
       "label": "패널 열기·닫기·되살리기·역할·프리셋 실행"
     },
     {
+      "name": "pane:wake",
+      "danger": false,
+      "label": "패널 깨우기 (정해진 문구만)"
+    },
+    {
       "name": "exec",
       "danger": true,
       "label": "Codex·Gemini 작업 실행"
@@ -1103,6 +1108,37 @@
         },
         "required": [
           "id"
+        ]
+      }
+    },
+    {
+      "name": "pane_wake",
+      "scope": "pane:wake",
+      "mcp": false,
+      "description": "Queue a fixed one-shot notice for an existing pane role, delivered when idle. The controller and assistant panes are refused. A pending wake from the same app for the same role is updated in place.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "Role name of exactly one existing pane"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9999,
+            "description": "Number of new events"
+          },
+          "tag": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,40}$",
+            "description": "Optional short event tag"
+          }
+        },
+        "required": [
+          "target",
+          "count"
         ]
       }
     },

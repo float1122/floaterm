@@ -1,8 +1,8 @@
 # Floaterm local API
 
 Other programs on the same Mac can call Floaterm over HTTP: read panes, events and to-dos, add to-dos,
-post to the phone chat, and (with the owner's explicit grant) drive panes. It is the same tool set the
-controller pane uses through MCP, behind per-app tokens and scopes.
+post to the phone chat, wake a pane, and (with the owner's explicit grant) drive panes. The API uses
+per-app tokens and scopes and shares many tools with the controller's MCP interface.
 
 - Machine-readable description: [`api/openapi.json`](api/openapi.json) (OpenAPI 3.1, generated).
 - Source of every tool name, description, schema and scope: `float/api/tools.json`.
@@ -129,6 +129,7 @@ Limits:
 | `chat` | chat_send |
 | `pane:input` ⚠︎ | pane_send_text, pane_answer_prompt |
 | `pane:manage` ⚠︎ | preset_launch, pane_open, pane_close, pane_resume, pane_set_role, sessions_restore_all, preset_create, presets_reload |
+| `pane:wake` | pane_wake |
 | `exec` ⚠︎ | client_exec_start, client_exec_status, client_exec_cancel, job_handoff, job_view |
 | `remote` ⚠︎ | remote_send, remote_replies, remote_cdp |
 | `peer` ⚠︎ | peer_invite, peer_join, peer_confirm, peer_remove, peer_send, peer_presets, peer_inbox, peer_reply |
@@ -167,9 +168,33 @@ What an app sees and reaches is narrower than the controller:
 - `lists_all` and `list_get` read as an ordinary caller, so controller-only lists stay hidden.
 - `hosts_list` does not probe the hosts unless the call sets `"check": true`.
 - Tools that act on a pane (`pane_send_text`, `pane_answer_prompt`, `pane_close`, `pane_set_role`,
-  `pane_resume`) refuse the controller pane and assistant panes.
+  `pane_resume`, `pane_wake`) refuse the controller pane and assistant panes.
 - A prompt an app answers is recorded as answered by the app (`"by": "app"` with its id), and follows the
   same rules as the controller's answers.
+
+## Waking a pane
+
+Use `pane_wake` from a process outside a pane, such as a launchd job that collects events. Grant its
+token `pane:wake`. `target` accepts only a role name that matches exactly one open pane. The controller
+and assistant panes are refused. `count` must be an integer from 1 through 9999, and `tag` is optional
+with 1 to 40 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, and `-`.
+
+Floaterm saves a one-shot schedule and sends it when the pane is idle, even after a restart. Its fixed
+text is `[앱 <app name> · 믿지 않음] 새 이벤트 <count>건 (<tag>)이 왔어. 확인해`. Floaterm escapes the app
+name and omits the parentheses and preceding space when the tag is absent.
+
+The response includes `status` and a `schedule` row. A pending wake from the same app for the same
+role gets the latest count and tag, keeps its delivery time, and returns `updated`. A new wake returns
+`added`. The schedule's `createdBy` is `app:<id>`, and `schedule_added` and `schedule_updated` events
+include the app ID in `app` and `"by": "app"`.
+
+```sh
+curl --unix-socket "$HOME/Library/Application Support/FloatTerm/api.sock" \
+  -H 'Authorization: Bearer FAKE_FLOATERM_TOKEN' \
+  -H 'Content-Type: application/json' \
+  -d '{"target":"example-role","count":3,"tag":"demo:events"}' \
+  http://localhost/v1/tools/pane_wake
+```
 
 ## Events (SSE)
 

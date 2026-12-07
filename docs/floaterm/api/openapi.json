@@ -2882,6 +2882,109 @@
         "x-floaterm-scope" : "pane:manage"
       }
     },
+    "/v1/tools/pane_wake" : {
+      "post" : {
+        "description" : "Queue a fixed one-shot notice for an existing pane role, delivered when idle. The controller and assistant panes are refused. A pending wake from the same app for the same role is updated in place.",
+        "operationId" : "pane_wake",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "additionalProperties" : false,
+                "properties" : {
+                  "count" : {
+                    "description" : "Number of new events",
+                    "maximum" : 9999,
+                    "minimum" : 1,
+                    "type" : "integer"
+                  },
+                  "tag" : {
+                    "description" : "Optional short event tag",
+                    "pattern" : "^[A-Za-z0-9._:-]{1,40}$",
+                    "type" : "string"
+                  },
+                  "target" : {
+                    "description" : "Role name of exactly one existing pane",
+                    "type" : "string"
+                  }
+                },
+                "required" : [
+                  "target",
+                  "count"
+                ],
+                "type" : "object"
+              }
+            }
+          },
+          "required" : false
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ToolResult"
+                }
+              }
+            },
+            "description" : "Tool result (ok=false carries the tool's own error)"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Missing, unknown, expired or revoked token"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Scope not granted, owner said no, or Host/Origin refused"
+          },
+          "404" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "No such tool (or not available over the API)"
+          },
+          "429" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Rate limited or too many failed tokens"
+          },
+          "501" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Reserved tool, not available yet"
+          }
+        },
+        "summary" : "Queue a fixed one-shot notice for an existing pane role, delivered when idle.",
+        "x-floaterm-danger" : false,
+        "x-floaterm-scope" : "pane:wake"
+      }
+    },
     "/v1/tools/panes_list" : {
       "post" : {
         "description" : "[controller only] All Floaterm panes. Per pane: paneID, role(fixed role name, pane_set_role), window/tab title, sessionID·sessionName, cwd, account(profileID·profileName·email), limit(quota: remaining5h·remaining7d·resetsAt·source live|saved), tokens1h(tokens used in the last 1h: sum of usage in that session's transcript, cache reads ×0.1 — no model call), state(running/question/done/idle/off/stopfail/unknown), subagents, busy(background work or not), authFailing(needs re-login or not), claude_running(whether a Claude process is in this pane now), session_id(session ID), crashed(abnormal exit or not). Works only in the pane designated controller.",
@@ -5579,6 +5682,10 @@
     {
       "danger" : true,
       "name" : "pane:manage"
+    },
+    {
+      "danger" : false,
+      "name" : "pane:wake"
     },
     {
       "danger" : true,

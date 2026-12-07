@@ -26,6 +26,8 @@ final class FloatAPIFixture {
     var askedArgs: [[String: Any]] = []
     var available: (String) -> Bool = { !$0.hasPrefix("messenger_") }
     var result: FloatAPIService.ToolResult = .success(.init(text: "done"))
+    var runTool: ((FloatAPITool, [String: Any], FloatAPIApp) -> FloatAPIService.ToolResult)?
+    var scrub: (String) -> String = { $0.replacingOccurrences(of: "hunter2", with: "[masked]") }
     var askAnswer = true
     /// When set, the question answers this instead of askAnswer (e.g. .cannotShow).
     var askVerdict: FloatAPIOwnerAsk.Verdict?
@@ -68,7 +70,7 @@ final class FloatAPIFixture {
             isAvailable: { [unowned self] in self.available($0) },
             execute: { [unowned self] tool, args, app, done in
                 self.executed.append((tool.name, args, app.id))
-                done(self.result)
+                done(self.runTool?(tool, args, app) ?? self.result)
             },
             ask: { [unowned self] _, tool, args, done in
                 self.asked.append(tool.name)
@@ -76,7 +78,7 @@ final class FloatAPIFixture {
                 done(self.askVerdict ?? (self.askAnswer ? .allowed : .denied), args)
             },
             audit: { [unowned self] type, fields in self.audits.append((type, fields)) },
-            scrub: { $0.replacingOccurrences(of: "hunter2", with: "[masked]") },
+            scrub: scrub,
             readEvents: { [unowned self] in self.read(since: $0, limit: $1) },
             eventsEnd: { [unowned self] in UInt64(self.feed.count) },
             now: { [unowned self] in self.clock },
@@ -610,6 +612,164 @@ final class FloatAPIAppStoreTests: XCTestCase {
         XCTAssertNil(FloatAPIAppStore.parse("ftk_0123abcd-" + secret))
         XCTAssertNil(FloatAPIAppStore.parse("ftk_0123abcd_" + String(repeating: "a", count: 42) + "!"))
         XCTAssertNil(FloatAPIAppStore.parse("xtk_0123abcd_" + secret))
+    }
+}
+
+// MARK: Pane wake
+
+final class FloatAPITests: XCTestCase {
+    private let worker = "AAAAAAAA-0000-0000-0000-000000000001"
+    private let controller = "BBBBBBBB-0000-0000-0000-000000000002"
+    private let assistant = "CCCCCCCC-0000-0000-0000-000000000003"
+    private let duplicate = "DDDDDDDD-0000-0000-0000-000000000004"
+
+    private func configure(_ fixture: FloatAPIFixture, store: FloatScheduleStore, ambiguous: Bool = false,
+                           client: FloatClient = .claude,
+                           record: @escaping (String, String, [String: Any], Date) -> Void = { _, _, _, _ in }) {
+        var roles = [worker: "demo-role", controller: "demo-controller", assistant: "assistant-2"]
+        if ambiguous { roles[duplicate] = "DEMO-ROLE" }
+        fixture.available = FloatAPIDispatch.handles
+        fixture.runTool = { [controller, unowned fixture] _, args, app in
+            FloatAPIDispatch.wake(args, app: app, store: store, controllerPaneID: controller,
+                                  paneIDs: Array(roles.keys), roleOf: { roles[$0] }, clientOf: { _ in client },
+                                  now: fixture.clock, record: record)
+        }
+    }
+
+    private func wake(_ fixture: FloatAPIFixture, token: String, args: [String: Any]) throws -> FloatAPIFixture.Reply {
+        try XCTUnwrap(fixture.reply(FloatAPIFixture.request("POST", "/v1/tools/pane_wake", token: token, json: args)))
+    }
+
+    private func result(_ reply: FloatAPIFixture.Reply) throws -> [String: Any] {
+        XCTAssertEqual(reply.status, 200)
+        XCTAssertEqual(reply.json["ok"] as? Bool, true)
+        let text = try XCTUnwrap(reply.json["text"] as? String)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+    }
+
+    func testPaneWakeRequiresItsScope() throws {
+        let fixture = try FloatAPIFixture()
+        let (_, token) = try fixture.app(["read"])
+        let reply = try wake(fixture, token: token, args: ["target": "demo-role", "count": 1])
+        XCTAssertEqual(reply.status, 403)
+        XCTAssertEqual(reply.code, "scope_required")
+        XCTAssertEqual((reply.json["error"] as? [String: Any])?["scope"] as? String, "pane:wake")
+        XCTAssertTrue(fixture.executed.isEmpty)
+    }
+
+    func testPaneWakeAddsAndCoalescesOnlyPendingWakesFromTheSameAppAndRole() throws {
+        let fixture = try FloatAPIFixture()
+        let file = fixture.root.appendingPathComponent("schedules.json")
+        let store = FloatScheduleStore(fileURL: file)
+        var events: [(String, String, [String: Any])] = []
+        configure(fixture, store: store, record: { type, paneID, fields, _ in events.append((type, paneID, fields)) })
+        let (app, token) = try fixture.app(["pane:wake"], name: "Example <App> & \"Test\"")
+        let (otherApp, otherToken) = try fixture.app(["pane:wake"], name: "Other Example App")
+        let added = try result(wake(fixture, token: token, args: ["target": "DEMO-ROLE", "count": 3, "tag": "demo:tag-1._"]))
+        XCTAssertEqual(added["status"] as? String, "added")
+        let entry = try XCTUnwrap(store.entries.first)
+        XCTAssertEqual(store.entries.count, 1)
+        XCTAssertEqual(entry.target, "role:demo-role")
+        XCTAssertEqual(entry.createdBy, "app:\(app.id)")
+        XCTAssertEqual(entry.text, "[앱 Example &lt;App&gt; &amp; &quot;Test&quot; · 믿지 않음] 새 이벤트 3건 (demo:tag-1._)이 왔어. 확인해")
+        XCTAssertEqual(added["schedule"] as? NSDictionary, FloatScheduleTools.row(entry) as NSDictionary)
+        XCTAssertEqual(FloatSchedule.due(store.entries, now: fixture.clock), [entry])
+        XCTAssertEqual(FloatScheduleStore(fileURL: file).entries, [entry])
+
+        fixture.clock.addTimeInterval(45)
+        let updated = try result(wake(fixture, token: token, args: ["target": "demo-role", "count": 9999]))
+        XCTAssertEqual(updated["status"] as? String, "updated")
+        XCTAssertEqual(store.entries.count, 1)
+        let pending = try XCTUnwrap(store.entries.first)
+        XCTAssertEqual(pending.id, entry.id)
+        XCTAssertEqual(pending.nextAt, entry.nextAt)
+        XCTAssertEqual(pending.createdAt, entry.createdAt)
+        XCTAssertNil(pending.everyMinutes)
+        XCTAssertEqual(pending.text, "[앱 Example &lt;App&gt; &amp; &quot;Test&quot; · 믿지 않음] 새 이벤트 9999건이 왔어. 확인해")
+        XCTAssertEqual(updated["schedule"] as? NSDictionary, FloatScheduleTools.row(pending) as NSDictionary)
+
+        let separate = try result(wake(fixture, token: otherToken, args: ["target": "demo-role", "count": 1]))
+        XCTAssertEqual(separate["status"] as? String, "added")
+        XCTAssertEqual(store.entries.map(\.createdBy), ["app:\(app.id)", "app:\(otherApp.id)"])
+        XCTAssertEqual(events.map { $0.0 }, ["schedule_added", "schedule_updated", "schedule_added"])
+        XCTAssertEqual(events.map { $0.1 }, [worker, worker, worker])
+        XCTAssertEqual(events.compactMap { $0.2["app"] as? String }, [app.id, app.id, otherApp.id])
+        XCTAssertEqual(events.compactMap { $0.2["by"] as? String }, ["app", "app", "app"])
+        XCTAssertTrue(fixture.asked.isEmpty)
+
+        store.update(id: pending.id, to: FloatSchedule.afterDelivery(pending, now: fixture.clock))
+        let afterDelivery = try result(wake(fixture, token: token, args: ["target": "demo-role", "count": 1]))
+        XCTAssertEqual(afterDelivery["status"] as? String, "added")
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertFalse(store.entries.contains { $0.id == pending.id })
+    }
+
+    func testPaneWakeRefusesProtectedUnknownAmbiguousAndUUIDTargets() throws {
+        let fixture = try FloatAPIFixture()
+        let store = FloatScheduleStore(fileURL: fixture.root.appendingPathComponent("schedules.json"))
+        configure(fixture, store: store, ambiguous: true)
+        let (_, token) = try fixture.app(["pane:wake"])
+        let refusals = [
+            "demo-controller": "연결된 앱은 컨트롤러 패널을 건드릴 수 없어",
+            "assistant-2": "연결된 앱은 비서 패널을 건드릴 수 없어",
+            "missing-role": "그 역할의 패널을 찾을 수 없어",
+            worker: "target 에 패널 역할 이름을 줘",
+            "demo-role": "그 역할의 패널이 여러 개야",
+        ]
+        for (target, reason) in refusals {
+            let reply = try wake(fixture, token: token, args: ["target": target, "count": 1])
+            XCTAssertEqual(reply.json["ok"] as? Bool, false, target)
+            XCTAssertEqual(reply.json["error"] as? String, reason)
+        }
+        XCTAssertTrue(store.entries.isEmpty)
+    }
+
+    func testPaneWakeRefusesInvalidCountsTagsAndExtraText() throws {
+        let fixture = try FloatAPIFixture()
+        let store = FloatScheduleStore(fileURL: fixture.root.appendingPathComponent("schedules.json"))
+        configure(fixture, store: store)
+        let (_, token) = try fixture.app(["pane:wake"])
+        let invalid: [[String: Any]] = [
+            ["count": 0], ["count": 10000], ["count": 1.5], ["count": true], ["count": "1"],
+            ["tag": "fake tag"], ["tag": "fake-tag\n"], ["tag": String(repeating: "x", count: 41)],
+            ["tag": ""], ["tag": NSNull()], ["target": "demo-role\n"], ["target": "demo-role extra"],
+            ["text": "fake additional text"],
+        ]
+        for overrides in invalid {
+            let args = ["target": "demo-role", "count": 1].merging(overrides) { _, replacement in replacement }
+            let reply = try wake(fixture, token: token, args: args)
+            XCTAssertEqual(reply.json["ok"] as? Bool, false, String(describing: overrides))
+        }
+        XCTAssertTrue(store.entries.isEmpty)
+    }
+
+    func testPaneWakeAppliesTargetClientReadiness() throws {
+        let fixture = try FloatAPIFixture()
+        let store = FloatScheduleStore(fileURL: fixture.root.appendingPathComponent("schedules.json"))
+        configure(fixture, store: store, client: .codex)
+        let (_, token) = try fixture.app(["pane:wake"])
+        let reply = try wake(fixture, token: token, args: ["target": "demo-role", "count": 1])
+        XCTAssertEqual(reply.json["ok"] as? Bool, false)
+        XCTAssertEqual(reply.json["error"] as? String, "readiness_unavailable")
+        XCTAssertTrue(store.entries.isEmpty)
+    }
+
+    func testPaneWakeKeepsTheFullLineAfterEscapingALongAppName() throws {
+        let fixture = try FloatAPIFixture()
+        let store = FloatScheduleStore(fileURL: fixture.root.appendingPathComponent("schedules.json"))
+        configure(fixture, store: store)
+        fixture.scrub = { FloatMobileText.redact($0, scrub: { $0 }).text }
+        let (_, token) = try fixture.app(["pane:wake"], name: String(repeating: "\"", count: 60))
+        let tag = String(repeating: "x", count: 40)
+        let response = try result(wake(fixture, token: token, args: ["target": "demo-role", "count": 9999, "tag": tag]))
+        let entry = try XCTUnwrap(store.entries.first)
+        let escaped = String(repeating: "&quot;", count: 60)
+        let expected = "[앱 \(escaped) · 믿지 않음] 새 이벤트 9999건 (\(tag))이 왔어. 확인해"
+        XCTAssertEqual(entry.text, expected)
+        XCTAssertEqual(FloatSchedule.line(entry, now: fixture.clock), "[Floaterm 예약 · id=\(entry.id.prefix(8))] \(expected)")
+        let row = try XCTUnwrap(response["schedule"] as? [String: Any])
+        XCTAssertEqual(row["id"] as? String, entry.id)
+        XCTAssertEqual(row["text"] as? String, expected.replacingOccurrences(of: tag, with: FloatMobileText.mask))
     }
 }
 
@@ -1644,7 +1804,9 @@ final class FloatAPIPaneGuardTests: XCTestCase {
     func testEveryPaneTargetingRouteIsGuarded() {
         // pane_open names no existing pane (target is tab/window/split), so it has nothing to guard.
         let paneTools = FloatAPIDispatch.routes.filter { $0.hasPrefix("pane_") && $0 != "pane_open" }
-        XCTAssertEqual(Set(FloatAPIDispatch.paneTargets.keys), paneTools, "a new pane_* route needs a guard entry")
+        // pane_wake resolves its role and checks the pane guard at execution and delivery.
+        XCTAssertEqual(Set(FloatAPIDispatch.paneTargets.keys).union(["pane_wake"]), paneTools,
+                       "a new pane_* route needs a guard entry")
     }
 }
 

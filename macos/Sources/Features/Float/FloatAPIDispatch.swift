@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Runs local-API calls on the same handlers the controller pane uses. Every tool an app can call has a route
@@ -22,7 +23,7 @@ enum FloatAPIDispatch {
         "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore",
         "chat_send", "lists_all", "list_get", "schedule_list", "practice_summary", "avatar_list", "avatar_get",
         "rpg_sheet", "rpg_quests",
-        "panes_list", "events_since", "pane_answer_prompt", "hosts_list",
+        "panes_list", "events_since", "pane_answer_prompt", "hosts_list", "pane_wake",
     ]
 
     static let routes: Set<String> = controllerRoutes.union(ownRoutes)
@@ -35,7 +36,7 @@ enum FloatAPIDispatch {
     /// True for a caller ID `callerID` made (an app, not a pane).
     static func isAPICaller(_ id: String) -> Bool { id.hasPrefix("api:") }
 
-    /// Tools that act on a pane, and the argument naming it.
+    /// Tools that act on a pane by UUID, and the argument naming it. pane_wake resolves a role when it runs.
     static let paneTargets: [String: String] = [
         "pane_send_text": "paneID", "pane_answer_prompt": "paneID", "pane_close": "paneID", "pane_set_role": "paneID",
         "pane_resume": "pane",
@@ -59,11 +60,15 @@ enum FloatAPIDispatch {
                                      roleOf: (String) -> String?) -> String? {
         guard let key = paneTargets[tool] else { return nil }
         guard let target = args[key] as? String, !target.isEmpty else { return nil }
-        if let controllerPaneID, target.caseInsensitiveCompare(controllerPaneID) == .orderedSame {
+        return protectedPaneRefusal(paneID: target, controllerPaneID: controllerPaneID, roleOf: roleOf)
+    }
+
+    static func protectedPaneRefusal(paneID: String, controllerPaneID: String?, roleOf: (String) -> String?) -> String? {
+        if let controllerPaneID, paneID.caseInsensitiveCompare(controllerPaneID) == .orderedSame {
             return "연결된 앱은 컨트롤러 패널을 건드릴 수 없어"
         }
         // Role lookups are by the stored (uppercase) UUID string; try both spellings.
-        let role = roleOf(target) ?? roleOf(target.uppercased())
+        let role = roleOf(paneID) ?? roleOf(paneID.uppercased())
         if FloatAssistant.isAssistantRole(role) { return "연결된 앱은 비서 패널을 건드릴 수 없어" }
         return nil
     }
@@ -284,6 +289,11 @@ enum FloatAPIDispatch {
                                                   store: .shared, roleOf: { FloatPaneRoleStore.shared.role(of: $0) },
                                                   paneExists: { FloatControllerTools.surface($0) != nil })
                 .map { .init(text: $0) })
+        case "pane_wake":
+            completion(wake(args, app: app, store: .shared, controllerPaneID: FloatController.paneID,
+                            paneIDs: FloatControllerTools.allPanes().map { $0.pane.id.uuidString },
+                            roleOf: { FloatPaneRoleStore.shared.role(of: $0) },
+                            clientOf: { FloatControllerTools.surface($0)?.floatLaunch?.client }))
         case "practice_summary":
             completion(FloatPracticeTools.summary(args: args, callerRole: nil, store: .shared)
                 .map { .init(text: $0) }.mapError { .init(message: $0.message) })
@@ -292,5 +302,67 @@ enum FloatAPIDispatch {
         default:
             completion(.failure(.init(message: "not_available")))
         }
+    }
+
+    /// Main thread. Resolve the live role and save a fixed notice for the schedule delivery tick.
+    static func wake(_ args: [String: Any], app: FloatAPIApp, store: FloatScheduleStore, controllerPaneID: String?,
+                     paneIDs: [String], roleOf: (String) -> String?, clientOf: (String) -> FloatClient?,
+                     now: Date = Date(), record: (String, String, [String: Any], Date) -> Void = { type, paneID, fields, now in
+                         FloatEvents.record(type, paneID: paneID, fields: fields, now: now)
+                     }) -> FloatAPIService.ToolResult {
+        guard Set(args.keys).isSubset(of: ["target", "count", "tag"]) else {
+            return .failure(.init(message: "target, count, tag 만 줄 수 있어"))
+        }
+        guard let role = args["target"] as? String, UUID(uuidString: role) == nil, FloatPaneRoleRules.refusal(role) == nil else {
+            return .failure(.init(message: "target 에 패널 역할 이름을 줘"))
+        }
+        guard let number = args["count"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let count = Int(exactly: number.doubleValue), (1...9999).contains(count) else {
+            return .failure(.init(message: "count 는 1~9999 사이 정수야"))
+        }
+        var suffix = ""
+        if let raw = args["tag"] {
+            guard let tag = raw as? String, tag.range(of: #"\A[A-Za-z0-9._:-]{1,40}\z"#, options: .regularExpression) != nil else {
+                return .failure(.init(message: "tag 는 영문·숫자·._:- 만 써 (1~40자)"))
+            }
+            suffix = " (\(tag))"
+        }
+        let matches = FloatSchedule.paneIDs(forRole: role, among: paneIDs, roleOf: roleOf)
+        guard matches.count == 1, let paneID = matches.first, let resolvedRole = roleOf(paneID) else {
+            return .failure(.init(message: matches.isEmpty ? "그 역할의 패널을 찾을 수 없어" : "그 역할의 패널이 여러 개야"))
+        }
+        if let refusal = protectedPaneRefusal(paneID: paneID, controllerPaneID: controllerPaneID, roleOf: roleOf)
+            ?? FloatClientAdapters.readinessRefusal(for: clientOf(paneID)) {
+            return .failure(.init(message: refusal))
+        }
+        let target = FloatSchedule.roleTarget(resolvedRole)
+        let by = "app:\(app.id)"
+        let text = "[앱 \(FloatPeerWrap.escape(app.name)) · 믿지 않음] 새 이벤트 \(count)건\(suffix)이 왔어. 확인해"
+        let pending = store.entries.first {
+            $0.isPaneWake == true && $0.createdBy == by && $0.target.caseInsensitiveCompare(target) == .orderedSame
+        }
+        let existing = store.entries.filter { $0.id != pending?.id }
+        let entry: FloatSchedule.Entry
+        let status: String
+        switch FloatSchedule.make(["text": text, "at": FloatEventRecord.iso(now, fractional: false)], target: target,
+                                  by: by, existing: existing, now: now, isPaneWake: true) {
+        case .failure(let refusal):
+            return .failure(.init(message: refusal.message))
+        case .success(let made):
+            if var pending {
+                pending.text = made.text
+                store.update(id: pending.id, to: pending)
+                entry = pending
+                status = "updated"
+            } else {
+                store.add(made)
+                entry = made
+                status = "added"
+            }
+        }
+        record("schedule_\(status)", paneID, [
+            "id": entry.id, "target": entry.target, "every": NSNull(), "app": app.id, "by": "app",
+        ], now)
+        return .success(.init(text: FloatControllerTools.json(["status": status, "schedule": FloatScheduleTools.row(entry)])))
     }
 }

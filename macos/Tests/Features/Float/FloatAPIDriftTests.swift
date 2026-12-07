@@ -68,6 +68,20 @@ final class FloatAPIDriftTests: XCTestCase {
         XCTAssertTrue(FloatAPIDispatch.controllerRoutes.isDisjoint(with: FloatAPIDispatch.ownRoutes))
     }
 
+    func testPaneWakeIsAPIOnlyAndUsesASafeScope() throws {
+        let registry = try base
+        let wake = try XCTUnwrap(registry.tool(named: "pane_wake"))
+        XCTAssertEqual(wake.scope, "pane:wake")
+        XCTAssertEqual(registry.scope(named: wake.scope)?.label, "패널 깨우기 (정해진 문구만)")
+        XCTAssertFalse(registry.isDangerous(scope: wake.scope))
+        XCTAssertFalse(FloatAPIRegistry.isForcedAsk(tool: wake.name, scope: wake.scope, args: [:]))
+        XCTAssertTrue(registry.isExposed(wake))
+        XCTAssertFalse(registry.mcpTools.contains { $0.name == wake.name })
+        let scheduleAdd = try XCTUnwrap(registry.tool(named: "schedule_add"))
+        XCTAssertTrue(scheduleAdd.mcp)
+        XCTAssertFalse(registry.isExposed(scheduleAdd))
+    }
+
     func testEmbeddedCopyMatchesToolsJSON() throws {
         let root = try sourceRoot()
         let file = try Data(contentsOf: root.appendingPathComponent("float/api/tools.json"))
