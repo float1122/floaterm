@@ -31,9 +31,15 @@ def _write_packet(conn, base: str, out: dict, name: str) -> str:
     # Share the write lock with full prepare and apply so pruning sees the committed state.
     with conn:
         conn.execute("BEGIN IMMEDIATE")
-        preserve = frozenset("%d-%s" % (r[0], r[1]) for r in conn.execute(
-            "SELECT id, nonce FROM dream_packets WHERE kind='full' AND applied_ts IS NULL"
-        )) if dream_session._has_kind(conn) else frozenset()
+        preserve = frozenset()
+        if dream_session._has_kind(conn) and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dream_full_chunks'"
+        ).fetchone():
+            preserve = frozenset("%d-%s" % (r[0], r[1]) for r in conn.execute(
+                "SELECT id, nonce FROM dream_packets WHERE kind='full' AND applied_ts IS NULL "
+                "AND EXISTS (SELECT 1 FROM dream_full_chunks c WHERE c.packet_id=dream_packets.id "
+                "AND c.status IN ('prepared', 'failed'))"
+            ))
         return dream_session.write_packet(base, out["packet"], out["text"], name, nonce=out["nonce"],
                                           preserve=preserve)
 

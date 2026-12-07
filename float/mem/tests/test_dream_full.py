@@ -541,8 +541,8 @@ def test_normal_file_maintenance_leaves_full_packets_alone(full, tmp_path, monke
     conn.close()
 
 
-@pytest.mark.parametrize("apply_first", [True, False], ids=["applied-and-unapplied", "both-unapplied"])
-def test_normal_prepare_prunes_only_applied_full_packet_files(full, tmp_path, capsys, apply_first):
+@pytest.mark.parametrize("first_status", ["applied", "prepared", "failed"])
+def test_normal_prepare_preserves_prepared_and_failed_full_packet_files(full, tmp_path, capsys, first_status):
     db = str(tmp_path / "mem.db")
     conn = store.connect(db)
     base = dream_session.packet_dir(str(tmp_path))
@@ -556,9 +556,14 @@ def test_normal_prepare_prunes_only_applied_full_packet_files(full, tmp_path, ca
         path = dream_session.reply_path(base, pk["packet"], pk["nonce"])
         with open(path, "w", encoding="utf-8") as f:
             json.dump(reply(pk, [], keep=[old]), f)
-        if apply_first and scope == "appa":
+        if first_status == "applied" and scope == "appa":
             os.utime(path, (NOW, NOW))
             assert full.apply_file(conn, scope, base, pk["packet"])["ok"]
+        elif first_status == "failed" and scope == "appa":
+            assert full.apply(conn, scope, reply(pk, []), now=NOW)["error"] == "empty_reply"
+        assert {chunk["status"] for chunk in packet_chunks(conn, pk)} == {
+            first_status if scope == "appa" else "prepared"
+        }
         for file_path in (pk["path"], path):
             os.utime(file_path, (1, 1))
         full_files.append((pk["path"], path))
@@ -571,9 +576,46 @@ def test_normal_prepare_prunes_only_applied_full_packet_files(full, tmp_path, ca
 
     assert main(["--db", db, "dream", "prepare", "--scope", "appa", "--out"]) == 0
     assert os.path.isfile(json.loads(capsys.readouterr().out)["path"])
+    apply_first = first_status == "applied"
     assert [os.path.isfile(path) for path in full_files[0]] == [not apply_first] * 2
     assert all(os.path.isfile(path) for path in full_files[1])
     assert len(os.listdir(base)) == dream_session.KEEP_FILES + (2 if apply_first else 4)
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["expired", "failed"])
+def test_normal_prepare_prunes_reissued_full_packet_files(full, tmp_path, capsys, failed):
+    db = str(tmp_path / "mem.db")
+    conn = store.connect(db)
+    old, _ = seed(conn)
+    base = dream_session.packet_dir(str(tmp_path))
+    first = packet(full, conn, reply_dir=base)
+    if failed:
+        assert full.apply(conn, "appa", reply(first, []), now=NOW)["error"] == "empty_reply"
+    reissue_at = NOW if failed else NOW + full.REISSUE_SECONDS + 1
+    second = full.prepare(conn, "appa", now=reissue_at, reply_dir=base)
+    assert second["packet"] != first["packet"]
+    assert not packet_chunks(conn, first)
+    assert [chunk["status"] for chunk in packet_chunks(conn, second)] == ["prepared"]
+    assert conn.execute("SELECT applied_ts FROM dream_packets WHERE id=?", (first["packet"],)).fetchone()[0] is None
+    conn.close()
+
+    packet_files = []
+    for pk in (first, second):
+        path = dream_session.reply_path(base, pk["packet"], pk["nonce"])
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(reply(pk, [], keep=[old]), f)
+        for file_path in (pk["path"], path):
+            os.utime(file_path, (1, 1))
+        packet_files.append((pk["path"], path))
+    for n in range(dream_session.KEEP_FILES):
+        path = tmp_path / "dream-packets" / f"packet-{n + 500}-{'a' * 32}.txt"
+        path.touch()
+        os.utime(path, (2, 2))
+
+    assert main(["--db", db, "dream", "prepare", "--scope", "appa", "--out"]) == 0
+    assert os.path.isfile(json.loads(capsys.readouterr().out)["path"])
+    assert not any(os.path.exists(path) for path in packet_files[0])
+    assert all(os.path.isfile(path) for path in packet_files[1])
 
 
 def test_packet_shows_entire_hide_eligible_row_and_utc_order(full, conn):
