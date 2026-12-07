@@ -5,6 +5,8 @@ import Foundation
 enum FloatRPGTools {
     static let names: Set<String> = ["rpg_sheet", "rpg_quests"]
     private static let maxBytes = 256 * 1024
+    private static let maxHeldItemsPerDay = 50
+    private static let maxHeldTitleCharacters = 80
 
     private static var dashboardURL: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -109,14 +111,20 @@ enum FloatRPGTools {
         let missions = dashboard["missions"] as? [String: Any] ?? [:]
         let held = dashboard["held"] as? [String: Any] ?? [:]
         if let day {
+            let (items, more) = heldItems(held[day])
             output["day"] = day
             output["missions"] = rows(missions[day]).map(mission)
-            output["held"] = rows(held[day]).map(heldItem)
+            output["held"] = items
+            if more > 0 { output["held_more"] = more }
         } else {
+            let (todayItems, todayMore) = heldItems(held["today"])
+            let (tomorrowItems, tomorrowMore) = heldItems(held["tomorrow"])
             output["today"] = rows(missions["today"]).map(mission)
             output["tomorrow"] = rows(missions["tomorrow"]).map(mission)
-            output["held"] = ["today": rows(held["today"]).map(heldItem),
-                              "tomorrow": rows(held["tomorrow"]).map(heldItem)]
+            output["held"] = ["today": todayItems, "tomorrow": tomorrowItems]
+            if todayMore > 0 || tomorrowMore > 0 {
+                output["held_more"] = ["today": todayMore, "tomorrow": tomorrowMore]
+            }
         }
         return output
     }
@@ -132,8 +140,17 @@ enum FloatRPGTools {
         return output
     }
 
+    private static func heldItems(_ value: Any?) -> (items: [[String: Any]], more: Int) {
+        let items = rows(value)
+        let visible = items.prefix(maxHeldItemsPerDay)
+        return (visible.map(heldItem), items.count - visible.count)
+    }
+
     private static func heldItem(_ object: [String: Any]) -> [String: Any] {
         var output = scalars(object, keys: ["id", "title", "milestone", "total", "blocked"])
+        if let title = output["title"] as? String, title.count > maxHeldTitleCharacters {
+            output["title"] = String(title.prefix(maxHeldTitleCharacters)) + "…"
+        }
         output["time"] = questTime(object["time"])
         return output
     }

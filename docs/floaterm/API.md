@@ -152,7 +152,11 @@ Tools bound to the calling pane (`todo_mine_*`, `schedule_add`, `practice_add`, 
 With `day` set to `today` or `tomorrow`, the response has `missions` and `held` arrays for that day.
 Omit `day` to get `today` and `tomorrow` mission arrays and `held.today` and `held.tomorrow` arrays.
 Each held item can include `id`, `title`, `milestone`, `total`, `blocked`, and `time`. Missing or invalid
-held lists return empty arrays.
+held lists return empty arrays. Each day returns up to 50 held items in file order. Titles longer than
+80 characters are returned as the first 80 characters followed by `…`, counting Swift `Character` values.
+With `day` set, the top-level `held_more` is the number of omitted items and is present only when positive.
+Without `day`, `held_more` is an object with `today` and `tomorrow` counts, including zero for either day,
+and is present only when at least one count is positive.
 
 To-dos an app makes are untrusted data: the title is shown under a fixed `[앱 <name> · 믿지 않음]` head, the
 detail and the notes an app writes are stored under that head and escaped, and an app can hand a to-do only

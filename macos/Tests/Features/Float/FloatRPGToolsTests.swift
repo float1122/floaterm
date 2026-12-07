@@ -145,6 +145,62 @@ struct FloatRPGToolsTests {
         }
     }
 
+    @Test(arguments: [50, 120], [50, 120])
+    func questsLimitHeldItemsPerDayInFileOrder(_ todayCount: Int, _ tomorrowCount: Int) throws {
+        let today = (0..<todayCount).reversed().map { ["id": "H-\($0)"] }
+        let tomorrow = (0..<tomorrowCount).reversed().map { ["id": "T-\($0)"] }
+        let data = try JSONSerialization.data(withJSONObject: [
+            "schema": 1,
+            "held": ["today": today, "tomorrow": tomorrow],
+        ])
+        let url = try file(String(decoding: data, as: UTF8.self))
+        let both = try object("rpg_quests", file: url)
+        let held = try #require(both["held"] as? [String: [[String: String]]])
+        let expectedToday = Array(today.prefix(50))
+        let expectedTomorrow = Array(tomorrow.prefix(50))
+        let todayMore = todayCount - expectedToday.count
+        let tomorrowMore = tomorrowCount - expectedTomorrow.count
+        #expect(held["today"] == expectedToday)
+        #expect(held["tomorrow"] == expectedTomorrow)
+        if todayMore == 0 && tomorrowMore == 0 {
+            #expect(both["held_more"] == nil)
+        } else {
+            #expect(both["held_more"] as? [String: Int] == ["today": todayMore, "tomorrow": tomorrowMore])
+        }
+
+        for (day, expected, more) in [("today", expectedToday, todayMore), ("tomorrow", expectedTomorrow, tomorrowMore)] {
+            let single = try object("rpg_quests", args: ["day": day], file: url)
+            #expect(single["held"] as? [[String: String]] == expected)
+            if more == 0 {
+                #expect(single["held_more"] == nil)
+            } else {
+                #expect(single["held_more"] as? Int == more)
+            }
+        }
+    }
+
+    @Test func questsShortenOnlyHeldTitlesByCharacterCount() throws {
+        let limitTitle = String(repeating: "👩🏽‍💻", count: 80)
+        let longTitle = limitTitle + String(repeating: "Z", count: 120)
+        let data = try JSONSerialization.data(withJSONObject: [
+            "schema": 1,
+            "missions": ["today": [["title": longTitle, "quests": [["title": longTitle]]]]],
+            "held": ["today": [["title": longTitle], ["title": limitTitle]]],
+        ])
+        let url = try file(String(decoding: data, as: UTF8.self))
+        let result = try object("rpg_quests", args: ["day": "today"], file: url)
+        let held = try #require(result["held"] as? [[String: String]])
+        let shortenedTitle = try #require(held.first?["title"])
+        #expect(shortenedTitle.count == 81)
+        #expect(shortenedTitle == limitTitle + "…")
+        #expect(held.last?["title"] == limitTitle)
+        #expect(result["held_more"] == nil)
+
+        let mission = try #require((result["missions"] as? [[String: Any]])?.first)
+        #expect(mission["title"] as? String == longTitle)
+        #expect(mission["quests"] as? [[String: String]] == [["title": longTitle]])
+    }
+
     @Test func questsDropUnknownKeysAtEveryLevel() throws {
         let url = try file()
         let result = try object("rpg_quests", args: ["day": "today"], file: url)
