@@ -22,6 +22,7 @@ OWNER_DEFAULTS = {"recall_k": 20, "bundle_window_sec": 180,  # 20 recalled rows;
                   # mean 314, p90 351), so 100 rows (~35,100) + instructions (~2,500) + 옛 상태 pairs fit.
                   "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
                   "dream_packet_rows": 100,  # 100 rows per packet (was a fixed 40)
+                  "dream_full_packets": 20,
                   # 체력 (stamina): a scope with this many undreamed
                   # rows sleeps a run of up to dream_stamina_packets packets; one pane at a time, only while the 5-minute
                   # load average is under dream_max_load (0: CPU cores x 0.8, so dreaming never saturates the CPU)
@@ -47,6 +48,7 @@ LIMITS = {"recall_k": (1, 100), "bundle_window_sec": (10, 3600), "tree_max_entri
           "dream_auto": (0, 1), "dream_daily_cents": (0, 5000),
           "dream_subagent": (0, 1), "dream_every_min": (30, 10080), "dream_packet_chars": (1000, 60000),
           "dream_api": (0, 1), "dream_packet_rows": (10, 150),
+          "dream_full_packets": (1, 50),
           "dream_stamina_rows": (20, 100000), "dream_stamina_packets": (1, 50), "dream_max_load": (0, 1024),
           "context_total_pct": (0, 95),
           "topic_max_chars": (200, 20000), "topic_share_pct": (0, 10), "topic_k": (1, 50),

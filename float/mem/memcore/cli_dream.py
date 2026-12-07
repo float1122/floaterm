@@ -27,6 +27,17 @@ def _retry_hint(packet: int) -> str:
     return " · to retry: mem dream retry --packet %d, then call Agent again with the same packet path" % packet
 
 
+def _write_packet(conn, base: str, out: dict, name: str) -> str:
+    # Share the write lock with full prepare and apply so pruning sees the committed state.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        preserve = frozenset("%d-%s" % (r[0], r[1]) for r in conn.execute(
+            "SELECT id, nonce FROM dream_packets WHERE kind='full' AND applied_ts IS NULL"
+        )) if dream_session._has_kind(conn) else frozenset()
+        return dream_session.write_packet(base, out["packet"], out["text"], name, nonce=out["nonce"],
+                                          preserve=preserve)
+
+
 def _prepare(args, conn, scope: str, cfg: dict, base: str) -> None:
     out = dream_session.prepare(conn, scope, max_chars=cfg["dream_packet_chars"], max_rows=cfg["dream_packet_rows"],
                                 reply_dir=base if args.out is not None else None)
@@ -38,7 +49,7 @@ def _prepare(args, conn, scope: str, cfg: dict, base: str) -> None:
         _out(out["text"])
         return
     try:
-        path = dream_session.write_packet(base, out["packet"], out["text"], args.out, nonce=out["nonce"])
+        path = _write_packet(conn, base, out, args.out)
     except (ValueError, OSError) as exc:
         raise SystemExit("mem dream prepare: %s" % exc)
     # path + id only: the session hands the path to the dream-haiku agent and never reads the packet itself
@@ -100,6 +111,11 @@ def _unhide_lossy(args, conn, roles) -> None:
 
 def cmd_dream_session(args, conn, roles):
     """prepare | apply | pending | runs | retry | unhide-lossy."""
+    if args.action == "full":
+        from .cli_dream_full import cmd_dream_full
+        return cmd_dream_full(args, conn, roles)
+    if getattr(args, "full_action", None) is not None or getattr(args, "run", None) is not None:
+        raise SystemExit("mem dream: plan | prepare | apply | status | verify with mem dream full")
     if args.action == "unhide-lossy":
         _unhide_lossy(args, conn, roles)
         return

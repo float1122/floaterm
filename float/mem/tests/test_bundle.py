@@ -83,13 +83,13 @@ def test_window_comes_from_owner_config(tmp_path, monkeypatch):
     assert config.load() == {"recall_k": 20, "bundle_window_sec": 180, "tree_max_entries": 10, "recall_max_age_days": 14, "hot_days": 7,
         "dream_idle_min": 30, "dream_min_new": 20, "dream_scope_daily_cents": 10, "dream_daily_cents": 50, "dream_auto": 1,
         "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
-        "dream_packet_rows": 100,
+        "dream_packet_rows": 100, "dream_full_packets": 20,
         "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0, "context_total_pct": 0, **TOPIC_DEFAULTS}
     config.save({"bundle_window_sec": 60, "recall_k": 10})
     assert config.load() == {"recall_k": 10, "bundle_window_sec": 60, "tree_max_entries": 10, "recall_max_age_days": 14, "hot_days": 7,
         "dream_idle_min": 30, "dream_min_new": 20, "dream_scope_daily_cents": 10, "dream_daily_cents": 50, "dream_auto": 1,
         "dream_subagent": 1, "dream_every_min": 240, "dream_packet_chars": 40000, "dream_api": 0,
-        "dream_packet_rows": 100,
+        "dream_packet_rows": 100, "dream_full_packets": 20,
         "dream_stamina_rows": 400, "dream_stamina_packets": 10, "dream_max_load": 0, "context_total_pct": 0, **TOPIC_DEFAULTS}
     assert len(bundle_all([ev(0, "owner", "a"), ev(61, "owner", "b")], 60)) == 2
     import pytest

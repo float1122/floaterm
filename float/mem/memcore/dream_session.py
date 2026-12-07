@@ -143,12 +143,13 @@ def safe_ts(ts) -> str:
     return raw[:16].replace("T", " ") if _PACKET_TS.match(raw) else ""
 
 
-def _row_line(r, chars: int = ROW_CHARS) -> str:
+def _row_line(r, chars: int = ROW_CHARS, *, ts_label: Optional[str] = None) -> str:
     """One memory as a delimited data block; the id is an int, the date is checked, everything else is neutralized.
     Routine monitor-restart rows carry a fixed (반복 점검) mark (dream_check.is_heartbeat)."""
     src = neutralize(r["source"] or "")[:30]
     mark = HEARTBEAT_MARK if dream_check.is_heartbeat(r["text"] or "") else ""
-    return "%s #%d %s %s: %s%s %s" % (MEM_OPEN, int(r["id"]), safe_ts(r["ts"]), src, mark,
+    date = safe_ts(r["ts"]) if ts_label is None else ts_label
+    return "%s #%d %s %s: %s%s %s" % (MEM_OPEN, int(r["id"]), date, src, mark,
                                       neutralize(r["text"] or "")[:chars], MEM_CLOSE)
 
 
@@ -244,7 +245,8 @@ def _pair_lines(pairs: list) -> List[str]:
     return out
 
 
-def write_packet(base: str, packet: int, text: str, out: str = "", nonce: str = "") -> str:
+def write_packet(base: str, packet: int, text: str, out: str = "", nonce: str = "", *, prune: bool = True,
+                 preserve: frozenset = frozenset()) -> str:
     """The packet as a 0600 file in `base` (packet_dir), so the session passes a path and never reads the untrusted
     memory text itself. `out` may only name a file inside that folder."""
     path = os.path.realpath(os.path.join(base, out)) if out else packet_path(base, packet, nonce)
@@ -253,17 +255,18 @@ def write_packet(base: str, packet: int, text: str, out: str = "", nonce: str = 
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
-    prune_files(base)
+    if prune:
+        prune_files(base, preserve=preserve)
     return path
 
 
-_OWN_FILE = re.compile(r"^(packet-\d+-[0-9a-f]{32}\.txt|reply-\d+-[0-9a-f]{32}(\.retry-\d+)?\.json)$")
+_OWN_FILE = re.compile(r"^(?:packet-(\d+-[0-9a-f]{32})\.txt|reply-(\d+-[0-9a-f]{32})(?:\.retry-\d+)?\.json)$")
 
 
-def prune_files(base: str, keep: int = KEEP_FILES) -> int:
+def prune_files(base: str, keep: int = KEEP_FILES, *, preserve: frozenset = frozenset()) -> int:
     """Keeps the newest `keep` packet/reply files this module wrote in its own folder; removes older ones."""
     try:
-        names = [n for n in os.listdir(base) if _OWN_FILE.match(n)]
+        names = [n for n in os.listdir(base) if (m := _OWN_FILE.match(n)) and (m[1] or m[2]) not in preserve]
     except OSError:
         return 0
     paths = sorted((os.path.join(base, n) for n in names), key=lambda p: os.lstat(p).st_mtime, reverse=True)
@@ -289,11 +292,13 @@ def retry(conn, scope: str, base: str, packet: int) -> dict:
     """Sets a bad reply of an unapplied packet of `scope` aside (renamed reply-<packet>-<nonce>.retry-<epoch>.json,
     never deleted by the session) so the dream-haiku agent can write reply-<packet>-<nonce>.json again."""
     _ensure(conn)
-    pk = conn.execute("SELECT scope, nonce, applied_ts FROM dream_packets WHERE id=?", (packet,)).fetchone()
+    pk = conn.execute("SELECT * FROM dream_packets WHERE id=?", (packet,)).fetchone()
     if not pk or not pk["nonce"]:
         raise ValueError("꾸러미 #%d 가 없어" % packet)
     if pk["scope"] != scope:
         raise ValueError("꾸러미 #%d 는 다른 scope 것이야 (자기 scope만)" % packet)
+    if "kind" in pk.keys() and pk["kind"] is not None:
+        raise ValueError("전체꿈 꾸러미는 mem dream full prepare 로 다시 받아")
     if pk["applied_ts"]:
         raise ValueError("꾸러미 #%d 는 이미 넣었어 (다시 못 해)" % packet)
     src = reply_path(base, packet, pk["nonce"])
@@ -498,6 +503,8 @@ def _precheck(conn, scope: str, reply, size: int) -> tuple:
         return None, {"ok": False, "error": "모르는 꾸러미 번호 (mem dream prepare 먼저)"}
     if pk["scope"] != scope:
         return None, {"ok": False, "error": "꾸러미 #%d 는 다른 scope 것이야 (자기 scope만)" % pid}
+    if "kind" in pk.keys() and pk["kind"] is not None:
+        return None, {"ok": False, "error": "전체꿈 꾸러미는 mem dream full apply 로 넣어"}
     given = reply.get("nonce")
     if not pk["nonce"] or not isinstance(given, str) or not hmac.compare_digest(given, pk["nonce"]):
         return None, {"ok": False, "error": "꾸러미 #%d 의 nonce 가 안 맞아" % pid}
@@ -803,8 +810,13 @@ def summary(out: dict) -> str:
     return line + (" · 거절 이유: " + "; ".join(why) if why else "")
 
 
+def _has_kind(conn) -> bool:
+    return any(r[1] == "kind" for r in conn.execute("PRAGMA table_info(dream_packets)"))
+
+
 def recent_runs(conn, limit: int = 20) -> list:
     _ensure(conn)
+    where = "WHERE kind IS NULL " if _has_kind(conn) else ""
     return [dict(r) for r in conn.execute(
         "SELECT id, ts, scope, ids, chars, tokens, applied_ts, reply_chars, changed FROM dream_packets "
-        "ORDER BY id DESC LIMIT ?", (limit,))]
+        + where + "ORDER BY id DESC LIMIT ?", (limit,))]

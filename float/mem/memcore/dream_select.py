@@ -69,13 +69,14 @@ def group(rows: list, cap: int) -> List[Tuple[str, list]]:
 
 
 def summaries(conn, scope: str, topic: str, exclude: set, now: Optional[float],
-              limit: int = MAX_SUMMARIES) -> list:
-    """The newest live, unprotected dream summaries of `scope` tagged `topic` (new rows extend these)."""
+              limit: int = MAX_SUMMARIES, *, live_summaries: Optional[list] = None) -> list:
+    """Find tagged summaries, optionally using an already ordered full-dream snapshot."""
     out = []
-    cur = conn.execute("SELECT * FROM memories WHERE scope=? AND superseded_by IS NULL AND source LIKE ? "
-                       "ORDER BY id DESC", (scope, DREAM_SOURCE + "%"))
+    cur = live_summaries if live_summaries is not None else conn.execute(
+        "SELECT * FROM memories WHERE scope=? AND superseded_by IS NULL AND source LIKE ? "
+        "ORDER BY id DESC", (scope, DREAM_SOURCE + "%"))
     for r in cur:
-        if r["id"] in exclude or topic not in bases(r) or dream.protected(r, now):
+        if r["id"] in exclude or topic not in bases(r) or (live_summaries is None and dream.protected(r, now)):
             continue
         out.append(r)
         if len(out) >= limit:

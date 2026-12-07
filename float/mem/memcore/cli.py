@@ -930,7 +930,9 @@ def build_parser() -> argparse.ArgumentParser:
     dr = sub.add_parser("dream", help="prepare | apply (stdin JSON) | pending | runs: a session's own subagent tidies its "
                                       "scope; no action + --scope: old API dream (dream_api, dry run unless --apply)")
     dr.add_argument("action", nargs="?", choices=["prepare", "apply", "pending", "runs", "retry",
-                                                         "unhide-lossy"])
+                                                         "unhide-lossy", "full"])
+    dr.add_argument("full_action", nargs="?", choices=["plan", "prepare", "apply", "status", "verify"])
+    dr.add_argument("--run", type=int, help="full status/verify: full-dream run number")
     dr.add_argument("--scope", help="default in a pane: the pane's own role")
     dr.add_argument("--json", action="store_true", help="apply: full result as JSON")
     dr.add_argument("--packet", type=int, help="apply: read the agent's reply-<packet>.json from dream-packets/; "

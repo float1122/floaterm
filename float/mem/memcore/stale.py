@@ -187,8 +187,13 @@ def _fix_spot(text: str, terms: List[str]):
     return _window(text, min(i, ms), max(i + len(head), me), WINDOW // 2), d
 
 
-def mark(conn, old_id: int, new_id: int, verdict: bool, ts: str) -> None:
+def mark(conn, old_id: int, new_id: int, verdict: bool, ts: str, *, update_in_place: bool = False) -> None:
     """Inside dream apply's write (no ensure here: executescript would commit half of it)."""
+    if update_in_place:
+        conn.execute("INSERT INTO stale_checks(old_id, new_id, verdict, ts) VALUES (?,?,?,?) "
+                     "ON CONFLICT(old_id, new_id) DO UPDATE SET verdict=excluded.verdict, ts=excluded.ts",
+                     (old_id, new_id, 1 if verdict else 0, ts))
+        return
     conn.execute("INSERT OR REPLACE INTO stale_checks(old_id, new_id, verdict, ts) VALUES (?,?,?,?)",
                  (old_id, new_id, 1 if verdict else 0, ts))
 
