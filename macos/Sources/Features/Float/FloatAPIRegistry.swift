@@ -35,7 +35,7 @@ struct FloatAPIRegistry {
 
     /// These scopes are dangerous whatever a tools file says.
     /// "accounts" has no tools yet; listed so a future account-switching scope can never ship as safe.
-    static let alwaysDangerous: Set<String> = ["todo:delete", "pane:input", "pane:manage", "exec", "remote", "peer",
+    static let alwaysDangerous: Set<String> = ["todo:delete", "pane:input", "pane:manage", "exec", "remote", "remote:wake", "peer",
                                                "app:update", "messenger:admin", "accounts"]
     /// These scopes ask the owner before every call, whatever the app's settings say: typing into panes, running
     /// commands (pane_open takes a command) and reaching other machines (remote_cdp included) is as good as running code here.

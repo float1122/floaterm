@@ -60,6 +60,57 @@ struct FloatRemoteRelayTests {
         #expect(object["to"] as? String == "builder")
     }
 
+    // MARK: remote_wake
+
+    @Test func wakeSendsFromWakeThroughTheSamePath() throws {
+        let runner = FakeRemoteRunner()
+        let result = FloatRemoteTools.wake(["role": "Voice", "msg": "새 이벤트 1건"], config: config, runner: runner,
+                                           secrets: [], now: now)
+        let body = try #require(text(result))
+        #expect(body["ok"] as? Bool == true)
+        #expect(body["role"] as? String == "voice")
+        let call = try #require(runner.calls.first)
+        #expect(call.arguments[4] == "gpu-pc")
+        let stdin = try #require(call.stdin)
+        let object = try #require(try JSONSerialization.jsonObject(with: stdin) as? [String: Any])
+        #expect(object["from"] as? String == "wake")
+        #expect(object["msg"] as? String == "새 이벤트 1건")
+        #expect(object["todo"] == nil)
+    }
+
+    @Test func wakeTakesOnlyRoleAndMsg() {
+        let runner = FakeRemoteRunner()
+        for extra in [["todoID": "ABCD1234"], ["host": "gpu-pc"], ["cursor": "{}"]] {
+            var args: [String: Any] = ["role": "voice", "msg": "hi"]
+            args.merge(extra) { $1 }
+            #expect(refusal(FloatRemoteTools.wake(args, config: config, runner: runner, secrets: [], now: now)) != nil)
+        }
+        #expect(runner.calls.isEmpty)
+    }
+
+    @Test func wakeKeepsTheRemoteSendChecks() {
+        let runner = FakeRemoteRunner()
+        let long = String(repeating: "x", count: FloatRemoteRelay.maxMessage + 1)
+        for args in [["role": "nobody", "msg": "hi"], ["role": "voice", "msg": "  "], ["role": "voice", "msg": long],
+                     ["role": "a b", "msg": "hi"]] {
+            #expect(refusal(FloatRemoteTools.wake(args, config: config, runner: runner, secrets: [], now: now)) != nil)
+        }
+        #expect(refusal(FloatRemoteTools.wake(["role": "voice", "msg": "pw FILLEDVALUE123"], config: config, runner: runner,
+                                              secrets: ["FILLEDVALUE123"], now: now)) != nil)
+        #expect(runner.calls.isEmpty)
+    }
+
+    @Test func remoteWakeScopeReachesOnlyRemoteWake() throws {
+        let registry = try FloatAPIRegistry.load(base: Data(FloatAPIToolsData.json.utf8))
+        #expect(registry.tools(granted: ["remote:wake"]).map(\.name) == ["remote_wake"])
+        #expect(registry.isDangerous(scope: "remote:wake"))
+        #expect(!FloatAPIRegistry.isForcedAsk(tool: "remote_wake", scope: "remote:wake", args: [:]))
+        #expect(FloatAPIDispatch.ownRoutes.contains("remote_wake"))
+        #expect(!FloatRemoteTools.names.contains("remote_wake"))
+        let tool = try #require(registry.tools.first { $0.name == "remote_wake" })
+        #expect(tool.mcp == false)
+    }
+
     @Test func windowsSendUsesAnEncodedFixedScript() throws {
         let runner = FakeRemoteRunner()
         _ = FloatRemoteTools.send(["role": "voice", "msg": "call me"], config: config, runner: runner, secrets: [], now: now)

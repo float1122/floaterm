@@ -23,7 +23,7 @@ enum FloatAPIDispatch {
         "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore",
         "chat_send", "lists_all", "list_get", "schedule_list", "practice_summary", "avatar_list", "avatar_get",
         "rpg_sheet", "rpg_quests",
-        "panes_list", "events_since", "pane_answer_prompt", "hosts_list", "pane_wake",
+        "panes_list", "events_since", "pane_answer_prompt", "hosts_list", "pane_wake", "remote_wake",
     ]
 
     static let routes: Set<String> = controllerRoutes.union(ownRoutes)
@@ -298,6 +298,8 @@ enum FloatAPIDispatch {
                             paneIDs: FloatControllerTools.allPanes().map { $0.pane.id.uuidString },
                             roleOf: { FloatPaneRoleStore.shared.role(of: $0) },
                             clientOf: { FloatControllerTools.surface($0)?.floatLaunch?.client }))
+        case "remote_wake":
+            FloatRemoteTools.runWake(args: args, appID: app.id, completion: completion)
         case "practice_summary":
             completion(FloatPracticeTools.summary(args: args, callerRole: nil, store: .shared)
                 .map { .init(text: $0) }.mapError { .init(message: $0.message) })

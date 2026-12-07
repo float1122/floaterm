@@ -238,7 +238,7 @@ enum FloatAPITimeouts {
     /// Seconds a tool may take to answer; tools not listed get `defaultCap`. client_exec_start only starts a job
     /// (its own timeout_seconds bounds the job, not this connection).
     static let caps: [String: TimeInterval] = [
-        "remote_send": 120, "remote_replies": 60, "remote_cdp": 60, "hosts_list": 60,
+        "remote_send": 120, "remote_wake": 60, "remote_replies": 60, "remote_cdp": 60, "hosts_list": 60,
         "peer_send": 60, "peer_reply": 60, "peer_invite": 60, "peer_join": 60, "peer_confirm": 60,
         "pane_resume": 60, "preset_launch": 60, "sessions_restore_all": 60, "lists_all": 60, "list_get": 60,
         "rpg_sheet": 60, "rpg_quests": 60,

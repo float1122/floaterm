@@ -541,7 +541,7 @@ enum FloatAPIOwnerAsk {
     static let commonArgs: Set<String> = ["timeout_ms"]
     /// Arguments that are typed, run or sent as is; checked first, so a refusal names them.
     static let actedOn: [String: String] = [
-        "pane_send_text": "text", "client_exec_start": "prompt", "job_handoff": "ticket", "remote_send": "msg",
+        "pane_send_text": "text", "client_exec_start": "prompt", "job_handoff": "ticket", "remote_send": "msg", "remote_wake": "msg",
         "pane_open": "command", "preset_create": "command",
     ]
 
@@ -710,7 +710,7 @@ enum FloatAPIOwnerAsk {
         case "peer_send":
             lines.append("피어: \(value("alias") ?? "?") · 제목: \(value("title") ?? "(없음)")")
             lines.append("본문: " + (value("body") ?? "(없음)"))
-        case "remote_send":
+        case "remote_send", "remote_wake":
             lines.append("역할: \(value("role") ?? "?") · 글: \(value("msg") ?? "(빈 글)")")
         case "remote_cdp", "remote_replies":
             lines.append("호스트: " + (value("host") ?? "?"))

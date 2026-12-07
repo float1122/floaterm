@@ -52,6 +52,11 @@ enum FloatAPIToolsData {
       "label": "원격 호스트에 보내기·브라우저 터널"
     },
     {
+      "name": "remote:wake",
+      "danger": true,
+      "label": "원격 역할 깨우기 (remote_wake만: hosts.json 역할에 한 줄 보내기, 답 읽기·브라우저 터널 X)"
+    },
+    {
       "name": "peer",
       "danger": true,
       "label": "다른 플로텀(피어)과 연결·메시지"
@@ -1940,6 +1945,30 @@ enum FloatAPIToolsData {
           "todoID": {
             "type": "string",
             "description": "To-do id to link (todo_list, optional)"
+          }
+        },
+        "required": [
+          "role",
+          "msg"
+        ]
+      }
+    },
+    {
+      "name": "remote_wake",
+      "scope": "remote:wake",
+      "mcp": false,
+      "description": "Wake a remote host's role with one line, for unattended wake runners. Same delivery and checks as remote_send (role must be on a hosts.json host, msg max 4000 chars, key·token·password-like values → 거부) but only role and msg, no to-do link, and the line's from is \"wake\". Its scope reaches nothing else: no replies, no browser tunnel.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "msg": {
+            "type": "string",
+            "description": "Content to send (≤4000 chars)"
+          },
+          "role": {
+            "type": "string",
+            "description": "Receiving role (hosts.json roles, letters·digits·. _ - 40 chars)"
           }
         },
         "required": [

@@ -84,10 +84,43 @@ enum FloatRemoteTools {
         return json(body)
     }
 
+    // MARK: remote_wake (API scope remote:wake)
+
+    /// Who remote_wake lines come from, so the remote side can tell them from controller tasks.
+    static let wakeSender = "wake"
+
+    /// remote_wake: the remote_send path narrowed for unattended wake runners. Only `role` and `msg`; the role
+    /// must be on a hosts.json host like remote_send; no to-do link; same length and secret checks.
+    /// It never reads replies or opens tunnels, so the remote:wake scope reaches nothing else on the host.
+    static func wake(_ args: [String: Any], config: FloatRemoteHostsConfig, runner: FloatRemoteRunning,
+                     secrets: [String], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+        guard Set(args.keys).isSubset(of: ["role", "msg"]) else {
+            return refuse("role, msg 만 줄 수 있어")
+        }
+        return send(args, config: config, runner: runner, secrets: secrets, now: now, from: wakeSender)
+    }
+
+    /// Main thread in, completion on main. Runs `wake` off the main thread and records remote_sent (via wake).
+    static func runWake(args: [String: Any], appID: String, completion: @escaping FloatBrowserControl.Completion) {
+        let config = FloatRemoteHosts.load()
+        let runner = FloatProcessRunner()
+        let secrets = FloatSecretRegistry.shared.secrets
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = wake(args, config: config, runner: runner, secrets: secrets, now: Date())
+            DispatchQueue.main.async {
+                if case .success = result, let role = args["role"] as? String, let host = config.host(forRole: role) {
+                    FloatEvents.record("remote_sent", paneID: "api:" + appID,
+                                       fields: ["host": host.name, "role": role, "via": "remote_wake"])
+                }
+                completion(result.map { FloatBrowserControl.Output(text: $0) })
+            }
+        }
+    }
+
     // MARK: remote_send
 
     static func send(_ args: [String: Any], config: FloatRemoteHostsConfig, runner: FloatRemoteRunning,
-                     secrets: [String], now: Date) -> Result<String, FloatBrowserControl.ControlError> {
+                     secrets: [String], now: Date, from: String = sender) -> Result<String, FloatBrowserControl.ControlError> {
         guard let role = args["role"] as? String, FloatRemoteHosts.isValidRole(role) else {
             return refuse("role 은 글자·숫자·. _ - 40자야")
         }
@@ -114,7 +147,7 @@ enum FloatRemoteTools {
         if !filled.isEmpty, FloatSecretSource.scrub(msg, secrets: filled) != msg {
             return refuse("msg 에 비밀값이 들어 있어서 보내지 않았어")
         }
-        let line = FloatRemoteRelay.inboxLine(to: canonical, from: sender, msg: msg, todoID: todoID, now: now,
+        let line = FloatRemoteRelay.inboxLine(to: canonical, from: from, msg: msg, todoID: todoID, now: now,
                                               asciiOnly: host.os == .windows)
         let result = runner.run(FloatRemoteHosts.sshExecutable, FloatRemoteRelay.sendArguments(host), stdin: line, timeout: 20)
         guard result.status == 0 else {
