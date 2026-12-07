@@ -297,11 +297,11 @@ struct FloatRemoteRelayTests {
 
     @Test func windowsStderrHintKeepsOnlyTheFirstLine() throws {
         let runner = FakeRemoteRunner { _ in
-            .init(status: 1, stdout: Data(), stderr: Data("\r\nfirst problem\r\nsecond line\r\n".utf8))
+            .init(status: 1, stdout: Data(), stderr: Data("\r\n\r\r\n  \t\r\n  first problem \r\nsecond line\r\n".utf8))
         }
         let fetches = FloatRemoteTools.fetchReplies(["host": "studio"], config: config, runner: runner)
         let error = try #require(fetches.first?.error)
-        #expect(error.contains("first problem"))
+        #expect(error.hasSuffix(": first problem"))
         #expect(!error.contains("second line"))
         #expect(!error.contains("\r") && !error.contains("\n"))
     }
