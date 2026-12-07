@@ -66,6 +66,8 @@ final class FloatAPIAppStore {
         case noScopes
         case dangerNotConfirmed([String])
         case badOrigin(String)
+        /// A scope that a token with allowed origins can never hold (FloatAPIRegistry.noOriginScopes).
+        case scopeWithOrigins(String)
         case tooMany
         case notFound
         case saveFailed
@@ -146,6 +148,9 @@ final class FloatAPIAppStore {
         switch Self.normalizedOrigins(allowedOrigins) {
         case .failure(let problem): return .failure(problem)
         case .success(let list): origins = list
+        }
+        if !origins.isEmpty, let scope = wanted.first(where: { FloatAPIRegistry.noOriginScopes.contains($0) }) {
+            return .failure(.scopeWithOrigins(scope))
         }
         lock.lock()
         defer { lock.unlock() }

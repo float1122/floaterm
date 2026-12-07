@@ -221,6 +221,7 @@ struct FloatAPIAppsSettingsView: View {
         case .noScopes: "권한을 하나 이상 골라 줘"
         case .dangerNotConfirmed: "위험한 권한은 확인을 거쳐야 해"
         case .badOrigin(let origin): "출처 형식이 틀렸어: \(origin) (https://host[:port] 꼴)"
+        case .scopeWithOrigins(let scope): "\(scope) 권한은 출처(웹 페이지)가 있는 앱에는 줄 수 없어"
         case .tooMany: "앱은 \(FloatAPIAppStore.maxApps)개까지야"
         case .notFound: "그 앱이 없어"
         case .saveFailed: "저장하지 못했어"

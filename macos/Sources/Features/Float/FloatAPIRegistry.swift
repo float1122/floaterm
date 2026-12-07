@@ -41,6 +41,9 @@ struct FloatAPIRegistry {
     /// commands (pane_open takes a command) and reaching other machines (remote_cdp included) is as good as running code here.
     /// Applying an update is too. The peer scope is per tool: see `forcedAskPeerWrites`.
     static let forcedAsk: Set<String> = ["pane:input", "pane:manage", "exec", "remote", "app:update"]
+    /// Scopes a token with allowedOrigins (a browser page may use it) can never hold. remote:wake does not ask,
+    /// so it is only for local runners, never for a web page.
+    static let noOriginScopes: Set<String> = ["remote:wake"]
     static let peerScope = "peer"
     /// Peer tools that only read: they keep the app's own ask setting (Settings ▸ 매번 나한테 묻기).
     /// peer_presets reads unless `addPanePresets` is true, which adds pane presets (a write, asked below).

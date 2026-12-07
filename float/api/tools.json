@@ -1952,7 +1952,7 @@
       "name": "remote_wake",
       "scope": "remote:wake",
       "mcp": false,
-      "description": "Wake a remote host's role with one line, for unattended wake runners. Same delivery and checks as remote_send (role must be on a hosts.json host, msg max 4000 chars, key·token·password-like values → 거부) but only role and msg, no to-do link, and the line's from is \"wake\". Its scope reaches nothing else: no replies, no browser tunnel.",
+      "description": "Wake a remote host's role with one line, for unattended wake runners (no owner question). Same delivery and checks as remote_send (role must be on a hosts.json host, key·token·password-like values → 거부) but only role and msg, no to-do link, and the line's from is \"wake\". Floaterm puts a fixed header naming the app and marking the text untrusted above msg; msg lines starting with [ and hidden characters → 거부, msg max 4000 chars minus the header. Tokens with allowed origins → 거부. Its scope reaches nothing else: no replies, no browser tunnel.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

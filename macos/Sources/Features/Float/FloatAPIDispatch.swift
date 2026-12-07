@@ -299,7 +299,7 @@ enum FloatAPIDispatch {
                             roleOf: { FloatPaneRoleStore.shared.role(of: $0) },
                             clientOf: { FloatControllerTools.surface($0)?.floatLaunch?.client }))
         case "remote_wake":
-            FloatRemoteTools.runWake(args: args, appID: app.id, completion: completion)
+            FloatRemoteTools.runWake(args: args, app: app, completion: completion)
         case "practice_summary":
             completion(FloatPracticeTools.summary(args: args, callerRole: nil, store: .shared)
                 .map { .init(text: $0) }.mapError { .init(message: $0.message) })
