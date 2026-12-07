@@ -129,7 +129,7 @@ Limits:
 | `chat` | chat_send |
 | `pane:input` ⚠︎ | pane_send_text, pane_answer_prompt |
 | `pane:manage` ⚠︎ | preset_launch, pane_open, pane_close, pane_resume, pane_set_role, sessions_restore_all, preset_create, presets_reload |
-| `exec` ⚠︎ | client_exec_start, client_exec_status, client_exec_cancel |
+| `exec` ⚠︎ | client_exec_start, client_exec_status, client_exec_cancel, job_handoff, job_view |
 | `remote` ⚠︎ | remote_send, remote_replies, remote_cdp |
 | `peer` ⚠︎ | peer_invite, peer_join, peer_confirm, peer_remove, peer_send, peer_presets, peer_inbox, peer_reply |
 | `app:update` ⚠︎ | app_apply_update |
