@@ -114,7 +114,8 @@ enum FloatRemoteTools {
         if !filled.isEmpty, FloatSecretSource.scrub(msg, secrets: filled) != msg {
             return refuse("msg 에 비밀값이 들어 있어서 보내지 않았어")
         }
-        let line = FloatRemoteRelay.inboxLine(to: canonical, from: sender, msg: msg, todoID: todoID, now: now)
+        let line = FloatRemoteRelay.inboxLine(to: canonical, from: sender, msg: msg, todoID: todoID, now: now,
+                                              asciiOnly: host.os == .windows)
         let result = runner.run(FloatRemoteHosts.sshExecutable, FloatRemoteRelay.sendArguments(host), stdin: line, timeout: 20)
         guard result.status == 0 else {
             return refuse("\(host.name) 에 전달하지 못했어 (ssh 상태 \(result.status)\(stderrHint(result.stderr)))")

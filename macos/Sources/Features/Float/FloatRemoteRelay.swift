@@ -19,12 +19,30 @@ enum FloatRemoteRelay {
     // MARK: Sending
 
     /// One inbox line, newline included. JSON escaping keeps a multi-line message on one line.
-    static func inboxLine(to role: String, from sender: String, msg: String, todoID: String?, now: Date) -> Data {
+    /// `asciiOnly` writes every non-ASCII character as a JSON `\uXXXX` escape, so the line survives a reader that
+    /// decodes stdin with a legacy code page (Windows PowerShell's `$input`).
+    static func inboxLine(to role: String, from sender: String, msg: String, todoID: String?, now: Date,
+                          asciiOnly: Bool = false) -> Data {
         var object: [String: Any] = ["ts": now.formatted(.iso8601), "to": role, "from": sender, "msg": msg]
         if let todoID { object["todo"] = todoID }
         var data = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+        if asciiOnly { data = asciiEscaped(data) }
         data.append(0x0A)
         return data
+    }
+
+    /// Serialized JSON with each non-ASCII scalar replaced by `\uXXXX` (a surrogate pair above U+FFFF).
+    /// Non-ASCII can only occur inside JSON strings, where the escape decodes back to the same text.
+    static func asciiEscaped(_ json: Data) -> Data {
+        var out = ""
+        for scalar in String(decoding: json, as: UTF8.self).unicodeScalars {
+            if scalar.isASCII {
+                out.unicodeScalars.append(scalar)
+            } else {
+                for unit in String(scalar).utf16 { out += String(format: "\\u%04x", unit) }
+            }
+        }
+        return Data(out.utf8)
     }
 
     /// ssh argv that appends stdin to the remote inbox. The remote command is fixed text built from the
@@ -34,11 +52,15 @@ enum FloatRemoteRelay {
         switch host.os {
         case .windows:
             let dir = powerShellDir(host.relayDir)
+            // Windows PowerShell 5.1 reads redirected stdin for `$input` on its own; a script that also reads
+            // [Console]::In races that reader, sometimes never sees EOF and hangs until the ssh timeout. So the
+            // line is taken from `$input` only. It is ASCII (inboxLine asciiOnly), so the code page does not matter.
             remote = encodedPowerShell("""
-            $ErrorActionPreference='Stop'; $u=New-Object System.Text.UTF8Encoding($false); [Console]::InputEncoding=$u; \
+            $ErrorActionPreference='Stop'; $u=New-Object System.Text.UTF8Encoding($false); \
             $d=\(dir); New-Item -ItemType Directory -Force -Path $d | Out-Null; \
-            [IO.File]::AppendAllText((Join-Path $d 'inbox.jsonl'), [Console]::In.ReadToEnd(), $u)
-            """)
+            $t=(@($input) -join "`n").TrimEnd(); \
+            if ($t) { [IO.File]::AppendAllText((Join-Path $d 'inbox.jsonl'), $t + "`n", $u) } else { exit 3 }
+            """, readsStdin: true)
         case .macos, .linux:
             let dir = posixDir(host.relayDir)
             remote = "sh -c 'umask 077 && mkdir -p \(dir) && cat >> \(dir)/inbox.jsonl'"
@@ -169,8 +191,10 @@ enum FloatRemoteRelay {
     }
 
     /// `-EncodedCommand` survives both cmd.exe and PowerShell as the OpenSSH default shell.
-    static func encodedPowerShell(_ script: String) -> String {
+    /// `readsStdin` adds `-InputFormat Text` so the script receives stdin lines through `$input`.
+    static func encodedPowerShell(_ script: String, readsStdin: Bool = false) -> String {
         let encoded = (script.data(using: .utf16LittleEndian) ?? Data()).base64EncodedString()
-        return "powershell -NoProfile -NonInteractive -EncodedCommand \(encoded)"
+        let input = readsStdin ? "-InputFormat Text " : ""
+        return "powershell -NoProfile -NonInteractive \(input)-EncodedCommand \(encoded)"
     }
 }

@@ -65,13 +65,42 @@ struct FloatRemoteRelayTests {
         _ = FloatRemoteTools.send(["role": "voice", "msg": "call me"], config: config, runner: runner, secrets: [], now: now)
         let call = try #require(runner.calls.first)
         let remote = call.arguments[5]
-        #expect(remote.hasPrefix("powershell -NoProfile -NonInteractive -EncodedCommand "))
+        #expect(remote.hasPrefix("powershell -NoProfile -NonInteractive -InputFormat Text -EncodedCommand "))
         let encoded = String(remote.split(separator: " ").last ?? "")
         let decoded = try #require(Data(base64Encoded: encoded).flatMap { String(data: $0, encoding: .utf16LittleEndian) })
         #expect(decoded.contains("$HOME+'/relay'"))
         #expect(decoded.contains("inbox.jsonl"))
         #expect(!decoded.contains("call me"))
+        // stdin comes only through $input: a second reader on [Console]::In races it and can hang.
+        #expect(decoded.contains("$input"))
+        #expect(!decoded.contains("[Console]::In"))
+        #expect(!decoded.contains("OpenStandardInput"))
         #expect(call.stdin.map { String(decoding: $0, as: UTF8.self) }?.contains("call me") == true)
+    }
+
+    @Test func windowsSendLineIsASCIIAndDecodesToTheOriginal() throws {
+        let runner = FakeRemoteRunner()
+        let message = "한글 확인 — emoji 🎉 \"quoted\"\nnext"
+        _ = FloatRemoteTools.send(["role": "voice", "msg": message], config: config, runner: runner, secrets: [], now: now)
+        let stdin = try #require(runner.calls.first?.stdin)
+        #expect(stdin.allSatisfy { $0 < 0x80 })
+        #expect(stdin.last == 0x0A)
+        #expect(stdin.dropLast().contains(0x0A) == false)
+        let object = try #require(try JSONSerialization.jsonObject(with: stdin) as? [String: Any])
+        #expect(object["msg"] as? String == message)
+        #expect(object["to"] as? String == "voice")
+    }
+
+    @Test func posixSendLineKeepsUTF8() throws {
+        let runner = FakeRemoteRunner()
+        _ = FloatRemoteTools.send(["role": "builder", "msg": "한글"], config: config, runner: runner, secrets: [], now: now)
+        let stdin = try #require(runner.calls.first?.stdin)
+        #expect(String(decoding: stdin, as: UTF8.self).contains("한글"))
+    }
+
+    @Test func asciiEscapedUsesSurrogatePairsAboveBMP() {
+        let escaped = String(decoding: FloatRemoteRelay.asciiEscaped(Data("{\"m\":\"a한🎉\"}".utf8)), as: UTF8.self)
+        #expect(escaped == "{\"m\":\"a\\ud55c\\ud83c\\udf89\"}")
     }
 
     @Test func sendRefusals() {
