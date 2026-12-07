@@ -15,6 +15,7 @@ final class FloatAPIDriftTests: XCTestCase {
             .union(FloatAvatarTools.names)
             .union(FloatPracticeTools.names)
             .union(FloatListTools.names)
+            .union(FloatRPGTools.names)
             .union(FloatNoteTools.names)
             .union(FloatScheduleTools.names)
             .union(FloatTodoMineTools.names)

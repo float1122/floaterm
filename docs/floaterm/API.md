@@ -123,7 +123,7 @@ Limits:
 
 | Scope | Tools |
 |---|---|
-| `read` | panes_list, events_since, presets_list, todo_list, todo_done_list, lists_all, list_get, schedule_list, hosts_list, peers_list, practice_summary, avatar_list, avatar_get |
+| `read` | panes_list, events_since, presets_list, todo_list, todo_done_list, lists_all, list_get, schedule_list, hosts_list, peers_list, practice_summary, avatar_list, avatar_get, rpg_sheet, rpg_quests |
 | `todo:write` | todo_add, todo_update, todo_restore (an app changes, deletes and restores only the to-dos it made) |
 | `todo:delete` ⚠︎ | todo_delete |
 | `chat` | chat_send |

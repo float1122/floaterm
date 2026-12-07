@@ -21,6 +21,7 @@ enum FloatAPIDispatch {
     static let ownRoutes: Set<String> = [
         "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore",
         "chat_send", "lists_all", "list_get", "schedule_list", "practice_summary", "avatar_list", "avatar_get",
+        "rpg_sheet", "rpg_quests",
         "panes_list", "events_since", "pane_answer_prompt", "hosts_list",
     ]
 
@@ -276,6 +277,8 @@ enum FloatAPIDispatch {
                 let result = FloatListTools.execute(tool: tool, args: args, caller: listCaller, refresher: FloatListsLive.shared)
                 DispatchQueue.main.async { completion(result.map { .init(text: $0) }) }
             }
+        case "rpg_sheet", "rpg_quests":
+            FloatRPGTools.run(tool: tool, args: args, completion: completion)
         case "schedule_list":
             completion(FloatScheduleTools.execute(tool: tool, callerPaneID: caller, args: args, isController: false,
                                                   store: .shared, roleOf: { FloatPaneRoleStore.shared.role(of: $0) },

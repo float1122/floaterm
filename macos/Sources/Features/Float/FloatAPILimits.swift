@@ -241,6 +241,7 @@ enum FloatAPITimeouts {
         "remote_send": 120, "remote_replies": 60, "remote_cdp": 60, "hosts_list": 60,
         "peer_send": 60, "peer_reply": 60, "peer_invite": 60, "peer_join": 60, "peer_confirm": 60,
         "pane_resume": 60, "preset_launch": 60, "sessions_restore_all": 60, "lists_all": 60, "list_get": 60,
+        "rpg_sheet": 60, "rpg_quests": 60,
     ]
     static let defaultCap: TimeInterval = 30
     static let slack: TimeInterval = 15

@@ -63,6 +63,12 @@ let tools: [[String: Any]] = [
         "limit": ["type": "integer", "description": "Row count (default 100, max 500)"],
         "name": ["type": "string", "description": "List name (lists_all)"],
      ], required: ["name"])],
+    ["name": "rpg_sheet", "description": "인생은RPG 캐릭터 시트 읽기 (레벨·스탯 등급·최근 획득 EXP). Read-only; EXP는 batch만 씀.",
+     "inputSchema": schema()],
+    ["name": "rpg_quests", "description": "인생은RPG 미션과 퀘스트 읽기. Read-only. day 생략 시 오늘과 내일 미션을 함께 반환.",
+     "inputSchema": schema([
+        "day": ["type": "string", "enum": ["today", "tomorrow"], "description": "미션 날짜 (today 또는 tomorrow)"],
+     ])],
     ["name": "list_refresh", "description": "Rebuild one 자동 목록 now (same list once per 30s). On failure the previous list stays.",
      "inputSchema": schema([
         "name": ["type": "string"],
