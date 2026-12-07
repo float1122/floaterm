@@ -4,6 +4,81 @@ import XCTest
 @testable import Ghostty
 
 final class FloatRestoreDirectoryProbeTests: XCTestCase {
+    private let exampleCwd = "/example/folder"
+    private let exampleLaunch = FloatLaunch(
+        presetName: "Example preset", command: "example-launch", profileID: nil, client: .custom)
+
+    func testLayoutPresetDropsDirectoryAndLaunchInputWhenProbeFails() {
+        let leaf = FloatLayoutSnapshot.Leaf(
+            paneID: "example-pane", cwd: exampleCwd, launch: exampleLaunch, sessionID: nil, title: nil)
+        var probedPaths: [String] = []
+        let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { path in
+            probedPaths.append(path)
+            return false
+        }
+
+        XCTAssertEqual(probedPaths, [exampleCwd])
+        XCTAssertNil(restored.config.workingDirectory)
+        XCTAssertNil(restored.config.initialInput)
+        XCTAssertNil(restored.config.clientCommand)
+        XCTAssertEqual(restored.launch, FloatPresetLauncher.restoration(of: exampleLaunch, workingDirectory: nil).launch)
+    }
+
+    func testLayoutPresetKeepsNormalConfigurationWhenDirectoryIsReachable() {
+        let leaf = FloatLayoutSnapshot.Leaf(
+            paneID: "example-pane", cwd: exampleCwd, launch: exampleLaunch, sessionID: nil, title: nil)
+        let expected = FloatPresetLauncher.restoration(of: exampleLaunch, workingDirectory: exampleCwd)
+        var probedPaths: [String] = []
+        let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { path in
+            probedPaths.append(path)
+            return true
+        }
+
+        XCTAssertEqual(probedPaths, [exampleCwd])
+        XCTAssertEqual(restored.config.workingDirectory, exampleCwd)
+        XCTAssertNotNil(restored.config.initialInput)
+        XCTAssertEqual(restored.config.initialInput, expected.config.initialInput)
+        XCTAssertEqual(restored.config.clientCommand, expected.config.clientCommand)
+        XCTAssertEqual(restored.config.client, expected.config.client)
+        XCTAssertEqual(restored.config.command, expected.config.command)
+        XCTAssertEqual(restored.config.environmentVariables, expected.config.environmentVariables)
+        XCTAssertEqual(restored.config.fontSize, expected.config.fontSize)
+        XCTAssertEqual(restored.config.waitAfterCommand, expected.config.waitAfterCommand)
+        XCTAssertEqual(restored.config.context, expected.config.context)
+        XCTAssertEqual(restored.launch, expected.launch)
+    }
+
+    func testPlainLayoutLeafKeepsOnlyReachableDirectory() {
+        let leaf = FloatLayoutSnapshot.Leaf(
+            paneID: "example-pane", cwd: exampleCwd, launch: nil, sessionID: nil, title: nil)
+        for isReachable in [false, true] {
+            var probedPaths: [String] = []
+            let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { path in
+                probedPaths.append(path)
+                return isReachable
+            }
+
+            XCTAssertEqual(probedPaths, [exampleCwd])
+            XCTAssertEqual(restored.config.workingDirectory, isReachable ? exampleCwd : nil)
+            XCTAssertNil(restored.launch)
+        }
+    }
+
+    func testLayoutLeafWithoutDirectorySkipsProbe() {
+        let leaf = FloatLayoutSnapshot.Leaf(
+            paneID: "example-pane", cwd: nil, launch: exampleLaunch, sessionID: nil, title: nil)
+        let expected = FloatPresetLauncher.restoration(of: exampleLaunch, workingDirectory: nil)
+        let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { _ in
+            XCTFail("A missing directory should skip the probe")
+            return false
+        }
+
+        XCTAssertNil(restored.config.workingDirectory)
+        XCTAssertEqual(restored.config.initialInput, expected.config.initialInput)
+        XCTAssertEqual(restored.config.clientCommand, expected.config.clientCommand)
+        XCTAssertEqual(restored.launch, expected.launch)
+    }
+
     func testRestoredConfigurationClearsInputOnlyForLaunchWithFallback() {
         var config = Ghostty.SurfaceConfiguration()
         config.fontSize = 14

@@ -1,10 +1,11 @@
 import AppKit
 import GhosttyKit
+import OSLog
 
 /// Rebuilds the saved FloatTerm layout on launch. It runs once per launch. Panes that macOS window
 /// restoration already brought back are skipped by UUID, so the rest are rebuilt rather than lost.
-/// Restored panes keep their UUIDs, cwd, launch command and login; a Claude pane runs
-/// `claude --resume <id>` on that login through the normal preset path.
+/// Restored panes keep their UUIDs and launch metadata. When the saved cwd is reachable or absent,
+/// a Claude pane runs `claude --resume <id>` on its saved login through the normal preset path.
 final class FloatLayoutRestorer {
     static let shared = FloatLayoutRestorer()
 
@@ -115,21 +116,41 @@ final class FloatLayoutRestorer {
     }
 
     private func makeSurface(_ leaf: FloatLayoutSnapshot.Leaf, app: ghostty_app_t) -> Ghostty.SurfaceView {
-        var config: Ghostty.SurfaceConfiguration
-        var launch = leaf.launch
-        if let saved = leaf.launch {
-            let restored = FloatPresetLauncher.restoration(of: saved, workingDirectory: leaf.cwd)
-            config = restored.config
-            launch = restored.launch
-        } else {
-            config = Ghostty.SurfaceConfiguration()
-            config.workingDirectory = leaf.cwd
-        }
+        let (config, launch) = Self.surfaceConfiguration(for: leaf)
         let view = Ghostty.SurfaceView(app, baseConfig: config, uuid: UUID(uuidString: leaf.paneID))
         view.floatLaunch = launch
         // The update-restart nudge goes only to a pane still on the session restored here.
         FloatRestoredSessions.note(paneID: view.id.uuidString, launch: launch)
         return view
+    }
+
+    static func surfaceConfiguration(
+        for leaf: FloatLayoutSnapshot.Leaf,
+        reachable: (String) -> Bool = { FloatRestoreDirectoryProbe.reachable($0) }
+    ) -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch?) {
+        var workingDirectory = leaf.cwd
+        var probeFellBack = false
+        if let cwd = workingDirectory, !reachable(cwd) {
+            workingDirectory = nil
+            probeFellBack = true
+            let name = (cwd as NSString).lastPathComponent
+            AppDelegate.logger.warning("Using the default working directory for restored surface: \(name, privacy: .private)")
+        }
+
+        var config: Ghostty.SurfaceConfiguration
+        let launch: FloatLaunch?
+        if let saved = leaf.launch {
+            let restored = FloatPresetLauncher.restoration(of: saved, workingDirectory: workingDirectory)
+            config = restored.config
+            launch = restored.launch
+        } else {
+            config = Ghostty.SurfaceConfiguration()
+            config.workingDirectory = workingDirectory
+            launch = nil
+        }
+        config = FloatRestoreDirectoryProbe.restoredConfiguration(
+            config, probeFellBack: probeFellBack, hasLaunch: leaf.launch != nil)
+        return (config, launch)
     }
 
     private func buildNode(_ node: FloatLayoutSnapshot.Node, views: [String: Ghostty.SurfaceView]) -> SplitTree<Ghostty.SurfaceView>.Node? {
