@@ -79,11 +79,12 @@ enum FloatSessionsRestoreTool {
             case .skipRunning(let sessionID):
                 rows.append(row(sessionID, "skipped_running", reason: "이미 패널에서 돌고 있어"))
             case .refused(let sessionID, let reason):
-                rows.append(row(sessionID, "failed", reason: reason))
-                FloatEvents.record("pane_restore_failed", paneID: "", fields: [
-                    "sessionID": sessionID, "reason": reason,
-                ])
+                rows.append(failedRow(sessionID, reason: reason))
             case .open(let candidate):
+                if let reason = directoryRefusal(for: candidate) {
+                    rows.append(failedRow(candidate.sessionID, reason: reason))
+                    continue
+                }
                 guard let pane = open(candidate, ghostty: ghostty) else {
                     rows.append(row(candidate.sessionID, "failed", reason: "패널을 만들지 못했어"))
                     continue
@@ -112,6 +113,16 @@ enum FloatSessionsRestoreTool {
         }
     }
 
+    static func directoryRefusal(
+        for candidate: FloatSessionRestorePlanner.Candidate,
+        reachable: (String) -> Bool = { FloatRestoreDirectoryProbe.reachable($0) }
+    ) -> String? {
+        guard FloatRestoreDirectoryProbe.unreachableDirectory(candidate.folder, reachable: reachable) != nil else {
+            return nil
+        }
+        return "작업 폴더에 접근할 수 없어"
+    }
+
     /// One tab in the key window (or a new window when none), running the session on its own login.
     private static func open(_ candidate: FloatSessionRestorePlanner.Candidate, ghostty: Ghostty.App) -> Ghostty.SurfaceView? {
         let restored = FloatPresetLauncher.restoration(of: candidate.launch, workingDirectory: candidate.folder)
@@ -123,6 +134,13 @@ enum FloatSessionsRestoreTool {
         // The update-restart nudge recognizes this pane's restored session too.
         if let leaf { FloatRestoredSessions.note(paneID: leaf.id.uuidString, launch: restored.launch) }
         return leaf
+    }
+
+    private static func failedRow(_ sessionID: String, reason: String) -> [String: Any] {
+        FloatEvents.record("pane_restore_failed", paneID: "", fields: [
+            "sessionID": sessionID, "reason": reason,
+        ])
+        return row(sessionID, "failed", reason: reason)
     }
 
     private static func row(_ sessionID: String, _ status: String, reason: String?) -> [String: Any] {

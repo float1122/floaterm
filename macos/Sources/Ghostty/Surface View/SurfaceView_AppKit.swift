@@ -10,8 +10,15 @@ extension Ghostty {
     class SurfaceView: OSSurfaceView, Codable, Identifiable {
         /// FloatTerm: the preset this surface was launched from, persisted for restore.
         @Published var floatLaunch: FloatLaunch? {
-            didSet { FloatMemory.shared.launchChanged(self) }
+            didSet {
+                if floatLaunch != oldValue { floatRestoreFallbackDirectory = nil }
+                FloatMemory.shared.launchChanged(self)
+            }
         }
+
+        /// Keep the launch paired with its original directory while the fallback shell is open.
+        var floatRestoreFallbackDirectory: String?
+        var floatSavedDirectory: String? { floatRestoreFallbackDirectory ?? pwd }
 
         // The current title of the surface as defined by the pty. This can be
         // changed with escape codes.
@@ -1900,12 +1907,10 @@ extension Ghostty {
             let uuid = UUID(uuidString: try container.decode(String.self, forKey: .uuid))
             var config = Ghostty.SurfaceConfiguration()
             config.workingDirectory = try container.decode(String?.self, forKey: .pwd)
-            var probeFellBack = false
-            if let pwd = config.workingDirectory, !pwd.isEmpty,
-               !FloatRestoreDirectoryProbe.reachable(pwd) {
+            let fallbackDirectory = FloatRestoreDirectoryProbe.unreachableDirectory(config.workingDirectory)
+            if let fallbackDirectory {
                 config.workingDirectory = nil
-                probeFellBack = true
-                let name = (pwd as NSString).lastPathComponent
+                let name = (fallbackDirectory as NSString).lastPathComponent
                 AppDelegate.logger.warning("Using the default working directory for restored surface: \(name, privacy: .private)")
             }
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
@@ -1917,10 +1922,12 @@ extension Ghostty {
                     workingDirectory: config.workingDirectory)
             }
             config = FloatRestoreDirectoryProbe.restoredConfiguration(
-                config, probeFellBack: probeFellBack, hasLaunch: floatLaunch != nil)
+                config, probeFellBack: fallbackDirectory != nil, hasLaunch: floatLaunch != nil)
 
             self.init(app, baseConfig: config, uuid: uuid)
             self.floatLaunch = floatLaunch
+            // Only a pane with a launch needs its original folder pinned; a plain shell saves its pwd as before.
+            self.floatRestoreFallbackDirectory = floatLaunch == nil ? nil : fallbackDirectory
             FloatRestoredSessions.note(paneID: id.uuidString, launch: floatLaunch)
 
             // Restore the saved title after initialization
@@ -1935,7 +1942,7 @@ extension Ghostty {
 
         func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
-            try container.encode(pwd, forKey: .pwd)
+            try container.encode(floatSavedDirectory, forKey: .pwd)
             try container.encode(id.uuidString, forKey: .uuid)
             try container.encode(title, forKey: .title)
             try container.encode(titleFromTerminal != nil, forKey: .isUserSetTitle)

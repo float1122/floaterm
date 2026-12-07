@@ -116,9 +116,10 @@ final class FloatLayoutRestorer {
     }
 
     private func makeSurface(_ leaf: FloatLayoutSnapshot.Leaf, app: ghostty_app_t) -> Ghostty.SurfaceView {
-        let (config, launch) = Self.surfaceConfiguration(for: leaf)
+        let (config, launch, fallbackDirectory) = Self.surfaceConfiguration(for: leaf)
         let view = Ghostty.SurfaceView(app, baseConfig: config, uuid: UUID(uuidString: leaf.paneID))
         view.floatLaunch = launch
+        view.floatRestoreFallbackDirectory = fallbackDirectory
         // The update-restart nudge goes only to a pane still on the session restored here.
         FloatRestoredSessions.note(paneID: view.id.uuidString, launch: launch)
         return view
@@ -127,13 +128,11 @@ final class FloatLayoutRestorer {
     static func surfaceConfiguration(
         for leaf: FloatLayoutSnapshot.Leaf,
         reachable: (String) -> Bool = { FloatRestoreDirectoryProbe.reachable($0) }
-    ) -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch?) {
-        var workingDirectory = leaf.cwd
-        var probeFellBack = false
-        if let cwd = workingDirectory, !reachable(cwd) {
-            workingDirectory = nil
-            probeFellBack = true
-            let name = (cwd as NSString).lastPathComponent
+    ) -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch?, fallbackDirectory: String?) {
+        let fallbackDirectory = FloatRestoreDirectoryProbe.unreachableDirectory(leaf.cwd, reachable: reachable)
+        let workingDirectory = fallbackDirectory == nil ? leaf.cwd : nil
+        if let fallbackDirectory {
+            let name = (fallbackDirectory as NSString).lastPathComponent
             AppDelegate.logger.warning("Using the default working directory for restored surface: \(name, privacy: .private)")
         }
 
@@ -149,8 +148,9 @@ final class FloatLayoutRestorer {
             launch = nil
         }
         config = FloatRestoreDirectoryProbe.restoredConfiguration(
-            config, probeFellBack: probeFellBack, hasLaunch: leaf.launch != nil)
-        return (config, launch)
+            config, probeFellBack: fallbackDirectory != nil, hasLaunch: leaf.launch != nil)
+        // Only a pane with a launch needs its original folder pinned; a plain shell saves its pwd as before.
+        return (config, launch, leaf.launch == nil ? nil : fallbackDirectory)
     }
 
     private func buildNode(_ node: FloatLayoutSnapshot.Node, views: [String: Ghostty.SurfaceView]) -> SplitTree<Ghostty.SurfaceView>.Node? {

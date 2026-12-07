@@ -150,7 +150,7 @@ enum FloatLayoutCapture {
         let title = view.title.isEmpty ? nil : view.title
         return FloatLayoutSnapshot.Leaf(
             paneID: view.id.uuidString,
-            cwd: view.pwd,
+            cwd: view.floatSavedDirectory,
             launch: launch,
             sessionID: launch.flatMap { FloatLayoutRules.resumeSessionID(in: $0.command) },
             title: title)

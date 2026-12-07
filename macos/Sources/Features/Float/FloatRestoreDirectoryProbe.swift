@@ -8,6 +8,14 @@ enum FloatRestoreDirectoryProbe {
     private static let retryInterval: TimeInterval = 30
     private static let timedOut = OSAllocatedUnfairLock(initialState: [String: Date]())
 
+    static func unreachableDirectory(
+        _ directory: String?,
+        reachable: (String) -> Bool = { FloatRestoreDirectoryProbe.reachable($0) }
+    ) -> String? {
+        guard let directory, !directory.isEmpty, !reachable(directory) else { return nil }
+        return directory
+    }
+
     static func restoredConfiguration(
         _ config: Ghostty.SurfaceConfiguration,
         probeFellBack: Bool,

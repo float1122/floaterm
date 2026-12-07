@@ -22,6 +22,7 @@ final class FloatRestoreDirectoryProbeTests: XCTestCase {
         XCTAssertNil(restored.config.initialInput)
         XCTAssertNil(restored.config.clientCommand)
         XCTAssertEqual(restored.launch, FloatPresetLauncher.restoration(of: exampleLaunch, workingDirectory: nil).launch)
+        XCTAssertEqual(restored.fallbackDirectory, exampleCwd)
     }
 
     func testLayoutPresetKeepsNormalConfigurationWhenDirectoryIsReachable() {
@@ -46,6 +47,7 @@ final class FloatRestoreDirectoryProbeTests: XCTestCase {
         XCTAssertEqual(restored.config.waitAfterCommand, expected.config.waitAfterCommand)
         XCTAssertEqual(restored.config.context, expected.config.context)
         XCTAssertEqual(restored.launch, expected.launch)
+        XCTAssertNil(restored.fallbackDirectory)
     }
 
     func testPlainLayoutLeafKeepsOnlyReachableDirectory() {
@@ -61,22 +63,83 @@ final class FloatRestoreDirectoryProbeTests: XCTestCase {
             XCTAssertEqual(probedPaths, [exampleCwd])
             XCTAssertEqual(restored.config.workingDirectory, isReachable ? exampleCwd : nil)
             XCTAssertNil(restored.launch)
+            XCTAssertNil(restored.fallbackDirectory)
         }
     }
 
-    func testLayoutLeafWithoutDirectorySkipsProbe() {
-        let leaf = FloatLayoutSnapshot.Leaf(
-            paneID: "example-pane", cwd: nil, launch: exampleLaunch, sessionID: nil, title: nil)
-        let expected = FloatPresetLauncher.restoration(of: exampleLaunch, workingDirectory: nil)
-        let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { _ in
-            XCTFail("A missing directory should skip the probe")
-            return false
+    func testLayoutLeafWithMissingOrEmptyDirectorySkipsProbe() {
+        for directory: String? in [nil, ""] {
+            let leaf = FloatLayoutSnapshot.Leaf(
+                paneID: "example-pane", cwd: directory, launch: exampleLaunch, sessionID: nil, title: nil)
+            let expected = FloatPresetLauncher.restoration(of: exampleLaunch, workingDirectory: directory)
+            let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { _ in
+                XCTFail("A missing or empty directory should skip the probe")
+                return false
+            }
+
+            XCTAssertEqual(restored.config.workingDirectory, directory)
+            XCTAssertEqual(restored.config.initialInput, expected.config.initialInput)
+            XCTAssertEqual(restored.config.clientCommand, expected.config.clientCommand)
+            XCTAssertEqual(restored.launch, expected.launch)
+            XCTAssertNil(restored.fallbackDirectory)
+        }
+    }
+
+    #if DEBUG
+    @MainActor
+    func testFallbackSavesOriginalDirectoryUntilLaunchChanges() throws {
+        struct WindowState: Decodable {
+            let pwd: String?
+            let floatLaunch: FloatLaunch?
         }
 
-        XCTAssertNil(restored.config.workingDirectory)
-        XCTAssertEqual(restored.config.initialInput, expected.config.initialInput)
-        XCTAssertEqual(restored.config.clientCommand, expected.config.clientCommand)
-        XCTAssertEqual(restored.launch, expected.launch)
+        var launch = exampleLaunch
+        launch.presetName = ""
+        let leaf = FloatLayoutSnapshot.Leaf(
+            paneID: "example-pane", cwd: exampleCwd, launch: launch, sessionID: nil, title: nil)
+        let restored = FloatLayoutRestorer.surfaceConfiguration(for: leaf) { _ in false }
+        let restoredLaunch = try XCTUnwrap(restored.launch)
+        let pane = Ghostty.SurfaceView(automationFixture: UUID(), launch: restoredLaunch)
+        pane.pwd = "/example/default"
+        XCTAssertEqual(pane.floatSavedDirectory, pane.pwd)
+
+        pane.floatRestoreFallbackDirectory = restored.fallbackDirectory
+        pane.floatLaunch = restoredLaunch
+        XCTAssertEqual(pane.floatSavedDirectory, exampleCwd)
+        let saved = try JSONDecoder().decode(WindowState.self, from: JSONEncoder().encode(pane))
+        XCTAssertEqual(saved.pwd, exampleCwd)
+        XCTAssertEqual(saved.floatLaunch, restoredLaunch)
+
+        launch.command = "example-replacement"
+        pane.floatLaunch = launch
+        XCTAssertNil(pane.floatRestoreFallbackDirectory)
+        XCTAssertEqual(pane.floatSavedDirectory, pane.pwd)
+    }
+    #endif
+
+    func testSessionRestoreRefusesUnreachableDirectory() {
+        let candidate = FloatSessionRestorePlanner.Candidate(
+            sessionID: "example-session", launch: exampleLaunch, folder: exampleCwd)
+        var probedPaths: [String] = []
+        let reason = FloatSessionsRestoreTool.directoryRefusal(for: candidate) { path in
+            probedPaths.append(path)
+            return false
+        }
+        XCTAssertEqual(probedPaths, [exampleCwd])
+        XCTAssertNotNil(reason)
+
+        XCTAssertNil(FloatSessionsRestoreTool.directoryRefusal(for: candidate) { $0 == self.exampleCwd })
+    }
+
+    func testSessionRestoreAllowsMissingOrEmptyDirectoryWithoutProbing() {
+        for folder: String? in [nil, ""] {
+            let candidate = FloatSessionRestorePlanner.Candidate(
+                sessionID: "example-session", launch: exampleLaunch, folder: folder)
+            XCTAssertNil(FloatSessionsRestoreTool.directoryRefusal(for: candidate) { _ in
+                XCTFail("A missing or empty directory should skip the probe")
+                return false
+            })
+        }
     }
 
     func testRestoredConfigurationClearsInputOnlyForLaunchWithFallback() {
