@@ -35,10 +35,12 @@ enum FloatCloud {
     static func connectScript(profileName: String, loginFile: URL) -> String {
         let out = FloatClaudeBridge.shellQuoted(loginFile.path)
         let url = FloatClaudeBridge.shellQuoted(appInstallURL)
+        // Profile names are user text; quote them so an apostrophe can't break or extend the script.
+        let name = FloatClaudeBridge.shellQuoted(profileName)
         return """
         floatmain() {
         rm -f \(out)
-        echo '── Claude 클라우드 · GitHub 연결: \(profileName) ──'; echo
+        echo '── Claude 클라우드 · GitHub 연결: '\(name)' ──'; echo
         echo '① 브라우저에서 Claude GitHub 앱 설치 페이지를 열게. 계정(개인/회사)과 저장소를 골라서 설치해줘.'
         /usr/bin/open \(url)
         echo

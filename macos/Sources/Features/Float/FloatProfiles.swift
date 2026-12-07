@@ -20,9 +20,24 @@ struct FloatProfile: Codable, Identifiable, Equatable, Hashable {
 
     static var `default`: FloatProfile { FloatProfile(id: defaultID, name: defaultDisplayName(in: .standard)) }
 
+    static let defaultNameMaxLength = 40
+
     static func defaultDisplayName(in defaults: UserDefaults) -> String {
-        let stored = defaults.string(forKey: defaultNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stored = cleanDefaultName(defaults.string(forKey: defaultNameKey) ?? "")
         return stored.isEmpty ? builtInDefaultName : stored
+    }
+
+    /// Drops control and format characters (newlines, bidi overrides), trims, and caps the length,
+    /// because the name reaches menus, logs, Telegram text and other panes' tool output.
+    static func cleanDefaultName(_ raw: String) -> String {
+        let scalars = raw.unicodeScalars.filter { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: return false
+            default: return true
+            }
+        }
+        let trimmed = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(trimmed.prefix(defaultNameMaxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The directory passed as CLAUDE_CONFIG_DIR, or nil for the default login.
@@ -160,7 +175,7 @@ final class FloatProfileStore: ObservableObject {
     func rename(_ profile: FloatProfile, to name: String) {
         guard !profile.isDefault else {
             // The built-in login has no profiles.json entry; its display name lives in UserDefaults.
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = FloatProfile.cleanDefaultName(name)
             if trimmed.isEmpty {
                 defaults.removeObject(forKey: FloatProfile.defaultNameKey)
             } else {

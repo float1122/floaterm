@@ -1147,6 +1147,12 @@ struct FloatCloudScriptTests {
         let text = FloatCloud.connectScript(profileName: "Work", loginFile: tricky)
         #expect(text.contains("'/Support/it'\\''s/github/p.txt'"))
     }
+
+    @Test func profileNameIsShellQuoted() {
+        let text = FloatCloud.connectScript(profileName: "it's'; echo INJECTED; echo '", loginFile: loginFile)
+        #expect(text.contains("연결: ''it'\\''s'\\''; echo INJECTED; echo '\\'''' ──'"))
+        #expect(!text.contains("연결: it's"))
+    }
 }
 
 struct FloatMagicLinkTests {
@@ -6672,8 +6678,8 @@ struct FloatDefaultProfileNameTests {
     @Test func renamingBuiltInLoginChangesOnlyTheShownName() {
         let (profiles, defaults) = store()
         let before = try? Data(contentsOf: profiles.fileURL)
-        profiles.rename(.default, to: "  argee ")
-        #expect(FloatProfile.defaultDisplayName(in: defaults) == "argee")
+        profiles.rename(.default, to: "  Work ")
+        #expect(FloatProfile.defaultDisplayName(in: defaults) == "Work")
         #expect(FloatProfile.default.id == FloatProfile.defaultID)
         #expect(FloatProfile.default.configDirectory == nil)
         #expect(profiles.custom.isEmpty)
@@ -6682,8 +6688,19 @@ struct FloatDefaultProfileNameTests {
 
     @Test func blankNameRestoresBuiltInName() {
         let (profiles, defaults) = store()
-        profiles.rename(.default, to: "argee")
+        profiles.rename(.default, to: "Work")
         profiles.rename(.default, to: "   ")
+        #expect(FloatProfile.defaultDisplayName(in: defaults) == "기본 계정")
+    }
+
+    @Test func controlAndBidiCharactersAreDroppedAndLengthCapped() {
+        let (profiles, defaults) = store()
+        profiles.rename(.default, to: "Wo\nrk\u{202E}\u{0007}")
+        #expect(FloatProfile.defaultDisplayName(in: defaults) == "Work")
+        // A value written straight to defaults is cleaned on read too.
+        defaults.set(String(repeating: "a", count: 100), forKey: FloatProfile.defaultNameKey)
+        #expect(FloatProfile.defaultDisplayName(in: defaults).count == FloatProfile.defaultNameMaxLength)
+        defaults.set("\u{200E}\n", forKey: FloatProfile.defaultNameKey)
         #expect(FloatProfile.defaultDisplayName(in: defaults) == "기본 계정")
     }
 }
