@@ -13,7 +13,17 @@ struct FloatProfile: Codable, Identifiable, Equatable, Hashable {
 
     var isDefault: Bool { id == Self.defaultID }
 
-    static let `default` = FloatProfile(id: defaultID, name: "기본 계정")
+    static let builtInDefaultName = "기본 계정"
+    /// UserDefaults key for the built-in login's display name (absent or blank = builtInDefaultName).
+    /// Only the shown name changes: the id, ~/.claude and every stored reference stay "default".
+    static let defaultNameKey = "FloatDefaultProfileName"
+
+    static var `default`: FloatProfile { FloatProfile(id: defaultID, name: defaultDisplayName(in: .standard)) }
+
+    static func defaultDisplayName(in defaults: UserDefaults) -> String {
+        let stored = defaults.string(forKey: defaultNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return stored.isEmpty ? builtInDefaultName : stored
+    }
 
     /// The directory passed as CLAUDE_CONFIG_DIR, or nil for the default login.
     var configDirectory: URL? {
@@ -148,7 +158,17 @@ final class FloatProfileStore: ObservableObject {
     }
 
     func rename(_ profile: FloatProfile, to name: String) {
-        guard !profile.isDefault else { return }
+        guard !profile.isDefault else {
+            // The built-in login has no profiles.json entry; its display name lives in UserDefaults.
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                defaults.removeObject(forKey: FloatProfile.defaultNameKey)
+            } else {
+                defaults.set(trimmed, forKey: FloatProfile.defaultNameKey)
+            }
+            objectWillChange.send()
+            return
+        }
         commit(custom.map { $0.id == profile.id ? FloatProfile(id: profile.id, name: name) : $0 })
     }
 

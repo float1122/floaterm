@@ -6657,3 +6657,33 @@ struct FloatPresetProfileSyncTests {
         #expect(FloatPresetProfileSync.retargeted([resumesA, resumesB], sessionID: "not-a-session", profileID: "work").isEmpty)
     }
 }
+
+struct FloatDefaultProfileNameTests {
+    private func store() -> (FloatProfileStore, UserDefaults) {
+        let defaults = UserDefaults(suiteName: "floatterm-default-name-\(UUID().uuidString)")!
+        return (FloatProfileStore(fileURL: temporaryURL("profiles.json"), defaults: defaults), defaults)
+    }
+
+    @Test func builtInNameWhenUnset() {
+        let (_, defaults) = store()
+        #expect(FloatProfile.defaultDisplayName(in: defaults) == "기본 계정")
+    }
+
+    @Test func renamingBuiltInLoginChangesOnlyTheShownName() {
+        let (profiles, defaults) = store()
+        let before = try? Data(contentsOf: profiles.fileURL)
+        profiles.rename(.default, to: "  argee ")
+        #expect(FloatProfile.defaultDisplayName(in: defaults) == "argee")
+        #expect(FloatProfile.default.id == FloatProfile.defaultID)
+        #expect(FloatProfile.default.configDirectory == nil)
+        #expect(profiles.custom.isEmpty)
+        #expect((try? Data(contentsOf: profiles.fileURL)) == before)
+    }
+
+    @Test func blankNameRestoresBuiltInName() {
+        let (profiles, defaults) = store()
+        profiles.rename(.default, to: "argee")
+        profiles.rename(.default, to: "   ")
+        #expect(FloatProfile.defaultDisplayName(in: defaults) == "기본 계정")
+    }
+}
