@@ -1,8 +1,38 @@
 import Foundation
+import GhosttyKit
 import XCTest
 @testable import Ghostty
 
 final class FloatRestoreDirectoryProbeTests: XCTestCase {
+    func testRestoredConfigurationClearsInputOnlyForLaunchWithFallback() {
+        var config = Ghostty.SurfaceConfiguration()
+        config.fontSize = 14
+        config.workingDirectory = "/example/folder"
+        config.command = "example-shell"
+        config.environmentVariables = ["EXAMPLE_SETTING": "value"]
+        config.initialInput = "example-launch\n"
+        config.client = .custom
+        config.clientCommand = "example-client-command"
+        config.waitAfterCommand = true
+        config.context = GHOSTTY_SURFACE_CONTEXT_TAB
+
+        for probeFellBack in [false, true] {
+            for hasLaunch in [false, true] {
+                let restored = FloatRestoreDirectoryProbe.restoredConfiguration(
+                    config, probeFellBack: probeFellBack, hasLaunch: hasLaunch)
+                XCTAssertEqual(restored.initialInput, probeFellBack && hasLaunch ? nil : config.initialInput)
+                XCTAssertEqual(restored.fontSize, config.fontSize)
+                XCTAssertEqual(restored.workingDirectory, config.workingDirectory)
+                XCTAssertEqual(restored.command, config.command)
+                XCTAssertEqual(restored.environmentVariables, config.environmentVariables)
+                XCTAssertEqual(restored.client, config.client)
+                XCTAssertEqual(restored.clientCommand, probeFellBack && hasLaunch ? nil : config.clientCommand)
+                XCTAssertEqual(restored.waitAfterCommand, config.waitAfterCommand)
+                XCTAssertEqual(restored.context, config.context)
+            }
+        }
+    }
+
     @MainActor
     func testOpenSucceedsOffMainThread() {
         XCTAssertTrue(FloatRestoreDirectoryProbe.reachable("/example/folder") { path in
@@ -37,6 +67,31 @@ final class FloatRestoreDirectoryProbeTests: XCTestCase {
             return true
         })
         XCTAssertFalse(calledAgain)
+    }
+
+    func testTimedOutPathIsRetriedAfterCacheExpires() {
+        let path = "/example/stalled-\(UUID().uuidString)"
+        let start = Date(timeIntervalSince1970: 100)
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+
+        XCTAssertFalse(FloatRestoreDirectoryProbe.reachable(path, timeout: 0.02, now: { start }) { _ in
+            unblock.wait()
+            return true
+        })
+        for elapsed: TimeInterval in [29, 30] {
+            XCTAssertFalse(FloatRestoreDirectoryProbe.reachable(path, now: { start.addingTimeInterval(elapsed) }) { _ in
+                true
+            })
+        }
+        XCTAssertTrue(FloatRestoreDirectoryProbe.reachable(path, now: { start.addingTimeInterval(31) }) { _ in true })
+    }
+
+    func testOpenSucceedsJustBeforeDeadline() {
+        XCTAssertTrue(FloatRestoreDirectoryProbe.reachable("/example/near-deadline", timeout: 1.0) { _ in
+            Thread.sleep(forTimeInterval: 0.9)
+            return true
+        })
     }
 
     func testDefaultOpenAcceptsDirectory() {

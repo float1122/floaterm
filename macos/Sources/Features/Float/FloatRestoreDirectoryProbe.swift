@@ -5,16 +5,45 @@ import os
 
 enum FloatRestoreDirectoryProbe {
     private static let logger = Logger(subsystem: "do.float.term", category: "restore")
-    private static let timedOut = OSAllocatedUnfairLock(initialState: Set<String>())
+    private static let retryInterval: TimeInterval = 30
+    private static let timedOut = OSAllocatedUnfairLock(initialState: [String: Date]())
+
+    static func restoredConfiguration(
+        _ config: Ghostty.SurfaceConfiguration,
+        probeFellBack: Bool,
+        hasLaunch: Bool
+    ) -> Ghostty.SurfaceConfiguration {
+        guard probeFellBack && hasLaunch else { return config }
+        var config = config
+        config.initialInput = nil
+        // Non-Claude clients regenerate shell input from clientCommand when the surface is created.
+        config.clientCommand = nil
+        return config
+    }
 
     static func reachable(
         _ path: String,
         timeout: TimeInterval = 1.0,
         open: @escaping (String) -> Bool = defaultOpen
     ) -> Bool {
-        // Many restored panes often share one directory; a path that already timed out
-        // is not waited on again, so launch stays bounded to one timeout per path.
-        guard !timedOut.withLock({ $0.contains(path) }) else { return false }
+        reachable(path, timeout: timeout, now: Date.init, open: open)
+    }
+
+    static func reachable(
+        _ path: String,
+        timeout: TimeInterval = 1.0,
+        now: () -> Date,
+        open: @escaping (String) -> Bool = defaultOpen
+    ) -> Bool {
+        // Panes sharing a recently timed-out directory can skip another wait.
+        let requestedAt = now()
+        let recentlyTimedOut = timedOut.withLock { entries in
+            guard let timedOutAt = entries[path] else { return false }
+            guard requestedAt.timeIntervalSince(timedOutAt) > retryInterval else { return true }
+            entries[path] = nil
+            return false
+        }
+        guard !recentlyTimedOut else { return false }
         let queue = DispatchQueue(label: "do.float.term.restore.directory", qos: .userInitiated, attributes: .concurrent)
         let finished = DispatchSemaphore(value: 0)
         let result = OSAllocatedUnfairLock(initialState: false)
@@ -23,13 +52,13 @@ enum FloatRestoreDirectoryProbe {
         // Opening a directory can block on a privacy prompt or a stalled volume.
         queue.async(execute: DispatchWorkItem {
             let reachable = open(path)
-            guard DispatchTime.now() <= deadline else { return }
             result.withLock { $0 = reachable }
             finished.signal()
         })
 
         guard finished.wait(timeout: deadline) == .success else {
-            timedOut.withLock { _ = $0.insert(path) }
+            let timedOutAt = now()
+            timedOut.withLock { $0[path] = timedOutAt }
             let name = (path as NSString).lastPathComponent
             logger.warning("Restored working directory probe timed out: \(name, privacy: .private)")
             return false

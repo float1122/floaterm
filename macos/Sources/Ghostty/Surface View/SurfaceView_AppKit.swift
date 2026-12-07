@@ -1900,9 +1900,11 @@ extension Ghostty {
             let uuid = UUID(uuidString: try container.decode(String.self, forKey: .uuid))
             var config = Ghostty.SurfaceConfiguration()
             config.workingDirectory = try container.decode(String?.self, forKey: .pwd)
+            var probeFellBack = false
             if let pwd = config.workingDirectory, !pwd.isEmpty,
                !FloatRestoreDirectoryProbe.reachable(pwd) {
                 config.workingDirectory = nil
+                probeFellBack = true
                 let name = (pwd as NSString).lastPathComponent
                 AppDelegate.logger.warning("Using the default working directory for restored surface: \(name, privacy: .private)")
             }
@@ -1914,6 +1916,8 @@ extension Ghostty {
                     restoring: floatLaunch,
                     workingDirectory: config.workingDirectory)
             }
+            config = FloatRestoreDirectoryProbe.restoredConfiguration(
+                config, probeFellBack: probeFellBack, hasLaunch: floatLaunch != nil)
 
             self.init(app, baseConfig: config, uuid: uuid)
             self.floatLaunch = floatLaunch
