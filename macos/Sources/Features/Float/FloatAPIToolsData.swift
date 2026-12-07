@@ -311,7 +311,7 @@ enum FloatAPIToolsData {
     {
       "name": "rpg_quests",
       "scope": "read",
-      "description": "인생은RPG 미션과 퀘스트 읽기. Read-only. day 생략 시 오늘과 내일 미션을 함께 반환.",
+      "description": "인생은RPG 미션·퀘스트 읽기. 집중 미션(focus)과 보류(held) 포함. day 생략 시 오늘과 내일 반환.",
       "inputSchema": {
         "type": "object",
         "properties": {

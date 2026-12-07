@@ -107,26 +107,42 @@ enum FloatRPGTools {
     private static func quests(_ dashboard: [String: Any], day: String?) -> [String: Any] {
         var output = scalars(dashboard, keys: ["as_of"])
         let missions = dashboard["missions"] as? [String: Any] ?? [:]
+        let held = dashboard["held"] as? [String: Any] ?? [:]
         if let day {
             output["day"] = day
             output["missions"] = rows(missions[day]).map(mission)
+            output["held"] = rows(held[day]).map(heldItem)
         } else {
             output["today"] = rows(missions["today"]).map(mission)
             output["tomorrow"] = rows(missions["tomorrow"]).map(mission)
+            output["held"] = ["today": rows(held["today"]).map(heldItem),
+                              "tomorrow": rows(held["tomorrow"]).map(heldItem)]
         }
         return output
     }
 
     private static func mission(_ object: [String: Any]) -> [String: Any] {
         var output = scalars(object, keys: ["id", "title", "milestone", "total", "active", "blocked", "more"])
-        if let time = object["time"] as? [String: Any] {
-            output["time"] = scalars(time, keys: ["date", "clock", "label"])
-        } else if object["time"] is NSNull {
-            output["time"] = NSNull()
+        if let reason = object["focus_reason"] as? String, ["마감", "돈", "보안", "오너"].contains(reason) {
+            output["focus_reason"] = reason
         }
+        output["time"] = questTime(object["time"])
         output["reward"] = scalars(object["reward"] as? [String: Any] ?? [:], keys: ["owner", "guild", "party"])
         output["quests"] = rows(object["quests"]).map { scalars($0, keys: ["id8", "title", "status"]) }
         return output
+    }
+
+    private static func heldItem(_ object: [String: Any]) -> [String: Any] {
+        var output = scalars(object, keys: ["id", "title", "milestone", "total", "blocked"])
+        output["time"] = questTime(object["time"])
+        return output
+    }
+
+    private static func questTime(_ value: Any?) -> Any? {
+        if let time = value as? [String: Any] {
+            return scalars(time, keys: ["date", "clock", "label"])
+        }
+        return value as? NSNull
     }
 
     private static func rows(_ value: Any?) -> [[String: Any]] {

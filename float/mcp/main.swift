@@ -65,7 +65,7 @@ let tools: [[String: Any]] = [
      ], required: ["name"])],
     ["name": "rpg_sheet", "description": "인생은RPG 캐릭터 시트 읽기 (레벨·스탯 등급·최근 획득 EXP). Read-only; EXP는 batch만 씀.",
      "inputSchema": schema()],
-    ["name": "rpg_quests", "description": "인생은RPG 미션과 퀘스트 읽기. Read-only. day 생략 시 오늘과 내일 미션을 함께 반환.",
+    ["name": "rpg_quests", "description": "인생은RPG 미션·퀘스트 읽기. 집중 미션(focus)과 보류(held) 포함. day 생략 시 오늘과 내일 반환.",
      "inputSchema": schema([
         "day": ["type": "string", "enum": ["today", "tomorrow"], "description": "미션 날짜 (today 또는 tomorrow)"],
      ])],

@@ -79,11 +79,11 @@ struct FloatRPGToolsTests {
     @Test func questsSelectTheRequestedDayOrBoth() throws {
         let url = try file()
         let both = try object("rpg_quests", file: url)
-        #expect(Set(both.keys) == ["as_of", "today", "tomorrow"])
+        #expect(Set(both.keys) == ["as_of", "today", "tomorrow", "held"])
         #expect(both["as_of"] as? String == "2000-01-01")
         for (day, id) in [("today", "M-A"), ("tomorrow", "M-B")] {
             let single = try object("rpg_quests", args: ["day": day], file: url)
-            #expect(Set(single.keys) == ["as_of", "day", "missions"])
+            #expect(Set(single.keys) == ["as_of", "day", "missions", "held"])
             #expect(single["as_of"] as? String == "2000-01-01")
             #expect(single["day"] as? String == day)
             let missions = try #require(single["missions"] as? [[String: Any]])
@@ -95,6 +95,54 @@ struct FloatRPGToolsTests {
         #expect(today["milestone"] is NSNull)
         let tomorrow = try #require((both["tomorrow"] as? [[String: Any]])?.first)
         #expect(tomorrow["time"] as? NSDictionary == ["date": "01-02", "clock": NSNull(), "label": "일정B"])
+    }
+
+    @Test func questsReturnFocusAndHeldItemsByDay() throws {
+        let url = try file("""
+        {
+          "schema": 1,
+          "missions": {
+            "today": [{"id":"M-A","focus_reason":"마감"}],
+            "tomorrow": [{"id":"M-B","focus_reason":"출장"}]
+          },
+          "held": {
+            "today": [{"id":"H-A","title":"보류A","milestone":null,"total":1,"blocked":1,"time":null}],
+            "tomorrow": [{
+              "id":"H-B","title":"보류B","milestone":"목표B","total":2,"blocked":2,"secret":"x",
+              "time":{"date":"01-02","clock":null,"label":"일정B","secret":"x"}
+            }],
+            "secret":"x"
+          }
+        }
+        """)
+        let both = try object("rpg_quests", file: url)
+        let today = try #require((both["today"] as? [[String: Any]])?.first)
+        let tomorrow = try #require((both["tomorrow"] as? [[String: Any]])?.first)
+        #expect(today["focus_reason"] as? String == "마감")
+        #expect(tomorrow["focus_reason"] == nil)
+
+        let held = try #require(both["held"] as? [String: [NSDictionary]])
+        #expect(Set(held.keys) == ["today", "tomorrow"])
+        #expect(held["today"] == [
+            ["id": "H-A", "title": "보류A", "milestone": NSNull(), "total": 1, "blocked": 1, "time": NSNull()],
+        ])
+        #expect(held["tomorrow"] == [
+            ["id": "H-B", "title": "보류B", "milestone": "목표B", "total": 2, "blocked": 2,
+             "time": ["date": "01-02", "clock": NSNull(), "label": "일정B"]],
+        ])
+        let single = try object("rpg_quests", args: ["day": "tomorrow"], file: url)
+        #expect(single["held"] as? [NSDictionary] == held["tomorrow"])
+    }
+
+    @Test(arguments: [Self.fixture, #"{"schema":1,"held":null}"#, #"{"schema":1,"held":{"today":{},"tomorrow":[1]}}"#])
+    func questsDefaultMissingOrInvalidHeldToEmpty(_ contents: String) throws {
+        let url = try file(contents)
+        let both = try object("rpg_quests", file: url)
+        #expect(both["held"] as? [String: [NSDictionary]] == ["today": [], "tomorrow": []])
+        for day in ["today", "tomorrow"] {
+            let single = try object("rpg_quests", args: ["day": day], file: url)
+            #expect(single["held"] as? [NSDictionary] == [])
+        }
     }
 
     @Test func questsDropUnknownKeysAtEveryLevel() throws {

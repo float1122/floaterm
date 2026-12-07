@@ -147,6 +147,12 @@ Some tools are never available over the API, under any scope:
 
 Tools bound to the calling pane (`todo_mine_*`, `schedule_add`, `practice_add`, …) are MCP-only.
 
+`rpg_quests` includes `focus_reason` on focus missions when the value is `마감`, `돈`, `보안`, or `오너`.
+With `day` set to `today` or `tomorrow`, the response has `missions` and `held` arrays for that day.
+Omit `day` to get `today` and `tomorrow` mission arrays and `held.today` and `held.tomorrow` arrays.
+Each held item can include `id`, `title`, `milestone`, `total`, `blocked`, and `time`. Missing or invalid
+held lists return empty arrays.
+
 To-dos an app makes are untrusted data: the title is shown under a fixed `[앱 <name> · 믿지 않음]` head, the
 detail and the notes an app writes are stored under that head and escaped, and an app can hand a to-do only
 to the controller (`"controller"` or empty) or the owner (`"owner"`), never to a session.
