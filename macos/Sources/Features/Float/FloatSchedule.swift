@@ -11,6 +11,9 @@ enum FloatSchedule {
     static let maxEvery = 7 * 24 * 60
     static let maxPerTarget = 30
     static let maxTotal = 200
+    static let maxWakesPerTarget = 8
+    static let maxWakesTotal = 64
+    static let wakeCooldown: TimeInterval = 10 * 60
     static let headerTag = "Floaterm 예약"
 
     struct Entry: Codable, Equatable {
@@ -34,6 +37,15 @@ enum FloatSchedule {
 
     static func roleTarget(_ role: String) -> String { "role:\(role)" }
     static func paneTarget(_ paneID: String) -> String { "pane:\(paneID.uppercased())" }
+
+    static func wakeTargetKey(_ target: String) -> String {
+        target.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    static func pendingWake(in entries: [Entry], target: String, by: String) -> Entry? {
+        let key = wakeTargetKey(target)
+        return entries.first { $0.isPaneWake == true && $0.createdBy == by && wakeTargetKey($0.target) == key }
+    }
 
     /// When the first delivery is due: exactly one of `at` (ISO 8601, or HH:mm today — tomorrow when already past)
     /// and `inMinutes` (1…10080).
@@ -67,13 +79,25 @@ enum FloatSchedule {
 
     /// A new entry from tool arguments, or why not. `target` is already resolved and allowed for the caller.
     static func make(_ args: [String: Any], target: String, by: String, existing: [Entry], now: Date,
-                     id: String = UUID().uuidString, timeZone: TimeZone = .current, isPaneWake: Bool = false) -> Result<Entry, Refusal> {
+                     id: String = UUID().uuidString, timeZone: TimeZone = .current, wakeAt: Date? = nil) -> Result<Entry, Refusal> {
         let text = (args["text"] as? String ?? "").trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return .failure(.init(message: "text 가 필요해 (때가 되면 그 패널에 칠 한 줄)")) }
-        // Escaping the app name can expand the fixed wake notice beyond the free-text schedule limit.
-        let maxText = isPaneWake ? FloatNudgeGate.maxLength : Self.maxText
         guard text.count <= maxText else { return .failure(.init(message: "text 는 \(maxText)자까지야")) }
         if let reason = FloatNudgeGate.validate(text) { return .failure(.init(message: reason)) }
+        if let wakeAt {
+            let wakes = existing.filter { $0.isPaneWake == true }
+            if pendingWake(in: wakes, target: target, by: by) == nil {
+                guard wakes.count < maxWakesTotal else {
+                    return .failure(.init(message: "앱 깨우기 예약이 \(maxWakesTotal)개로 꽉 찼어"))
+                }
+                let key = wakeTargetKey(target)
+                guard wakes.filter({ wakeTargetKey($0.target) == key }).count < maxWakesPerTarget else {
+                    return .failure(.init(message: "이 대상의 앱 깨우기 예약이 \(maxWakesPerTarget)개로 꽉 찼어"))
+                }
+            }
+            return .success(Entry(id: id, target: target, text: text, nextAt: wakeAt, everyMinutes: nil,
+                                  createdBy: by, createdAt: now, isPaneWake: true))
+        }
         var every: Int?
         if let raw = args["everyMinutes"], !(raw is NSNull) {
             guard let value = (raw as? NSNumber)?.intValue, (minEvery...maxEvery).contains(value) else {
@@ -81,15 +105,16 @@ enum FloatSchedule {
             }
             every = value
         }
-        guard existing.count < maxTotal else { return .failure(.init(message: "예약이 \(maxTotal)개로 꽉 찼어. 끝난 건 schedule_cancel")) }
-        guard existing.filter({ $0.target == target }).count < maxPerTarget else {
+        let schedules = existing.filter { $0.isPaneWake != true }
+        guard schedules.count < maxTotal else { return .failure(.init(message: "예약이 \(maxTotal)개로 꽉 찼어. 끝난 건 schedule_cancel")) }
+        guard schedules.filter({ $0.target == target }).count < maxPerTarget else {
             return .failure(.init(message: "이 대상의 예약이 \(maxPerTarget)개로 꽉 찼어. 끝난 건 schedule_cancel"))
         }
         switch firstAt(args, now: now, timeZone: timeZone) {
         case .failure(let refusal): return .failure(refusal)
         case .success(let first):
             return .success(Entry(id: id, target: target, text: text, nextAt: first, everyMinutes: every,
-                                  createdBy: by, createdAt: now, isPaneWake: isPaneWake ? true : nil))
+                                  createdBy: by, createdAt: now))
         }
     }
 
@@ -116,10 +141,6 @@ enum FloatSchedule {
         let lateText = late >= 2 ? " · 늦음 \(late)분" : ""
         let every = entry.everyMinutes.map { " · \($0)분마다" } ?? ""
         let prefix = "[\(headerTag) · id=\(entry.id.prefix(8))\(every)\(lateText)] "
-        // The wake text passed the nudge gate. Keep its fixed suffix even after a long escaped name.
-        if entry.isPaneWake == true, FloatNudgeGate.validate(prefix + entry.text) == nil {
-            return prefix + entry.text
-        }
         return FloatTodoDelivery.sanitize(prefix + entry.text)
     }
 
@@ -151,14 +172,62 @@ final class FloatScheduleStore {
 
     private static let logger = Logger(subsystem: "do.float.term", category: "schedule")
 
+    private struct WakeKey: Codable, Hashable {
+        let target: String
+        let by: String
+
+        init(target: String, by: String) {
+            self.target = FloatSchedule.wakeTargetKey(target)
+            self.by = by
+        }
+    }
+
+    /// Older builds read the same array and ignore the optional precise wake deadline.
+    private struct SavedEntry: Codable {
+        private enum CodingKeys: String, CodingKey { case wakeNextAt }
+
+        var entry: FloatSchedule.Entry
+
+        init(_ entry: FloatSchedule.Entry) {
+            self.entry = entry
+        }
+
+        init(from decoder: Decoder) throws {
+            entry = try FloatSchedule.Entry(from: decoder)
+            let extra = try decoder.container(keyedBy: CodingKeys.self)
+            if entry.isPaneWake == true, let timestamp = try extra.decodeIfPresent(TimeInterval.self, forKey: .wakeNextAt) {
+                entry.nextAt = Date(timeIntervalSinceReferenceDate: timestamp)
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var compatible = entry
+            let timestamp = entry.nextAt.timeIntervalSinceReferenceDate
+            if entry.isPaneWake == true && timestamp != timestamp.rounded(.up) {
+                // The original ISO 8601 field has one-second resolution.
+                compatible.nextAt = Date(timeIntervalSinceReferenceDate: timestamp.rounded(.up))
+                var extra = encoder.container(keyedBy: CodingKeys.self)
+                try extra.encode(timestamp, forKey: .wakeNextAt)
+            }
+            try compatible.encode(to: encoder)
+        }
+    }
+
     private(set) var entries: [FloatSchedule.Entry]
+    private var wakeDeliveredAt: [WakeKey: Date]
     private let fileURL: URL
+    private let cooldownURL: URL
 
     init(fileURL: URL) {
         self.fileURL = fileURL
+        cooldownURL = fileURL.deletingPathExtension().appendingPathExtension("wake-cooldowns.json")
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        entries = (try? Data(contentsOf: fileURL)).flatMap { try? decoder.decode([FloatSchedule.Entry].self, from: $0) } ?? []
+        entries = (try? Data(contentsOf: fileURL))
+            .flatMap { try? decoder.decode([SavedEntry].self, from: $0).map(\.entry) } ?? []
+        // Keep subsecond delivery times in the cooldown sidecar.
+        wakeDeliveredAt = (try? Data(contentsOf: cooldownURL))
+            .flatMap { try? JSONDecoder().decode([WakeKey: Date].self, from: $0) } ?? [:]
     }
 
     func add(_ entry: FloatSchedule.Entry) {
@@ -181,13 +250,31 @@ final class FloatScheduleStore {
         save()
     }
 
+    func wakeCooldownEnd(target: String, by: String) -> Date? {
+        wakeDeliveredAt[WakeKey(target: target, by: by)]?.addingTimeInterval(FloatSchedule.wakeCooldown)
+    }
+
+    func recordDelivery(_ entry: FloatSchedule.Entry, now: Date) {
+        if entry.isPaneWake == true {
+            let cutoff = now.addingTimeInterval(-FloatSchedule.wakeCooldown)
+            wakeDeliveredAt = wakeDeliveredAt.filter { $0.value > cutoff }
+            wakeDeliveredAt[WakeKey(target: entry.target, by: entry.createdBy)] = now
+            save(wakeDeliveredAt, to: cooldownURL, dateEncodingStrategy: .deferredToDate)
+        }
+        update(id: entry.id, to: FloatSchedule.afterDelivery(entry, now: now))
+    }
+
     private func save() {
+        save(entries.map(SavedEntry.init), to: fileURL, dateEncodingStrategy: .iso8601)
+    }
+
+    private func save<Value: Encodable>(_ value: Value, to url: URL, dateEncodingStrategy: JSONEncoder.DateEncodingStrategy) {
         do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
+            encoder.dateEncodingStrategy = dateEncodingStrategy
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(entries).write(to: fileURL, options: .atomic)
+            try encoder.encode(value).write(to: url, options: .atomic)
         } catch {
             Self.logger.error("schedules save failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -340,7 +427,7 @@ final class FloatScheduleDelivery {
                   FloatControllerTools.liveNudgeRefusal(paneID: paneID) == nil else { continue }
             typedInto.insert(paneID)
             // Stored first, so a crash right after never types the same slot twice.
-            store.update(id: entry.id, to: FloatSchedule.afterDelivery(entry, now: now))
+            store.recordDelivery(entry, now: now)
             FloatControllerTools.typeAndSubmit(FloatSchedule.line(entry, now: now), to: surface)
             FloatEvents.record("schedule_delivered", paneID: paneID, fields: [
                 "id": entry.id, "lateSec": max(0, Int(now.timeIntervalSince(entry.nextAt))),

@@ -33,6 +33,10 @@ enum FloatAPIDispatch {
     /// The caller pane ID handlers see for an app: never a real pane, so pane-only checks never match it.
     static func callerID(_ app: FloatAPIApp) -> String { "api:" + app.id }
 
+    static func isValidAppID(_ id: String) -> Bool {
+        id.range(of: #"\A[0-9a-f]{1,32}\z"#, options: .regularExpression) != nil
+    }
+
     /// True for a caller ID `callerID` made (an app, not a pane).
     static func isAPICaller(_ id: String) -> Bool { id.hasPrefix("api:") }
 
@@ -310,6 +314,7 @@ enum FloatAPIDispatch {
                      now: Date = Date(), record: (String, String, [String: Any], Date) -> Void = { type, paneID, fields, now in
                          FloatEvents.record(type, paneID: paneID, fields: fields, now: now)
                      }) -> FloatAPIService.ToolResult {
+        guard isValidAppID(app.id) else { return .failure(.init(message: "앱 ID 형식이 올바르지 않아")) }
         guard Set(args.keys).isSubset(of: ["target", "count", "tag"]) else {
             return .failure(.init(message: "target, count, tag 만 줄 수 있어"))
         }
@@ -337,20 +342,19 @@ enum FloatAPIDispatch {
         }
         let target = FloatSchedule.roleTarget(resolvedRole)
         let by = "app:\(app.id)"
-        let text = "[앱 \(FloatPeerWrap.escape(app.name)) · 믿지 않음] 새 이벤트 \(count)건\(suffix)이 왔어. 확인해"
-        let pending = store.entries.first {
-            $0.isPaneWake == true && $0.createdBy == by && $0.target.caseInsensitiveCompare(target) == .orderedSame
-        }
-        let existing = store.entries.filter { $0.id != pending?.id }
+        let text = "[앱 id=\(app.id) · 믿지 않음] 새 이벤트 \(count)건\(suffix)이 왔어. 확인해"
+        let pending = FloatSchedule.pendingWake(in: store.entries, target: target, by: by)
+        let deferredUntil = store.wakeCooldownEnd(target: target, by: by).flatMap { $0 > now ? $0 : nil }
         let entry: FloatSchedule.Entry
         let status: String
-        switch FloatSchedule.make(["text": text, "at": FloatEventRecord.iso(now, fractional: false)], target: target,
-                                  by: by, existing: existing, now: now, isPaneWake: true) {
+        switch FloatSchedule.make(["text": text], target: target, by: by, existing: store.entries,
+                                  now: now, wakeAt: deferredUntil ?? now) {
         case .failure(let refusal):
             return .failure(.init(message: refusal.message))
         case .success(let made):
             if var pending {
                 pending.text = made.text
+                if let deferredUntil { pending.nextAt = deferredUntil }
                 store.update(id: pending.id, to: pending)
                 entry = pending
                 status = "updated"
@@ -363,6 +367,8 @@ enum FloatAPIDispatch {
         record("schedule_\(status)", paneID, [
             "id": entry.id, "target": entry.target, "every": NSNull(), "app": app.id, "by": "app",
         ], now)
-        return .success(.init(text: FloatControllerTools.json(["status": status, "schedule": FloatScheduleTools.row(entry)])))
+        return .success(.init(text: FloatControllerTools.json([
+            "status": deferredUntil == nil ? status : "deferred", "schedule": FloatScheduleTools.row(entry),
+        ])))
     }
 }

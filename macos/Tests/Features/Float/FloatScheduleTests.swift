@@ -67,6 +67,40 @@ struct FloatScheduleTests {
         #expect(line == "[Floaterm 예약 · id=abcdef12 · 30분마다 · 늦음 10분] 보고해")
     }
 
+    @Test func paneWakeDeliverySanitizesEvenGateValidLegacyText() {
+        let name = String(repeating: "&quot;", count: 60)
+        let text = "[앱 \(name) · 믿지 않음] 새 이벤트 1건이 왔어. 확인해"
+        let entry = FloatSchedule.Entry(id: "abcdef12-3456", target: "role:mail", text: text, nextAt: now,
+                                        everyMinutes: nil, createdBy: "app:1234", createdAt: now, isPaneWake: true)
+        let raw = "[Floaterm 예약 · id=abcdef12] \(text)"
+        #expect(FloatNudgeGate.validate(raw) == nil)
+        #expect(FloatTodoDelivery.sanitize(raw) != raw)
+        #expect(FloatSchedule.line(entry, now: now) == FloatTodoDelivery.sanitize(raw))
+    }
+
+    @Test func normalSchedulesAndWakesHaveSeparateGlobalLimits() throws {
+        let normalArgs: [String: Any] = ["text": "Check", "inMinutes": 1]
+        let wakeArgs = ["text": "[앱 id=1234 · 믿지 않음] 새 이벤트 1건이 왔어. 확인해"]
+        let normal = try (0..<FloatSchedule.maxTotal).map { index in
+            try FloatSchedule.make(normalArgs, target: "role:normal-\(index)", by: "controller", existing: [], now: now).get()
+        }
+        var entries = normal
+        for index in 0..<64 {
+            let wake = try FloatSchedule.make(wakeArgs, target: "role:wake-\(index)", by: "app:1234",
+                                              existing: entries, now: now, wakeAt: now).get()
+            entries.append(wake)
+        }
+        #expect(entries.count == FloatSchedule.maxTotal + 64)
+        #expect(throws: FloatSchedule.Refusal.self) {
+            try FloatSchedule.make(wakeArgs, target: "role:overflow", by: "app:1234", existing: entries, now: now, wakeAt: now).get()
+        }
+        let normalAtCapacity = FloatSchedule.make(normalArgs, target: "role:new", by: "controller", existing: entries, now: now)
+        #expect(throws: FloatSchedule.Refusal.self) { try normalAtCapacity.get() }
+        entries.removeFirst()
+        let replacement = try FloatSchedule.make(normalArgs, target: "role:new", by: "controller", existing: entries, now: now).get()
+        #expect(replacement.isPaneWake == nil)
+    }
+
     @Test func roleTargetsFollowTheRoleAcrossPanes() {
         let roles = [other: "mail"]
         let roleOf: (String) -> String? = { roles[$0] }
@@ -76,15 +110,15 @@ struct FloatScheduleTests {
     }
 
     @Test func queuedPaneWakeFollowsTheRoleAndResolvesProtectionAgain() throws {
-        let text = "[앱 Example App · 믿지 않음] 새 이벤트 1건이 왔어. 확인해"
-        let entry = try FloatSchedule.make(["text": text, "inMinutes": 1], target: "role:demo-role", by: "app:00000001",
-                                           existing: [], now: now, id: "01234567-test", isPaneWake: true).get()
+        let dueAt = now.addingTimeInterval(60)
+        let text = "[앱 id=00000001 · 믿지 않음] 새 이벤트 1건이 왔어. 확인해"
+        let entry = try FloatSchedule.make(["text": text], target: "role:demo-role", by: "app:00000001",
+                                           existing: [], now: now, id: "01234567-test", wakeAt: dueAt).get()
         let (store, url) = tempStore()
         defer { try? FileManager.default.removeItem(at: url) }
         store.add(entry)
         let reopened = FloatScheduleStore(fileURL: url)
         let reloaded = try #require(reopened.entries.first)
-        let dueAt = now.addingTimeInterval(60)
         #expect(FloatSchedule.due(reopened.entries, now: dueAt) == [reloaded])
         #expect(FloatSchedule.line(reloaded, now: dueAt) == "[Floaterm 예약 · id=01234567] \(text)")
         #expect(FloatSchedule.afterDelivery(reloaded, now: dueAt) == nil)
