@@ -952,6 +952,37 @@ final class FloatAPIServiceTests: XCTestCase {
         XCTAssertTrue(f.audits.contains { $0.type == "api_denied" && $0.fields["reason"] as? String == "bad_host" })
     }
 
+    // Call-time origin rule: even an app that somehow holds remote:wake and allowed origins (create refuses that) is
+    // refused at call time, with or without an Origin header, and the tool never runs.
+    func testNoOriginScopeIsRefusedAtCallTimeForAppsWithOrigins() throws {
+        let f = try FloatAPIFixture()
+        let (made, token) = try f.app(["remote:wake"], name: "Runner")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var body = try decoder.decode(FloatAPIAppStore.FileBody.self, from: Data(contentsOf: f.store.file))
+        body.apps = body.apps.map { app in
+            var app = app
+            if app.id == made.id { app.allowedOrigins = ["http://localhost:5173"] }
+            return app
+        }
+        body.mac = nil
+        body.mac = FloatAPIAppStore.mac(of: body, key: FloatAPIFixture.macKey)
+        try encoder.encode(body).write(to: f.store.file)
+        f.store = f.reopened()
+        XCTAssertEqual(f.store.app(id: made.id)?.allowedOrigins, ["http://localhost:5173"], "the tampered entry loaded")
+        let args: [String: Any] = ["role": "voice", "msg": "hi"]
+        for (transport, headers) in [(FloatAPITransport.unix, [:]), (.tcp, ["Origin": "http://localhost:5173"])] {
+            let reply = try XCTUnwrap(f.reply(R.request("POST", "/v1/tools/remote_wake", token: token, json: args, headers: headers),
+                                              transport: transport))
+            XCTAssertEqual(reply.status, 403)
+            XCTAssertEqual(reply.code, "origin_refused")
+        }
+        XCTAssertTrue(f.executed.isEmpty)
+        XCTAssertTrue(f.audits.contains { $0.fields["reason"] as? String == "origin_scope" })
+    }
+
     func testOriginIsRefusedUnlessTheTokensAppAllowsIt() throws {
         let f = try FloatAPIFixture()
         let (_, plain) = try f.app(["read"], name: "CLI")

@@ -107,6 +107,21 @@ struct FloatRemoteRelayTests {
         #expect(runner.calls.isEmpty)
     }
 
+    @Test func wakeRefusesLinesOpeningWithAnyBracketOrCombiningMark() {
+        let runner = FakeRemoteRunner()
+        // "[" + U+0301 is one grapheme whose first Character is not "[": the check must look at scalars.
+        for msg in ["[\u{0301}앱 ffff] x", "\u{0301}[x", "ok\n \u{0301}x", "\u{20DD}x", "【x】", "〔x〕", "⟦x⟧", "「x」",
+                    "(x)", "﹝x﹞", "ok\n\t{x}", "ok\u{2029}(x)"] {
+            #expect(FloatRemoteTools.posesAsHeader(msg), "\(msg.debugDescription)")
+            #expect(refusal(wake(["role": "voice", "msg": msg], runner: runner)) != nil, "\(msg.debugDescription)")
+        }
+        #expect(runner.calls.isEmpty)
+        for msg in ["· 믿지 않음 | 3 03:00 disk: x [y] (z)", "e\u{0301}x", "é", "wake · 새 이벤트\n· a", "a ]b"] {
+            #expect(!FloatRemoteTools.posesAsHeader(msg), "\(msg.debugDescription)")
+        }
+        #expect(text(wake(["role": "voice", "msg": "· 믿지 않음 | 1 x [y]"], runner: runner)) != nil)
+    }
+
     @Test func wakeRefusesTokensWithOriginsAndBadAppIDs() {
         let runner = FakeRemoteRunner()
         #expect(refusal(wake(["role": "voice", "msg": "hi"], runner: runner, hasOrigins: true)) != nil)

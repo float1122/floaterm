@@ -116,10 +116,8 @@ enum FloatRemoteTools {
             return refuse("msg 에 제어·보이지 않는 문자가 있어")
         }
         let header = wakeHeader(appID: appID)
-        if msg.split(whereSeparator: \.isNewline).contains(where: {
-            $0.drop(while: { $0.isWhitespace }).first.map { "[［".contains($0) } ?? false
-        }) {
-            return refuse("msg 의 줄은 [ 로 시작할 수 없어 (머리줄은 Floaterm 이 붙여)")
+        if posesAsHeader(msg) {
+            return refuse("msg 의 줄은 [ 같은 여는 괄호나 결합 문자로 시작할 수 없어 (머리줄은 Floaterm 이 붙여)")
         }
         guard msg.count <= FloatRemoteRelay.maxMessage - header.count - 1 else {
             return refuse("msg 가 \(FloatRemoteRelay.maxMessage - header.count - 1)자를 넘어")
@@ -128,6 +126,29 @@ enum FloatRemoteTools {
         forwarded.removeValue(forKey: "timeout_ms")
         if !msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { forwarded["msg"] = header + "\n" + msg }
         return send(forwarded, config: config, runner: runner, secrets: secrets, now: now, from: wakeSender)
+    }
+
+    /// True when a msg line could pose as a header: its first non-whitespace unicode scalar is any opening
+    /// bracket (general category Ps: [ ［ 【 〔 ⟦ 「 ( ﹝ …) or a combining mark (Mn/Me) that could glue onto
+    /// one. Scalars, not Characters: "[" + U+0301 is one grapheme whose first Character is not "[".
+    /// The scalars `Character.isNewline` treats as line breaks.
+    private static let lineBreaks: Set<UInt32> = [0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028, 0x2029]
+
+    static func posesAsHeader(_ msg: String) -> Bool {
+        var atLineStart = true
+        for scalar in msg.unicodeScalars {
+            if lineBreaks.contains(scalar.value) {
+                atLineStart = true
+                continue
+            }
+            guard atLineStart else { continue }
+            if scalar.properties.isWhitespace { continue }
+            switch scalar.properties.generalCategory {
+            case .openPunctuation, .nonspacingMark, .enclosingMark: return true
+            default: atLineStart = false
+            }
+        }
+        return false
     }
 
     /// Main thread in, completion on main. Runs `wake` off the main thread and records remote_sent (via wake).

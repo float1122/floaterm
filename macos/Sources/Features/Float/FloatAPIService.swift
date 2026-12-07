@@ -364,6 +364,11 @@ final class FloatAPIService {
             audit(app: app, tool: tool.name, outcome: "denied", reason: "scope")
             return reply(FloatAPIError.scopeRequired(tool.scope).response)
         }
+        // Scopes like remote:wake never run for tokens that browser pages may use, whatever the tool does itself.
+        guard !(FloatAPIRegistry.noOriginScopes.contains(tool.scope) && !app.allowedOrigins.isEmpty) else {
+            audit(app: app, tool: tool.name, outcome: "denied", reason: "origin_scope")
+            return reply(FloatAPIError.originRefused.response)
+        }
         var args: [String: Any] = [:]
         if !request.body.isEmpty {
             guard request.header("content-type")?.lowercased().hasPrefix("application/json") == true else {
