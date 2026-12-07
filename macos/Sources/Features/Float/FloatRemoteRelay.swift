@@ -102,11 +102,17 @@ enum FloatRemoteRelay {
         var rotated: Bool
     }
 
+    /// Splits on LF and CRLF. Swift reads "\r\n" as one Character, so splitting on "\n" alone never splits
+    /// Windows output (PowerShell over OpenSSH writes CRLF).
+    static func lines(_ text: String) -> [Substring] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+    }
+
     /// Parses `repliesArguments` output. Only lines the count says are complete are taken, so a line still being
     /// written is read next time. Every string goes through `scrub`. nil when the output is not that shape.
     static func parseReplies(_ output: String, host: String, skip: Int, limit: Int,
                              scrub: (String) -> String) -> ReplyBatch? {
-        var lines = output.split(separator: "\n", omittingEmptySubsequences: false)
+        var lines = Self.lines(output)
             .map { $0.hasSuffix("\r") ? String($0.dropLast()) : String($0) }
         guard let first = lines.first, let total = Int(first.trimmingCharacters(in: .whitespaces)), total >= 0 else {
             return nil

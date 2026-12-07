@@ -275,6 +275,37 @@ struct FloatRemoteRelayTests {
         #expect(batch.next == 2)
     }
 
+    // Windows hosts answer through PowerShell over OpenSSH, which ends lines with CRLF. Swift reads "\r\n" as
+    // one Character, so a split on "\n" alone left the whole output as one line and every read failed.
+    @Test func windowsCRLFOutputIsParsed() throws {
+        let output = "2\r\n{\"msg\":\"a\"}\r\n{\"msg\":\"b\"}\r\n{\"msg\":\"partial"
+        let batch = try #require(FloatRemoteRelay.parseReplies(output, host: "win", skip: 0, limit: 50) { $0 })
+        // The count says two lines are complete; the third is still being written and is read next time.
+        #expect(batch.items.count == 2)
+        #expect(batch.items.map { $0["msg"] as? String } == ["a", "b"])
+        #expect(batch.next == 2)
+        #expect(!batch.rotated)
+    }
+
+    @Test func mixedCRLFAndLFOutputIsParsed() throws {
+        let output = "2\r\n{\"msg\":\"a\"}\n{\"msg\":\"b\"}\r\n"
+        let batch = try #require(FloatRemoteRelay.parseReplies(output, host: "win", skip: 0, limit: 50) { $0 })
+        #expect(batch.items.map { $0["msg"] as? String } == ["a", "b"])
+        #expect(batch.next == 2)
+        #expect(FloatRemoteRelay.lines("a\r\nb\nc\r\r\nd").map(String.init) == ["a", "b", "c\r", "d"])
+    }
+
+    @Test func windowsStderrHintKeepsOnlyTheFirstLine() throws {
+        let runner = FakeRemoteRunner { _ in
+            .init(status: 1, stdout: Data(), stderr: Data("\r\nfirst problem\r\nsecond line\r\n".utf8))
+        }
+        let fetches = FloatRemoteTools.fetchReplies(["host": "studio"], config: config, runner: runner)
+        let error = try #require(fetches.first?.error)
+        #expect(error.contains("first problem"))
+        #expect(!error.contains("second line"))
+        #expect(!error.contains("\r") && !error.contains("\n"))
+    }
+
     @Test func aShorterFileMeansRotated() throws {
         let batch = try #require(FloatRemoteRelay.parseReplies("2\n", host: "h", skip: 9, limit: 50) { $0 })
         #expect(batch.rotated)

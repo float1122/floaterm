@@ -350,7 +350,7 @@ enum FloatRemoteTools {
     // MARK: Output
 
     private static func stderrHint(_ data: Data) -> String {
-        let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first.map(String.init) ?? ""
+        let line = FloatRemoteRelay.lines(String(decoding: data, as: UTF8.self)).first(where: { !$0.isEmpty }).map(String.init) ?? ""
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? "" : ": " + FloatRedact.redact(String(trimmed.prefix(200)))
     }
