@@ -632,28 +632,48 @@ final class FloatClientJobs: @unchecked Sendable {
         self.refreshLoginPath = refreshLoginPath
         self.logDirectory = logDirectory
         self.handoffEvent = handoffEvent
-        removeOrphanTickets(support: logDirectory?.url.deletingLastPathComponent() ?? FloatPaths.supportDirectory)
+        if let logDirectory {
+            removeOrphanTickets(support: logDirectory.url.deletingLastPathComponent())
+        }
     }
 
     /// Remove stale orphan handoff tickets left after a crash: regular files named `<uuid>.md` in the
-    /// ticket directory that are not owned by a live job and older than the maximum job timeout plus
-    /// 120 seconds. lstat only, never follow symlinks.
+    /// ticket directory older than the maximum job timeout plus 120 seconds whose writer lock is free.
     private func removeOrphanTickets(support: URL) {
-        let directory = FloatJobHandoff.ticketDirectory(support: support)
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        let url = FloatJobHandoff.ticketDirectory(support: support)
+        let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let parent = open(support.path, directoryFlags)
+        guard parent >= 0 else { return }
+        defer { close(parent) }
+        let directory = openat(parent, url.lastPathComponent, directoryFlags)
+        guard directory >= 0 else { return }
+        var owner = Darwin.stat()
+        guard fstat(directory, &owner) == 0, owner.st_uid == getuid(),
+              let entries = fdopendir(directory) else {
+            close(directory)
+            return
+        }
+        defer { closedir(entries) }
         let cutoff = Date().addingTimeInterval(-(FloatClientJobs.maximumTimeout + 120))
-        lock.lock()
-        defer { lock.unlock() }
-        for name in names where name.hasSuffix(".md") && name.count > 4 {
-            let id = String(name.dropLast(3))
-            guard UUID(uuidString: id) != nil, jobs[id] == nil else { continue }
-            let path = directory.appendingPathComponent(name).path
+        while let next = readdir(entries) {
+            let length = Int(next.pointee.d_namlen)
+            let name = withUnsafeBytes(of: next.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
+            guard name.hasSuffix(".md"), FloatClientJobLog.validID(String(name.dropLast(3))) else { continue }
             var info = Darwin.stat()
-            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { continue }
+            guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG else { continue }
             let mtime = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
                 + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
             guard mtime < cutoff else { continue }
-            _ = unlink(path)
+            let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            defer { close(fd) }
+            var opened = Darwin.stat(), entry = Darwin.stat()
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0, fstat(fd, &opened) == 0,
+                  opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
+                  fstatat(directory, name, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+                  entry.st_dev == info.st_dev, entry.st_ino == info.st_ino else { continue }
+            _ = unlinkat(directory, name, 0)
         }
     }
 

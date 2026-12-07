@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Ghostty
@@ -63,6 +64,8 @@ final class FloatJobHandoffTests: XCTestCase {
         let env = environment(root: root, argv: ["/usr/bin/true"])
         for ticket in ["Contact demo@example.invalid.", "Call 010-0000-0000.", "Call 010 0000 0000.",
                        "Call 01000000000.", "Call 010.0000.0000.", "Call 0200000000.",
+                       "Call 010‐0000‐0000.", "Call 010–0000–0000.", "Call 010_0000_0000.",
+                       "Call 010/0000/0000.", "Call (02)0000-0000.",
                        "Call +1 202 555 0100.", "Try 10.20.30.40.", "Try 172.16.2.3.", "Try 192.168.0.20.",
                        "Try 127.0.0.1.", "Try 169.254.10.20.", "Try 100.64.0.1.", "Try fd00::1.",
                        "Try fe80::1.", "Try ::1.", "Check fixture.lan.", "Check fixture.home.arpa.",
@@ -82,19 +85,31 @@ final class FloatJobHandoffTests: XCTestCase {
         let root = try folder()
         let env = environment(root: root, argv: ["/usr/bin/true"])
         // A 48-char fake hex run split 24/24 across two opaque lines.
-        assertRefusal("ticket_has_secret") {
-            _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
-                                             "ticket": "deadbeefdeadbeefdeadbeef\ndeadbeefdeadbeefdeadbeef"],
-                                            environment: env)
+        let half = String(repeating: "deadbeef", count: 3)
+        for ticket in ["\(half)\n\(half)", "\(half)\r\n\(half)", "\(half) \(half)",
+                       "- \(half)\n* \(half)", "`\(half)` `\(half)`",
+                       Array(repeating: "xYzpqrs", count: 6).joined(separator: "\n")] {
+            XCTAssertTrue(FloatJobHandoff.hasJoinedOpaqueSecret(ticket))
+            assertRefusal("ticket_has_secret") {
+                _ = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": ticket],
+                                               environment: env)
+            }
         }
-        // Ordinary prose lines are allowed.
-        let plain = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root,
-                                                 "ticket": "Review the change.\nCheck the results."],
-                                                environment: env)
-        XCTAssertEqual(plain.ticket, "Review the change.\nCheck the results.")
         // The joined-line rule alone skips a canonical UUID (prepare still refuses it via the long-run rule).
         XCTAssertFalse(FloatJobHandoff.hasJoinedOpaqueSecret("11111111-2222-4333-8444-555555555555\nReview"))
-        XCTAssertTrue(FloatJobHandoff.hasJoinedOpaqueSecret("deadbeefdeadbeefdeadbeef\ndeadbeefdeadbeefdeadbeef"))
+    }
+
+    func testTicketAllowsOrdinaryProseCodeAndPublicIPv6() throws {
+        let root = try folder()
+        let env = environment(root: root, argv: ["/usr/bin/true"])
+        for ticket in ["Review the change.\nCheck the results.",
+                       "Please look at the code and tell me what you see in the next run",
+                       "Try 1.2.3.4 at 12:30 with std::vector.", "Run against [2001:db8::1].",
+                       "std::vector<int> items;\nfor (auto item : items) { use(item); }"] {
+            let request = try FloatJobHandoff.prepare(["engine": "alternate", "folder": root, "ticket": ticket],
+                                                      environment: env)
+            XCTAssertEqual(request.ticket, ticket)
+        }
     }
 
     func testHandoffEnvironmentIsAllowListed() {
@@ -129,6 +144,46 @@ final class FloatJobHandoffTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ticketDir.appendingPathComponent(stale).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ticketDir.appendingPathComponent(fresh).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ticketDir.appendingPathComponent("not-a-uuid.md").path))
+    }
+
+    func testInitializerWithoutLogDirectoryLeavesPreviewTicketsUntouched() throws {
+        let support = try folder()
+        let variable = "FLOATTERM_PREVIEW_SUPPORT_DIR"
+        let previous = getenv(variable).map { String(cString: $0) }
+        defer {
+            if let previous { setenv(variable, previous, 1) } else { unsetenv(variable) }
+        }
+        XCTAssertEqual(setenv(variable, support, 1), 0)
+        guard FloatPaths.supportDirectory.path == support else {
+            return XCTFail("Expected the temporary preview support directory")
+        }
+        let directory = FloatJobHandoff.ticketDirectory(support: URL(fileURLWithPath: support))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let stale = directory.appendingPathComponent(UUID().uuidString + ".md")
+        try "stale".write(to: stale, atomically: true, encoding: .utf8)
+        try ageTicket(stale)
+        _ = FloatClientJobs()
+        XCTAssertEqual(try String(contentsOf: stale, encoding: .utf8), "stale")
+    }
+
+    func testOrphanSweepKeepsStaleTicketOwnedByAnotherInstance() throws {
+        let root = try folder()
+        let support = URL(fileURLWithPath: try folder())
+        let logDirectory = FloatClientJobLog.Directory(base: support)
+        let jobs = FloatClientJobs(gitDirectory: { nil }, logDirectory: logDirectory, handoffEvent: { _ in })
+        let job = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Review the change."],
+                                       environment: environment(root: root, argv: ["/bin/sleep", "60"]))
+        defer { jobs.cancel(job.id) }
+        let ticket = URL(fileURLWithPath: FloatJobHandoff.ticketPath(support: support, id: job.id))
+        try ageTicket(ticket)
+        XCTAssertEqual(jobs.status(job.id)?.state, .running)
+        _ = FloatClientJobs(logDirectory: logDirectory)
+        XCTAssertEqual(try String(contentsOf: ticket, encoding: .utf8), "Review the change.")
+    }
+
+    private func ageTicket(_ ticket: URL) throws {
+        let old = Date(timeIntervalSinceNow: -(FloatClientJobs.maximumTimeout + 300))
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: ticket.path)
     }
 
     func testFolderMustBeInsideWorkRootsAndCannotBeHomeOrRoot() throws {
@@ -217,13 +272,16 @@ final class FloatJobHandoffTests: XCTestCase {
         let root = try folder()
         let support = URL(fileURLWithPath: try folder())
         let elsewhere = try folder()
+        let stale = URL(fileURLWithPath: elsewhere).appendingPathComponent(UUID().uuidString + ".md")
+        try "stale".write(to: stale, atomically: true, encoding: .utf8)
+        try ageTicket(stale)
         try FileManager.default.createSymbolicLink(atPath: support.path + "/handoff-tickets", withDestinationPath: elsewhere)
         let jobs = FloatClientJobs(logDirectory: .init(base: support))
         assertRefusal("unsafe_ticket_dir") {
             _ = try jobs.startHandoff(["engine": "alternate", "folder": root, "ticket": "Do the work"],
                                       environment: environment(root: root, argv: ["/bin/echo", "{ticket}"]))
         }
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: elsewhere).isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere), [stale.lastPathComponent])
     }
 
     func testExclusiveTicketFilePermissionsAndContent() throws {
