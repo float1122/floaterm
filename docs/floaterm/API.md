@@ -132,6 +132,7 @@ Limits:
 | `pane:wake` | pane_wake |
 | `exec` ⚠︎ | client_exec_start, client_exec_status, client_exec_cancel, job_handoff, job_view |
 | `remote` ⚠︎ | remote_send, remote_replies, remote_cdp |
+| `remote:wake` ⚠︎ | remote_wake (one line to a hosts.json role for unattended wake runners; no replies, no browser tunnel) |
 | `peer` ⚠︎ | peer_invite, peer_join, peer_confirm, peer_remove, peer_send, peer_presets, peer_inbox, peer_reply |
 | `app:update` ⚠︎ | app_apply_update |
 | `messenger:read` | messenger_sites_list, messenger_threads_list, messenger_thread_get (reserved: 501) |
