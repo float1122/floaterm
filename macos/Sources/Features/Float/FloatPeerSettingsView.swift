@@ -1,11 +1,13 @@
 import SwiftUI
 
 /// Settings → 다른 플로텀: pair with another Floaterm (code + 6-digit check), see pairings, remove them.
-/// The controller can do all of this with the peer_* tools too; this is the owner's view of the same service.
+/// The controller can invite, join and remove with the peer_* tools too, but the code and the numbers show here
+/// only, and only this screen saves a pairing (FloatPeerService.ownerConfirm).
 struct FloatPeerSettingsView: View {
     @State private var snapshot: [String: Any] = [:]
+    /// The invite code and the 6-digit numbers: shown here only, never in a tool response, event or log.
+    @State private var ownerScreen = FloatPeerService.OwnerScreen(invite: nil, pending: [])
     @State private var inviteAlias = ""
-    @State private var inviteResult: String?
     @State private var joinHost = ""
     @State private var joinPort = ""
     @State private var joinCode = ""
@@ -100,8 +102,8 @@ struct FloatPeerSettingsView: View {
                     Button("코드 만들기") { invite() }
                         .disabled(inviteAlias.isEmpty || busy)
                 }
-                if let inviteResult {
-                    Text(inviteResult)
+                if let invite = ownerScreen.invite {
+                    Text("\(invite.alias) — 주소 \(invite.host)  포트 \(invite.port)\n코드 \(invite.code)  (10분, 한 번만)")
                         .font(.body.monospaced())
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -117,17 +119,17 @@ struct FloatPeerSettingsView: View {
                     .disabled(joinHost.isEmpty || joinCode.isEmpty || joinAlias.isEmpty || busy)
             }
 
-            let pending = snapshot["pending"] as? [[String: Any]] ?? []
+            let pending = ownerScreen.pending
             if !pending.isEmpty {
                 Section("두 번째 확인 (6자리 숫자)") {
                     Toggle("이 상대의 요청은 오너 할 일로 받기", isOn: $ownerReview)
                     ForEach(pending.indices, id: \.self) { index in
-                        let alias = pending[index]["alias"] as? String ?? ""
+                        let alias = pending[index].alias
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("\(alias) — 내 숫자: \(pending[index]["sas"] as? String ?? "")")
+                            Text("\(alias) — 내 숫자: \(pending[index].sas)")
                                 .font(.body.monospaced())
                             // Remote-side values: sanitized, labeled and on their own line so they never read as the number.
-                            Text(verbatim: "상대 주소 \(pending[index]["host"] as? String ?? "?") · 상대 ID \(pending[index]["shortID"] as? String ?? "?")")
+                            Text(verbatim: "상대 주소 \(pending[index].host) · 상대 ID \(pending[index].shortID)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -155,6 +157,7 @@ struct FloatPeerSettingsView: View {
 
     private func refresh() {
         snapshot = service.peersList()
+        ownerScreen = service.ownerScreen()
         let aliases = (snapshot["peers"] as? [[String: Any]] ?? []).compactMap { $0["alias"] as? String }
         if !aliases.contains(sendAlias) { sendAlias = aliases.first ?? "" }
     }
@@ -175,11 +178,9 @@ struct FloatPeerSettingsView: View {
 
     private func invite() {
         switch service.makeInvite(alias: inviteAlias) {
-        case .success(let body):
-            inviteResult = "주소 \(body["host"] as? String ?? "")  포트 \(body["port"] as? Int ?? 0)\n코드 \(body["code"] as? String ?? "")  (10분, 한 번만)"
+        case .success:
             message = nil
         case .failure(let failure):
-            inviteResult = nil
             message = failure.text
         }
         refresh()
@@ -191,7 +192,7 @@ struct FloatPeerSettingsView: View {
         service.join(host: joinHost.trimmingCharacters(in: .whitespaces), port: port, code: joinCode, alias: joinAlias) { result in
             busy = false
             switch result {
-            case .success(let body): message = "내 숫자 \(body["sas"] as? String ?? "") — 상대 화면 숫자를 아래에 넣어"
+            case .success: message = "아래 「두 번째 확인」의 내 숫자와 상대 화면 숫자를 비교하고, 상대 숫자를 넣어"
             case .failure(let failure): message = failure.text
             }
             joinCode = ""
@@ -200,7 +201,7 @@ struct FloatPeerSettingsView: View {
     }
 
     private func confirm(_ alias: String) {
-        switch service.confirm(alias: alias, sas: typedSAS[alias] ?? "", ownerReview: ownerReview) {
+        switch service.ownerConfirm(alias: alias, sas: typedSAS[alias] ?? "", ownerReview: ownerReview) {
         case .success: message = "\(alias) 페어링 저장됨 (90일)"
         case .failure(let failure): message = failure.text
         }

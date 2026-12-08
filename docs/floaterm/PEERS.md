@@ -17,13 +17,13 @@
 
 ### 페어링 — 확인 두 번
 
-1. A: 설정 ▸ **다른 플로텀** ▸ 초대하기(또는 컨트롤러가 `peer_invite`). 10분짜리 1회용 8자 코드와 내 주소·포트가 나와요. 코드는 상대 오너에게 **따로**(전화·직접) 전해요.
+1. A: 설정 ▸ **다른 플로텀** ▸ 초대하기(또는 컨트롤러가 `peer_invite`). 10분짜리 1회용 8자 코드와 내 주소·포트가 **오너 화면에만** 나와요(도구 응답엔 코드가 없어요). 코드는 상대 오너에게 **따로**(전화·직접) 전해요.
 2. B: 참가하기(`peer_join`)에 A 주소(`이름.ts.net` 또는 `100.x.y.z`)와 코드를 넣어요. 코드는 네트워크로 안 가요: 양쪽이 코드에서 뽑은 키로 HMAC을 붙여 서로 알고 있다는 것만 증명해요.
-3. 양쪽 화면에 **6자리 숫자**가 떠요. 상대 화면의 숫자를 내 쪽에 넣어야(`peer_confirm`) 저장돼요. 숫자가 다르면 그 페어링은 버려져요(중간에 누가 끼었을 수 있어서).
+3. 양쪽 **오너 화면**(설정 ▸ 다른 플로텀)에 **6자리 숫자**가 떠요. 오너가 상대 화면의 숫자를 내 쪽 화면에 넣고 「같아, 저장」을 눌러야 저장돼요. 숫자가 다르면 그 페어링은 버려져요(중간에 누가 끼었을 수 있어서). 컨트롤러(`peer_confirm`)는 그 화면을 띄우거나 거절(`same: false`)만 할 수 있고, 숫자를 넣어도 저장되지 않아요.
 4. 저장되는 것: 별칭, 상대 공개 키(Ed25519), 상대 Tailscale 노드 키, 주소·포트, 90일 유효기간. 키가 바뀌면 받지 않아요(끊고 다시 페어링).
 
 - 시도와 틀린 코드는 **보낸 주소마다** 따로 세요. 한 주소에서 틀린 코드 5번이면 그 주소만 1시간 잠기고 초대는 다른 사람에게 그대로 열려 있어요. 모두 합쳐 20번 틀리면 초대가 버려져요. 한 주소가 1시간에 10번 넘게 시도해도 그 주소만 1시간 잠겨요.
-- 6자리 숫자는 이벤트 피드에 안 남아요(`peer_pair_pending`에는 별칭만). 숫자는 `peers_list`나 설정 탭에서 봐요.
+- 코드와 6자리 숫자는 도구 응답(`peers_list` 포함)·이벤트 피드·로그에 안 남아요(`peer_pair_pending`에는 별칭만). 설정 탭(오너 화면)에서만 봐요.
 - 90일이 지나면 끊겨요(7일 전 이벤트 `peer_expiring`). 같은 기기를 다시 초대·참가하면(코드 + 숫자) 90일이 다시 시작돼요.
 - 끊기(`peer_remove`): 내 쪽은 바로 끊기고 상대에 서명된 `revoke`를 보내요. 키가 샜다 싶으면 alias `"*"` + `resetIdentity`로 내 신원 키를 새로 만들어 모든 페어링을 끊어요.
 
@@ -101,13 +101,13 @@ Two Floaterm installs (two of your Macs, or yours and another owner's) exchange 
 
 ### Pairing — checked twice
 
-1. A: Settings ▸ **다른 플로텀** ▸ invite (or `peer_invite`): a one-time 8-character code valid for 10 minutes, plus A's address and port. Pass the code to the other owner out of band.
+1. A: Settings ▸ **다른 플로텀** ▸ invite (or `peer_invite`): a one-time 8-character code valid for 10 minutes, plus A's address and port, shown **only on the owner's screen** (tool responses never carry the code). Pass the code to the other owner out of band.
 2. B: join (`peer_join`) with A's address (`name.ts.net` or `100.x.y.z`) and the code. The code never crosses the network: each side proves it knows the code with an HMAC over its key and nonce.
-3. Both screens show a **6-digit number**. Each side types the other side's number (`peer_confirm`); only a match saves the pairing. A mismatch throws it away.
+3. Both **owner screens** (Settings ▸ 다른 플로텀) show a **6-digit number**. On each side the owner types the other side's number and presses 「같아, 저장」; only a match saves the pairing. A mismatch throws it away. The controller (`peer_confirm`) can only open that screen or reject (`same: false`); a typed number is refused. The code and the number never appear in a tool response, the event feed or a log.
 4. Saved: alias, the peer's Ed25519 public key, its Tailscale node key, address and port, and a 90-day expiry. A changed key is refused (remove and pair again).
 
 - Attempts and wrong codes are counted **per sending address**. Five wrong codes lock that address out for an hour while the invite stays open for others; 20 wrong codes in all discard the invite. More than 10 attempts an hour from one address lock only that address.
-- The 6-digit number never goes to the event feed (`peer_pair_pending` carries the alias only); read it in `peers_list` or the settings tab.
+- The code and the 6-digit number never go to a tool response (`peers_list` included), the event feed or a log (`peer_pair_pending` carries the alias only); read them in the settings tab (the owner's screen).
 - Pairings end after 90 days (event `peer_expiring` 7 days before). Inviting and joining the same device again (code + number) restarts the 90 days.
 - `peer_remove` cuts this side at once and sends a signed `revoke`. If a key may have leaked, alias `"*"` with `resetIdentity` makes a new identity key and ends every pairing.
 

@@ -27,10 +27,7 @@ enum FloatPeerTools {
             let port = (args["port"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }
             service.join(host: host.trimmingCharacters(in: .whitespaces), port: port, code: code, alias: alias, completion: finish)
         case "peer_confirm":
-            guard let sas = args["sas"] as? String ?? (args["sas"] as? NSNumber).map({ String(format: "%06d", $0.intValue) }) else {
-                return finish(.failure(.message("alias 와 sas (상대 화면의 6자리 숫자) 가 필요해")))
-            }
-            finish(service.confirm(alias: alias, sas: sas, ownerReview: args["ownerReview"] as? Bool ?? false))
+            finish(confirm(alias: alias, args: args, service: service))
         case "peer_remove":
             service.remove(alias: alias, resetIdentity: args["resetIdentity"] as? Bool ?? false, completion: finish)
         case "peer_presets":
@@ -68,6 +65,24 @@ enum FloatPeerTools {
         default:
             finish(.failure(.message("알 수 없는 피어 도구: \(tool)")))
         }
+    }
+
+    static let approvalRefusal = "페어링 저장은 오너만 해. 6자리 숫자는 오너 화면(설정 ▸ 다른 플로텀)에만 떠서, 오너가 두 화면 숫자를 비교해 「같아, 저장」을 눌러야 해. 컨트롤러는 거절(same=false)만 돼"
+
+    /// The controller (or an app) can open the owner's screen or reject a pending pairing, never save one:
+    /// the number is not in its hands and a typed number is refused. Saving is FloatPeerService.ownerConfirm.
+    private static func confirm(alias: String, args: [String: Any], service: FloatPeerService) -> Result<[String: Any], FloatPeerService.Failure> {
+        let waiting = service.pending.contains { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }
+        if args["same"] != nil {
+            guard args["same"] as? Bool == false, args["sas"] == nil else { return .failure(.message(approvalRefusal)) }
+            guard service.reject(alias: alias) else { return .failure(.message("\(alias) 로 기다리는 페어링이 없어")) }
+            return .success(["alias": alias, "answered": "rejected"])
+        }
+        service.showOwnerScreen()
+        if args["sas"] != nil { return .failure(.message(approvalRefusal)) }
+        guard waiting else { return .failure(.message("\(alias) 로 기다리는 페어링이 없어")) }
+        return .success(["alias": alias, "pending": true, "shownOnScreen": true,
+                         "next": "오너 화면(설정 ▸ 다른 플로텀)을 띄웠어. 오너가 숫자를 비교해 저장해. 기다렸다가 peers_list 로 확인해"])
     }
 
     private static func json(_ value: Any) -> String {

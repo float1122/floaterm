@@ -113,6 +113,9 @@ struct FloatPeerEnvironment {
     var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .userInitiated).async(execute: $0) }
     /// False in unit tests that drive `process` directly: no socket is opened.
     var listens = true
+    /// Brings up the owner's screen (Settings ▸ 다른 플로텀) where the invite code and the 6-digit number are shown.
+    /// Those two never go into a tool response, the event feed or a log: the model must not pair on its own.
+    var showOwnerScreen: () -> Void = {}
 
     static var live: FloatPeerEnvironment {
         FloatPeerTailnet.selfIPCache.start()
@@ -130,7 +133,11 @@ struct FloatPeerEnvironment {
             now: { Date() },
             record: { type, fields in FloatEvents.record(type, paneID: FloatController.paneID ?? "", fields: fields) },
             localAddress: { FloatPeerTailnet.localAddress() },
-            selfName: { FloatPeerTailnet.selfDNSName() })
+            selfName: { FloatPeerTailnet.selfDNSName() },
+            showOwnerScreen: {
+                guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+                FloatSettingsWindowController.show(.peers)
+            })
     }
 }
 
@@ -242,11 +249,13 @@ final class FloatPeerService {
         let listening = ensureListener()
         changed()
         env.record("peer_invite", ["alias": alias, "expiresAt": FloatPeerProtocol.timestamp(now.addingTimeInterval(FloatPeerPairing.codeLifetime))])
+        env.showOwnerScreen()
+        // The code stays on the owner's screen only (ownerScreen()); the caller gets the status.
         var body: [String: Any] = [
-            "code": code, "alias": alias, "port": Int(pins.port), "listening": listening,
+            "alias": alias, "port": Int(pins.port), "listening": listening, "shownOnScreen": true,
             "expiresAt": FloatPeerProtocol.timestamp(now.addingTimeInterval(FloatPeerPairing.codeLifetime)),
             "protocol": FloatPeerProtocol.version, "renew": pins.pin(alias: alias) != nil,
-            "next": "상대 오너에게 주소·포트·코드를 따로(전화·직접) 전해. 상대가 peer_join 하면 양쪽에 6자리 숫자가 떠. 상대 화면 숫자를 peer_confirm 에 넣어야 저장돼",
+            "next": "코드는 오너 화면(설정 ▸ 다른 플로텀)에만 떠. 오너가 상대 오너에게 주소·포트·코드를 따로(전화·직접) 전해. 상대가 참가하면 양쪽 오너 화면에 6자리 숫자가 뜨고, 오너가 화면에서 비교해 저장해",
         ]
         body["host"] = env.selfName() ?? address
         return .success(body)
@@ -287,8 +296,9 @@ final class FloatPeerService {
         pending.append(FloatPeerPending(alias: current.alias, publicKey: pubB, nodeKey: nodeKey, host: remoteIP, port: UInt16(port),
                                         sas: sas, expiresAt: now.addingTimeInterval(FloatPeerPairing.codeLifetime), proto: FloatPeerProtocol.version))
         changed()
-        // The number is never in the event feed: the owner reads it from peers_list or the settings tab.
+        // The number is never in the event feed or a tool response: only the owner's screen shows it.
         env.record("peer_pair_pending", ["alias": current.alias])
+        env.showOwnerScreen()
         return ["kind": "pair2", "v": FloatPeerProtocol.version, "pub": pubA.base64EncodedString(), "nonce": nonceA.base64EncodedString(),
                 "port": Int(pins.port),
                 "mac": FloatPeerPairing.inviterMAC(key: key, pubA: pubA, nonceA: nonceA, pubB: pubB, nonceB: nonceB).base64EncodedString()]
@@ -387,14 +397,18 @@ final class FloatPeerService {
                                         sas: sas, expiresAt: now.addingTimeInterval(FloatPeerPairing.codeLifetime), proto: FloatPeerProtocol.version))
         changed()
         env.record("peer_pair_pending", ["alias": alias])
-        return .success(["alias": alias, "sas": sas,
-                         "next": "이 숫자와 상대 화면 숫자가 같은지 확인하고, 상대 숫자를 peer_confirm(alias, sas) 에 넣어"])
+        env.showOwnerScreen()
+        // The number stays on the owner's screen only (ownerScreen()).
+        return .success(["alias": alias, "pending": true, "shownOnScreen": true,
+                         "next": "6자리 숫자는 오너 화면(설정 ▸ 다른 플로텀)에만 떠. 오너가 두 화면 숫자를 비교해 저장해야 페어링돼"])
     }
 
     // MARK: Pairing (both): the second check
 
+    /// The one owner-approval entry point: the owner typed the other side's number on the owner screen
+    /// (Settings ▸ 다른 플로텀). Never reached from a tool: peer_confirm can only open the owner screen or reject.
     /// Saves the pin only when the typed number equals this side's SAS. A wrong number throws the pairing away.
-    func confirm(alias: String, sas typed: String, ownerReview: Bool) -> Result<[String: Any], Failure> {
+    func ownerConfirm(alias: String, sas typed: String, ownerReview: Bool) -> Result<[String: Any], Failure> {
         let now = env.now()
         guard let index = pending.firstIndex(where: { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }) else {
             return .failure(.message("\(alias) 로 기다리는 페어링이 없어"))
@@ -431,6 +445,42 @@ final class FloatPeerService {
         env.record("peer_paired", ["alias": pin.alias, "peer": pin.id, "expiresAt": FloatPeerProtocol.timestamp(pin.expiresAt)])
         return .success(["alias": pin.alias, "peer": pin.id, "expiresAt": FloatPeerProtocol.timestamp(pin.expiresAt),
                          "ownerReview": pin.ownerReview, "renewed": renewing])
+    }
+
+    /// Drops a pending pairing (the controller may say no; it can never say yes). False when none is waiting.
+    @discardableResult
+    func reject(alias: String) -> Bool {
+        let before = pending.count
+        pending.removeAll { $0.alias.caseInsensitiveCompare(alias) == .orderedSame }
+        guard pending.count != before else { return false }
+        changed()
+        env.record("peer_pair_failed", ["alias": alias, "reason": "rejected"])
+        return true
+    }
+
+    /// Brings up the owner's screen (no secret leaves it).
+    func showOwnerScreen() { env.showOwnerScreen() }
+
+    /// What only the owner's screen shows: the open invite's code and each pending pairing's number.
+    /// Never put this into a tool response, an event or a log.
+    struct OwnerScreen: Equatable {
+        struct Invite: Equatable { let alias: String; let host: String; let port: Int; let code: String; let expiresAt: Date }
+        /// `host` and `shortID` are display-sanitized (FloatPeerDisplay).
+        struct Pending: Equatable { let alias: String; let sas: String; let expiresAt: Date; var host = ""; var shortID = "" }
+        var invite: Invite?
+        var pending: [Pending]
+    }
+
+    func ownerScreen() -> OwnerScreen {
+        let now = env.now()
+        var screen = OwnerScreen(invite: nil, pending: pending.filter { now < $0.expiresAt }
+            .map { OwnerScreen.Pending(alias: $0.alias, sas: $0.sas, expiresAt: $0.expiresAt,
+                                       host: FloatPeerDisplay.host($0.host), shortID: FloatPeerDisplay.shortID($0.peerID)) })
+        if let invite, !invite.isExpired(now: now) {
+            screen.invite = OwnerScreen.Invite(alias: invite.alias, host: env.selfName() ?? env.localAddress() ?? "",
+                                               port: Int(pins.port), code: invite.code, expiresAt: invite.expiresAt)
+        }
+        return screen
     }
 
     // MARK: Remove / revoke
@@ -869,10 +919,8 @@ final class FloatPeerService {
         }
         var body: [String: Any] = ["peers": rows, "me": identity?.peerID ?? NSNull(), "port": Int(pins.port),
                                    "protocol": FloatPeerProtocol.version, "listening": listener?.isRunning == true,
-                                   // `host` and `shortID` are display-sanitized (FloatPeerDisplay).
-                                   "pending": pending.map { ["alias": $0.alias, "sas": $0.sas, "expiresAt": FloatPeerProtocol.timestamp($0.expiresAt),
-                                                             "host": FloatPeerDisplay.host($0.host),
-                                                             "shortID": FloatPeerDisplay.shortID($0.peerID)] }]
+                                   "pending": pending.map { ["alias": $0.alias, "expiresAt": FloatPeerProtocol.timestamp($0.expiresAt),
+                                                             "shownOnScreen": true] }]
         if let invite, !invite.isExpired(now: now) {
             body["invite"] = ["alias": invite.alias, "expiresAt": FloatPeerProtocol.timestamp(invite.expiresAt)]
         }

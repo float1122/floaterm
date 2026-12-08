@@ -110,16 +110,25 @@ enum PeerFixture {
 
     /// A pairs with B: A invites as "bee", B joins as "ay", both type the other's number.
     @MainActor static func pair(_ a: PeerNode, _ b: PeerNode) async throws {
-        let invite = try a.service.makeInvite(alias: "bee").get()
-        let code = try #require(invite["code"] as? String)
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(inviteCode(a.service))
         var joined: Result<[String: Any], FloatPeerService.Failure>?
         b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { joined = $0 }
         await drain()
-        let sasB = try #require(try joined?.get()["sas"] as? String)
-        let sasA = try #require(a.service.pending.first?.sas)
+        _ = try #require(try joined?.get())
+        let sasB = try #require(ownerNumber(b.service, "ay"))
+        let sasA = try #require(ownerNumber(a.service, "bee"))
         #expect(sasA == sasB)
-        _ = try a.service.confirm(alias: "bee", sas: sasB, ownerReview: false).get()
-        _ = try b.service.confirm(alias: "ay", sas: sasA, ownerReview: false).get()
+        _ = try a.service.ownerConfirm(alias: "bee", sas: sasB, ownerReview: false).get()
+        _ = try b.service.ownerConfirm(alias: "ay", sas: sasA, ownerReview: false).get()
+    }
+
+    /// The open invite's code as the owner's screen shows it (tool responses never carry it).
+    static func inviteCode(_ service: FloatPeerService) -> String? { service.ownerScreen().invite?.code }
+
+    /// A pending pairing's number as the owner's screen shows it.
+    static func ownerNumber(_ service: FloatPeerService, _ alias: String) -> String? {
+        service.ownerScreen().pending.first { $0.alias == alias }?.sas
     }
 
     /// A signed wire line, built by hand to bypass the sender's own checks.
@@ -532,8 +541,8 @@ private let bIP = "100.64.0.2"
         let net = PeerNet(), clock = PeerClock()
         let a = PeerFixture.node(aIP, net: net, clock: clock)
         let b = PeerFixture.node(bIP, net: net, clock: clock)
-        let invite = try a.service.makeInvite(alias: "bee").get()
-        let code = try #require(invite["code"] as? String)
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(PeerFixture.inviteCode(a.service))
         let wrong = code == "AAAAAAAA" ? "BBBBBBBB" : "AAAAAAAA"
         var result: Result<[String: Any], FloatPeerService.Failure>?
         b.service.join(host: a.ip, port: nil, code: wrong, alias: "ay") { result = $0 }
@@ -557,11 +566,12 @@ private let bIP = "100.64.0.2"
         await PeerFixture.drain()
         #expect(a.service.pending.count == 1)
         let sasD = try #require(a.service.pending.first?.sas)
-        _ = a.service.confirm(alias: "bee", sas: sasD == "000000" ? "111111" : "000000", ownerReview: false)
+        _ = a.service.ownerConfirm(alias: "bee", sas: sasD == "000000" ? "111111" : "000000", ownerReview: false)
         #expect(a.service.pending.isEmpty)
 
         // Expired after 10 minutes.
-        let second = try a.service.makeInvite(alias: "bee").get()["code"] as? String ?? ""
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let second = PeerFixture.inviteCode(a.service) ?? ""
         clock.advance(601)
         b.service.join(host: a.ip, port: nil, code: second, alias: "ay") { result = $0 }
         await PeerFixture.drain()
@@ -570,7 +580,8 @@ private let bIP = "100.64.0.2"
 
         // One use only.
         clock.advance(3600)
-        let third = try a.service.makeInvite(alias: "bee").get()["code"] as? String ?? ""
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let third = PeerFixture.inviteCode(a.service) ?? ""
         b.service.join(host: a.ip, port: nil, code: third, alias: "ay") { result = $0 }
         await PeerFixture.drain()
         #expect(a.service.pending.count == 1)
@@ -590,7 +601,8 @@ private let bIP = "100.64.0.2"
     @Test func wrongCodesFromManyAddressesThrowTheInviteAway() async throws {
         let net = PeerNet(), clock = PeerClock()
         let a = PeerFixture.node(aIP, net: net, clock: clock)
-        let code = try #require(try a.service.makeInvite(alias: "bee").get()["code"] as? String)
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(PeerFixture.inviteCode(a.service))
         let wrong = code == "AAAAAAAA" ? "BBBBBBBB" : "AAAAAAAA"
         var result: Result<[String: Any], FloatPeerService.Failure>?
         for host in 10..<14 {
@@ -619,7 +631,8 @@ private let bIP = "100.64.0.2"
         let net = PeerNet(), clock = PeerClock()
         let a = PeerFixture.node(aIP, net: net, clock: clock)
         let b = PeerFixture.node(bIP, net: net, clock: clock)
-        let code = try #require(try a.service.makeInvite(alias: "bee").get()["code"] as? String)
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(PeerFixture.inviteCode(a.service))
         var result: Result<[String: Any], FloatPeerService.Failure>?
         b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { result = $0 }
         await PeerFixture.drain()
@@ -628,6 +641,121 @@ private let bIP = "100.64.0.2"
             let pending = node.events.items.filter { $0.0 == "peer_pair_pending" }.map(\.1)
             #expect(pending.count == 1 && pending.allSatisfy { $0["sas"] == nil })
         }
+    }
+
+    /// Runs a peer tool the way the controller (MCP) and apps (HTTP API) reach it, and returns its text.
+    @MainActor static func tool(_ name: String, _ args: [String: Any], _ service: FloatPeerService) async -> (text: String, failed: Bool) {
+        var out: Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError>?
+        FloatPeerTools.run(tool: name, args: args, service: service) { out = $0 }
+        await PeerFixture.drain()
+        switch out {
+        case .success(let output): return (output.text, false)
+        case .failure(let error): return (error.message, true)
+        case nil: return ("", true)
+        }
+    }
+
+    // Owner-only pairing: the code and the number never reach the model (tool text, events), and the
+    // model cannot save a pairing even with the right number.
+    @Test func codeAndNumberNeverReachTheModel() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        let invited = await Self.tool("peer_invite", ["alias": "bee"], a.service)
+        #expect(!invited.failed && invited.text.contains("shownOnScreen"))
+        let code = try #require(PeerFixture.inviteCode(a.service))
+        #expect(!invited.text.contains(code))
+        let joined = await Self.tool("peer_join", ["alias": "ay", "host": aIP, "code": code], b.service)
+        #expect(!joined.failed && joined.text.contains("shownOnScreen"))
+        let sas = try #require(PeerFixture.ownerNumber(a.service, "bee"))
+        #expect(PeerFixture.ownerNumber(b.service, "ay") == sas)
+        var texts = [invited.text, joined.text]
+        for (node, alias) in [(a, "bee"), (b, "ay")] {
+            texts.append(await Self.tool("peers_list", [:], node.service).text)
+            // The right number from the model path: refused, nothing saved, pairing still waiting for the owner.
+            let typed = await Self.tool("peer_confirm", ["alias": alias, "sas": sas], node.service)
+            #expect(typed.failed && typed.text == FloatPeerTools.approvalRefusal)
+            let asNumber = await Self.tool("peer_confirm", ["alias": alias, "sas": Int(sas) ?? 0, "ownerReview": true], node.service)
+            #expect(asNumber.failed)
+            let yes = await Self.tool("peer_confirm", ["alias": alias, "same": true], node.service)
+            #expect(yes.failed && yes.text == FloatPeerTools.approvalRefusal)
+            let open = await Self.tool("peer_confirm", ["alias": alias], node.service)
+            #expect(!open.failed && open.text.contains("shownOnScreen"))
+            texts += [typed.text, asNumber.text, yes.text, open.text]
+            #expect(node.service.pins.peers.isEmpty)
+            #expect(node.service.pending.count == 1)
+        }
+        for text in texts {
+            #expect(!text.contains(sas), "number leaked: \(text)")
+            #expect(!text.contains(code), "code leaked: \(text)")
+            // No tool output carries a number field at all.
+            #expect(!text.contains("\"sas\""), "sas field in tool output: \(text)")
+            #expect(!text.contains("\"code\""), "code field in tool output: \(text)")
+        }
+        for node in [a, b] {
+            for (type, fields) in node.events.items {
+                let line = type + " " + fields.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+                #expect(!line.contains(sas) && !line.contains(code), "event leaked: \(line)")
+            }
+        }
+        // Only the owner entry point saves.
+        _ = try a.service.ownerConfirm(alias: "bee", sas: sas, ownerReview: false).get()
+        _ = try b.service.ownerConfirm(alias: "ay", sas: sas, ownerReview: false).get()
+        #expect(a.service.pins.pin(alias: "bee")?.id == b.peerID)
+        #expect(b.service.pins.pin(alias: "ay")?.id == a.peerID)
+    }
+
+    @Test func controllerCanRejectAPendingPairing() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(PeerFixture.inviteCode(a.service))
+        _ = await Self.tool("peer_join", ["alias": "ay", "host": aIP, "code": code], b.service)
+        let no = await Self.tool("peer_confirm", ["alias": "ay", "same": false], b.service)
+        #expect(!no.failed && no.text.contains("rejected"))
+        #expect(b.service.pending.isEmpty && b.service.pins.peers.isEmpty)
+        #expect(b.events.last("peer_pair_failed")?["reason"] as? String == "rejected")
+        let again = await Self.tool("peer_confirm", ["alias": "ay", "same": false], b.service)
+        #expect(again.failed)
+    }
+
+    @Test func showsTheOwnerScreenWhenPairingStarts() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        var shownA = 0, shownB = 0
+        let screenA = FloatPeerService(environment: { var env = a.service.env; env.showOwnerScreen = { shownA += 1 }; return env }())
+        let screenB = FloatPeerService(environment: { var env = b.service.env; env.showOwnerScreen = { shownB += 1 }; return env }())
+        net.nodes[aIP] = screenA
+        net.nodes[bIP] = screenB
+        _ = try screenA.makeInvite(alias: "bee").get()
+        #expect(shownA == 1)
+        let code = try #require(PeerFixture.inviteCode(screenA))
+        var joined: Result<[String: Any], FloatPeerService.Failure>?
+        screenB.join(host: aIP, port: nil, code: code, alias: "ay") { joined = $0 }
+        await PeerFixture.drain()
+        _ = try #require(try joined?.get())
+        #expect(shownA == 2 && shownB == 1)
+    }
+
+    // Peers paired before this change (same peers.json, no re-pairing) still load and exchange messages.
+    @Test func existingPairingStillLoadsAndWorks() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        try await PeerFixture.pair(a, b)
+        let saved = try Data(contentsOf: a.dir.appendingPathComponent("peers.json"))
+        // A fresh service on the same files (an app restart after the update).
+        let reloaded = FloatPeerService(environment: a.service.env)
+        net.nodes[aIP] = reloaded
+        #expect(reloaded.pins.pin(alias: "bee")?.id == b.peerID)
+        #expect(try Data(contentsOf: a.dir.appendingPathComponent("peers.json")) == saved)
+        let sent = await Self.tool("peer_send", ["alias": "ay", "title": "리뷰", "body": "봐줘"], b.service)
+        #expect(!sent.failed)
+        #expect(a.todos.todos.contains { $0.title.contains("리뷰") })
+        let listed = await Self.tool("peers_list", [:], reloaded)
+        #expect(listed.text.contains("bee"))
     }
 
     @Test func whoisRunsOnlyForFramesThatCouldGetIn() async throws {
@@ -676,13 +804,15 @@ private let bIP = "100.64.0.2"
         let net = PeerNet(), clock = PeerClock()
         let a = PeerFixture.node(aIP, net: net, clock: clock)
         let b = PeerFixture.node(bIP, net: net, clock: clock)
-        let code = try a.service.makeInvite(alias: "bee").get()["code"] as? String ?? ""
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = PeerFixture.inviteCode(a.service) ?? ""
         var joined: Result<[String: Any], FloatPeerService.Failure>?
         b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { joined = $0 }
         await PeerFixture.drain()
-        let sas = try #require(try joined?.get()["sas"] as? String)
+        _ = try #require(try joined?.get())
+        let sas = try #require(PeerFixture.ownerNumber(b.service, "ay"))
         let wrong = sas == "123456" ? "654321" : "123456"
-        #expect(throws: FloatPeerService.Failure.self) { try a.service.confirm(alias: "bee", sas: wrong, ownerReview: false).get() }
+        #expect(throws: FloatPeerService.Failure.self) { try a.service.ownerConfirm(alias: "bee", sas: wrong, ownerReview: false).get() }
         #expect(a.service.pins.peers.isEmpty && a.service.pending.isEmpty)
         #expect(a.events.last("peer_pair_failed")?["reason"] as? String == "sas_mismatch")
 
@@ -694,11 +824,13 @@ private let bIP = "100.64.0.2"
         #expect(a.service.pins.peers.isEmpty)  // revoke reached A
         try await PeerFixture.pair(a, b)
         let newB = PeerFixture.node(bIP, net: net, clock: clock)  // same address, new key
-        let again = try a.service.makeInvite(alias: "bee").get()["code"] as? String ?? ""
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let again = PeerFixture.inviteCode(a.service) ?? ""
         newB.service.join(host: a.ip, port: nil, code: again, alias: "ay") { joined = $0 }
         await PeerFixture.drain()
-        let sasNew = try #require(try joined?.get()["sas"] as? String)
-        #expect(throws: FloatPeerService.Failure.self) { try a.service.confirm(alias: "bee", sas: sasNew, ownerReview: false).get() }
+        _ = try #require(try joined?.get())
+        let sasNew = try #require(PeerFixture.ownerNumber(newB.service, "ay"))
+        #expect(throws: FloatPeerService.Failure.self) { try a.service.ownerConfirm(alias: "bee", sas: sasNew, ownerReview: false).get() }
         #expect(a.service.pins.pin(alias: "bee")?.id == b.peerID)
         #expect(a.events.last("peer_pair_failed")?["reason"] as? String == "key_changed")
     }
@@ -1052,18 +1184,19 @@ private let bIP = "100.64.0.2"
         let (b, _, _) = Self.liveNode(port: portB, cli: cli, events: eventsB)
         defer { a.stop(); b.stop() }
 
-        let code = try a.makeInvite(alias: "bee").get()["code"] as? String ?? ""
+        _ = try a.makeInvite(alias: "bee").get()
+        let code = PeerFixture.inviteCode(a) ?? ""
         #expect(a.ensureListener())
         var joined: Result<[String: Any], FloatPeerService.Failure>?
         try? await Task.sleep(nanoseconds: 300_000_000)  // listener comes up
         b.join(host: address, port: portA, code: code, alias: "ay") { joined = $0 }
         await Self.wait { joined != nil }
         if case .failure(let failure)? = joined { Issue.record("join failed: \(failure.text) events \(eventsA.types())") }
-        let sasB = try #require(try joined?.get()["sas"] as? String)
+        let sasB = try #require(PeerFixture.ownerNumber(b, "ay"))
         let sasA = try #require(a.pending.first?.sas)
         #expect(sasA == sasB)
-        _ = try a.confirm(alias: "bee", sas: sasB, ownerReview: false).get()
-        _ = try b.confirm(alias: "ay", sas: sasA, ownerReview: false).get()
+        _ = try a.ownerConfirm(alias: "bee", sas: sasB, ownerReview: false).get()
+        _ = try b.ownerConfirm(alias: "ay", sas: sasA, ownerReview: false).get()
         #expect(b.ensureListener())
 
         // A collaboration request from B becomes a local to-do on A.
@@ -1179,14 +1312,17 @@ extension FloatPeerBindInterfaceTests {
         let net = PeerNet(), clock = PeerClock()
         let a = PeerFixture.node(aIP, net: net, clock: clock)
         let b = PeerFixture.node(bIP, net: net, clock: clock)
-        let invite = try a.service.makeInvite(alias: "bee").get()
-        let code = try #require(invite["code"] as? String)
+        _ = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(PeerFixture.inviteCode(a.service))
         b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { _ in }
         await PeerFixture.drain()
-        let onB = try #require((b.service.peersList()["pending"] as? [[String: Any]])?.first)
-        #expect(onB["host"] as? String == aIP && onB["shortID"] as? String == String(a.peerID.prefix(8)))
-        let onA = try #require((a.service.peersList()["pending"] as? [[String: Any]])?.first)
-        #expect(onA["host"] as? String == bIP && onA["shortID"] as? String == String(b.peerID.prefix(8)))
-        #expect((onA["sas"] as? String)?.count == 6)
+        let onB = try #require(b.service.ownerScreen().pending.first)
+        #expect(onB.host == aIP && onB.shortID == String(a.peerID.prefix(8)))
+        let onA = try #require(a.service.ownerScreen().pending.first)
+        #expect(onA.host == bIP && onA.shortID == String(b.peerID.prefix(8)))
+        #expect(onA.shortID.count == 8 && onA.sas.count == 6)
+        // The tool-facing list carries none of it.
+        let listed = try #require((a.service.peersList()["pending"] as? [[String: Any]])?.first)
+        #expect(listed["sas"] == nil && listed["host"] == nil && listed["shortID"] == nil)
     }
 }

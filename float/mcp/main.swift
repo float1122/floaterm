@@ -454,25 +454,24 @@ let tools: [[String: Any]] = [
      "inputSchema": schema([
         "host": ["type": "string", "description": "Host name (name from hosts_list)"],
      ], required: ["host"])],
-    ["name": "peers_list", "description": "[controller only] Paired other Floaterms (피어): alias, peer id, days left (90 days), queued outgoing lines, listener state, pairings waiting on SAS check, open invites.",
+    ["name": "peers_list", "description": "[controller only] Paired other Floaterms (피어): alias, peer id, days left (90 days), queued outgoing lines, listener state, pairings waiting for the 오너's number check (alias·expiry only), open invites. The invite code and 6-digit numbers are never returned: they show only on the 오너's screen.",
      "inputSchema": schema()],
-    ["name": "peer_invite", "description": "[controller only] Invite another Floaterm. Returns a 10-min one-time 8-char code and my Tailscale address·port. Give the code to the other 오너 separately (phone·in person). When they peer_join, a 6-digit number shows on both sides. Re-inviting an already-paired alias with the same key extends 90 days.",
+    ["name": "peer_invite", "description": "[controller only] Invite another Floaterm. Opens a 10-min one-time invite; the 8-char code is shown only on the 오너's screen (Settings ▸ 다른 플로텀), never returned. Returns status: my Tailscale address·port, expiry, shownOnScreen. The 오너 gives the code to the other 오너 separately (phone·in person). Re-inviting an already-paired alias with the same key extends 90 days.",
      "inputSchema": schema([
         "alias": ["type": "string", "description": "Name for this peer (ASCII letters·digits·. _ -, max 32 chars)"],
      ], required: ["alias"])],
-    ["name": "peer_join", "description": "[controller only] Join another Floaterm's invite. host: Tailscale address (100.64.0.0/10) or MagicDNS name (*.ts.net) only. Code matches → returns a 6-digit number (sas) — check it equals the number on their screen, then peer_confirm.",
+    ["name": "peer_join", "description": "[controller only] Join another Floaterm's invite. host: Tailscale address (100.64.0.0/10) or MagicDNS name (*.ts.net) only. Code matches → pairing waits for the 오너: the 6-digit number is shown only on the 오너's screen on both sides, never returned. Returns pending·shownOnScreen.",
      "inputSchema": schema([
         "alias": ["type": "string", "description": "Name for this peer"],
         "code": ["type": "string", "description": "8-char code from the peer"],
         "host": ["type": "string", "description": "Peer's Tailscale address or *.ts.net name"],
         "port": ["type": "integer", "description": "Peer messenger port (default 47821)"],
      ], required: ["host", "code", "alias"])],
-    ["name": "peer_confirm", "description": "[controller only] Second pairing check. Enter the 6-digit number shown on the peer's screen. Pin saved only if it equals mine; else that pairing is dropped (start over). ownerReview true → this peer's requests come as 오너 to-dos.",
+    ["name": "peer_confirm", "description": "[controller only] Pairing approval is 오너-only: the 오너 compares the 6-digit numbers on both screens and presses 「같아, 저장」 in Settings ▸ 다른 플로텀. This tool only opens that screen (returns pending·shownOnScreen) or rejects with same=false (drops the waiting pairing). A number or same=true is refused.",
      "inputSchema": schema([
         "alias": ["type": "string", "description": "Alias used in peer_invite·peer_join"],
-        "ownerReview": ["type": "boolean", "description": "Whether the 오너 sees this peer's requests directly (default false = controller)"],
-        "sas": ["type": "string", "description": "6-digit number on the peer's screen"],
-     ], required: ["alias", "sas"])],
+        "same": ["type": "boolean", "description": "false = reject this waiting pairing. Approval is not possible here."],
+     ], required: ["alias"])],
     ["name": "peer_remove", "description": "[controller only] Cut a pairing. Deletes the pin at once and sends a signed revoke to the peer (this side is cut at once even if the peer is off). alias \"*\" = all; resetIdentity true (with \"*\") also regenerates my identity key, invalidating every pairing.",
      "inputSchema": schema([
         "alias": ["type": "string", "description": "Alias, or \"*\" (all)"],
