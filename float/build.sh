@@ -158,6 +158,8 @@ if [ -f "$ROOT/float/api/tools.private.json" ]; then
 else
   rm -f "$APP/Contents/Resources/tools.private.json"
 fi
+echo "==> default plugin set (float/skills/recommended.json -> Resources/recommended-plugins.json)"
+cp "$ROOT/float/skills/recommended.json" "$APP/Contents/Resources/recommended-plugins.json"
 
 echo "==> floatterm-mcp (pane browser tools for Claude Code)"
 xcrun swiftc -O -target arm64-apple-macos13.0 \

@@ -1,0 +1,27 @@
+{
+  "repo": "float1122/floaterm-skills",
+  "marketplace": "floaterm-skills",
+  "sha": "74a2c64106b8436ee9eaeef995af863689167d05",
+  "plugins": [
+    "work-weight",
+    "writing-commit-messages",
+    "branch-review",
+    "redact-secrets",
+    "outbound-text-check",
+    "context-handoff",
+    "remote-host-setup",
+    "floaterm-install",
+    "pane-notes",
+    "my-todos",
+    "memory-search",
+    "pane-browser-loop",
+    "browser-secret-fill",
+    "ask-owner",
+    "reminder-schedule",
+    "controller-dispatch",
+    "event-feed-reader",
+    "assistant-errand-guard",
+    "peer-request",
+    "session-presets"
+  ]
+}

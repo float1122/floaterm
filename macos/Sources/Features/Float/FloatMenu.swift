@@ -781,6 +781,7 @@ enum FloatTerm {
         FloatWelcomeWindowController.installAndShowIfFirstLaunch()
         FloatClaudeBridge.upgradeIfInstalled()
         FloatShell.warmUp()
+        FloatDefaultPlugins.startAtLaunch()  // default plugin set per login, in the background; retries next launch on failure
         FloatPaneLoginCoordinator.shared.start()
         FloatUsageMonitor.shared.start()
         FloatStatusItem.shared.start()
