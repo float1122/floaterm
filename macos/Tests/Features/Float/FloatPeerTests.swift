@@ -1156,3 +1156,37 @@ extension FloatPeerBindInterfaceTests {
         #expect(calls == 1)
     }
 }
+
+// MARK: Owner screen: pending row text
+
+@MainActor @Suite(.serialized) struct FloatPeerOwnerScreenTests {
+    @Test func sanitizerStripsControlAndInvisibleCharacters() {
+        let dirty = "100.64.\u{202E}0.2\u{200B}\u{2066}\n\u{0007}\u{FEFF}\u{2028}\u{E000}"
+        #expect(FloatPeerDisplay.host(dirty) == "100.64.0.2")
+        #expect(FloatPeerDisplay.host("evil\u{00A0}box.ts.net") == "evil box.ts.net")
+        #expect(FloatPeerDisplay.host("\u{200F}\u{200E}") == "?")
+    }
+
+    @Test func sanitizerCapsLength() {
+        let long = FloatPeerDisplay.host(String(repeating: "a", count: 500) + ".ts.net")
+        #expect(long.count == FloatPeerDisplay.hostLimit)
+        #expect(long.hasSuffix("…"))
+        #expect(FloatPeerDisplay.host("node.tail1234.ts.net") == "node.tail1234.ts.net")
+        #expect(FloatPeerDisplay.shortID("0123456789abcdef") == "01234567")
+    }
+
+    @Test func pendingRowCarriesHostAndShortID() async throws {
+        let net = PeerNet(), clock = PeerClock()
+        let a = PeerFixture.node(aIP, net: net, clock: clock)
+        let b = PeerFixture.node(bIP, net: net, clock: clock)
+        let invite = try a.service.makeInvite(alias: "bee").get()
+        let code = try #require(invite["code"] as? String)
+        b.service.join(host: a.ip, port: nil, code: code, alias: "ay") { _ in }
+        await PeerFixture.drain()
+        let onB = try #require((b.service.peersList()["pending"] as? [[String: Any]])?.first)
+        #expect(onB["host"] as? String == aIP && onB["shortID"] as? String == String(a.peerID.prefix(8)))
+        let onA = try #require((a.service.peersList()["pending"] as? [[String: Any]])?.first)
+        #expect(onA["host"] as? String == bIP && onA["shortID"] as? String == String(b.peerID.prefix(8)))
+        #expect((onA["sas"] as? String)?.count == 6)
+    }
+}

@@ -869,7 +869,10 @@ final class FloatPeerService {
         }
         var body: [String: Any] = ["peers": rows, "me": identity?.peerID ?? NSNull(), "port": Int(pins.port),
                                    "protocol": FloatPeerProtocol.version, "listening": listener?.isRunning == true,
-                                   "pending": pending.map { ["alias": $0.alias, "sas": $0.sas, "expiresAt": FloatPeerProtocol.timestamp($0.expiresAt)] }]
+                                   // `host` and `shortID` are display-sanitized (FloatPeerDisplay).
+                                   "pending": pending.map { ["alias": $0.alias, "sas": $0.sas, "expiresAt": FloatPeerProtocol.timestamp($0.expiresAt),
+                                                             "host": FloatPeerDisplay.host($0.host),
+                                                             "shortID": FloatPeerDisplay.shortID($0.peerID)] }]
         if let invite, !invite.isExpired(now: now) {
             body["invite"] = ["alias": invite.alias, "expiresAt": FloatPeerProtocol.timestamp(invite.expiresAt)]
         }

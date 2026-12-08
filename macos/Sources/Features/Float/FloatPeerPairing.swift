@@ -261,3 +261,31 @@ struct FloatPeerPending: Equatable {
                      port: port, pairedAt: now, expiresAt: now.addingTimeInterval(FloatPeerProtocol.pairLifetime), proto: proto)
     }
 }
+
+/// Remote-influenced text (host, peer id) as shown on the owner's screen: control, format (bidi, zero-width),
+/// line/paragraph separator, private-use and unassigned scalars are dropped, other whitespace becomes a plain
+/// space, and the result is capped so it cannot push the 6-digit number off the row.
+enum FloatPeerDisplay {
+    static let hostLimit = 64
+    static let shortIDLength = 8
+
+    static func sanitize(_ text: String, limit: Int) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate:
+                continue
+            case .spaceSeparator:
+                scalars.append(" ")
+            default:
+                scalars.append(scalar)
+            }
+        }
+        let clean = String(scalars).trimmingCharacters(in: .whitespaces)
+        guard clean.count > limit else { return clean.isEmpty ? "?" : clean }
+        return String(clean.prefix(max(limit - 1, 0))) + "…"
+    }
+
+    static func host(_ host: String) -> String { sanitize(host, limit: hostLimit) }
+    static func shortID(_ peerID: String) -> String { sanitize(String(peerID.prefix(shortIDLength)), limit: shortIDLength) }
+}

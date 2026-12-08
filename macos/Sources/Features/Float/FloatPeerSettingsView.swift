@@ -126,6 +126,12 @@ struct FloatPeerSettingsView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(alias) — 내 숫자: \(pending[index]["sas"] as? String ?? "")")
                                 .font(.body.monospaced())
+                            // Remote-side values: sanitized, labeled and on their own line so they never read as the number.
+                            Text(verbatim: "상대 주소 \(pending[index]["host"] as? String ?? "?") · 상대 ID \(pending[index]["shortID"] as? String ?? "?")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             HStack {
                                 TextField("상대 화면의 숫자", text: Binding(
                                     get: { typedSAS[alias] ?? "" },
