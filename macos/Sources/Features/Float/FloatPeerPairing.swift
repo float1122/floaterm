@@ -273,7 +273,9 @@ enum FloatPeerDisplay {
         var scalars = String.UnicodeScalarView()
         for scalar in text.unicodeScalars {
             switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate:
+            // Combining marks stack without limit on one base and can draw over the number line above or below.
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate,
+                 .nonspacingMark, .enclosingMark:
                 continue
             case .spaceSeparator:
                 scalars.append(" ")

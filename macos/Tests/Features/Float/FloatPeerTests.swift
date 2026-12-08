@@ -1300,6 +1300,14 @@ extension FloatPeerBindInterfaceTests {
         #expect(FloatPeerDisplay.host("\u{200F}\u{200E}") == "?")
     }
 
+    @Test func sanitizerDropsStackedCombiningMarks() {
+        // Zalgo-style stack on one base, plus an enclosing circle.
+        let stacked = "node" + String(repeating: "\u{0301}\u{0336}\u{0489}", count: 40) + ".ts.net\u{20DD}"
+        #expect(FloatPeerDisplay.host(stacked) == "node.ts.net")
+        #expect(FloatPeerDisplay.host("\u{0301}\u{20DD}") == "?")
+        #expect(FloatPeerDisplay.shortID("ab\u{0301}\u{0301}cdefghij") == "abcdefgh")
+    }
+
     @Test func sanitizerCapsLength() {
         let long = FloatPeerDisplay.host(String(repeating: "a", count: 500) + ".ts.net")
         #expect(long.count == FloatPeerDisplay.hostLimit)
