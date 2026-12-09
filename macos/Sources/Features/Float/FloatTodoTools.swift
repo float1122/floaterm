@@ -49,6 +49,32 @@ enum FloatTodoSessions {
     }
 }
 
+/// todo_add by internet apps: at most `perMinute` in any minute and `perDay` in any 24 hours per app, on top of
+/// the API's own rate limit (review MED-1). In memory: a restart starts over. Thread-safe.
+final class FloatTodoAppWriteLimiter {
+    static let shared = FloatTodoAppWriteLimiter()
+    static let perMinute = 10
+    static let perDay = 200
+
+    private let lock = NSLock()
+    private var stamps: [String: [Date]] = [:]
+
+    /// Takes one write for the app, or false (nothing taken) when either window is full.
+    func take(app: String, now: Date) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        // A stamp after `now` (clock set back) still counts in both windows.
+        let recent = (stamps[app] ?? []).filter { now.timeIntervalSince($0) < 86_400 }
+        let lastMinute = recent.filter { now.timeIntervalSince($0) < 60 }.count
+        guard recent.count < Self.perDay, lastMinute < Self.perMinute else {
+            stamps[app] = recent
+            return false
+        }
+        stamps[app] = recent + [now]
+        return true
+    }
+}
+
 /// Controller tools for the to-do list: todo_list, todo_done_list, todo_add, todo_update, todo_delete, todo_restore.
 /// Only reached through FloatControllerTools, which checks the caller is the controller pane.
 enum FloatTodoTools {
@@ -70,15 +96,38 @@ enum FloatTodoTools {
         var by: FloatTodoActor = .controller
         var appID: String? = nil
         var appName: String? = nil
+        /// An internet app (FloatAPIApp.tools set): its to-dos keep the fixed source, whatever it sends.
+        var internet = false
 
         static let controller = Caller()
 
-        static func app(id: String, name: String) -> Caller { Caller(by: .app, appID: id, appName: name) }
+        static func app(id: String, name: String, internet: Bool = false) -> Caller {
+            Caller(by: .app, appID: id, appName: name, internet: internet)
+        }
+
+        /// UTF-8 caps on an app's text, next to the character caps (3 bytes per character of Korean text).
+        static let appTitleBytes = 600
+        static let appDetailBytes = 6000
+        static let appNoteBytes = 1500
+        /// An internet app's open (not done) to-dos at most; past it todo_add is refused.
+        static let internetOpenLimit = 100
+
+        /// True for any text of the controller, and for an app's text within `bytes`.
+        func fits(_ text: String, bytes: Int) -> Bool { by != .app || text.utf8.count <= bytes }
+
+        /// An app's title on one line: newlines and other control characters become spaces (review LOW-2).
+        static func oneLine(_ title: String) -> String {
+            String(String.UnicodeScalarView(title.unicodeScalars.map {
+                CharacterSet.controlCharacters.contains($0) || $0 == "\u{2028}" || $0 == "\u{2029}" ? " " : $0
+            }))
+        }
 
         /// The source a new to-do gets: an app's name in front of what the caller gave, at most 100 characters.
+        /// An internet app gets its name only: the caller cannot change it.
         func source(_ given: String?) -> String? {
             guard let appName else { return given.flatMap { String($0.prefix(100)) } }
             let tag = "app:" + appName
+            if internet { return String(tag.prefix(100)) }
             return String((given.map { $0.isEmpty ? tag : tag + " · " + $0 } ?? tag).prefix(100))
         }
 
@@ -175,14 +224,18 @@ enum FloatTodoTools {
         return format.date(from: raw)
     }
 
-    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, mobileClientID: String? = nil, recorder: Recorder = FloatTodoTools.recordEvent, receipt: ((FloatTodo) -> Data?)? = nil, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
-        guard let title = FloatTodoRules.validTitle(args["title"] as? String ?? "") else {
+    static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, mobileClientID: String? = nil, recorder: Recorder = FloatTodoTools.recordEvent, receipt: ((FloatTodo) -> Data?)? = nil, caller: Caller = .controller, writeLimiter: FloatTodoAppWriteLimiter = .shared) -> Result<String, FloatBrowserControl.ControlError> {
+        guard let raw = FloatTodoRules.validTitle(args["title"] as? String ?? "") else {
             return refuse("title 이 비었거나 \(FloatTodoRules.maxTitle)자를 넘어")
         }
+        let title = caller.by == .app ? Caller.oneLine(raw) : raw
         guard let given = FloatTodoRules.validText(args["detail"] as? String ?? "", limit: FloatTodoRules.maxDetail),
               let detail = caller.wrapped(given, limit: FloatTodoRules.maxDetail) else {
             return refuse("detail 이 \(FloatTodoRules.maxDetail)자를 넘어")
         }
+        // An app's text is also capped in UTF-8 bytes: one grapheme can hold any number of scalars (review MED-1).
+        guard caller.fits(title, bytes: Caller.appTitleBytes) else { return refuse("title 이 너무 길어") }
+        guard caller.fits(given, bytes: Caller.appDetailBytes) else { return refuse("detail 이 너무 길어") }
         let assignee: FloatTodoAssignee?
         switch assigneeArg(args, live: live) {
         case .absent: assignee = nil
@@ -201,6 +254,17 @@ enum FloatTodoTools {
         todo.note = note
         todo.mobileClientID = mobileClientID
         if caller.by == .app { todo.appID = caller.appID }
+        // Last, so a call refused above takes no write (review MED-1).
+        if caller.internet {
+            guard let appID = caller.appID else { return refuse("앱 id 가 없어") }
+            let open = store.todos.filter { $0.createdBy == .app && $0.appID == appID && $0.status != .done }.count
+            guard open < Caller.internetOpenLimit else {
+                return refuse("이 앱이 만든 열린 할 일이 \(Caller.internetOpenLimit)개야. 끝난 걸 정리한 뒤 다시 해")
+            }
+            guard writeLimiter.take(app: appID, now: now) else {
+                return refuse("할 일 추가가 너무 잦아 (분당 \(FloatTodoAppWriteLimiter.perMinute)개, 하루 \(FloatTodoAppWriteLimiter.perDay)개)")
+            }
+        }
         if let receipt {
             guard let data = receipt(todo) else { return refuse("to-do 응답을 저장하지 못했어") }
             todo.mobileReceipt = data
@@ -233,6 +297,7 @@ enum FloatTodoTools {
         }
         if let raw = args["note"] as? String {
             guard let given = FloatTodoRules.validText(raw, limit: FloatTodoRules.maxNote),
+                  caller.fits(given, bytes: Caller.appNoteBytes),
                   let note = caller.wrapped(given, limit: FloatTodoRules.maxNote) else {
                 return refuse("note 가 \(FloatTodoRules.maxNote)자를 넘어")
             }

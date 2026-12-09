@@ -356,6 +356,7 @@ final class FloatAPIService {
     static let internetQuotaFields: Set<String> = ["remaining5h", "remaining7d", "resetsAt", "source"]
 
     static func internetText(_ text: String, tool: String) -> String {
+        if tool == "todo_add" { return internetTodoAdded(text) }
         guard tool == "panes_list" else { return text }
         guard let rows = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else { return "[]" }
         // Only plain values: a list or object under an allowed name could carry anything.
@@ -373,6 +374,19 @@ final class FloatAPIService {
             return kept
         }
         guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// todo_add for an internet app: the new to-do's id and title only (no assignee, session names, warnings or
+    /// history). Anything else gives `{"ok":false}`.
+    static func internetTodoAdded(_ text: String) -> String {
+        var out: [String: Any] = ["ok": false]
+        if let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
+           object["ok"] as? Bool == true, let todo = object["todo"] as? [String: Any],
+           let id = todo["id"] as? String, let title = todo["title"] as? String {
+            out = ["ok": true, "todo": ["id": id, "title": title]]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { return "{\"ok\":false}" }
         return String(decoding: data, as: UTF8.self)
     }
 

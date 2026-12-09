@@ -352,13 +352,16 @@ struct FloatPracticeCollectorTests {
 
     @Test func finishedTodosWithACommitInTheNoteBecomeDone() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        func todo(_ title: String, note: String, done: Bool = true, assignee: FloatTodoAssignee = .session("s-1")) -> FloatTodo {
-            var t = FloatTodoRules.make(id: UUID().uuidString, title: title, assignee: assignee, source: nil, by: .controller, now: now)
+        func todo(_ title: String, note: String, done: Bool = true, assignee: FloatTodoAssignee = .session("s-1"),
+                  by: FloatTodoActor = .controller) -> FloatTodo {
+            var t = FloatTodoRules.make(id: UUID().uuidString, title: title, assignee: assignee, source: nil, by: by, now: now)
             t = FloatTodoRules.setNote(t, to: note, by: .session, now: now)
             return done ? FloatTodoRules.setStatus(t, to: .done, by: .session, now: now) : t
         }
+        // An app's or a peer's finished to-do is skipped even with a commit in its note.
         let todos = [todo("with sha", note: "fixed in 1a2b3c4d"), todo("no sha", note: "done 20261202"),
-                     todo("open", note: "1a2b3c4", done: false), todo("owner", note: "abc1234", assignee: .owner)]
+                     todo("open", note: "1a2b3c4", done: false), todo("owner", note: "abc1234", assignee: .owner),
+                     todo("from app", note: "fixed in 1a2b3c4d", by: .app), todo("from peer", note: "fixed in 1a2b3c4d", by: .peer)]
         let drafts = FloatPracticeCollector.todoDrafts(todos) { assignee in
             if case .session = assignee { return "worker-a" }
             return nil

@@ -233,9 +233,18 @@ Mac.
 The controller pane's `api_app_issue {name, scopes, expiresDays, tools}` connects an internet app with
 non-dangerous scopes only:
 - It may call only its `tools` allowlist (inside its scopes), and that list can hold only `panes_list`,
-  `todo_list`, `schedule_list`, `lists_all` and `list_get` (also the default). Any other tool is refused
-  when issuing, and is cut from a saved list on every call. Tools outside the list are neither listed nor
-  callable (not found). It never gets the event stream (`GET /v1/events` → 404).
+  `todo_list`, `schedule_list`, `lists_all`, `list_get` and `todo_add` (by default, those inside its
+  scopes). Any other tool is refused when issuing, and is cut from a saved list on every call. Tools
+  outside the list are neither listed nor callable (not found). It never gets the event stream
+  (`GET /v1/events` → 404).
+- `todo_add` is its one write, and only with the `todo:write` scope (an app with `read` alone never sees
+  it). Title ≤200 characters and 600 UTF-8 bytes, detail ≤2000 characters and 6000 bytes (longer is
+  refused); newlines and control characters in the title become spaces; at most 10 a minute and 200 a day
+  per app, and at most 100 open to-dos made by the app (past either, refused); the source is always
+  `app:<app name>`, whatever it sends; the detail is stored marked as untrusted; the assignee can only be
+  the controller or the owner. The reply holds only the new to-do's `id` and `title`.
+- Scopes and tools are fixed when the app is issued. To add `todo:write` to an app, issue a new one and
+  revoke the old one in Settings.
 - `panes_list` reaches it with only `paneID`, `role`, `isController`, `state`, `busy`, `subagents`,
   `claude_running`, `crashed`, `quota` (remaining5h·remaining7d·resetsAt·source), `authFailing`, `pinned`,
   `tokens1h` and `subagentCap`. Every other field, one added later included, is dropped.

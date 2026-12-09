@@ -19,10 +19,15 @@ enum FloatAPIIssueTool {
         directory.appendingPathComponent(id + ".token")
     }
 
-    /// What an internet app reads when the caller names no tools: every tool it may have at all
-    /// (FloatAPIApp.internetTools). panes_list keeps only the allowed fields
-    /// (FloatAPIService.internetText).
+    /// Every tool an internet app may have at all (FloatAPIApp.internetTools). panes_list keeps only the allowed
+    /// fields and todo_add answers with id and title only (FloatAPIService.internetText).
     static let defaultTools = FloatAPIApp.internetTools.sorted()
+
+    /// What an app gets when the caller names no tools: those of `defaultTools` inside its scopes, so todo_add
+    /// comes only with todo:write.
+    static func defaultTools(for scopes: [String], registry: FloatAPIRegistry) -> [String] {
+        defaultTools.filter { name in registry.tool(named: name).map { scopes.contains($0.scope) } ?? false }
+    }
 
     struct Request: Equatable {
         var name: String
@@ -51,7 +56,7 @@ enum FloatAPIIssueTool {
             }
             days = number.intValue
         }
-        var tools = defaultTools
+        var tools = defaultTools(for: scopes, registry: registry)
         if let raw = args["tools"] {
             guard let list = raw as? [String], !list.isEmpty else {
                 return .failure(.init(message: "tools 는 도구 이름 배열이야 (예: [\"todo_list\"])"))

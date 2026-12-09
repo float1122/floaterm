@@ -83,7 +83,9 @@ enum FloatPracticeCollector {
     /// (nil = skip it this time).
     static func todoDrafts(_ todos: [FloatTodo], role: (FloatTodoAssignee?) -> String?) -> [FloatPracticeDraft] {
         todos.compactMap { todo in
-            guard todo.status == .done, let sha = commitSHA(in: todo.note), let session = role(todo.assignee),
+            // An app's or peer's to-do never becomes a draft: its title is not ours (review LOW-1).
+            guard !todo.createdBy.isUntrusted,
+                  todo.status == .done, let sha = commitSHA(in: todo.note), let session = role(todo.assignee),
                   FloatPracticeRules.isValidSession(session),
                   let todoRef = FloatPracticeRules.normalizedRef(type: "todo", ref: todo.id) else { return nil }
             let title = String(todo.title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(FloatPracticeRules.maxTitle))

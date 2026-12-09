@@ -256,7 +256,8 @@ enum FloatAPIDispatch {
         }
         switch tool {
         case "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore":
-            completion(FloatTodoTools.run(tool: tool, args: args, caller: .app(id: app.id, name: app.name))
+            completion(FloatTodoTools.run(tool: tool, args: args,
+                                          caller: .app(id: app.id, name: app.name, internet: app.tools != nil))
                 .map { FloatBrowserControl.Output(text: $0) })
         case "chat_send":
             completion(FloatChatTools.reply(args: args, isController: true,

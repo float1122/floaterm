@@ -37,8 +37,10 @@ struct FloatAPIApp: Codable, Equatable, Identifiable {
     var id8: String { id }
 
     /// The only tools an internet app may ever have: what they return is fit to leave the Mac (panes_list
-    /// trimmed by FloatAPIService.internetText). A tool joins only with its own output filter.
-    static let internetTools: Set<String> = ["list_get", "lists_all", "panes_list", "schedule_list", "todo_list"]
+    /// trimmed by FloatAPIService.internetText). A tool joins only with its own output filter. todo_add (scope
+    /// todo:write) is the one write: only for an app given that scope, with a fixed source and only id and title
+    /// back (FloatTodoTools.Caller, FloatAPIService.internetText).
+    static let internetTools: Set<String> = ["list_get", "lists_all", "panes_list", "schedule_list", "todo_add", "todo_list"]
 
     /// True when this app may call (and list) the tool; its scopes are checked separately. An internet app's
     /// saved list is cut to `internetTools` here too, so an entry holding anything else never reaches it.

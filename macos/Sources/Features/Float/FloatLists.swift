@@ -619,9 +619,14 @@ enum FloatListBuiltIns {
 
     private static func todoRows() -> [[String: Any]] {
         FloatTodoStore.shared.todos.map { todo in
-            ["id": todo.id, "title": todo.title, "status": todo.status.rawValue,
+            // An app's or peer's title is marked untrusted, as in todo_list (review MED-2).
+            ["id": todo.id, "title": todoTitle(todo), "status": todo.status.rawValue,
              "assignee": todo.assignee?.stored ?? NSNull(), "updatedAt": FloatMobileProtocol.timestamp(todo.updatedAt)]
         }
+    }
+
+    static func todoTitle(_ todo: FloatTodo) -> String {
+        todo.createdBy.isUntrusted ? FloatPeerWrap.listedTitle(todo.title, source: todo.source) : todo.title
     }
 }
 
