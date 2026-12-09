@@ -4013,6 +4013,56 @@ struct FloatSwitchResumeTests {
         #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: earlier))
     }
 
+    @Test func aTurnThatEndedBetweenTicksIsStillASubmit() {
+        // Ticks are 2 s apart: a short turn (or one that fails at once) is already over when the next tick reads it.
+        let typed = FloatResumeSubmit(typedAt: now.addingTimeInterval(-3), presses: 1, lastPressAt: now.addingTimeInterval(-2.5))
+        let ended = FloatPaneState(phase: .done, at: now.addingTimeInterval(-1), event: "Stop", message: "")
+        let failed = FloatPaneState(phase: .stopFailed, at: now.addingTimeInterval(-1), event: "StopFailure", message: "rate_limit")
+        let asking = FloatPaneState(phase: .question, at: now.addingTimeInterval(-1), event: "PreToolUse", message: "")
+        #expect(FloatSwitchResumeRules.isSubmitted(typed, state: ended))
+        #expect(FloatSwitchResumeRules.isSubmitted(typed, state: failed))
+        #expect(FloatSwitchResumeRules.isSubmitted(typed, state: asking))
+        #expect(FloatSwitchResumeRules.nextSubmit(typed, state: ended, screen: "", now: now) == .finish)
+        #expect(FloatSwitchResumeRules.nextSubmit(typed, state: failed, screen: "", now: now) == .finish)
+    }
+
+    @Test func aNotificationWithoutAToolCallIsNotASubmit() {
+        // auth_success and other Notifications map to question but start no turn.
+        let typed = FloatResumeSubmit(typedAt: now.addingTimeInterval(-3), presses: 1, lastPressAt: now.addingTimeInterval(-2.5))
+        let notice = FloatPaneState(phase: .question, at: now.addingTimeInterval(-1), event: "Notification", message: "")
+        #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: notice))
+        #expect(FloatSwitchResumeRules.nextSubmit(typed, state: notice, screen: "", now: now) == .wait)
+    }
+
+    @Test func aSubmitWatchEndsWhenClaudeIsGoneOrTooOld() {
+        // Off or crashed after the typing would otherwise wait forever.
+        let typed = FloatResumeSubmit(typedAt: now.addingTimeInterval(-3), presses: 1, lastPressAt: now.addingTimeInterval(-2.5))
+        let exited = FloatPaneState(phase: .off, at: now.addingTimeInterval(-1), event: "SessionEnd", message: "")
+        let crashed = FloatPaneState(phase: .crashed, at: now.addingTimeInterval(-1), event: "crashed", message: "")
+        #expect(FloatSwitchResumeRules.nextSubmit(typed, state: exited, screen: "", now: now) == .giveUp)
+        #expect(FloatSwitchResumeRules.nextSubmit(typed, state: crashed, screen: "", now: now) == .giveUp)
+        // An old off state from before the typing is not this line's ending.
+        let oldOff = FloatPaneState(phase: .off, at: now.addingTimeInterval(-10), event: "SessionEnd", message: "")
+        #expect(FloatSwitchResumeRules.nextSubmit(typed, state: oldOff, screen: "", now: now) == .wait)
+        // A dialog that never goes away ends the watch after resumeWindow.
+        let idle = FloatPaneState(phase: .idle, at: now.addingTimeInterval(-700), event: "SessionStart", message: "")
+        let old = FloatResumeSubmit(typedAt: now.addingTimeInterval(-FloatSwitchResumeRules.resumeWindow), presses: 0, lastPressAt: nil)
+        #expect(FloatSwitchResumeRules.nextSubmit(old, state: idle, screen: "Esc to cancel", now: now) == .giveUp)
+    }
+
+    @Test func aRestartOrCrashAfterTypingIsNotASubmit() {
+        let typed = FloatResumeSubmit(typedAt: now.addingTimeInterval(-3), presses: 1, lastPressAt: now.addingTimeInterval(-2.5))
+        let restarted = FloatPaneState(phase: .idle, at: now.addingTimeInterval(-1), event: "SessionStart", message: "")
+        let crashed = FloatPaneState(phase: .crashed, at: now.addingTimeInterval(-1), event: "crashed", message: "")
+        let ended = FloatPaneState(phase: .off, at: now.addingTimeInterval(-1), event: "SessionEnd", message: "")
+        #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: restarted))
+        #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: crashed))
+        #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: ended))
+        // The previous turn's Stop, written before the line was typed, is not a submit.
+        let previous = FloatPaneState(phase: .done, at: now.addingTimeInterval(-5), event: "Stop", message: "")
+        #expect(!FloatSwitchResumeRules.isSubmitted(typed, state: previous))
+    }
+
     @Test func submitFinishesWhenATurnStartsAfterTheTypedLine() {
         let typed = FloatResumeSubmit(typedAt: now.addingTimeInterval(-2), presses: 1, lastPressAt: now.addingTimeInterval(-1))
         let submitted = FloatPaneState(phase: .running, at: now.addingTimeInterval(-0.5), event: "UserPromptSubmit", message: "")

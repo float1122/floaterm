@@ -68,16 +68,33 @@ enum FloatSwitchResumeRules {
         now.timeIntervalSince(state.at) >= settleDelay
     }
 
-    /// Whether a line typed at `submit.typedAt` has been submitted: a turn started after it.
+    /// Whether a line typed at `submit.typedAt` has been submitted: a turn ran after it.
+    /// Ticks are 2 s apart, so the turn may already be over when it is read: a Stop, StopFailure or tool
+    /// question stamped after the typing proves the submit as well as UserPromptSubmit does. Typing only
+    /// happens once the previous turn's state is `settleDelay` old, so that state never counts here.
     static func isSubmitted(_ submit: FloatResumeSubmit, state: FloatPaneState?) -> Bool {
         // Whole-second hook stamp: a turn that started in the typing's own second counts.
         guard let state, FloatNudgeGate.writtenAfter(state.at, submit.typedAt) else { return false }
-        return state.phase == .running || state.event == "UserPromptSubmit"
+        if state.event == "UserPromptSubmit" { return true }
+        switch state.phase {
+        case .running, .done, .stopFailed: return state.event != "SessionStart"
+        // Only a tool call proves a turn: other Notifications (auth_success, elicitation) also map to question
+        // and come without one.
+        case .question: return state.event == "PreToolUse"
+        // A restart, an exit or a crash is not a turn.
+        case .idle, .off, .crashed: return false
+        }
     }
 
     /// Decides the Enter for a typed line. Only Enter is ever retried; the text is never sent again.
     static func nextSubmit(_ submit: FloatResumeSubmit, state: FloatPaneState?, screen: String, now: Date) -> FloatResumeSubmitAction {
         if isSubmitted(submit, state: state) { return .finish }
+        // Claude exited or crashed after the typing, or a dialog never went away: stop watching instead of
+        // blocking this pane's other typing for good.
+        if let state, FloatNudgeGate.writtenAfter(state.at, submit.typedAt), state.phase == .off || state.phase == .crashed {
+            return .giveUp
+        }
+        if now.timeIntervalSince(submit.typedAt) >= resumeWindow { return .giveUp }
         // A dialog or question would take the Enter as its answer.
         guard !isDialogOnScreen(screen), let state, state.phase == .idle || state.phase == .done else { return .wait }
         guard let lastPressAt = submit.lastPressAt else {
