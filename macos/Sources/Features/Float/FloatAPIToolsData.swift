@@ -442,6 +442,21 @@ enum FloatAPIToolsData {
       }
     },
     {
+      "name": "api_app_issue",
+      "scope": "never",
+      "description": "[controller only] Connect an app to the local API (Settings ▸ 연결된 앱) without showing its token: the token goes only to ~/.config/floaterm/api-apps/<app id>.token (mode 600), never into this reply. Non-dangerous scopes only (read, todo:write, chat, pane:wake, messenger:read, messenger:reply); dangerous ones stay Settings-only. The app is an internet app: it may call only its tools allowlist (default panes_list, todo_list, schedule_list, lists_all, list_get; events_since, hosts_list and peers_list are refused), and panes_list reaches it with only paneID, role, isController, state, busy, subagents, claude_running, crashed, quota, authFailing, pinned, tokens1h and subagentCap. The owner copies the token from Settings ▸ 연결된 앱 ▸ 토큰 복사 (or 복사 후 삭제, which also deletes the file); rotating or revoking the app deletes the file. Returns app_id, scopes, tools, expiresAt and the file path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "description": "App name shown in Settings (≤60 chars)"},
+          "scopes": {"type": "array", "items": {"type": "string"}, "description": "Non-dangerous scopes, e.g. [\"read\"]"},
+          "expiresDays": {"type": "integer", "description": "1-365, default 90"},
+          "tools": {"type": "array", "items": {"type": "string"}, "description": "Tool allowlist inside the scopes; default [\"panes_list\",\"todo_list\",\"schedule_list\",\"lists_all\",\"list_get\"]"}
+        },
+        "required": ["name", "scopes"]
+      }
+    },
+    {
       "name": "browser_open",
       "scope": "never",
       "description": "Open this terminal pane's embedded browser (shown next to the terminal) and optionally load a URL. Cookies/logins persist. Use this for web pages, artifacts, sign-in flows. Use keep=true for sign-in or multi-step flows that wait on the user (e.g. sign-up that waits for an email code): the browser then stays open across turns until browser_close, the user closes it, or critical memory pressure. Without keep, it closes after your turn ends and 10 minutes with no browser calls. Done with the browser → call browser_close.",

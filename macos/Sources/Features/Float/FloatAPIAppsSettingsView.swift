@@ -65,6 +65,12 @@ struct FloatAPIAppsSettingsView: View {
                                 .foregroundStyle(app.isExpired(now: Date()) ? .orange : .secondary)
                         }
                         Spacer()
+                        if FloatAPIIssueTool.hasIssuedFile(app) {
+                            // Apps connected by the controller (api_app_issue): the token is only in a file.
+                            Button("토큰 복사") { copyIssued(app, thenDelete: false) }
+                            // Copy, then remove the plaintext file (review L-1): the token then lives only in the app.
+                            Button("복사 후 삭제") { copyIssued(app, thenDelete: true) }
+                        }
                         Button("새 토큰") { rotate(app) }
                         Button("끊기", role: .destructive) { revoking = app }
                     }
@@ -171,6 +177,7 @@ struct FloatAPIAppsSettingsView: View {
     }
 
     private func reload() {
+        FloatAPIIssueTool.removeExpired(store.apps)
         apps = store.apps.sorted { $0.createdAt < $1.createdAt }
     }
 
@@ -199,6 +206,8 @@ struct FloatAPIAppsSettingsView: View {
     private func rotate(_ app: FloatAPIApp) {
         switch store.rotate(id: app.id) {
         case .success(let token):
+            // The issued file holds the old token: gone with the rotation (review L-1).
+            FloatAPIIssueTool.removeIssued(id: app.id)
             shownToken = (app.name, token)
             message = "\(app.name) 새 토큰을 만들었어. 예전 토큰은 \(Int(FloatAPIAppStore.rotationGrace / 60))분 뒤에 안 먹어"
         case .failure(let problem):
@@ -207,7 +216,27 @@ struct FloatAPIAppsSettingsView: View {
         reload()
     }
 
+    /// Copies a controller-issued token (concealed, cleared after a minute). A file that no longer opens this app
+    /// with its current secret (rotated, edited) is not copied. `thenDelete`: the file is removed after the copy.
+    private func copyIssued(_ app: FloatAPIApp, thenDelete: Bool) {
+        guard let token = FloatAPIIssueTool.issuedToken(for: app, store: store) else {
+            message = "\(app.name) 토큰 파일이 안 맞아 (새 토큰을 만들었으면 그 토큰을 써)"
+            return
+        }
+        Self.copyConcealed(token)
+        if thenDelete {
+            message = FloatAPIIssueTool.removeIssued(id: app.id)
+                ? "\(app.name) 토큰을 복사하고 파일을 지웠어 (1분 뒤 클립보드에서 지워져)"
+                : "\(app.name) 토큰은 복사했는데 파일은 못 지웠어"
+            reload()
+        } else {
+            message = "\(app.name) 토큰을 복사했어 (1분 뒤 클립보드에서 지워져)"
+        }
+    }
+
     private func revoke(_ app: FloatAPIApp) {
+        // The token file goes with the app (review L-1), even when the store keeps nothing else.
+        FloatAPIIssueTool.removeIssued(id: app.id)
         message = store.revoke(id: app.id) ? "\(app.name) 끊었어" : "끊지 못했어"
         if shownToken?.name == app.name { shownToken = nil }
         reload()
@@ -222,6 +251,7 @@ struct FloatAPIAppsSettingsView: View {
         case .dangerNotConfirmed: "위험한 권한은 확인을 거쳐야 해"
         case .badOrigin(let origin): "출처 형식이 틀렸어: \(origin) (https://host[:port] 꼴)"
         case .scopeWithOrigins(let scope): "\(scope) 권한은 출처(웹 페이지)가 있는 앱에는 줄 수 없어"
+        case .badTool(let tool): "이 앱에 줄 수 없는 도구: \(tool)"
         case .tooMany: "앱은 \(FloatAPIAppStore.maxApps)개까지야"
         case .notFound: "그 앱이 없어"
         case .saveFailed: "저장하지 못했어"

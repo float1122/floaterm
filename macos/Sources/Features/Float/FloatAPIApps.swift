@@ -29,8 +29,15 @@ struct FloatAPIApp: Codable, Equatable, Identifiable {
     /// Hex HMAC-SHA256 of this entry (encoded with `mac` nil), keyed by a Keychain secret. An entry whose MAC does
     /// not match — edited by another program of this user — is dropped on load.
     var mac: String?
+    /// Internet app (api_app_issue): only these tools, even inside its scopes, and panes_list without the
+    /// account email and working directory. nil = every tool of its scopes (Settings apps, unchanged). Kept
+    /// last and left out of the file when nil, so entries saved before it keep their MAC.
+    var tools: [String]? = nil
 
     var id8: String { id }
+
+    /// True when this app may call (and list) the tool; its scopes are checked separately.
+    func allows(tool: String) -> Bool { tools.map { $0.contains(tool) } ?? true }
 
     func isExpired(now: Date) -> Bool { expiresAt.map { $0 <= now } ?? false }
 }
@@ -68,6 +75,8 @@ final class FloatAPIAppStore {
         case badOrigin(String)
         /// A scope that a token with allowed origins can never hold (FloatAPIRegistry.noOriginScopes).
         case scopeWithOrigins(String)
+        /// An allowlisted tool that is unknown, never callable over the API, or outside the app's scopes.
+        case badTool(String)
         case tooMany
         case notFound
         case saveFailed
@@ -136,7 +145,8 @@ final class FloatAPIAppStore {
     /// Creates an app and returns it with its token, shown once. Dangerous scopes need `confirmedDangerous`
     /// (the Settings confirmation): there is no other way to grant them.
     func create(name rawName: String, scopes: [String], askScopes: [String] = [], allowedOrigins: [String] = [],
-                expiresAt: Date? = nil, registry: FloatAPIRegistry, confirmedDangerous: Bool) -> Result<(app: FloatAPIApp, token: String), Problem> {
+                expiresAt: Date? = nil, tools: [String]? = nil, registry: FloatAPIRegistry,
+                confirmedDangerous: Bool) -> Result<(app: FloatAPIApp, token: String), Problem> {
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.count <= Self.maxName, !name.contains(where: { $0.isNewline }) else { return .failure(.badName) }
         let wanted = Array(Set(scopes)).sorted()
@@ -152,6 +162,18 @@ final class FloatAPIAppStore {
         if !origins.isEmpty, let scope = wanted.first(where: { FloatAPIRegistry.noOriginScopes.contains($0) }) {
             return .failure(.scopeWithOrigins(scope))
         }
+        var allowlist: [String]?
+        if let tools {
+            let list = Array(Set(tools)).sorted()
+            guard !list.isEmpty else { return .failure(.badTool("")) }
+            if let bad = list.first(where: { name in
+                guard let tool = registry.tool(named: name) else { return true }
+                return !registry.isExposed(tool) || FloatAPIRegistry.isNeverName(name) || !wanted.contains(tool.scope)
+            }) {
+                return .failure(.badTool(bad))
+            }
+            allowlist = list
+        }
         lock.lock()
         defer { lock.unlock() }
         var list = loadLocked()
@@ -164,7 +186,7 @@ final class FloatAPIAppStore {
                               askScopes: Array(Set(askScopes).union(FloatAPIRegistry.forcedAsk))
                                   .filter { dangerous.contains($0) }.sorted(),
                               allowedOrigins: origins, createdAt: now(), expiresAt: expiresAt,
-                              secret: hashed(secret), previous: nil, lastUsedAt: nil, mac: nil)
+                              secret: hashed(secret), previous: nil, lastUsedAt: nil, mac: nil, tools: allowlist)
         list.append(app)
         guard saveLocked(list) else { return .failure(.saveFailed) }
         notify()

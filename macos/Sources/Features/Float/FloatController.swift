@@ -322,6 +322,7 @@ enum FloatControllerTools {
         .union(FloatRemoteTools.names)
         .union(FloatPeerTools.names)
         .union(FloatMobileTools.names)
+        .union(FloatAPIIssueTool.names)
 
     static func handles(_ tool: String) -> Bool {
         names.contains(tool)
@@ -375,6 +376,12 @@ enum FloatControllerTools {
             FloatPeerTools.run(tool: tool, args: args, completion: completion)
         case _ where FloatMobileTools.names.contains(tool):
             FloatMobileTools.run(tool: tool, args: args, completion: completion)
+        case FloatAPIIssueTool.name:
+            // Never an API route (scope never): only the controller pane connects apps this way.
+            guard !FloatAPIDispatch.isAPICaller(callerPaneID) else {
+                return completion(.failure(.init(message: "앱은 다른 앱을 연결할 수 없어")))
+            }
+            completion(FloatAPIIssueTool.run(args))
         default:
             completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
         }

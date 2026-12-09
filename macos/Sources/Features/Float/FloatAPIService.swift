@@ -246,7 +246,7 @@ final class FloatAPIService {
             send(.json(200, meta(app, transport: transport)))
         case ("GET", "/v1/tools"):
             guard deps.limiter.take(app: app.id, dangerous: false, now: deps.now()) else { return send(FloatAPIError.rateLimited.response) }
-            send(.json(200, ["tools": Self.toolList(registry, granted: Set(app.scopes))]))
+            send(.json(200, ["tools": Self.toolList(registry, granted: Set(app.scopes), app: app)]))
         case ("GET", "/v1/events"):
             switch openStream(request, app: app, secretHash: secretHash) {
             case .failure(let error): send(error.response)
@@ -258,7 +258,9 @@ final class FloatAPIService {
             }
         case ("POST", _) where path.hasPrefix("/v1/tools/"):
             callTool(String(path.dropFirst("/v1/tools/".count)), request: request, app: app, registry: registry, reply: send)
-        case (_, "/v1/meta"), (_, "/v1/tools"), (_, "/v1/events"):
+        case ("POST", FloatAPIMCP.path):
+            handleMCP(request, app: app, registry: registry, reply: send)
+        case (_, "/v1/meta"), (_, "/v1/tools"), (_, "/v1/events"), (_, FloatAPIMCP.path):
             send(FloatAPIError.methodNotAllowed.response)
         case (_, _) where path.hasPrefix("/v1/tools/"):
             send(FloatAPIError.methodNotAllowed.response)
@@ -281,7 +283,7 @@ final class FloatAPIService {
         var headers: [(String, String)] = [
             ("Access-Control-Allow-Origin", origin), ("Vary", "Origin"),
             ("Access-Control-Allow-Methods", "GET, POST"),
-            ("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID"),
+            ("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, MCP-Protocol-Version"),
             ("Access-Control-Max-Age", "600"),
         ]
         if privateNetwork { headers.append(("Access-Control-Allow-Private-Network", "true")) }
@@ -343,9 +345,41 @@ final class FloatAPIService {
         return ["api": FloatAPIRegistry.apiVersion, "floaterm": deps.version, "transport": transport.rawValue, "app": info]
     }
 
-    /// Tools a token may call: never-listed and pane-bound tools are never in it.
-    static func toolList(_ registry: FloatAPIRegistry, granted: Set<String>) -> [[String: Any]] {
-        registry.tools(granted: granted).map { tool in
+    /// The only panes_list fields an internet app (one with a tool allowlist) gets. Anything else is dropped,
+    /// a field added later included: titles, session names, account names and paths name the Mac user, projects
+    /// and people. Unparsable output, or output that is not a list of rows, gives nothing.
+    static let internetPaneFields: Set<String> = [
+        "paneID", "role", "isController", "state", "busy", "subagents", "claude_running", "crashed", "quota",
+        "authFailing", "pinned", "tokens1h", "subagentCap",
+    ]
+    /// The fields kept inside a row's `quota` (FloatEvents.quotaFields), same rule.
+    static let internetQuotaFields: Set<String> = ["remaining5h", "remaining7d", "resetsAt", "source"]
+
+    static func internetText(_ text: String, tool: String) -> String {
+        guard tool == "panes_list" else { return text }
+        guard let rows = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [Any] else { return "[]" }
+        // Only plain values: a list or object under an allowed name could carry anything.
+        func keep(_ dict: [String: Any], _ allowed: Set<String>) -> [String: Any] {
+            dict.filter { allowed.contains($0.key) && ($0.key == "quota" || $0.value is String
+                || $0.value is NSNumber || $0.value is NSNull) }
+        }
+        let out: [[String: Any]] = rows.compactMap { item in
+            guard let row = item as? [String: Any] else { return nil }
+            var kept = keep(row, internetPaneFields)
+            if let quota = kept["quota"] {
+                if let fields = quota as? [String: Any] { kept["quota"] = keep(fields, internetQuotaFields) }
+                else if !(quota is NSNull) { kept.removeValue(forKey: "quota") }
+            }
+            return kept
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Tools a token may call: never-listed and pane-bound tools are never in it, nor tools outside the app's
+    /// allowlist.
+    static func toolList(_ registry: FloatAPIRegistry, granted: Set<String>, app: FloatAPIApp? = nil) -> [[String: Any]] {
+        registry.tools(granted: granted).filter { app?.allows(tool: $0.name) ?? true }.map { tool in
             ["name": tool.name, "description": tool.description, "scope": tool.scope,
              "danger": registry.isDangerous(scope: tool.scope), "inputSchema": tool.inputSchema]
         }
@@ -353,10 +387,16 @@ final class FloatAPIService {
 
     // MARK: Tools
 
-    private func callTool(_ name: String, request: FloatMobileRequest, app: FloatAPIApp, registry: FloatAPIRegistry,
+    /// One tool call for an app (also reached from POST /v1/mcp, FloatAPIMCP).
+    func callTool(_ name: String, request: FloatMobileRequest, app: FloatAPIApp, registry: FloatAPIRegistry,
                           reply: @escaping (FloatMobileResponse) -> Void) {
         // Unknown, pane-bound and never-listed tools all look the same: not found.
         guard let tool = registry.tool(named: name), registry.isExposed(tool), !FloatAPIRegistry.isNeverName(name) else {
+            audit(app: app, tool: nil, outcome: "denied", reason: "not_found")
+            return reply(FloatAPIError.notFound.response)
+        }
+        // An internet app's allowlist: a tool outside it does not exist for that app (not listed either).
+        guard app.allows(tool: tool.name) else {
             audit(app: app, tool: nil, outcome: "denied", reason: "not_found")
             return reply(FloatAPIError.notFound.response)
         }
@@ -410,7 +450,8 @@ final class FloatAPIService {
                 switch result {
                 case .success(let output):
                     audit(app: app, tool: tool.name, outcome: "ok", reason: nil)
-                    var body: [String: Any] = ["ok": true, "text": Self.toolText(output.text, tool: tool.name, scrub: deps.scrub)]
+                    let text = app.tools == nil ? output.text : Self.internetText(output.text, tool: tool.name)
+                    var body: [String: Any] = ["ok": true, "text": Self.toolText(text, tool: tool.name, scrub: deps.scrub)]
                     if let path = output.imagePath, let png = deps.readImage(path) { body["image"] = png.base64EncodedString() }
                     reply(.json(200, body))
                 case .failure(let error):
@@ -535,6 +576,11 @@ final class FloatAPIService {
             audit(app: app, tool: nil, outcome: "denied", reason: "scope")
             return .failure(.scopeRequired("read"))
         }
+        // An internet app (tool allowlist) never gets the event stream: it is events_since by another door.
+        guard app.tools == nil else {
+            audit(app: app, tool: nil, outcome: "denied", reason: "tools")
+            return .failure(.notFound)
+        }
         guard deps.limiter.take(app: app.id, dangerous: false, now: deps.now()) else { return .failure(.rateLimited) }
         let raw = request.header("last-event-id") ?? request.query["cursor"]
         let cursor: UInt64
@@ -554,7 +600,7 @@ final class FloatAPIService {
     /// that opened it no longer works, or the stream is an hour old: the client reconnects with Last-Event-ID).
     func streamStep(_ state: inout StreamState) -> Data? {
         let now = deps.now()
-        guard let app = deps.store.app(id: state.appID), !app.isExpired(now: now),
+        guard let app = deps.store.app(id: state.appID), !app.isExpired(now: now), app.tools == nil,
               deps.store.isSecretLive(appID: state.appID, secretHash: state.secretHash),
               now.timeIntervalSince(state.openedAt) < Self.streamMaxDuration else { return nil }
         let page = deps.readEvents(state.cursor, Self.streamPage)

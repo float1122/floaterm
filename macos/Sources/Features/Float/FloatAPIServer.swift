@@ -108,6 +108,7 @@ final class FloatAPIServer {
     }
 
     func refresh() {
+        FloatAPIIssueTool.removeExpired(store.apps)
         let wanted = registry != nil && !store.apps.isEmpty
         queue.async { [weak self] in
             guard let self else { return }
@@ -410,8 +411,14 @@ final class FloatAPIServer {
     /// Failed tokens are tarpitted for at most a few seconds, well inside this.
     static func callWait(_ request: FloatMobileRequest, service: FloatAPIService) -> TimeInterval {
         let path = request.path
-        guard path.hasPrefix("/v1/tools/") else { return callSlack }
-        let tool = String(path.dropFirst("/v1/tools/".count))
+        let tool: String
+        if path.hasPrefix("/v1/tools/") {
+            tool = String(path.dropFirst("/v1/tools/".count))
+        } else if path == FloatAPIMCP.path, let name = FloatAPIMCP.toolName(in: request.body) {
+            tool = name
+        } else {
+            return callSlack
+        }
         return min(maxCallWait, FloatAPITimeouts.connectionWait(tool: tool, asks: service.mayAsk(tool: tool), askTimeout: askTimeout))
     }
 

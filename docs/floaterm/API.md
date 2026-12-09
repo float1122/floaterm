@@ -77,6 +77,7 @@ with 403 `bad_host`: such a client fails at once instead of working until the da
 | `GET /v1/tools` | The tools this token may call, with input schemas |
 | `POST /v1/tools/{name}` | Run a tool; the body is its arguments (may be empty) |
 | `GET /v1/events` | Server-sent events (see below) |
+| `POST /v1/mcp` | The same tools over MCP (see [MCP](#mcp)) |
 
 A tool call answers 200 with `{"ok": true, "text": "…"}`, or `{"ok": false, "error": "…"}` when the tool
 itself refused. Some tools add `"image"`, a base64 PNG. Tool text is passed through Floaterm's secret
@@ -177,6 +178,72 @@ What an app sees and reaches is narrower than the controller:
   `pane_resume`, `pane_wake`) refuse the controller pane and assistant panes.
 - A prompt an app answers is recorded as answered by the app (`"by": "app"` with its id), and follows the
   same rules as the controller's answers.
+
+## MCP
+
+`POST /v1/mcp` speaks the Model Context Protocol (Streamable HTTP transport, JSON responses only), so an MCP
+client can use an app token directly:
+- Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`. Notifications are answered `202` with
+  no body.
+- Not supported:
+  - `GET` and `DELETE /v1/mcp` → 405;
+  - SSE streams;
+  - sessions (`Mcp-Session-Id`);
+  - batches.
+- Supported versions: `2025-06-18`, `2025-03-26` and `2024-11-05`.
+  - An `MCP-Protocol-Version` header naming another version → 400.
+  - `initialize` answers with the version the client asked for, or the newest one.
+- Everything else is the API itself:
+  - the Bearer token, Host, Origin and `Content-Type` rules, body limits and rate limits;
+  - owner questions and output scrubbing.
+- `tools/list` is the token's tools, exactly as `GET /v1/tools`.
+- `tools/call` goes through `POST /v1/tools/{name}`:
+  - A refusal (scope, limits, the tool's own error) is a result with `isError: true` and the error text.
+  - A tool the token cannot see at all is a JSON-RPC error `-32602`.
+
+```sh
+curl -s http://127.0.0.1:47823/v1/mcp -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"todo_list","arguments":{}}}'
+```
+
+To reach it from outside the Mac, put a tunnel in front of the loopback port. Pass only `/v1/mcp` through and
+rewrite `Host` to `127.0.0.1:47823`. With cloudflared:
+
+```yaml
+ingress:
+  - hostname: floaterm-mcp.example.com
+    path: ^/v1/mcp$
+    service: http://127.0.0.1:47823
+    originRequest: { httpHostHeader: "127.0.0.1:47823" }
+  - service: http_status:404
+```
+
+Behind a tunnel every request arrives from `127.0.0.1` with the rewritten `Host`, so the API's Host check
+and connection slots no longer tell callers apart. These are required, not optional:
+- the `path: ^/v1/mcp$` lock above (without it `/v1/events` and `/v1/tools/*` are reachable too);
+- a gate in front: either a Cloudflare Access service token (when the client can send extra headers; set
+  `originRequest.access.required: true` with the Access team name and audience tag), or, when it can send
+  only the Bearer header, a WAF rate-limit rule on that hostname and path.
+
+Give such an app only the tools it needs (see the allowlist below). Everything those tools return leaves the
+Mac.
+
+### Connecting an app without showing its token
+
+The controller pane's `api_app_issue {name, scopes, expiresDays, tools}` connects an internet app with
+non-dangerous scopes only:
+- It may call only its `tools` allowlist (inside its scopes). Default: `panes_list`, `todo_list`,
+  `schedule_list`, `lists_all`, `list_get`. `events_since`, `hosts_list` and `peers_list` are refused. Tools
+  outside the list are neither listed nor callable (not found).
+- `panes_list` reaches it with only `paneID`, `role`, `isController`, `state`, `busy`, `subagents`,
+  `claude_running`, `crashed`, `quota` (remaining5h·remaining7d·resetsAt·source), `authFailing`, `pinned`,
+  `tokens1h` and `subagentCap`. Every other field, one added later included, is dropped.
+- The token is written to `~/.config/floaterm/api-apps/<app id>.token` (mode 600, a new file, never through
+  a link) and is never in the reply.
+- The owner copies it from **Settings ▸ 연결된 앱 ▸ 토큰 복사**, concealed and cleared after 60 seconds.
+  The button copies only while the file holds the app's current token. **복사 후 삭제** also deletes the
+  file; rotating or revoking the app deletes it too.
+- Dangerous scopes stay Settings-only.
 
 ## Waking a pane
 
