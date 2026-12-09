@@ -181,7 +181,8 @@ final class FloatAPIMCPTests: XCTestCase {
     // MARK: api_app_issue
 
     private func issue(_ f: FloatAPIFixture, _ args: [String: Any], dir: URL) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
-        FloatAPIIssueTool.run(args, store: f.store, registry: f.registry, directory: dir, now: f.clock, refresh: {})
+        FloatAPIIssueTool.run(args, store: f.store, registry: f.registry, directory: dir, now: f.clock, refresh: {},
+                              audit: { f.audits.append(($0, $1)) })
     }
 
     func testIssueWritesTheTokenOnlyToA0600FileAndNeverReturnsIt() throws {
@@ -191,8 +192,15 @@ final class FloatAPIMCPTests: XCTestCase {
         let reply = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(output.text.utf8)) as? [String: Any])
         let id = try XCTUnwrap(reply["app_id"] as? String)
         let file = FloatAPIIssueTool.tokenFile(id: id, in: dir)
-        XCTAssertEqual(reply["path"] as? String, file.path)
+        // No file path in the reply (review MED-2): only what names the app.
+        XCTAssertEqual(Set(reply.keys), ["app_id", "name", "scopes", "tools", "expiresAt", "note"])
+        XCTAssertFalse(output.text.contains(dir.path) || output.text.contains(".token"), output.text)
         XCTAssertEqual(reply["scopes"] as? [String], ["read"])
+        // The issue is recorded for the owner.
+        let issued = try XCTUnwrap(f.audits.first { $0.type == "api_app_issued" })
+        XCTAssertEqual(issued.fields["app"] as? String, id)
+        XCTAssertEqual(issued.fields["tools"] as? [String], FloatAPIIssueTool.defaultTools)
+        XCTAssertFalse(issued.fields.values.contains { "\($0)".contains("ftk_") })
         let token = try String(contentsOf: file, encoding: .utf8)
         XCTAssertTrue(token.hasPrefix("ftk_" + id + "_"))
         XCTAssertFalse(output.text.contains(token))
@@ -351,14 +359,56 @@ final class FloatAPIMCPTests: XCTestCase {
     func testIssueRefusesClosedOutOfScopeAndUnknownTools() throws {
         let f = try FloatAPIFixture()
         let dir = f.root.appendingPathComponent("config/api-apps")
-        for tools: Any in [["events_since"], ["todo_list", "hosts_list"], ["peers_list"], ["pane_send_text"], ["todo_add"],
-                           ["api_app_issue"], ["nope"], [String](), "todo_list"] {
+        // Review MED-1: a fixed set, not a denylist. Every tool of the issuable scopes outside it is refused.
+        let issuable = ["read", "todo:write", "chat", "pane:wake", "messenger:read", "messenger:reply"]
+        let outside = f.registry.tools(granted: Set(issuable)).map(\.name).filter { !FloatAPIApp.internetTools.contains($0) }
+        XCTAssertTrue(outside.contains("presets_list") && outside.contains("events_since"))
+        for name in outside {
+            // Its own scope only, so the tool is the one thing refused.
+            let scope = try XCTUnwrap(f.registry.tool(named: name)?.scope)
+            if case .success = issue(f, ["name": "X", "scopes": [scope], "tools": [name]], dir: dir) { XCTFail("accepted \(name)") }
+            if !f.registry.isDangerous(scope: scope),
+               case .failure(let error) = issue(f, ["name": "X", "scopes": [scope], "tools": [name]], dir: dir) {
+                XCTAssertTrue(error.message.contains("인터넷 앱에 줄 수 없어"), "\(name): \(error.message)")
+            }
+        }
+        for tools: Any in [["todo_list", "hosts_list"], ["pane_send_text"], ["api_app_issue"], ["nope"], [String](), "todo_list"] {
             if case .success = issue(f, ["name": "X", "scopes": ["read"], "tools": tools], dir: dir) { XCTFail("accepted \(tools)") }
         }
         XCTAssertTrue(f.store.apps.isEmpty)
+        // The store refuses them too, whoever calls it.
+        if case .success = f.store.create(name: "X", scopes: ["read"], tools: ["presets_list"], registry: f.registry,
+                                          confirmedDangerous: false) {
+            XCTFail("store accepted presets_list")
+        }
+        XCTAssertEqual(FloatAPIIssueTool.defaultTools, FloatAPIApp.internetTools.sorted())
         // A narrower list is fine.
         let narrow = try issuedToken(f, ["name": "Example", "scopes": ["read"], "tools": ["todo_list"]], dir: dir)
         XCTAssertEqual(f.store.app(id: narrow.id)?.tools, ["todo_list"])
+    }
+
+    /// Review MED-1: an entry that somehow holds more tools still gets only the fixed set, listed or called.
+    func testASavedListWithOtherToolsIsCutToTheFixedSet() throws {
+        let f = try FloatAPIFixture()
+        let dir = f.root.appendingPathComponent("config/api-apps")
+        let issued = try issuedToken(f, ["name": "Example", "scopes": ["read"]], dir: dir)
+        var app = try XCTUnwrap(f.store.app(id: issued.id))
+        app.tools = ["presets_list", "events_since", "todo_done_list", "todo_list"]
+        XCTAssertTrue(app.allows(tool: "todo_list"))
+        for name in ["presets_list", "events_since", "todo_done_list", "hosts_list"] {
+            XCTAssertFalse(app.allows(tool: name), name)
+        }
+        let listed = Set(FloatAPIService.toolList(f.registry, granted: ["read"], app: app).compactMap { $0["name"] as? String })
+        XCTAssertEqual(listed, ["todo_list"])
+        // An empty saved list, or one with only outside names, opens nothing.
+        for saved in [[String](), ["presets_list", "events_since"]] {
+            app.tools = saved
+            XCTAssertTrue(FloatAPIService.toolList(f.registry, granted: ["read"], app: app).isEmpty, "\(saved)")
+            XCTAssertFalse(FloatAPIApp.internetTools.contains { app.allows(tool: $0) }, "\(saved)")
+        }
+        // A Settings app (no list) is unchanged.
+        app.tools = nil
+        XCTAssertTrue(app.allows(tool: "presets_list"))
     }
 
     func testSettingsAppsAreSavedWithoutAToolsField() throws {

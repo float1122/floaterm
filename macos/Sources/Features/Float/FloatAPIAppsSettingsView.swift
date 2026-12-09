@@ -167,6 +167,11 @@ struct FloatAPIAppsSettingsView: View {
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         var parts = ["만든 날 " + formatter.string(from: app.createdAt)]
+        // An app the controller connected (api_app_issue), with what it may call.
+        if let tools = app.tools {
+            parts.insert("컨트롤러가 연결한 인터넷 앱 · 도구: "
+                         + tools.filter { FloatAPIApp.internetTools.contains($0) }.joined(separator: ", "), at: 0)
+        }
         if let expires = app.expiresAt {
             parts.append((app.isExpired(now: Date()) ? "만료됨 " : "만료 ") + formatter.string(from: expires))
         }

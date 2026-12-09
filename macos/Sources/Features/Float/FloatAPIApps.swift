@@ -36,8 +36,15 @@ struct FloatAPIApp: Codable, Equatable, Identifiable {
 
     var id8: String { id }
 
-    /// True when this app may call (and list) the tool; its scopes are checked separately.
-    func allows(tool: String) -> Bool { tools.map { $0.contains(tool) } ?? true }
+    /// The only tools an internet app may ever have: what they return is fit to leave the Mac (panes_list
+    /// trimmed by FloatAPIService.internetText). A tool joins only with its own output filter.
+    static let internetTools: Set<String> = ["list_get", "lists_all", "panes_list", "schedule_list", "todo_list"]
+
+    /// True when this app may call (and list) the tool; its scopes are checked separately. An internet app's
+    /// saved list is cut to `internetTools` here too, so an entry holding anything else never reaches it.
+    func allows(tool: String) -> Bool {
+        tools.map { $0.contains(tool) && Self.internetTools.contains(tool) } ?? true
+    }
 
     func isExpired(now: Date) -> Bool { expiresAt.map { $0 <= now } ?? false }
 }
@@ -167,7 +174,7 @@ final class FloatAPIAppStore {
             let list = Array(Set(tools)).sorted()
             guard !list.isEmpty else { return .failure(.badTool("")) }
             if let bad = list.first(where: { name in
-                guard let tool = registry.tool(named: name) else { return true }
+                guard FloatAPIApp.internetTools.contains(name), let tool = registry.tool(named: name) else { return true }
                 return !registry.isExposed(tool) || FloatAPIRegistry.isNeverName(name) || !wanted.contains(tool.scope)
             }) {
                 return .failure(.badTool(bad))

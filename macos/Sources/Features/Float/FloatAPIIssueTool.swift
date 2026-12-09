@@ -19,11 +19,10 @@ enum FloatAPIIssueTool {
         directory.appendingPathComponent(id + ".token")
     }
 
-    /// What an internet app reads when the caller names no tools (review M-1): no
-    /// events, hosts or peers. panes_list keeps only the allowed fields (FloatAPIService.internetText).
-    static let defaultTools = ["list_get", "lists_all", "panes_list", "schedule_list", "todo_list"]
-    /// Never for an internet app: raw event details (command lines, folders), ssh aliases, peer aliases.
-    static let refusedTools: Set<String> = ["events_since", "hosts_list", "peers_list"]
+    /// What an internet app reads when the caller names no tools: every tool it may have at all
+    /// (FloatAPIApp.internetTools). panes_list keeps only the allowed fields
+    /// (FloatAPIService.internetText).
+    static let defaultTools = FloatAPIApp.internetTools.sorted()
 
     struct Request: Equatable {
         var name: String
@@ -57,8 +56,9 @@ enum FloatAPIIssueTool {
             guard let list = raw as? [String], !list.isEmpty else {
                 return .failure(.init(message: "tools 는 도구 이름 배열이야 (예: [\"todo_list\"])"))
             }
-            if let refused = list.first(where: { refusedTools.contains($0) }) {
-                return .failure(.init(message: "\(refused) 는 인터넷 앱에 줄 수 없어"))
+            if let refused = list.first(where: { !FloatAPIApp.internetTools.contains($0) }) {
+                return .failure(.init(message: "\(refused) 는 인터넷 앱에 줄 수 없어. 줄 수 있는 도구: "
+                                          + defaultTools.joined(separator: ", ")))
             }
             tools = list
         }
@@ -67,7 +67,9 @@ enum FloatAPIIssueTool {
 
     static func run(_ args: [String: Any], store: FloatAPIAppStore = .shared, registry: FloatAPIRegistry? = FloatAPIServer.shared.registry,
                     directory: URL = directory, now: Date = Date(),
-                    refresh: () -> Void = { FloatAPIServer.shared.refresh() }) -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
+                    refresh: () -> Void = { FloatAPIServer.shared.refresh() },
+                    audit: (String, [String: Any]) -> Void = { FloatEvents.record($0, paneID: "api", fields: $1) })
+        -> Result<FloatBrowserControl.Output, FloatBrowserControl.ControlError> {
         guard let registry else { return .failure(.init(message: "API 도구 목록을 못 읽었어")) }
         let request: Request
         switch parse(args, registry: registry) {
@@ -90,11 +92,15 @@ enum FloatAPIIssueTool {
             return .failure(.init(message: "토큰 파일을 못 써서 앱 연결을 되돌렸어"))
         }
         refresh()
+        // The owner sees it: an api_app_issued event, and the app is listed in Settings ▸ 연결된 앱 as one.
+        audit("api_app_issued", ["app": created.app.id, "name": created.app.name, "scopes": created.app.scopes,
+                                 "tools": created.app.tools ?? []])
+        // No file path in the reply: the owner moves the token from Settings.
         let reply: [String: Any] = [
             "app_id": created.app.id, "name": created.app.name, "scopes": created.app.scopes,
             "tools": created.app.tools ?? [],
-            "expiresAt": FloatEventRecord.iso(expiresAt, fractional: false), "path": file.path,
-            "note": "토큰 값은 이 파일에만 있어. 오너는 설정 ▸ 연결된 앱 ▸ 토큰 복사로 옮겨",
+            "expiresAt": FloatEventRecord.iso(expiresAt, fractional: false),
+            "note": "토큰 값은 화면·답에 안 나와. 오너는 설정 ▸ 연결된 앱 ▸ 토큰 복사로 옮겨",
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys]) else {
             return .failure(.init(message: "encode failed"))

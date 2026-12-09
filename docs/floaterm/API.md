@@ -232,14 +232,17 @@ Mac.
 
 The controller pane's `api_app_issue {name, scopes, expiresDays, tools}` connects an internet app with
 non-dangerous scopes only:
-- It may call only its `tools` allowlist (inside its scopes). Default: `panes_list`, `todo_list`,
-  `schedule_list`, `lists_all`, `list_get`. `events_since`, `hosts_list` and `peers_list` are refused. Tools
-  outside the list are neither listed nor callable (not found).
+- It may call only its `tools` allowlist (inside its scopes), and that list can hold only `panes_list`,
+  `todo_list`, `schedule_list`, `lists_all` and `list_get` (also the default). Any other tool is refused
+  when issuing, and is cut from a saved list on every call. Tools outside the list are neither listed nor
+  callable (not found). It never gets the event stream (`GET /v1/events` → 404).
 - `panes_list` reaches it with only `paneID`, `role`, `isController`, `state`, `busy`, `subagents`,
   `claude_running`, `crashed`, `quota` (remaining5h·remaining7d·resetsAt·source), `authFailing`, `pinned`,
   `tokens1h` and `subagentCap`. Every other field, one added later included, is dropped.
 - The token is written to `~/.config/floaterm/api-apps/<app id>.token` (mode 600, a new file, never through
-  a link) and is never in the reply.
+  a link). Neither the token nor the file path is in the reply (`app_id`, `name`, `scopes`, `tools`,
+  `expiresAt`). Each issue writes an `api_app_issued` event, and Settings ▸ 연결된 앱 marks the app as
+  connected by the controller, with its tools.
 - The owner copies it from **Settings ▸ 연결된 앱 ▸ 토큰 복사**, concealed and cleared after 60 seconds.
   The button copies only while the file holds the app's current token. **복사 후 삭제** also deletes the
   file; rotating or revoking the app deletes it too.
