@@ -796,6 +796,30 @@ struct FloatMobileRequestTests {
         #expect(!String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self).contains("private-mail-marker"))
     }
 
+    @Test func sessionsAndSignedRequestsFromTheMacItselfAreRefused() {
+        // A device whose pinned node is this Mac's own (as a line planted in mobile-devices.json would be)
+        // gets no session from this Mac's address or node (audit 12/11).
+        final class Box { var node: String?; var addresses: [String] = [] }
+        let me = Box()
+        let h = MobileHarness.make { env in
+            env.selfNodeKey = { me.node }
+            env.selfAddresses = { me.addresses }
+        }
+        let phone = FakePhone()
+        #expect(mobilePair(h, phone))
+        #expect(mobileOpenSession(h, phone))
+        me.node = "nodekey:phone"
+        let eph = Curve25519.KeyAgreement.PrivateKey()
+        #expect(mobileErrorCode(h.server.handle(phone.sessionRequest(now: h.clock.now, eph: eph), remoteIP: phone.ip).response) == "node_mismatch")
+        me.node = nil
+        me.addresses = [phone.ip]
+        let eph2 = Curve25519.KeyAgreement.PrivateKey()
+        #expect(mobileErrorCode(h.server.handle(phone.sessionRequest(now: h.clock.now, eph: eph2), remoteIP: phone.ip).response) == "node_mismatch")
+        #expect(h.events.all().contains { $0.0 == "mobile_denied" && $0.1["route"] as? String == "self" })
+        me.addresses = []
+        #expect(mobileOpenSession(h, phone))
+    }
+
     @Test func sessionNeedsAFreshSignedRequestFromThePinnedNode() {
         let h = MobileHarness.make()
         let phone = FakePhone()

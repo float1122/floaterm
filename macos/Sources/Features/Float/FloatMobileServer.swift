@@ -797,6 +797,14 @@ final class FloatMobileServer {
             nodeCache = .some(value)
             return value
         }
+        // A "phone" on this Mac itself is refused on every route, not only at pairing: a device line
+        // planted in mobile-devices.json by a local process would otherwise get full phone powers
+        // from this Mac's own tailnet address (audit 12/11). pair/start answers with its own error.
+        if request.path != "/v1/pair/start",
+           FloatPeerTailnet.isSameMachine(remoteIP: remoteIP, remoteNode: nil, selfAddresses: env.selfAddresses(), selfNode: nil)
+            || FloatPeerTailnet.isSameMachine(remoteIP: remoteIP, remoteNode: nodeKey(), selfAddresses: [], selfNode: env.selfNodeKey()) {
+            return .response(denied(.nodeMismatch, route: "self"))
+        }
         switch (request.method, request.path) {
         case ("POST", "/v1/pair/start"):
             return .response(pairStart(request, remoteIP: remoteIP))
