@@ -293,14 +293,20 @@ enum FloatAssistantGuard {
             // chat's Send is often type=button and sends from a key handler. Reset buttons only clear the form.
             const controls = new Set([...form.querySelectorAll('button,input[type=submit],input[type=button],[role=button]'),
               ...[...form.elements].filter(n => n.tagName === 'BUTTON' || (n.tagName === 'INPUT' && ['submit', 'button'].includes((n.type || '').toLowerCase())))]);
-            let named = false;
+            // A form counts as a send unless every control reads as a search word and none is unnamed: one named
+            // button says nothing about an icon-only Send beside it, and a page can plant a hidden "Search".
+            const agSearchWord = /^(search|find|filter|go|검색|찾기|필터|조회)$/i;
+            let searchOnly = true, searches = 0;
             for (const b of controls) {
               if ((b.getAttribute('type') || '').toLowerCase() === 'reset') continue;
               const t = agText(b).trim();
-              if (t) { agLabel += ' ' + t; named = true; }
+              if (!t) { searchOnly = false; continue; }
+              agLabel += ' ' + t;
+              if (t.split(/\\s+/).every(w => agSearchWord.test(w))) searches++; else searchOnly = false;
             }
-            // Nothing readable to go by, or a multi-line box (textarea, contenteditable), whose Enter is a send.
-            if (!named || el.tagName === 'TEXTAREA' || el.isContentEditable) agLabel += ' 보내기 send';
+            // Only a single-line box can be a search box: a multi-line one (textarea, contenteditable) sends on Enter.
+            const singleLine = el.tagName === 'INPUT' && !el.isContentEditable;
+            if (!(singleLine && searchOnly && searches > 0)) agLabel += ' 보내기 send';
           }
           // No form: the Enter goes to the page's own key handler, which in chat, DM and comment
           // boxes sends. What it does can't be read, so it counts as a send (needs approval).

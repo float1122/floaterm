@@ -45,6 +45,25 @@ struct FloatAssistantSubmitTests {
     <form id="s3" onsubmit="event.preventDefault()">
       <input id="q3"><button type="reset">Send</button><button>Search</button>
     </form>
+    <form id="s4" onsubmit="event.preventDefault()">
+      <input id="q4"><button aria-label="Filter" title="filter"></button><button>GO</button>
+    </form>
+    <form id="s5" onsubmit="event.preventDefault()"><input id="q5" type="search"><button>조회</button></form>
+    <form id="b1" onsubmit="event.preventDefault()">
+      <input id="m1"><button type="button" aria-label="Attach"></button>
+      <button type="button"><svg width="10" height="10"></svg></button>
+    </form>
+    <form id="b2" onsubmit="event.preventDefault()"><input id="m2"><button type="button">Attach</button></form>
+    <form id="b3" onsubmit="event.preventDefault()">
+      <input id="m3"><button hidden aria-label="Search"></button>
+      <button type="button"><svg width="10" height="10"></svg></button>
+    </form>
+    <form id="b4" onsubmit="event.preventDefault()">
+      <input id="m4"><button hidden aria-label="Search"></button><button type="button">Attach</button>
+    </form>
+    <form id="b5" onsubmit="event.preventDefault()"><textarea id="m5"></textarea><button>Search</button></form>
+    <form id="b6" onsubmit="event.preventDefault()"><input id="m6"><button>Search now</button></form>
+    <form id="b7" onsubmit="event.preventDefault()"><input id="m7"><input type="button"></form>
     <input id="loose" aria-label="메시지 입력">
     <script>
     // Many buttons with long labels, so a cut at the label limit would drop the Send at the end.
@@ -68,10 +87,53 @@ struct FloatAssistantSubmitTests {
         #expect(script.contains("button,input[type=submit],input[type=button],[role=button]"))
         #expect(script.contains("form.elements"))
         #expect(script.contains("'reset'"))
-        // Multi-line boxes and forms with nothing readable count as a send; the no-form rule stays.
-        #expect(script.contains("el.tagName === 'TEXTAREA'"))
+        // Only a single-line box whose form has nothing but search buttons is not a send;
+        // the no-form rule stays.
+        #expect(script.contains("/^(search|find|filter|go|검색|찾기|필터|조회)$/i"))
+        #expect(script.contains("el.tagName === 'INPUT'"))
         #expect(script.contains("el.isContentEditable"))
         #expect(script.contains("else agLabel += ' 보내기 send';"))
+    }
+
+    // MARK: Search-only forms (reviewer bypass: one named control made the whole form read as named)
+
+    @Test func searchWordsAnyCaseAndRepeatedNamesAreNotASend() async throws {
+        let page = await Self.loadedPage()
+        #expect(try await page.kinds("#q4") == [])
+        #expect(try await page.kinds("#q5") == [])
+    }
+
+    @Test func aNamedNonSearchButtonBesideAnUnnamedOneIsASend() async throws {
+        let page = await Self.loadedPage()
+        let label = try await page.label("#m1")
+        #expect(label.contains("Attach"))
+        #expect(A.kinds(inLabel: label).contains(.send))
+    }
+
+    @Test func aNamedNonSearchButtonAloneIsASend() async throws {
+        let page = await Self.loadedPage()
+        #expect(try await page.kinds("#m2").contains(.send))
+    }
+
+    @Test func aPlantedHiddenSearchButtonDoesNotHideTheSend() async throws {
+        let page = await Self.loadedPage()
+        #expect(try await page.kinds("#m3").contains(.send))
+        #expect(try await page.kinds("#m4").contains(.send))
+    }
+
+    @Test func aTextareaBesideASearchButtonIsASend() async throws {
+        let page = await Self.loadedPage()
+        #expect(try await page.kinds("#m5").contains(.send))
+    }
+
+    @Test func aButtonWithMoreThanSearchWordsIsASend() async throws {
+        let page = await Self.loadedPage()
+        #expect(try await page.kinds("#m6").contains(.send))
+    }
+
+    @Test func anInputButtonWithNoValueIsASend() async throws {
+        let page = await Self.loadedPage()
+        #expect(try await page.kinds("#m7").contains(.send))
     }
 
     @Test func labelsTheScriptBuildsClassifyAsExpected() {
