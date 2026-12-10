@@ -493,17 +493,15 @@ struct FloatOwnerLinkProcessTests {
     }
 }
 
-/// External answers to purchase, delete and call need one more confirmation in the app.
+/// External answers need one more confirmation in the app, whatever the kind: any program of
+/// the user can append a fake yes to the link inbox.
 struct FloatOwnerLinkAssistantTests {
-    @Test func riskyKindsAnsweredOverTheLinkAreConfirmedInTheApp() {
-        for kind in [FloatAssistant.Kind.purchase, .delete, .call] {
+    @Test func everyKindAnsweredOverTheLinkIsConfirmedInTheApp() {
+        for kind in [FloatAssistant.Kind.purchase, .delete, .call, .send, .post, .signup, .login, .organize] {
             #expect(FloatAssistantTools.plan(.link("예"), kind: kind) == .confirmInApp, "\(kind)")
             #expect(FloatAssistantTools.plan(.bot("예"), kind: kind) == .grant, "\(kind)")
             #expect(FloatAssistantTools.plan(.button(0), kind: kind) == .grant, "\(kind)")
             #expect(FloatAssistantTools.plan(.link("아니"), kind: kind) == .deny, "\(kind)")
-        }
-        for kind in [FloatAssistant.Kind.send, .post, .signup, .login, .organize] {
-            #expect(FloatAssistantTools.plan(.link("예"), kind: kind) == .grant, "\(kind)")
         }
         #expect(FloatAssistantTools.plan(nil, kind: .send) == .deny)
         #expect(FloatAssistantTools.plan(.dismissed, kind: .purchase) == .deny)

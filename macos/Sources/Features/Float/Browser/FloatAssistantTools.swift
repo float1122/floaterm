@@ -65,18 +65,16 @@ enum FloatAssistantTools {
                                })
     }
 
-    /// Kinds whose yes over the external link (FloatOwnerLink) needs one more in-app confirmation:
-    /// any program of the user can write that inbox.
-    static let inAppConfirmKinds: Set<FloatAssistant.Kind> = [.purchase, .delete, .call]
-
     enum Plan: Equatable {
         case grant, deny, confirmInApp
     }
 
-    /// Pure: what an answer means for `kind`.
+    /// Pure: what an answer means for `kind`. A yes over the external link (FloatOwnerLink) always
+    /// needs one more in-app confirmation, whatever the kind: any program of the user can append to
+    /// that inbox, so a send, post or sign-up must not ride on it either.
     static func plan(_ answer: FloatOwnerQuestion.Answer?, kind: FloatAssistant.Kind) -> Plan {
         guard isApproval(answer) else { return .deny }
-        if case .link = answer, inAppConfirmKinds.contains(kind) { return .confirmInApp }
+        if case .link = answer { return .confirmInApp }
         return .grant
     }
 
@@ -88,8 +86,8 @@ enum FloatAssistantTools {
         let alert = NSAlert()
         alert.messageText = "외부 연결로 허락이 왔어요. 여기서 한 번 더 확인해 주세요 / Confirm the external yes here"
         alert.informativeText = "\(kind.korean)(\(kind.rawValue))\n\(summary)\n\n"
-            + "오너 봇 외부 연결의 답은 다른 프로그램이 쓸 수도 있어서, 결제·삭제·전화는 이 앱에서 직접 허락해야 해요. / "
-            + "External answers can be written by other programs, so purchases, deletions and calls need your yes in Floaterm."
+            + "오너 봇 외부 연결의 답은 다른 프로그램이 쓸 수도 있어서, 이 앱에서 직접 허락해야 해요. / "
+            + "External answers can be written by other programs, so they need your yes in Floaterm."
         alert.alertStyle = .warning
         let buttons = FloatSafeAlert.buttons(safe: "거절 / Deny", others: ["허락 / Allow"])
         FloatSafeAlert.add(buttons, to: alert)
