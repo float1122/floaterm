@@ -3285,6 +3285,17 @@ struct FloatNudgeTextTests {
         #expect(FloatNudgeGate.validate("   ") != nil)
     }
 
+    @Test func shellModeLinesAreRejected() {
+        // `!` at the start runs as a shell command in Claude Code / Codex and skips the hooks.
+        #expect(FloatNudgeGate.validate("!ls") != nil)
+        #expect(FloatNudgeGate.validate("   !ls") != nil)
+        #expect(FloatNudgeGate.validate("\u{00A0}!ls") != nil)
+        #expect(FloatNudgeGate.validate("\u{FF01}ls") != nil)
+        // `!` later in the line, and slash commands, stay allowed.
+        #expect(FloatNudgeGate.validate("좋아! 계속해") == nil)
+        #expect(FloatNudgeGate.validate("/compact") == nil)
+    }
+
     @Test func lengthLimitCountsUnicodeScalars() {
         #expect(FloatNudgeGate.validate(String(repeating: "가", count: FloatNudgeGate.maxLength)) == nil)
         #expect(FloatNudgeGate.validate(String(repeating: "가", count: FloatNudgeGate.maxLength + 1)) != nil)

@@ -106,10 +106,21 @@ enum FloatNudgeGate {
         if hasUnsafe(text) {
             return "제어 문자, 줄바꿈, 보이지 않는 문자나 방향 제어 문자는 못 보내. 평문 한 줄만 보내줘"
         }
+        if startsShellMode(text) {
+            return "!로 시작하는 줄은 셸 명령으로 바로 돌아서 못 보내. 그 칸에 할 일을 글로 부탁해줘"
+        }
         if carriesPeerText(text) {
             return "다른 플로텀이 보낸 메시지(peer)는 패널에 넣지 않아. 받은 요청은 할 일로만 남아 있어"
         }
         return nil
+    }
+
+    /// A line whose first visible character is `!` runs as a shell command in Claude Code / Codex
+    /// (bash mode), skipping the tool-call permission checks and PreToolUse hooks. Typed text
+    /// must stay a prompt, so it never starts that way (leading spaces included).
+    static func startsShellMode(_ text: String) -> Bool {
+        guard let first = text.unicodeScalars.first(where: { !CharacterSet.whitespaces.contains($0) }) else { return false }
+        return first == "!" || first == "\u{FF01}"
     }
 
     /// Received peer text is untrusted: it never travels into a pane, even quoted by the controller.
