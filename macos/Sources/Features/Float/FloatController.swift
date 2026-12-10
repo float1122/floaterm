@@ -1145,7 +1145,8 @@ enum FloatControllerStamp {
     }
 
     /// The key and whether this call created it. Created = the first launch of a build with stamps
-    /// (or the item was lost): the designation stored before then is taken over once and stamped.
+    /// (or the item was lost): the designation stored before then is adopted only after the owner
+    /// confirms it in the app with Touch ID (`load` / `LoadDecision.askAdopt`), never silently.
     static func keyMaybeNew(store: FloatSecretStore = store(),
                             selfApp: String? = FloatKeychainAccessCheck.selfApp) -> (key: SymmetricKey, created: Bool)? {
         guard !FloatTerm.isUnitTestHost else { return nil }
@@ -1180,20 +1181,72 @@ enum FloatControllerStamp {
         return (pane, session)
     }
 
+    /// What `load` does with the stored pair (audit 12/11 M1). An unstamped pair is never adopted
+    /// silently: with a freshly created key (first launch with stamps, or the Keychain item was lost)
+    /// the owner is asked in the app; otherwise it is rejected.
+    enum LoadDecision: Equatable {
+        /// Nothing stored.
+        case none
+        case trust(pane: String?, session: String?)
+        case reject(reason: String)
+        /// Rejected for now (missing_stamp); adopted only after the owner confirms with Touch ID.
+        case askAdopt(pane: String?, session: String?)
+
+        /// The `controller_stamp_rejected` reason, nil when nothing is rejected.
+        var rejectReason: String? {
+            switch self {
+            case .none, .trust: return nil
+            case .reject(let reason): return reason
+            case .askAdopt: return "missing_stamp"
+            }
+        }
+    }
+
+    /// Pure decision behind `load`.
+    static func loadDecision(pane: String?, session: String?, stamp: String?, key: SymmetricKey,
+                             keyCreated: Bool) -> LoadDecision {
+        let pane = pane.flatMap { $0.isEmpty ? nil : $0 }, session = session.flatMap { $0.isEmpty ? nil : $0 }
+        guard pane != nil || session != nil else { return .none }
+        if let trusted = verified(pane: pane, session: session, stamp: stamp, key: key) {
+            return .trust(pane: trusted.pane, session: trusted.session)
+        }
+        guard let stamp, !stamp.isEmpty else {
+            return keyCreated ? .askAdopt(pane: pane, session: session) : .reject(reason: "missing_stamp")
+        }
+        return .reject(reason: "bad_stamp")
+    }
+
+    /// Called under FloatController's lock: never shows UI here. The owner question runs later on main.
     static func load(_ defaults: UserDefaults) -> (pane: String?, session: String?)? {
         guard let found = keyMaybeNew() else { return nil }
-        let pane = defaults.string(forKey: FloatController.defaultsKey)
-        let session = defaults.string(forKey: FloatController.sessionDefaultsKey)
-        if found.created, defaults.string(forKey: FloatController.stampDefaultsKey) == nil {
-            // First launch with stamps: take over the designation an earlier build stored, once.
-            save(pane: pane, session: session, to: defaults, key: found.key)
+        let decision = loadDecision(pane: defaults.string(forKey: FloatController.defaultsKey),
+                                    session: defaults.string(forKey: FloatController.sessionDefaultsKey),
+                                    stamp: defaults.string(forKey: FloatController.stampDefaultsKey),
+                                    key: found.key, keyCreated: found.created)
+        if let reason = decision.rejectReason, !FloatTerm.isUnitTestHost {
+            FloatEvents.record("controller_stamp_rejected", paneID: "", fields: ["reason": reason])
         }
-        let stamp = defaults.string(forKey: FloatController.stampDefaultsKey)
-        let result = verified(pane: pane, session: session, stamp: stamp, key: found.key)
-        if result == nil, pane?.isEmpty == false || session?.isEmpty == false, !FloatTerm.isUnitTestHost {
-            FloatEvents.record("controller_stamp_rejected", paneID: "")
+        switch decision {
+        case .trust(let pane, let session):
+            return (pane, session)
+        case .askAdopt(let pane, let session):
+            if !FloatTerm.isUnitTestHost {
+                DispatchQueue.main.async { askToAdopt(pane: pane, session: session) }
+            }
+            return nil
+        case .none, .reject:
+            return nil
         }
-        return result
+    }
+
+    /// Adopts the unstamped pair only on the owner's in-app yes (Touch ID), and only while nothing
+    /// was designated in the meantime. Without that yes the designation stays empty.
+    private static func askToAdopt(pane: String?, session: String?) {
+        FloatControllerOwnerAsk.ask(.adopt(pane: pane, session: session)) { yes in
+            FloatEvents.record("controller_stamp_adopt", paneID: pane ?? "", fields: ["granted": yes])
+            guard yes, FloatController.paneID == nil, FloatController.sessionID == nil else { return }
+            FloatController.designate(paneID: pane ?? "", sessionID: session)
+        }
     }
 
     static func save(pane: String?, session: String?, to defaults: UserDefaults, key: SymmetricKey? = key()) {
