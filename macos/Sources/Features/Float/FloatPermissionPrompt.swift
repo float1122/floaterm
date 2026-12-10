@@ -34,8 +34,14 @@ struct FloatPermissionPrompt: Equatable {
         String(line).trimmingCharacters(in: boxCharacters.union(.whitespaces))
     }
 
-    private static func isSeparator(_ raw: Substring) -> Bool {
-        let rule = raw.filter { "─━═╭╮╰╯".contains($0) }.count
+    /// The dialog's top rule: starts at column 0 with a rule or top-corner character and has no
+    /// vertical border. A line of `─` inside the dialog (part of the command, inside `│ … │` or
+    /// indented) is content, not the top: otherwise the command lines above it would be cut from
+    /// what the controller sees and approves (audit 12/11).
+    static func isSeparator(_ raw: Substring) -> Bool {
+        guard let first = raw.first, "─━═╭┏╔".contains(first) else { return false }
+        if raw.contains(where: { "│┃║".contains($0) }) { return false }
+        let rule = raw.filter { "─━═╭╮╰╯┏┓╔╗".contains($0) }.count
         return rule >= 10 && clean(raw).isEmpty
     }
 
