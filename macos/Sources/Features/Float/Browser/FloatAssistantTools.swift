@@ -274,7 +274,8 @@ enum FloatAssistantGuard {
 
         """
 
-        /// The target found by `locate` (`el`); with `submitting`, also its form's submit buttons; for a select
+        /// The target found by `locate` (`el`); with `submitting`, also its form's button-like controls (or a send
+        /// mark when the Enter's effect can't be read, see below); for a select
         /// (`agChoice`), its name and the chosen option instead of every option's text.
         static let ofTarget = """
         let agLabel;
@@ -287,10 +288,25 @@ enum FloatAssistantGuard {
         }
         if (submitting) {
           const form = el.form || (el.closest && el.closest('form'));
-          if (form) for (const b of form.querySelectorAll('button:not([type=button]):not([type=reset]),input[type=submit]')) agLabel += ' ' + agText(b);
+          if (form) {
+            // Every button-like control of the form (also ones tied to it by form=), whatever its type: a
+            // chat's Send is often type=button and sends from a key handler. Reset buttons only clear the form.
+            const controls = new Set([...form.querySelectorAll('button,input[type=submit],input[type=button],[role=button]'),
+              ...[...form.elements].filter(n => n.tagName === 'BUTTON' || (n.tagName === 'INPUT' && ['submit', 'button'].includes((n.type || '').toLowerCase())))]);
+            let named = false;
+            for (const b of controls) {
+              if ((b.getAttribute('type') || '').toLowerCase() === 'reset') continue;
+              const t = agText(b).trim();
+              if (t) { agLabel += ' ' + t; named = true; }
+            }
+            // Nothing readable to go by, or a multi-line box (textarea, contenteditable), whose Enter is a send.
+            if (!named || el.tagName === 'TEXTAREA' || el.isContentEditable) agLabel += ' 보내기 send';
+          }
           // No form: the Enter goes to the page's own key handler, which in chat, DM and comment
           // boxes sends. What it does can't be read, so it counts as a send (needs approval).
           else agLabel += ' 보내기 send';
+          // Too long to read whole: the cut could drop the words that matter, so it counts as a send.
+          if (agLabel.length > 1000) agLabel = agLabel.slice(0, 990) + ' 보내기 send';
         }
         return { kind: 'label', label: agLabel.slice(0, 1000) };
         """
