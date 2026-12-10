@@ -91,7 +91,7 @@ Errors other than a tool's own refusal are `{"error": {"code", "message", "scope
 |---|---|---|
 | 400 | `bad_request`, `bad_json` | Malformed HTTP, body not a JSON object, bad cursor |
 | 400 | `bad_pane_id` | A pane argument (`paneID`, `pane`) that is not exactly a pane UUID from `panes_list` (no spaces or other spellings) |
-| 401 | `unauthorized`, `token_expired` | Missing, unknown, revoked or expired token |
+| 401 | `unauthorized`, `token_expired` | Missing, unknown, revoked or expired token (with `WWW-Authenticate: Bearer error="invalid_token"`) |
 | 403 | `bad_host`, `origin_refused` | Host or Origin not allowed |
 | 403 | `scope_required` | The token lacks `scope` |
 | 403 | `owner_denied` | The owner said no, or did not answer in 2 minutes (per-call ask) |
@@ -198,16 +198,21 @@ client can use an app token directly:
   - owner questions and output scrubbing.
 - `tools/list` is the token's tools, exactly as `GET /v1/tools`.
 - `tools/call` goes through `POST /v1/tools/{name}`:
-  - A refusal (scope, limits, the tool's own error) is a result with `isError: true` and the error text.
-  - A tool the token cannot see at all is a JSON-RPC error `-32602`.
+  - Every refusal is HTTP 200 with a result carrying `isError: true` and the error text: scope, limits, the
+    tool's own error, and a tool the token cannot see at all. Some MCP clients drop the whole connector on a
+    JSON-RPC error, so only a broken request (bad JSON-RPC, a missing `params.name`) gets one.
+  - `arguments` that are missing, `null` or not an object read as `{}`; a JSON string holding an object is
+    unwrapped.
+  - For an internet app, `todo_list` reads an unknown `status` (`open`, `all`, …) as no filter.
 
 ```sh
 curl -s http://127.0.0.1:47823/v1/mcp -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"todo_list","arguments":{}}}'
 ```
 
-To reach it from outside the Mac, put a tunnel in front of the loopback port. Pass only `/v1/mcp` through and
-rewrite `Host` to `127.0.0.1:47823`. With cloudflared:
+To reach it from outside the Mac, prefer the external port (see **외부 AI 비서 연결** below): it is safe by
+itself, with no path lock or Host rewrite to get right. The older setup still works: put a tunnel in front of
+the loopback port, pass only `/v1/mcp` through and rewrite `Host` to `127.0.0.1:47823`. With cloudflared:
 
 ```yaml
 ingress:
@@ -256,6 +261,62 @@ non-dangerous scopes only:
   The button copies only while the file holds the app's current token. **복사 후 삭제** also deletes the
   file; rotating or revoking the app deletes it too.
 - Dangerous scopes stay Settings-only.
+
+### 외부 AI 비서 연결 (external port)
+
+An outside AI assistant (any MCP client that can send a Bearer header) can read the to-dos handed to it and
+write its results back. **Settings ▸ 연결된 앱 ▸ 외부 AI 비서 연결**:
+- **외부 연결 포트 켜기**: a second listener on `127.0.0.1:47824` (never another address, never `::1`). Off by
+  default. It is open only while it is on and at least one internet app has not expired; turning it off or
+  revoking the last internet app closes it. `127.0.0.1:47823` and `api.sock` are not changed by it.
+- On that port:
+  - only `POST /v1/mcp`; every other method or path (preflight included) → 404;
+  - only internet-app tokens (an app with a tool list). A Settings app's token, whatever its scopes, gets
+    `401 unauthorized` like an unknown token, and is slowed down the same way;
+  - any `Origin` header → 403; `Host` is not checked (the port sits behind a proxy; there are no cookies);
+  - one cap for the whole port (5 requests a second, bursts of 20) on top of each app's own limits, since
+    behind a tunnel every caller is `127.0.0.1`;
+  - every answer carries `X-Floaterm-Port: external`.
+- **비서 연결하고 토큰 만들기**: an internet app with scopes `read` + `todo:write`, tools `todo_list`,
+  `todo_add` and `panes_list`, expiry 30/90/365 days. The token is shown once; **비서에 붙일 글 복사** copies
+  the MCP URL, the header and a line about the tools (concealed, cleared after 60 seconds).
+- Such an app sees only its own to-dos:
+  - `todo_list` returns only to-dos assigned to it (`agent:<app id>`) or made by it; never the archive;
+  - `list_get` refuses the `todos` list;
+  - `todo_add` takes `replyTo`: the id of a to-do assigned to this app. Any other id is refused. It is stored
+    as a link (`replyTo` in the to-do rows).
+  - Apps connected before (and `api_app_issue` apps) keep seeing every open to-do.
+- Handing a to-do to an assistant: `todo_add`/`todo_update` with `assigneeSessionID: "agent:<app id>"`
+  (stored as `session:agent:<app id>`, so an older build reads it as an ended session), or **비서: <name>** in
+  the to-do window. It is never typed into a pane. Only the controller and the owner can assign it; an app
+  cannot.
+- **공개 주소** + **확인**: an `https://host[:port]` address (no path, query or user info). It is used only to
+  build the paste text and to check it: one tokenless `POST <address>/v1/mcp`. Our `401` with
+  `X-Floaterm-Port: external` → 연결됨; a `bad_host` answer → the tunnel points at 47823; another 401/403 → a
+  gate in front (fine if it is yours); anything else → no Floaterm behind the address.
+- **Floaterm does not start, stop or configure any tunnel.** That is the user's part, with their own account
+  and domain. Two ways:
+
+```yaml
+# cloudflared named tunnel (config.yml)
+tunnel: floaterm
+ingress:
+  - hostname: <your-domain>
+    service: http://127.0.0.1:47824
+  - service: http_status:404
+```
+
+```sh
+# Tailscale Funnel
+tailscale funnel --bg 47824
+```
+
+  Recommended: put a gate in front of the tunnel — a Cloudflare Access service token (when the assistant can
+  send extra headers) or a WAF rate-limit rule on that hostname.
+  For internet apps, `todo_list` rows carry no `assigneePaneID` or `assigneeSessionID`, and `assigneeName` is
+  only a word (오너, 컨트롤러, 세션 or an assistant's name).
+  Everything the three tools return (to-do titles and details, pane states) leaves the Mac to the assistant's
+  provider.
 
 ## Waking a pane
 
@@ -310,8 +371,10 @@ data: {"id":"…","paneID":"…","ts":"…","type":"todo_added",…}
 - The stream closes after an hour, or when the app is revoked or expires. It also closes when the token that
   opened it stops working, for example 10 minutes after **새 토큰**. Reconnect with the last id.
 
-Every call is recorded as `api_call {app, tool, outcome}`. Requests refused before a token is known are
-recorded as `api_denied {reason}`. Arguments and output are never recorded.
+Every call is recorded as `api_call {app, tool, outcome}`. A refusal adds `reason`, its HTTP `status` and
+error `code`. A tool error adds `status` 200, `code` `tool_error` and `reason`: the error text the app got,
+on one line and at most 80 characters. Requests refused before a token is known are recorded as
+`api_denied {reason}`. Arguments and output are never recorded.
 
 ## Examples
 

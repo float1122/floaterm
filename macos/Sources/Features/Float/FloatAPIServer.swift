@@ -33,6 +33,12 @@ final class FloatAPIServer {
     /// requests with a valid token), so a flood on the TCP port never reaches api.sock.
     private let tcpSlots = FloatAPIConnectionSlots()
     private let unixSlots = FloatAPIConnectionSlots()
+    /// The external port has its own pools: a flood through the owner's tunnel never reaches the local ones.
+    private let externalSlots = FloatAPIConnectionSlots()
+    /// 127.0.0.1:FloatAPIExternal.port, only while turned on and an internet app exists (never ::1: the tunnel
+    /// on this Mac is told 127.0.0.1, and nothing else should reach it).
+    private var externalSource: DispatchSourceRead?
+    private var externalFailureLogged = false
     /// 127.0.0.1 and ::1: both are bound, so no other program can take [::1]:port and receive tokens from
     /// clients that resolve `localhost` to ::1 first. ::1 is never held without 127.0.0.1 (bindTCP).
     private var tcpSources: [DispatchSourceRead] = []
@@ -110,12 +116,14 @@ final class FloatAPIServer {
     func refresh() {
         FloatAPIIssueTool.removeExpired(store.apps)
         let wanted = registry != nil && !store.apps.isEmpty
+        let external = wanted && FloatAPIExternal.shouldListen(enabled: FloatAPIExternal.isEnabled, apps: store.apps, now: Date())
         queue.async { [weak self] in
             guard let self else { return }
             if wanted && !quitting {
                 // Also retries a family that failed to bind before (::1 taken at launch, review L-A4).
                 if tcpFamilies.count < 2 { startTCP() }
                 if unixSource == nil || !unixIntact() { stopUnix(); startUnix() }
+                if external { startExternal() } else { stopExternal() }
                 writeDiscovery()
             } else {
                 stopAll()
@@ -124,9 +132,15 @@ final class FloatAPIServer {
     }
 
     var isListening: Bool { queue.sync { !tcpSources.isEmpty || unixSource != nil } }
+    /// True while the external port is open (Settings shows it).
+    var isExternalListening: Bool { queue.sync { externalSource != nil } }
 
     func slots(for transport: FloatAPITransport) -> FloatAPIConnectionSlots {
-        transport == .unix ? unixSlots : tcpSlots
+        switch transport {
+        case .unix: unixSlots
+        case .tcp: tcpSlots
+        case .external: externalSlots
+        }
     }
 
     /// App quit: closes the listeners and removes api.json, so a client never finds a port Floaterm no longer holds.
@@ -144,6 +158,7 @@ final class FloatAPIServer {
     private func stopAll() {
         stopTCP()
         stopUnix()
+        stopExternal()
         try? FileManager.default.removeItem(at: Self.discoveryURL)
     }
 
@@ -256,6 +271,28 @@ final class FloatAPIServer {
         return fd
     }
 
+    private func startExternal() {
+        guard externalSource == nil else { return }
+        guard let fd = Self.bindLoopback(ipv6: false, port: FloatAPIExternal.port) else {
+            if !externalFailureLogged {
+                externalFailureLogged = true
+                Self.logger.error("api external listener not started: errno \(errno, privacy: .public)")
+            }
+            return
+        }
+        externalFailureLogged = false
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak self] in self?.acceptAll(fd, transport: .external) }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        externalSource = source
+    }
+
+    private func stopExternal() {
+        externalSource?.cancel()
+        externalSource = nil
+    }
+
     private func unixIntact() -> Bool {
         var info = stat()
         return stat(Self.socketPath, &info) == 0 && info.st_ino == unixInode
@@ -339,7 +376,7 @@ final class FloatAPIServer {
     /// Who holds a connection, for sharing the pre-auth pool fairly: the peer's process on api.sock
     /// (LOCAL_PEERPID), one shared key for TCP (loopback gives no process).
     static func peerKey(_ fd: Int32, transport: FloatAPITransport) -> String {
-        guard transport == .unix else { return "tcp" }
+        guard transport == .unix else { return transport.rawValue }
         var pid: pid_t = 0
         var size = socklen_t(MemoryLayout<pid_t>.size)
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 else { return "unix" }
@@ -381,7 +418,7 @@ final class FloatAPIServer {
         case .gone:
             return
         }
-        if let slots, let ticket, service.isAuthentic(request) { _ = slots.promote(ticket) }
+        if let slots, let ticket, service.isAuthentic(request, transport: transport) { _ = slots.promote(ticket) }
         let semaphore = DispatchSemaphore(value: 0)
         let box = OutcomeBox()
         service.handle(request, transport: transport) { outcome in

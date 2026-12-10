@@ -97,15 +97,10 @@ enum FloatAPIMCP {
         }
     }
 
-    /// The outcome of a `POST /v1/tools/{name}` answer as a `tools/call` result. A tool the token cannot see at
-    /// all (404 not_found) is a JSON-RPC error, as MCP asks for unknown tools; every other refusal is a tool
-    /// error the model can read.
-    enum CallOutcome {
-        case result([String: Any])
-        case error(code: Int, message: String)
-    }
-
-    static func callOutcome(_ response: FloatMobileResponse) -> CallOutcome {
+    /// The outcome of a `POST /v1/tools/{name}` answer as a `tools/call` result. Every refusal, an unknown tool
+    /// included, is a tool error the model can read (`isError: true`), never a JSON-RPC error: some MCP clients
+    /// drop the whole connector on a JSON-RPC error.
+    static func callOutcome(_ response: FloatMobileResponse) -> [String: Any] {
         let body = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any] ?? [:]
         if response.status == 200 {
             let ok = body["ok"] as? Bool ?? false
@@ -114,14 +109,30 @@ enum FloatAPIMCP {
             if ok, let image = body["image"] as? String {
                 content.append(["type": "image", "data": image, "mimeType": "image/png"])
             }
-            return .result(["content": content, "isError": !ok])
+            return ["content": content, "isError": !ok]
         }
         let error = body["error"] as? [String: Any] ?? [:]
         let code = error["code"] as? String ?? "error"
-        if response.status == 404 { return .error(code: Code.invalidParams, message: "unknown tool") }
-        var text = "\(code): \(error["message"] as? String ?? "refused")"
-        if let scope = error["scope"] as? String { text += " (scope \(scope))" }
-        return .result(["content": [["type": "text", "text": text]], "isError": true])
+        let text: String
+        if response.status == 404 {
+            text = "unknown tool: call tools/list for the tools this token can use"
+        } else {
+            var line = "\(code): \(error["message"] as? String ?? "refused")"
+            if let scope = error["scope"] as? String { line += " (scope \(scope))" }
+            text = line
+        }
+        return ["content": [["type": "text", "text": text]], "isError": true]
+    }
+
+    /// `params.arguments` as an object. Missing, null or another type reads as no arguments (the tool then says
+    /// what it needs); a JSON string holding an object, which some clients send, is unwrapped.
+    static func callArguments(_ raw: Any?) -> [String: Any] {
+        if let object = raw as? [String: Any] { return object }
+        if let text = raw as? String,
+           let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] {
+            return object
+        }
+        return [:]
     }
 
     static func envelope(id: Any, result: [String: Any]) -> [String: Any] {
@@ -167,19 +178,16 @@ extension FloatAPIService {
                 guard let name = params["name"] as? String, !name.isEmpty else {
                     return answer(FloatAPIMCP.envelope(id: id, code: FloatAPIMCP.Code.invalidParams, message: "params.name is required"))
                 }
-                let arguments = params["arguments"] ?? [String: Any]()
-                guard let object = arguments as? [String: Any],
-                      let data = try? JSONSerialization.data(withJSONObject: object) else {
-                    return answer(FloatAPIMCP.envelope(id: id, code: FloatAPIMCP.Code.invalidParams, message: "params.arguments must be an object"))
+                guard let data = try? JSONSerialization.data(withJSONObject: FloatAPIMCP.callArguments(params["arguments"])) else {
+                    return answer(FloatAPIMCP.envelope(id: id, result: [
+                        "content": [["type": "text", "text": "arguments could not be read"]], "isError": true,
+                    ]))
                 }
                 // Same path as POST /v1/tools/{name}: scope, limits, owner question, scrub.
                 let call = FloatMobileRequest(method: "POST", target: "/v1/tools/" + name,
                                               headers: ["content-type": "application/json"], body: data)
                 callTool(name, request: call, app: app, registry: registry) { response in
-                    switch FloatAPIMCP.callOutcome(response) {
-                    case .result(let result): answer(FloatAPIMCP.envelope(id: id, result: result))
-                    case .error(let code, let message): answer(FloatAPIMCP.envelope(id: id, code: code, message: message))
-                    }
+                    answer(FloatAPIMCP.envelope(id: id, result: FloatAPIMCP.callOutcome(response)))
                 }
             default:
                 answer(FloatAPIMCP.envelope(id: id, code: FloatAPIMCP.Code.methodNotFound, message: "method not found"))

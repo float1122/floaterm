@@ -356,10 +356,11 @@ let tools: [[String: Any]] = [
      "inputSchema": schema([
         "status": ["type": "string", "description": "todo | assigned | in_progress | blocked | done (omitted = all)"],
      ])],
-    ["name": "todo_add", "description": "[controller only] Add a to-do. assigneeSessionID omitted or \"controller\" → controller (status assigned); \"owner\" → the 오너 directly (status todo); a session ID → assigned to that session (assigned). Session must be the sessionID of a currently open pane.",
+    ["name": "todo_add", "description": "[controller only] Add a to-do. assigneeSessionID omitted or \"controller\" → controller (status assigned); \"owner\" → the 오너 directly (status todo); a session ID → assigned to that session (assigned). Session must be the sessionID of a currently open pane. \"agent:<app id>\" → handed to an outside AI assistant (Settings ▸ 외부 AI 비서 연결), which reads it with todo_list. An assistant answers with replyTo: the id of a to-do handed to it.",
      "inputSchema": schema([
-        "assigneeSessionID": ["type": "string", "description": "Assignee session ID, \"controller\", \"owner\", or omitted (controller)"],
+        "assigneeSessionID": ["type": "string", "description": "Assignee session ID, \"agent:<app id>\", \"controller\", \"owner\", or omitted (controller)"],
         "detail": ["type": "string", "description": "Details (≤2000 chars)"],
+        "replyTo": ["type": "string", "description": "Outside assistants only: id of the to-do handed to you that this one answers"],
         "source": ["type": "string", "description": "Source (例: Telegram message number)"],
         "title": ["type": "string", "description": "Title (≤200 chars)"],
      ], required: ["title"])],

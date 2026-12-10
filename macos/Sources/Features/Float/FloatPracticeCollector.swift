@@ -164,7 +164,7 @@ enum FloatPracticeCollector {
             switch assignee {
             case .controller: return controllerRole
             case .session(let id): return roles[id]
-            case .owner, .none: return nil
+            case .owner, .agent, .none: return nil
             }
         }
         DispatchQueue.global(qos: .utility).async {

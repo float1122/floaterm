@@ -30,7 +30,7 @@ enum FloatTodoSessions {
         switch assignee {
         case .session(let id): live.first { $0.sessionID == id }?.paneID ?? ""
         case .controller: controllerPaneID ?? ""
-        case .owner, nil: ""
+        case .owner, .agent, nil: ""
         }
     }
 
@@ -43,7 +43,7 @@ enum FloatTodoSessions {
         case .controller:
             guard let pane = controllerPaneID else { return nil }
             return live.first { $0.paneID.caseInsensitiveCompare(pane) == .orderedSame }
-        case .owner, nil:
+        case .owner, .agent, nil:
             return nil
         }
     }
@@ -98,11 +98,21 @@ enum FloatTodoTools {
         var appName: String? = nil
         /// An internet app (FloatAPIApp.tools set): its to-dos keep the fixed source, whatever it sends.
         var internet = false
+        /// An outside assistant (FloatAPIApp.ownTodosOnly): todo_list shows only the to-dos handed to it
+        /// ("agent:<its id>") or made by it.
+        var ownTodosOnly = false
 
         static let controller = Caller()
 
-        static func app(id: String, name: String, internet: Bool = false) -> Caller {
-            Caller(by: .app, appID: id, appName: name, internet: internet)
+        static func app(id: String, name: String, internet: Bool = false, ownTodosOnly: Bool = false) -> Caller {
+            Caller(by: .app, appID: id, appName: name, internet: internet, ownTodosOnly: ownTodosOnly)
+        }
+
+        /// True when this caller may see the to-do in todo_list.
+        func sees(_ todo: FloatTodo) -> Bool {
+            guard ownTodosOnly else { return true }
+            guard let appID else { return false }
+            return todo.assignee?.isAgent(appID) == true || (todo.createdBy == .app && todo.appID == appID)
         }
 
         /// UTF-8 caps on an app's text, next to the character caps (3 bytes per character of Korean text).
@@ -140,8 +150,12 @@ enum FloatTodoTools {
 
         /// Why an app may not hand a to-do to this assignee: only the controller or the owner, never a session pane.
         func assigneeRefusal(_ assignee: FloatTodoAssignee?) -> String? {
-            guard by == .app, case .session? = assignee else { return nil }
-            return "앱은 담당을 컨트롤러(\"controller\")나 오너(\"owner\")로만 정할 수 있어"
+            guard by == .app else { return nil }
+            // An allowlist: a session, an outside assistant or anything added later is refused for apps.
+            switch assignee {
+            case .controller?, .owner?, nil: return nil
+            default: return "앱은 담당을 컨트롤러(\"controller\")나 오너(\"owner\")로만 정할 수 있어"
+            }
         }
 
         /// An app's free text (detail, note) as stored: a fixed untrusted head, then the text escaped like a
@@ -158,8 +172,8 @@ enum FloatTodoTools {
                     live: [FloatLiveSession] = FloatTodoSessions.live(), now: Date = Date(),
                     caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         switch tool {
-        case "todo_list": return list(args, store: store, live: live)
-        case "todo_done_list": return doneList(args, store: store, live: live)
+        case "todo_list": return list(args, store: store, live: live, caller: caller)
+        case "todo_done_list": return doneList(args, store: store, live: live, caller: caller)
         case "todo_add": return add(args, store: store, live: live, now: now, caller: caller)
         case "todo_update": return update(args, store: store, live: live, now: now, caller: caller)
         case "todo_delete": return delete(args, store: store, live: live, now: now, caller: caller)
@@ -187,19 +201,56 @@ enum FloatTodoTools {
 
     /// Open to-dos only; done ones live in the archive (todo_done_list). status=done answers with the newest
     /// archived ones, as todo_done_list does.
-    static func list(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession]) -> Result<String, FloatBrowserControl.ControlError> {
-        var rows = store.todos
-        if let raw = args["status"] as? String, !raw.isEmpty {
-            guard let status = FloatTodoStatus(rawValue: raw) else { return refuse("status 는 todo, assigned, in_progress, blocked, done 중 하나야") }
-            if status == .done { return doneList([:], store: store, live: live) }
+    /// An assistant (`caller.ownTodosOnly`) sees only its own open to-dos, never the archive.
+    static func list(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession],
+                     caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
+        var rows = store.todos.filter(caller.sees)
+        // An internet app's unknown status ("open", "all", …) reads as no filter: a model's guess must not turn
+        // into a tool error, which some MCP clients answer by dropping the connector.
+        let raw = (args["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !raw.isEmpty, caller.internet ? FloatTodoStatus(rawValue: raw.lowercased()) != nil : true {
+            guard let status = FloatTodoStatus(rawValue: caller.internet ? raw.lowercased() : raw) else {
+                return refuse("status 는 todo, assigned, in_progress, blocked, done 중 하나야")
+            }
+            if status == .done {
+                if caller.ownTodosOnly { return .success(json(["todos": [Any](), "archived": 0])) }
+                return doneList([:], store: store, live: live, caller: caller)
+            }
             rows = rows.filter { $0.status == status }
         }
-        return .success(json(["todos": rows.map { row($0, live: live) }, "archived": store.archived.count]))
+        let out = rows.map { callerRow($0, live: live, caller: caller) }
+        return .success(json(["todos": out, "archived": caller.ownTodosOnly ? 0 : store.archived.count]))
+    }
+
+    /// The row a caller gets back, in lists and in add/update/restore replies: trimmed for an internet app.
+    static func callerRow(_ todo: FloatTodo, live: [FloatLiveSession], caller: Caller) -> [String: Any] {
+        caller.internet ? internetRow(todo, live: live) : row(todo, live: live)
+    }
+
+    /// Fields an internet app's todo_list row may carry: a field added to `row` later never leaks by default.
+    static let internetRowFields: Set<String> = [
+        "id", "title", "detail", "status", "assignee", "assigneeName", "createdBy", "source",
+        "createdAt", "updatedAt", "doneAt", "note", "ownerReply", "replyTo",
+    ]
+
+    /// A row for an internet app (review L2): an allowlist of `row`, with no pane or session IDs. The assignee is
+    /// "controller", "owner", "session" (no ID) or "session:agent:<id>", and its name only a word (오너, 컨트롤러,
+    /// 세션 or an assistant's name), never a session label.
+    static func internetRow(_ todo: FloatTodo, live: [FloatLiveSession]) -> [String: Any] {
+        var out = row(todo, live: live, controllerPaneID: nil).filter { internetRowFields.contains($0.key) }
+        switch todo.assignee {
+        case .session?: out["assignee"] = "session"
+        case nil: out["assignee"] = NSNull()
+        default: out["assignee"] = todo.assignee?.stored
+        }
+        out["assigneeName"] = FloatTodoDelivery.assigneeWord(todo.assignee)
+        return out
     }
 
     /// The archive, newest finished first: since (ISO 8601 or YYYY-MM-DD), assignee ("controller" | "owner" |
     /// "session:<id>" or a bare session ID), q (text in title, detail, note or source), limit (default 50, at most 500).
-    static func doneList(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession]) -> Result<String, FloatBrowserControl.ControlError> {
+    static func doneList(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession],
+                         caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
         var since: Date?
         if let raw = args["since"] as? String, !raw.isEmpty {
             guard let date = parseDate(raw) else { return refuse("since 는 ISO 8601 시각이나 YYYY-MM-DD 날짜야") }
@@ -212,7 +263,8 @@ enum FloatTodoTools {
         }
         let limit = min(max((args["limit"] as? NSNumber)?.intValue ?? doneListLimit, 1), doneListMax)
         let rows = store.archivedTodos(since: since, assignee: assignee, query: args["q"] as? String)
-        return .success(json(["todos": rows.prefix(limit).map { row($0, live: live) }, "total": rows.count]))
+        // An internet app gets the trimmed row here too (review L2c): no pane or session IDs from the archive.
+        return .success(json(["todos": rows.prefix(limit).map { callerRow($0, live: live, caller: caller) }, "total": rows.count]))
     }
 
     /// "2026-10-28" (local midnight) or a full ISO 8601 time.
@@ -244,6 +296,15 @@ enum FloatTodoTools {
             assignee = value
         case .invalid: return refuse("assigneeSessionID 를 찾을 수 없어 (panes_list 의 sessionID, \"controller\", 또는 \"owner\")")
         }
+        // An assistant's answer links to the to-do handed to it; nobody else's (and only by an app).
+        var replyTo: String?
+        if let raw = (args["replyTo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            guard caller.by == .app, let appID = caller.appID, let target = store.todo(id: raw),
+                  target.assignee?.isAgent(appID) == true else {
+                return refuse("replyTo 는 이 비서한테 온 할 일 id 만 돼 (todo_list 로 확인)")
+            }
+            replyTo = target.id
+        }
         // `note` is not in the todo_add schema: retain the tool's original behavior.
         let mobile = mobileClientID != nil
         guard let note = FloatTodoRules.validText(mobile ? args["note"] as? String ?? "" : "", limit: FloatTodoRules.maxNote) else {
@@ -254,6 +315,7 @@ enum FloatTodoTools {
         todo.note = note
         todo.mobileClientID = mobileClientID
         if caller.by == .app { todo.appID = caller.appID }
+        todo.replyTo = replyTo
         // Last, so a call refused above takes no write (review MED-1).
         if caller.internet {
             guard let appID = caller.appID else { return refuse("앱 id 가 없어") }
@@ -275,7 +337,7 @@ enum FloatTodoTools {
         } else {
             recordEvents(old: nil, new: todo, by: caller.by, appID: caller.appID, live: live, now: now, recorder: recorder)
         }
-        return .success(json(["ok": true, "todo": row(todo, live: live)]))
+        return .success(json(["ok": true, "todo": callerRow(todo, live: live, caller: caller)]))
     }
 
     static func update(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
@@ -308,10 +370,10 @@ enum FloatTodoTools {
                                                         note: (args["note"] as? String) ?? current.note) {
             return refuse(refusal)
         }
-        guard next != current else { return .success(json(["ok": true, "todo": row(current, live: live)])) }
+        guard next != current else { return .success(json(["ok": true, "todo": callerRow(current, live: live, caller: caller)])) }
         guard store.replace(next) else { return refuse("to-do 목록을 저장하지 못했어") }
         recordEvents(old: current, new: next, by: caller.by, appID: caller.appID, live: live, now: now)
-        return .success(json(["ok": true, "todo": row(next, live: live)]))
+        return .success(json(["ok": true, "todo": callerRow(next, live: live, caller: caller)]))
     }
 
     /// Soft delete: the to-do leaves the list and stays in the history until restored.
@@ -333,7 +395,7 @@ enum FloatTodoTools {
             let reopened = FloatTodoRules.setStatus(finished, to: FloatTodoRules.flowStatus(for: finished.assignee), by: caller.by, now: now)
             guard store.replace(reopened) else { return refuse("to-do 목록을 저장하지 못했어") }
             recordLifecycle("todo_restored", todo: reopened, by: caller.by, appID: caller.appID, live: live, now: now)
-            return .success(json(["ok": true, "todo": row(reopened, live: live)]))
+            return .success(json(["ok": true, "todo": callerRow(reopened, live: live, caller: caller)]))
         }
         guard let id = args["id"] as? String, let back = store.deletedTodo(id: id) else {
             return refuse("삭제 기록에도 완료 보관함에도 그 id 가 없어")
@@ -341,7 +403,7 @@ enum FloatTodoTools {
         if let refusal = caller.ownershipRefusal(back) { return refuse(refusal) }
         guard store.restore(id: id) else { return refuse("to-do 목록을 저장하지 못했어") }
         recordLifecycle("todo_restored", todo: back, by: caller.by, appID: caller.appID, live: live, now: now)
-        return .success(json(["ok": true, "todo": row(back, live: live)]))
+        return .success(json(["ok": true, "todo": callerRow(back, live: live, caller: caller)]))
     }
 
     // MARK: Pure helpers (unit tested)
@@ -353,6 +415,11 @@ enum FloatTodoTools {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == FloatTodoSessions.controllerKeyword { return .set(.controller) }
         if trimmed == FloatTodoAssignee.owner.stored { return .set(.owner) }
+        // "agent:<app id>" as typed, or "session:agent:<app id>" as stored: an outside assistant.
+        if trimmed.hasPrefix(FloatTodoAssignee.agentPrefix) || trimmed.hasPrefix(FloatTodoAssignee.storedAgentPrefix) {
+            guard let agent = FloatTodoAssignee(stored: trimmed) else { return .invalid }
+            return .set(agent)
+        }
         guard live.contains(where: { $0.sessionID == trimmed }) else { return .invalid }
         return .set(.session(trimmed))
     }
@@ -377,6 +444,7 @@ enum FloatTodoTools {
             "doneAt": todo.doneAt.map(iso) ?? NSNull(),
             "note": todo.note,
             "ownerReply": todo.ownerReply ?? NSNull(),
+            "replyTo": todo.replyTo ?? NSNull(),
         ]
     }
 

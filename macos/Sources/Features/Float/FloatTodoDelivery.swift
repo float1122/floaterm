@@ -41,7 +41,8 @@ enum FloatTodoDelivery {
     static func targets(for assignee: FloatTodoAssignee?) -> [String] {
         switch FloatTodoRules.resolved(assignee) {
         case .session(let id): [controllerTarget, sessionTarget(id)]
-        case .controller, .owner: [controllerTarget]
+        // An assistant's to-do is never typed into a pane: the app reads it with todo_list.
+        case .controller, .owner, .agent: [controllerTarget]
         }
     }
 
@@ -68,6 +69,7 @@ enum FloatTodoDelivery {
         case .owner: "오너"
         case .controller: "컨트롤러"
         case .session: "세션"
+        case .agent(let id): FloatTodoAssignee.agentName(id)
         }
     }
 

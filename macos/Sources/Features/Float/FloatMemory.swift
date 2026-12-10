@@ -236,6 +236,8 @@ enum FloatMemoryText {
         case .session(let id):
             guard let session = live.first(where: { $0.sessionID == id }) else { return "세션" }
             return FloatTodoLabels.sessionLabel(session, controllerPaneID: controllerPaneID)
+        case .agent(let id):
+            return FloatTodoAssignee.agentName(id)
         }
     }
 

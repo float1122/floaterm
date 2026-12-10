@@ -15,6 +15,16 @@ struct FloatAPIAppsSettingsView: View {
     @State private var revoking: FloatAPIApp?
     @State private var shownToken: (name: String, token: String)?
     @State private var message: String?
+    // 외부 AI 비서 연결
+    @State private var externalOn = FloatAPIExternal.isEnabled
+    @State private var externalListening = false
+    @State private var address = FloatAPIExternal.address?.absoluteString ?? ""
+    @State private var checkResult: String?
+    @State private var checking = false
+    @State private var assistantName = ""
+    @State private var assistantDays = FloatAPIExternal.defaultDays
+    /// The paste text for the assistant just made (holds its token): shown with the token, gone with it.
+    @State private var assistantPaste: String?
 
     private var store: FloatAPIAppStore { .shared }
     private var registry: FloatAPIRegistry? { FloatAPIServer.shared.registry }
@@ -44,10 +54,18 @@ struct FloatAPIAppsSettingsView: View {
                         .textSelection(.enabled)
                     HStack {
                         Button("복사") { Self.copyConcealed(shownToken.token) }
-                        Button("다 적었어 (숨기기)") { self.shownToken = nil }
+                        if let assistantPaste {
+                            Button("비서에 붙일 글 복사") { Self.copyConcealed(assistantPaste) }
+                        }
+                        Button("다 적었어 (숨기기)") {
+                            self.shownToken = nil
+                            self.assistantPaste = nil
+                        }
                     }
                 }
             }
+
+            assistantSection
 
             Section("연결된 앱") {
                 if apps.isEmpty {
@@ -168,7 +186,10 @@ struct FloatAPIAppsSettingsView: View {
         formatter.timeStyle = .short
         var parts = ["만든 날 " + formatter.string(from: app.createdAt)]
         // An app the controller connected (api_app_issue), with what it may call.
-        if let tools = app.tools {
+        if app.isAssistant, let tools = app.tools {
+            parts.insert("외부 AI 비서 (자기 할 일만 봄) · 도구: "
+                         + tools.filter { FloatAPIApp.internetTools.contains($0) }.joined(separator: ", "), at: 0)
+        } else if let tools = app.tools {
             parts.insert("컨트롤러가 연결한 인터넷 앱 · 도구: "
                          + tools.filter { FloatAPIApp.internetTools.contains($0) }.joined(separator: ", "), at: 0)
         }
@@ -184,6 +205,140 @@ struct FloatAPIAppsSettingsView: View {
     private func reload() {
         FloatAPIIssueTool.removeExpired(store.apps)
         apps = store.apps.sorted { $0.createdAt < $1.createdAt }
+        refreshExternalStatus()
+    }
+
+    // MARK: 외부 AI 비서 연결
+
+    @ViewBuilder private var assistantSection: some View {
+        Section("외부 AI 비서 연결") {
+            Text("밖에 있는 AI 비서(MCP 를 쓰는 앱)가 이 맥의 할 일을 보고 결과를 남기게 해. 비서는 자기한테 맡긴 할 일(담당 \"비서: 이름\")과 자기가 만든 할 일만 봐. 쓸 수 있는 건 todo_list·todo_add·panes_list 뿐이고, 할 일 제목·내용은 그 비서 회사로 나가. 공개 주소(터널)는 네가 직접 만들어야 해. Floaterm 은 터널을 켜거나 설정하지 않아.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("외부 연결 포트 켜기 (127.0.0.1:\(String(FloatAPIExternal.port)), /v1/mcp 만)", isOn: $externalOn)
+                .onChange(of: externalOn) { on in
+                    FloatAPIExternal.isEnabled = on
+                    FloatAPIServer.shared.refresh()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { refreshExternalStatus() }
+                }
+            LabeledContent("상태", value: externalStatus)
+            HStack {
+                TextField("공개 주소 (https://…)", text: $address)
+                Button("저장") { saveAddress() }
+                Button(checking ? "확인 중…" : "확인") { checkAddress() }
+                    .disabled(checking || address.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            if let checkResult {
+                Text(checkResult).font(.caption).foregroundStyle(.secondary)
+            }
+            TextField("비서 이름", text: $assistantName)
+            Picker("만료", selection: $assistantDays) {
+                Text("30일").tag(30)
+                Text("90일").tag(90)
+                Text("1년").tag(365)
+            }
+            Button("비서 연결하고 토큰 만들기") { createAssistant() }
+                .disabled(assistantName.trimmingCharacters(in: .whitespaces).isEmpty || registry == nil)
+            DisclosureGroup("터널 만드는 법 (사용자 몫)") {
+                Text(Self.tunnelHelp)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    /// Generic recipes only: the owner runs them with their own account and domain.
+    static let tunnelHelp = """
+    ① cloudflared (Cloudflare 계정·도메인 필요)
+      cloudflared tunnel create floaterm
+      config.yml:
+        tunnel: floaterm
+        ingress:
+          - hostname: <your-domain>
+            service: http://127.0.0.1:\(FloatAPIExternal.port)
+          - service: http_status:404
+      cloudflared tunnel route dns floaterm <your-domain>
+      cloudflared tunnel run floaterm
+      (선택) Cloudflare Access 서비스 토큰을 앞에 두면 더 안전해
+
+    ② Tailscale Funnel (Tailscale 계정 필요)
+      tailscale funnel --bg \(FloatAPIExternal.port)
+
+    공개 주소에는 https://<your-domain> 을 넣고 확인을 눌러
+    """
+
+    private var externalStatus: String {
+        guard externalOn else { return "꺼짐" }
+        guard apps.contains(where: { $0.tools != nil && !$0.isExpired(now: Date()) }) else { return "켜 두었지만 연결된 비서가 없어 닫혀 있어" }
+        return externalListening ? "받는 중 (127.0.0.1:\(FloatAPIExternal.port))" : "열지 못했어 (포트를 다른 프로그램이 쓰는지 봐)"
+    }
+
+    private func refreshExternalStatus() {
+        let server = FloatAPIServer.shared
+        DispatchQueue.global(qos: .userInitiated).async {
+            let on = server.isExternalListening
+            DispatchQueue.main.async { externalListening = on }
+        }
+    }
+
+    private func saveAddress() {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            FloatAPIExternal.address = nil
+            checkResult = "공개 주소를 지웠어"
+            return
+        }
+        guard let url = FloatAPIExternal.normalized(trimmed) else {
+            checkResult = "주소는 https://호스트 꼴로 써 줘 (경로·쿼리 없이)"
+            return
+        }
+        FloatAPIExternal.address = url
+        address = url.absoluteString
+        checkResult = "저장했어"
+    }
+
+    private func checkAddress() {
+        guard let url = FloatAPIExternal.normalized(address) else {
+            checkResult = "주소는 https://호스트 꼴로 써 줘 (경로·쿼리 없이)"
+            return
+        }
+        checking = true
+        checkResult = nil
+        FloatAPIExternal.check(url) { result in
+            checking = false
+            checkResult = Self.checkText(result)
+        }
+    }
+
+    static func checkText(_ result: FloatAPIExternal.Check) -> String {
+        switch result {
+        case .connected: "연결됨: 공개 주소가 외부 연결 포트에 닿아"
+        case .localPort: "터널이 \(FloatAPIRegistry.port) (이 맥 전용 포트)를 가리켜. \(FloatAPIExternal.port) 로 바꿔"
+        case .gate(let status): "앞에서 막았어 (\(status)). Access·방화벽을 네가 둔 거면 괜찮아"
+        case .notFloaterm(let status): "Floaterm 이 아닌 곳이 답했어 (\(status)). 터널이 켜져 있는지, \(FloatAPIExternal.port) 를 가리키는지 봐"
+        case .network(let why): "닿지 않았어 (\(why)). 주소·DNS·터널을 봐"
+        }
+    }
+
+    private func createAssistant() {
+        guard let registry else { return }
+        let expiresAt = Date().addingTimeInterval(TimeInterval(assistantDays) * 86_400)
+        switch store.create(name: assistantName, scopes: FloatAPIExternal.defaultScopes, expiresAt: expiresAt,
+                            tools: FloatAPIExternal.defaultTools, ownTodosOnly: true, registry: registry,
+                            confirmedDangerous: false) {
+        case .success(let made):
+            shownToken = (made.app.name, made.token)
+            assistantPaste = FloatAPIExternal.pasteText(address: FloatAPIExternal.address, token: made.token)
+            message = "\(made.app.name) 비서를 연결했어. 할 일 담당에서 \"비서: \(made.app.name)\" 로 맡기면 돼"
+            assistantName = ""
+        case .failure(let problem):
+            message = text(problem)
+        }
+        reload()
+        FloatAPIServer.shared.refresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { refreshExternalStatus() }
     }
 
     private func create(confirmed: Bool) {
@@ -214,6 +369,7 @@ struct FloatAPIAppsSettingsView: View {
             // The issued file holds the old token: gone with the rotation (review L-1).
             FloatAPIIssueTool.removeIssued(id: app.id)
             shownToken = (app.name, token)
+            assistantPaste = app.isAssistant ? FloatAPIExternal.pasteText(address: FloatAPIExternal.address, token: token) : nil
             message = "\(app.name) 새 토큰을 만들었어. 예전 토큰은 \(Int(FloatAPIAppStore.rotationGrace / 60))분 뒤에 안 먹어"
         case .failure(let problem):
             message = text(problem)
@@ -243,7 +399,10 @@ struct FloatAPIAppsSettingsView: View {
         // The token file goes with the app (review L-1), even when the store keeps nothing else.
         FloatAPIIssueTool.removeIssued(id: app.id)
         message = store.revoke(id: app.id) ? "\(app.name) 끊었어" : "끊지 못했어"
-        if shownToken?.name == app.name { shownToken = nil }
+        if shownToken?.name == app.name {
+            shownToken = nil
+            assistantPaste = nil
+        }
         reload()
         FloatAPIServer.shared.refresh()
     }

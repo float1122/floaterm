@@ -8,26 +8,56 @@ enum FloatTodoAssignee: Equatable, Hashable {
     case session(String)
     /// The owner does this himself. Not handed to any pane.
     case owner
+    /// An outside AI assistant: the internet app with this ID (8 hex). Never typed into a pane; the app reads it
+    /// with todo_list (docs/floaterm/API.md "외부 AI 비서 연결").
+    case agent(String)
 
-    /// Stored form: "controller" or "session:<sessionID>".
+    static let sessionPrefix = "session:"
+    /// Typed "agent:<app id>", stored "session:agent:<app id>": a build without assistants still loads the file
+    /// (the to-do shows as an ended session). Real session IDs are UUIDs and never start with "agent:".
+    static let agentPrefix = "agent:"
+    static let storedAgentPrefix = sessionPrefix + agentPrefix
+
+    /// Stored form: "controller", "owner", "session:<sessionID>" or "session:agent:<app id>".
     var stored: String {
         switch self {
         case .controller: "controller"
         case .owner: "owner"
-        case .session(let id): "session:\(id)"
+        case .session(let id): Self.sessionPrefix + id
+        case .agent(let id): Self.storedAgentPrefix + id
         }
     }
 
+    /// Reads the stored form; also takes the typed form "agent:<app id>".
     init?(stored: String) {
         if stored == "controller" {
             self = .controller
         } else if stored == "owner" {
             self = .owner
-        } else if stored.hasPrefix("session:"), stored.count > "session:".count {
-            self = .session(String(stored.dropFirst("session:".count)))
+        } else if stored.hasPrefix(Self.storedAgentPrefix) || stored.hasPrefix(Self.agentPrefix) {
+            let id = String(stored.dropFirst(stored.hasPrefix(Self.storedAgentPrefix) ? Self.storedAgentPrefix.count : Self.agentPrefix.count))
+            guard FloatAPIAppStore.isHex8(id) else { return nil }
+            self = .agent(id)
+        } else if stored.hasPrefix(Self.sessionPrefix), stored.count > Self.sessionPrefix.count {
+            self = .session(String(stored.dropFirst(Self.sessionPrefix.count)))
         } else {
             return nil
         }
+    }
+
+    /// True when this is the outside assistant `appID`.
+    func isAgent(_ appID: String?) -> Bool {
+        guard case .agent(let mine) = self, let appID else { return false }
+        return mine == appID
+    }
+
+    /// What to show for an assistant: its connected app's name, or the ID once the app is gone.
+    /// `apps` nil: the connected apps (none in the unit-test host, which must not touch the Keychain key).
+    static func agentName(_ id: String, apps: [FloatAPIApp]? = nil) -> String {
+        let list = apps ?? (FloatTerm.isUnitTestHost ? [] : FloatAPIAppStore.shared.apps)
+        guard let app = list.first(where: { $0.id == id }) else { return "외부 비서 (\(id))" }
+        let name = FloatTodoDelivery.cleanName(app.name, limit: 40)
+        return name.isEmpty ? "외부 비서 (\(id))" : name
     }
 }
 
@@ -130,6 +160,8 @@ struct FloatTodo: Codable, Equatable, Identifiable {
     var fromApp: Bool? = nil
     /// The local-API app that made it (its id): only that app may change, delete or restore it.
     var appID: String? = nil
+    /// An assistant's answer: the id of the to-do handed to it that this one answers (a link only).
+    var replyTo: String? = nil
 }
 
 extension FloatTodo {
@@ -154,6 +186,7 @@ extension FloatTodo {
         deliveredAt = try c.decodeIfPresent(Date.self, forKey: .deliveredAt)
         history = try c.decode([FloatTodoChange].self, forKey: .history)
         appID = try c.decodeIfPresent(String.self, forKey: .appID)
+        replyTo = try c.decodeIfPresent(String.self, forKey: .replyTo)
     }
 }
 
@@ -439,6 +472,8 @@ enum FloatTodoRules {
         case .session(let id):
             guard let session = live.first(where: { $0.sessionID == id }) else { return "종료된 세션 (\(id.prefix(8)))" }
             return FloatTodoLabels.sessionLabel(session, controllerPaneID: controllerPaneID)
+        case .agent(let id):
+            return FloatTodoAssignee.agentName(id)
         }
     }
 

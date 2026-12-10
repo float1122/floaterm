@@ -34,6 +34,7 @@ final class FloatMobileTodos {
         switch todo.assignee {
         case .session(let id): holder = sessions.first { $0.sessionID == id }?.name ?? "session"
         case .owner: holder = "owner"
+        case .agent(let id): holder = FloatTodoAssignee.agentName(id)
         case .controller, nil: holder = "controller"
         }
         // An app's to-do title is untrusted text: shown wrapped, as tools show it.

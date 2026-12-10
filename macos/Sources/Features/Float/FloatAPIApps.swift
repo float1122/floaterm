@@ -33,8 +33,13 @@ struct FloatAPIApp: Codable, Equatable, Identifiable {
     /// account email and working directory. nil = every tool of its scopes (Settings apps, unchanged). Kept
     /// last and left out of the file when nil, so entries saved before it keep their MAC.
     var tools: [String]? = nil
+    /// An outside assistant (Settings ▸ 외부 AI 비서 연결): todo_list shows only the to-dos handed to it
+    /// ("agent:<id>") or made by it, and list_get never gives the to-do list. nil (apps made before it, and
+    /// api_app_issue apps) = unchanged. Left out of the file when nil, like `tools`, so older entries keep their MAC.
+    var ownTodosOnly: Bool? = nil
 
     var id8: String { id }
+    var isAssistant: Bool { ownTodosOnly == true }
 
     /// The only tools an internet app may ever have: what they return is fit to leave the Mac (panes_list
     /// trimmed by FloatAPIService.internetText). A tool joins only with its own output filter. todo_add (scope
@@ -154,8 +159,10 @@ final class FloatAPIAppStore {
     /// Creates an app and returns it with its token, shown once. Dangerous scopes need `confirmedDangerous`
     /// (the Settings confirmation): there is no other way to grant them.
     func create(name rawName: String, scopes: [String], askScopes: [String] = [], allowedOrigins: [String] = [],
-                expiresAt: Date? = nil, tools: [String]? = nil, registry: FloatAPIRegistry,
+                expiresAt: Date? = nil, tools: [String]? = nil, ownTodosOnly: Bool = false, registry: FloatAPIRegistry,
                 confirmedDangerous: Bool) -> Result<(app: FloatAPIApp, token: String), Problem> {
+        // Only an internet app can be an assistant: the filter rides on its fixed tool list.
+        guard !ownTodosOnly || tools != nil else { return .failure(.badTool("")) }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.count <= Self.maxName, !name.contains(where: { $0.isNewline }) else { return .failure(.badName) }
         let wanted = Array(Set(scopes)).sorted()
@@ -195,7 +202,8 @@ final class FloatAPIAppStore {
                               askScopes: Array(Set(askScopes).union(FloatAPIRegistry.forcedAsk))
                                   .filter { dangerous.contains($0) }.sorted(),
                               allowedOrigins: origins, createdAt: now(), expiresAt: expiresAt,
-                              secret: hashed(secret), previous: nil, lastUsedAt: nil, mac: nil, tools: allowlist)
+                              secret: hashed(secret), previous: nil, lastUsedAt: nil, mac: nil, tools: allowlist,
+                              ownTodosOnly: ownTodosOnly ? true : nil)
         list.append(app)
         guard saveLocked(list) else { return .failure(.saveFailed) }
         notify()

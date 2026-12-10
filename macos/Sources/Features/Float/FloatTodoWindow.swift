@@ -94,6 +94,8 @@ final class FloatTodoModel: ObservableObject {
     /// Finished to-dos from the archive, newest finished first (the 「완료(보관)」 tab).
     @Published private(set) var archived: [FloatTodo] = []
     @Published private(set) var live: [FloatLiveSession] = []
+    /// Outside assistants a to-do can be handed to: the internet apps that have todo_list.
+    @Published private(set) var agents: [FloatTodoAgent] = []
     /// Set when an edit was saved but its line for the controller could not be queued.
     @Published private(set) var deliveryError: String?
 
@@ -105,6 +107,7 @@ final class FloatTodoModel: ObservableObject {
         todos = store.todos
         archived = store.archived
         live = FloatTodoSessions.live()
+        agents = FloatTerm.isUnitTestHost ? [] : FloatTodoAgent.list(FloatAPIAppStore.shared.apps)
         let monitor = FloatUsageMonitor.shared
         monitor.$byPane.combineLatest(monitor.$states)
             .sink { [weak self] _, _ in self?.refreshLive() }
@@ -116,6 +119,8 @@ final class FloatTodoModel: ObservableObject {
 
     func refreshLive() {
         live = FloatTodoSessions.live()
+        let found = FloatTerm.isUnitTestHost ? [] : FloatTodoAgent.list(FloatAPIAppStore.shared.apps)
+        if found != agents { agents = found }
     }
 
     /// True while an owner edit to this to-do still waits for the controller pane.
@@ -457,6 +462,12 @@ private struct FloatTodoRowView: View {
                     }
                     if case .session(let id) = todo.assignee, sessionLive == nil {
                         Text("종료된 세션 (\(id.prefix(8)))").tag(todo.assignee)
+                    }
+                    ForEach(model.agents, id: \.id) { agent in
+                        Text("비서: \(agent.name)").tag(FloatTodoAssignee.agent(agent.id) as FloatTodoAssignee?)
+                    }
+                    if case .agent(let id) = todo.assignee, !model.agents.contains(where: { $0.id == id }) {
+                        Text(FloatTodoAssignee.agentName(id, apps: [])).tag(todo.assignee)
                     }
                 }
                 .labelsHidden()

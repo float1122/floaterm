@@ -257,7 +257,8 @@ enum FloatAPIDispatch {
         switch tool {
         case "todo_list", "todo_done_list", "todo_add", "todo_update", "todo_delete", "todo_restore":
             completion(FloatTodoTools.run(tool: tool, args: args,
-                                          caller: .app(id: app.id, name: app.name, internet: app.tools != nil))
+                                          caller: .app(id: app.id, name: app.name, internet: app.tools != nil,
+                                                       ownTodosOnly: app.isAssistant))
                 .map { FloatBrowserControl.Output(text: $0) })
         case "chat_send":
             completion(FloatChatTools.reply(args: args, isController: true,
@@ -280,6 +281,10 @@ enum FloatAPIDispatch {
             if probed["check"] == nil { probed["check"] = false }
             FloatRemoteTools.run(tool: tool, args: probed, completion: completion)
         case "lists_all", "list_get":
+            // An assistant sees to-dos only through todo_list, which keeps to its own.
+            if app.isAssistant, tool == "list_get", (args["name"] as? String) == "todos" {
+                return completion(.failure(.init(message: "외부 비서는 할 일을 todo_list 로만 봐")))
+            }
             // Read as a plain caller: controller-only lists stay out of reach.
             let listCaller = FloatListCaller(isController: false, paneID: caller, role: nil, sessionID: nil)
             // Collectors may run for a while: never on the main thread.

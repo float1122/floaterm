@@ -85,34 +85,81 @@ final class FloatAPIMCPTests: XCTestCase {
         XCTAssertTrue(f.asked.isEmpty)
     }
 
-    func testUnknownNeverAndPaneBoundToolsAreUnknownToolErrors() throws {
+    func testUnknownNeverAndPaneBoundToolsAreUnknownToolResults() throws {
         let f = try FloatAPIFixture()
         let token = try f.app(["read"]).token
         for name in ["nope", "notes_all", "api_app_issue", "browser_fill_secret", "todo_mine_add", "_client_lifecycle"] {
             let reply = try post(f, token, rpc("tools/call", params: ["name": name]))
-            let error = try XCTUnwrap(reply.json["error"] as? [String: Any], name)
-            XCTAssertEqual(error["code"] as? Int, FloatAPIMCP.Code.invalidParams, name)
+            XCTAssertEqual(reply.status, 200, name)
+            XCTAssertNil(reply.json["error"], name)
+            let r = try result(reply)
+            XCTAssertEqual(r["isError"] as? Bool, true, name)
+            XCTAssertTrue(text(r).hasPrefix("unknown tool"), text(r))
         }
         XCTAssertTrue(f.executed.isEmpty)
+        let denied = f.audits.filter { $0.type == "api_call" && $0.fields["outcome"] as? String == "denied" }
+        XCTAssertEqual(denied.count, 6)
+        XCTAssertTrue(denied.allSatisfy { $0.fields["status"] as? Int == 404 && $0.fields["code"] as? String == "not_found" })
     }
 
     func testToolRefusalIsAnErrorResult() throws {
         let f = try FloatAPIFixture()
         let token = try f.app(["read"]).token
         f.result = .failure(.init(message: "no such list hunter2"))
-        let r = try result(try post(f, token, rpc("tools/call", params: ["name": "list_get", "arguments": ["name": "x"]])))
+        let reply = try post(f, token, rpc("tools/call", params: ["name": "list_get", "arguments": ["name": "x"]]))
+        XCTAssertEqual(reply.status, 200)
+        let r = try result(reply)
         XCTAssertEqual(r["isError"] as? Bool, true)
         XCTAssertEqual(text(r), "no such list [masked]")
+        // The log keeps the code, the status and the same scrubbed text, never the arguments.
+        let audit = try XCTUnwrap(f.audits.last { $0.type == "api_call" })
+        XCTAssertEqual(audit.fields["outcome"] as? String, "error")
+        XCTAssertEqual(audit.fields["code"] as? String, "tool_error")
+        XCTAssertEqual(audit.fields["status"] as? Int, 200)
+        XCTAssertEqual(audit.fields["reason"] as? String, "no such list [masked]")
+        XCTAssertNil(audit.fields["args"])
     }
 
-    func testBadArgumentsAndMissingNameAreInvalidParams() throws {
+    func testToolErrorReasonInTheLogIsOneShortLine() {
+        XCTAssertEqual(FloatAPIService.shortReason("a\nb\tc"), "a b c")
+        let long = FloatAPIService.shortReason(String(repeating: "가", count: 200))
+        XCTAssertEqual(long.count, FloatAPIService.shortReasonLimit)
+        XCTAssertTrue(long.hasSuffix("…"))
+    }
+
+    func testMissingNameIsInvalidParams() throws {
         let f = try FloatAPIFixture()
         let token = try f.app(["read"]).token
-        for params: [String: Any] in [[:], ["name": ""], ["name": "panes_list", "arguments": [1, 2]]] {
+        for params: [String: Any] in [[:], ["name": ""]] {
             let error = try XCTUnwrap(try post(f, token, rpc("tools/call", params: params)).json["error"] as? [String: Any])
             XCTAssertEqual(error["code"] as? Int, FloatAPIMCP.Code.invalidParams)
         }
         XCTAssertTrue(f.executed.isEmpty)
+    }
+
+    func testOddArgumentsReadAsNoArgumentsAndAJSONStringIsUnwrapped() throws {
+        let f = try FloatAPIFixture()
+        let token = try f.app(["read"]).token
+        for arguments: Any in [[1, 2], NSNull(), "not json", 3] {
+            let reply = try post(f, token, rpc("tools/call", params: ["name": "panes_list", "arguments": arguments]))
+            XCTAssertEqual(try result(reply)["isError"] as? Bool, false, "\(arguments)")
+        }
+        XCTAssertEqual(f.executed.count, 4)
+        XCTAssertTrue(f.executed.allSatisfy { $0.args.isEmpty })
+
+        _ = try post(f, token, rpc("tools/call", params: ["name": "todo_list", "arguments": "{\"status\":\"blocked\"}"]))
+        XCTAssertEqual(f.executed.last?.args["status"] as? String, "blocked")
+    }
+
+    func testUnauthorizedNamesTheBearerScheme() throws {
+        let f = try FloatAPIFixture()
+        _ = try f.app(["read"])
+        let reply = try post(f, "fa_wrong", rpc("tools/list"))
+        XCTAssertEqual(reply.status, 401)
+        XCTAssertEqual(reply.header("WWW-Authenticate"), "Bearer error=\"invalid_token\"")
+        let none = try post(f, nil, rpc("tools/list"))
+        XCTAssertEqual(none.status, 401)
+        XCTAssertEqual(none.header("WWW-Authenticate"), "Bearer error=\"invalid_token\"")
     }
 
     func testNotificationsAreAcceptedWithNoBody() throws {
@@ -290,8 +337,7 @@ final class FloatAPIMCPTests: XCTestCase {
         // In scope but not allowlisted: not found, never run.
         for name in ["events_since", "hosts_list", "peers_list", "presets_list", "todo_done_list"] {
             let reply = try post(f, issued.token, rpc("tools/call", params: ["name": name, "arguments": [:]]))
-            let error = try XCTUnwrap(reply.json["error"] as? [String: Any], name)
-            XCTAssertEqual(error["code"] as? Int, FloatAPIMCP.Code.invalidParams, name)
+            XCTAssertEqual(try result(reply)["isError"] as? Bool, true, name)
         }
         XCTAssertTrue(f.executed.isEmpty)
 
@@ -423,7 +469,7 @@ final class FloatAPIMCPTests: XCTestCase {
         let readList = try XCTUnwrap(try result(try post(f, reader.token, rpc("tools/list")))["tools"] as? [[String: Any]])
         XCTAssertFalse(readList.contains { $0["name"] as? String == "todo_add" })
         let call = try post(f, reader.token, rpc("tools/call", params: ["name": "todo_add", "arguments": ["title": "x"]]))
-        XCTAssertNotNil(call.json["error"])
+        XCTAssertEqual(try result(call)["isError"] as? Bool, true)
         XCTAssertTrue(f.executed.isEmpty)
         // Asked for by name without the scope: refused.
         if case .success = issue(f, ["name": "X", "scopes": ["read"], "tools": ["todo_add"]], dir: dir) {

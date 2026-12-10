@@ -1,8 +1,9 @@
 import Foundation
 
-/// Where a request came in: the loopback TCP port or the api.sock Unix socket.
+/// Where a request came in: the loopback TCP port, the api.sock Unix socket, or the external port (127.0.0.1 on
+/// FloatAPIServer.externalPort, meant to sit behind the owner's own tunnel: /v1/mcp for internet apps only).
 enum FloatAPITransport: String {
-    case tcp, unix
+    case tcp, unix, external
 }
 
 /// An API refusal: status, a stable code and a short fixed message (never request data or secrets).
@@ -38,7 +39,9 @@ struct FloatAPIError: Error, Equatable {
     var response: FloatMobileResponse {
         var error: [String: Any] = ["code": code, "message": message]
         if let scope { error["scope"] = scope }
-        return FloatMobileResponse.json(status, ["error": error])
+        // RFC 6750: a 401 names the scheme, so MCP clients read it as "token rejected", not "server broken".
+        let extra: [(String, String)] = status == 401 ? [("WWW-Authenticate", "Bearer error=\"invalid_token\"")] : []
+        return FloatMobileResponse.json(status, ["error": error], extra: extra)
     }
 }
 
@@ -119,6 +122,8 @@ final class FloatAPIService {
         var store: FloatAPIAppStore
         var registry: () -> FloatAPIRegistry?
         var limiter = FloatAPIRateLimiter()
+        /// The whole external port together (every caller there is the tunnel on 127.0.0.1).
+        var externalGate = FloatAPIRateLimiter(normal: .init(perSecond: 5, burst: 20))
         var throttle = FloatAPIAuthThrottle()
         /// True when a tool has a handler (reserved tools answer 501).
         var isAvailable: (String) -> Bool
@@ -200,6 +205,9 @@ final class FloatAPIService {
 
     func handle(_ request: FloatMobileRequest, transport: FloatAPITransport, completion: @escaping (Outcome) -> Void) {
         let reply: (FloatMobileResponse) -> Void = { completion(.response($0)) }
+        if transport == .external {
+            return handleExternal(request, reply: reply)
+        }
         guard Self.isAllowedHost(request.header("host"), transport: transport, port: deps.port) else {
             recordDenied("bad_host", app: nil)
             return reply(FloatAPIError.badHost.response)
@@ -269,6 +277,51 @@ final class FloatAPIService {
         }
     }
 
+    /// The external port: only `POST /v1/mcp`, only internet apps (a token whose app has a tool list), no Origin,
+    /// and a cap for the whole port on top of each app's own. Host is not checked: the port sits behind a proxy
+    /// that names its own host, and it holds no cookie or ambient right a rebinding page could use (a Bearer is
+    /// required and any Origin is refused). Everything else answers 404 with no hint of the other routes.
+    private func handleExternal(_ request: FloatMobileRequest, reply send: @escaping (FloatMobileResponse) -> Void) {
+        // Every answer says which port it came from: the Settings check tells "reached the external port" apart
+        // from a tunnel pointed at the local one.
+        let reply: (FloatMobileResponse) -> Void = { response in
+            var out = response
+            out.headers.append((FloatAPIExternal.portHeader, FloatAPIExternal.portHeaderValue))
+            send(out)
+        }
+        guard request.method == "POST", request.path == FloatAPIMCP.path else {
+            recordDenied("external_route", app: nil)
+            return reply(FloatAPIError.notFound.response)
+        }
+        guard request.header("origin") == nil else {
+            recordDenied("external_origin", app: nil)
+            return reply(FloatAPIError.originRefused.response)
+        }
+        guard deps.externalGate.take(app: Self.externalKey, dangerous: false, now: deps.now()) else {
+            recordDenied("external_rate", app: nil)
+            return reply(FloatAPIError.rateLimited.response)
+        }
+        let app: FloatAPIApp
+        // A Settings app's token never works here, whatever its scopes: it answers like an unknown token, and its
+        // lastUsedAt is not touched (review L4).
+        switch authenticate(request, internetOnly: true) {
+        case .failure(let refusal):
+            guard refusal.delay > 0 else { return reply(refusal.error.response) }
+            return deps.after(refusal.delay) { reply(refusal.error.response) }
+        case .success(let found):
+            app = found.app
+        }
+        guard let registry = deps.registry() else { return reply(FloatAPIError.busy.response) }
+        handleMCP(request, app: app, registry: registry) { response in
+            var out = response
+            out.headers += [("X-Floaterm-API", "\(FloatAPIRegistry.apiVersion)")]
+            reply(out)
+        }
+    }
+
+    /// The external port's shared bucket in `externalGate`.
+    static let externalKey = "external-port"
+
     /// Strict Host: over TCP only 127.0.0.1 on the API port. `localhost` is refused there: a client that uses it
     /// may reach ::1, where another program can listen if Floaterm could not bind it (review L-A4), so such a
     /// client fails at once instead of working until the day its token goes elsewhere. Over the Unix socket
@@ -298,7 +351,8 @@ final class FloatAPIService {
 
     /// Bearer token → app. The token is checked first, so a valid one always passes; only failures count, and
     /// they are slowed down (FloatAPIAuthThrottle), never locked out.
-    private func authenticate(_ request: FloatMobileRequest) -> Result<(app: FloatAPIApp, secretHash: String), Refusal> {
+    /// `internetOnly` (the external port): a Settings app's token fails like an unknown one, before it is touched.
+    private func authenticate(_ request: FloatMobileRequest, internetOnly: Bool = false) -> Result<(app: FloatAPIApp, secretHash: String), Refusal> {
         let now = deps.now()
         guard let token = Self.bearer(request.header("authorization")) else {
             recordDenied("no_token", app: nil)
@@ -307,6 +361,10 @@ final class FloatAPIService {
         let claimed = FloatAPIAppStore.parse(token)?.id ?? "?"
         switch deps.store.authenticate(token) {
         case .ok(let app, let secretHash):
+            if internetOnly, app.tools == nil {
+                recordDenied("external_local_app", app: app.id)
+                return .failure(Refusal(error: .unauthorized, delay: deps.throttle.fail(app.id, now: now)))
+            }
             deps.store.touch(id: app.id)
             return .success((app, secretHash))
         case .expired(let id8):
@@ -320,9 +378,11 @@ final class FloatAPIService {
 
     /// True when the request carries a token that opens an app (no counting, no audit): the listener moves such
     /// connections into its reserved slots (FloatAPIConnectionSlots).
-    func isAuthentic(_ request: FloatMobileRequest) -> Bool {
-        guard let token = Self.bearer(request.header("authorization")), case .ok = deps.store.authenticate(token) else { return false }
-        return true
+    /// On the external port only an internet app's token counts.
+    func isAuthentic(_ request: FloatMobileRequest, transport: FloatAPITransport = .tcp) -> Bool {
+        guard let token = Self.bearer(request.header("authorization")),
+              case .ok(let app, _) = deps.store.authenticate(token) else { return false }
+        return transport != .external || app.tools != nil
     }
 
     /// Whether a call of this tool may wait for the owner (for the listener's connection wait).
@@ -404,24 +464,24 @@ final class FloatAPIService {
     /// One tool call for an app (also reached from POST /v1/mcp, FloatAPIMCP).
     func callTool(_ name: String, request: FloatMobileRequest, app: FloatAPIApp, registry: FloatAPIRegistry,
                           reply: @escaping (FloatMobileResponse) -> Void) {
+        let deny = { [self] (tool: String?, reason: String, error: FloatAPIError) in
+            audit(app: app, tool: tool, outcome: "denied", reason: reason, error: error)
+            reply(error.response)
+        }
         // Unknown, pane-bound and never-listed tools all look the same: not found.
         guard let tool = registry.tool(named: name), registry.isExposed(tool), !FloatAPIRegistry.isNeverName(name) else {
-            audit(app: app, tool: nil, outcome: "denied", reason: "not_found")
-            return reply(FloatAPIError.notFound.response)
+            return deny(nil, "not_found", .notFound)
         }
         // An internet app's allowlist: a tool outside it does not exist for that app (not listed either).
         guard app.allows(tool: tool.name) else {
-            audit(app: app, tool: nil, outcome: "denied", reason: "not_found")
-            return reply(FloatAPIError.notFound.response)
+            return deny(nil, "not_found", .notFound)
         }
         guard app.scopes.contains(tool.scope) else {
-            audit(app: app, tool: tool.name, outcome: "denied", reason: "scope")
-            return reply(FloatAPIError.scopeRequired(tool.scope).response)
+            return deny(tool.name, "scope", .scopeRequired(tool.scope))
         }
         // Scopes like remote:wake never run for tokens that browser pages may use, whatever the tool does itself.
         guard !(FloatAPIRegistry.noOriginScopes.contains(tool.scope) && !app.allowedOrigins.isEmpty) else {
-            audit(app: app, tool: tool.name, outcome: "denied", reason: "origin_scope")
-            return reply(FloatAPIError.originRefused.response)
+            return deny(tool.name, "origin_scope", .originRefused)
         }
         var args: [String: Any] = [:]
         if !request.body.isEmpty {
@@ -434,29 +494,25 @@ final class FloatAPIService {
             args = object
         }
         guard let canonical = FloatAPIDispatch.canonicalPaneArgs(tool: tool.name, args: args) else {
-            audit(app: app, tool: tool.name, outcome: "denied", reason: "bad_pane_id")
-            return reply(FloatAPIError.badPaneID.response)
+            return deny(tool.name, "bad_pane_id", .badPaneID)
         }
         args = canonical
         let dangerous = registry.isDangerous(scope: tool.scope)
         guard deps.limiter.take(app: app.id, dangerous: dangerous, now: deps.now()) else {
-            audit(app: app, tool: tool.name, outcome: "denied", reason: "rate")
-            return reply(FloatAPIError.rateLimited.response)
+            return deny(tool.name, "rate", .rateLimited)
         }
         guard deps.isAvailable(tool.name) else {
-            audit(app: app, tool: tool.name, outcome: "not_available", reason: nil)
+            audit(app: app, tool: tool.name, outcome: "not_available", reason: nil, error: .notAvailable)
             return reply(FloatAPIError.notAvailable.response)
         }
         let asks = dangerous && FloatAPIRegistry.mustAsk(tool: tool, args: args, app: app)
         // The handoff ask validates the engine, folder and ticket before checking its summary.
         if asks, tool.name != "job_handoff",
            FloatAPIOwnerAsk.cannotShow(tool: tool.name, args: args, scrub: deps.askScrub ?? deps.scrub) != nil {
-            audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
-            return reply(FloatAPIError.tooLongToConfirm.response)
+            return deny(tool.name, "too_long_to_confirm", .tooLongToConfirm)
         }
         guard deps.limiter.enter(app: app.id) else {
-            audit(app: app, tool: tool.name, outcome: "denied", reason: "concurrency")
-            return reply(FloatAPIError.rateLimited.response)
+            return deny(tool.name, "concurrency", .rateLimited)
         }
         let run = { [self] (args: [String: Any]) in
             deps.execute(tool, args, app) { [self] result in
@@ -469,8 +525,11 @@ final class FloatAPIService {
                     if let path = output.imagePath, let png = deps.readImage(path) { body["image"] = png.base64EncodedString() }
                     reply(.json(200, body))
                 case .failure(let error):
-                    audit(app: app, tool: tool.name, outcome: "error", reason: nil)
-                    reply(.json(200, ["ok": false, "error": deps.scrub(error.message)]))
+                    let message = deps.scrub(error.message)
+                    // The app got this same text back; the log keeps a short one-line copy (never args or output).
+                    audit(app: app, tool: tool.name, outcome: "error", reason: Self.shortReason(message),
+                          status: 200, code: "tool_error")
+                    reply(.json(200, ["ok": false, "error": message]))
                 }
             }
         }
@@ -481,16 +540,17 @@ final class FloatAPIService {
                 run(pinned)
             case .denied:
                 deps.limiter.leave(app: app.id)
-                audit(app: app, tool: tool.name, outcome: "owner_denied", reason: nil)
+                audit(app: app, tool: tool.name, outcome: "owner_denied", reason: nil, error: .ownerDenied)
                 reply(FloatAPIError.ownerDenied.response)
             case .cannotShow:
                 deps.limiter.leave(app: app.id)
-                audit(app: app, tool: tool.name, outcome: "denied", reason: "too_long_to_confirm")
-                reply(FloatAPIError.tooLongToConfirm.response)
+                deny(tool.name, "too_long_to_confirm", .tooLongToConfirm)
             case .refused(let message):
                 deps.limiter.leave(app: app.id)
-                audit(app: app, tool: tool.name, outcome: "error", reason: nil)
-                reply(.json(200, ["ok": false, "error": deps.scrub(message)]))
+                let text = deps.scrub(message)
+                audit(app: app, tool: tool.name, outcome: "error", reason: Self.shortReason(text),
+                      status: 200, code: "tool_error")
+                reply(.json(200, ["ok": false, "error": text]))
             }
         }
     }
@@ -546,12 +606,27 @@ final class FloatAPIService {
 
     // MARK: Audit
 
-    /// api_call {app, tool, outcome, reason}: never arguments or output.
-    private func audit(app: FloatAPIApp, tool: String?, outcome: String, reason: String?) {
+    /// api_call {app, tool, outcome, reason, status, code}: never arguments or output. A refusal carries its HTTP
+    /// status and error code; a tool error carries status 200, code tool_error and a short reason.
+    private func audit(app: FloatAPIApp, tool: String?, outcome: String, reason: String?,
+                       error: FloatAPIError? = nil, status: Int? = nil, code: String? = nil) {
         var fields: [String: Any] = ["app": app.id, "outcome": outcome]
         if let tool { fields["tool"] = tool }
         if let reason { fields["reason"] = reason }
+        if let status = status ?? error?.status { fields["status"] = status }
+        if let code = code ?? error?.code { fields["code"] = code }
         deps.audit("api_call", fields)
+    }
+
+    static let shortReasonLimit = 80
+
+    /// One line, control characters dropped, at most `shortReasonLimit` characters.
+    static func shortReason(_ text: String) -> String {
+        let line = String(String.UnicodeScalarView(text.unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0) ? " " : $0
+        }))
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed.count <= shortReasonLimit ? trimmed : String(trimmed.prefix(shortReasonLimit - 1)) + "…"
     }
 
     /// api_denied {reason, app?} for requests without a valid token, at most once a minute per reason.
