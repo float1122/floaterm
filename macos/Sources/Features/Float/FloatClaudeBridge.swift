@@ -189,14 +189,15 @@ enum FloatClaudeBridge {
       flight start
       # Every call's name and input, one file per tool_use_id (FloatPromptAnswer.toolRecords): a permission
       # dialog is approved by the controller or an app only when it shows one of these calls exactly. A
-      # subagent's call adds its own file and never replaces another. Newest 16 kept; no usable id, no record.
+      # subagent's call adds its own file and never replaces another. Newest 64 kept (a subagent burst does not
+      # evict the main call); no usable id, no record.
       tuid=$(printf '%s' "$input" | grep -o '"tool_use_id" *: *"[A-Za-z0-9_-]*"' | head -n 1 | sed 's/.*"\\([A-Za-z0-9_-]*\\)"$/\\1/')
       case "$tuid" in
         ""|*[!A-Za-z0-9_-]*) ;;
         *)
           tdir="$dir/$id.tools"
           ( umask 077; mkdir -p "$tdir" && printf '%s' "$input" | head -c 65536 > "$tdir/$tuid.tmp" && mv -f "$tdir/$tuid.tmp" "$tdir/$tuid.json" )
-          ls -t "$tdir" 2>/dev/null | grep '^[A-Za-z0-9_-]*\\.json$' | grep -vx "$tuid\\.json" | tail -n +16 | while read -r old; do
+          ls -t "$tdir" 2>/dev/null | grep '^[A-Za-z0-9_-]*\\.json$' | grep -vx -- "$tuid\\.json" | tail -n +64 | while read -r old; do
             rm -f "$tdir/$old"
           done ;;
       esac

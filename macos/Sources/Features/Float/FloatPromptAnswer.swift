@@ -502,6 +502,10 @@ enum FloatPromptAnswer {
         let filePath: String?
         /// `toolInputText`: the tool name and every string of the input, one per line.
         let inputText: String
+        /// Each top-level tool_input key and its value as JSON text (`"x"`, `2`, `false`, `{"a":1}`).
+        var arguments: [String: String] = [:]
+        /// The top-level tool_input values that are strings, as they are.
+        var strings: [String: String] = [:]
     }
 
     /// The pane's recent records, plus how many recent record files could not be read.
@@ -511,7 +515,7 @@ enum FloatPromptAnswer {
     }
 
     /// The hook keeps at most this many records per pane (the newest).
-    static let maxToolRecords = 16
+    static let maxToolRecords = 64
     /// Records older than this are not read.
     static let toolRecordMaxAge: TimeInterval = 600
 
@@ -529,8 +533,17 @@ enum FloatPromptAnswer {
               let id = json["tool_use_id"] as? String, !id.isEmpty,
               let call = toolCall(data), let text = toolInputText(data) else { return nil }
         let input = json["tool_input"] as? [String: Any]
+        var arguments: [String: String] = [:]
+        var strings: [String: String] = [:]
+        for (key, value) in input ?? [:] {
+            if let string = value as? String { strings[key] = string }
+            if let data = try? JSONSerialization.data(withJSONObject: value,
+                                                      options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]) {
+                arguments[key] = String(decoding: data, as: UTF8.self)
+            }
+        }
         return ToolRecord(id: id, call: call, filePath: (input?["file_path"] ?? input?["notebook_path"]) as? String,
-                          inputText: text)
+                          inputText: text, arguments: arguments, strings: strings)
     }
 
     /// The `.json` records in `directory` changed within `toolRecordMaxAge` of `now`, newest first,
@@ -570,8 +583,10 @@ enum FloatPromptAnswer {
     /// True when `prompt` shows exactly `record`'s call. A Bash dialog: the lines under the title are the
     /// record's command, then exactly its description (lines after that are warnings); with no description,
     /// nothing more. Only screen wrapping is forgiven: runs of whitespace count as one space, and a line
-    /// break may stand for one space or none (`consumeWrapped`). A file dialog: the path line, resolved against
-    /// `cwd` when relative, is the record's file_path. Any other dialog: false (nothing to compare).
+    /// break may stand for one space or none (`consumeWrapped`). A file dialog: the record is an edit-type tool
+    /// for the dialog's title (`fileTools`) and the path line, resolved against `cwd` when relative, is its
+    /// file_path. An MCP call (`mcpShows`) and a WebFetch dialog (`webFetchShows`) as described there.
+    /// Any other dialog: false (nothing to compare).
     static func screenShows(_ prompt: FloatPermissionPrompt, record: ToolRecord, cwd: String?) -> Bool {
         var lines = prompt.policyText.split(separator: "\n").dropFirst().map(String.init)[...]
         if isBashDialog(prompt) {
@@ -582,8 +597,15 @@ enum FloatPromptAnswer {
             }
             return lines.isEmpty
         }
+        if isWebFetchDialog(prompt) {
+            return webFetchShows(lines, record: record)
+        }
+        if record.call.name.hasPrefix("mcp__") {
+            return !isFileDialog(prompt) && mcpShows(lines, record: record)
+        }
         if isFileDialog(prompt) {
-            guard let recorded = record.filePath, !recorded.isEmpty,
+            guard fileTools(forTitle: prompt.title).contains(record.call.name),
+                  let recorded = record.filePath, !recorded.isEmpty,
                   let shown = lines.first?.trimmingCharacters(in: .whitespaces), !shown.isEmpty else { return false }
             let expanded = (shown as NSString).expandingTildeInPath
             let absolute: String
@@ -597,6 +619,71 @@ enum FloatPromptAnswer {
             return standard(absolute) == standard(recorded)
         }
         return false
+    }
+
+    /// The tools whose record may stand behind a file dialog with this title: an edit (or update) dialog is an
+    /// Edit, MultiEdit or NotebookEdit call, a create (or write) dialog a Write call. Never a reading tool.
+    static func fileTools(forTitle title: String) -> Set<String> {
+        let lower = title.lowercased()
+        if lower.hasPrefix("edit") || lower.hasPrefix("update") { return ["Edit", "MultiEdit", "NotebookEdit"] }
+        if lower.hasPrefix("create") || lower.hasPrefix("write") { return ["Write"] }
+        return []
+    }
+
+    static func isWebFetchDialog(_ prompt: FloatPermissionPrompt) -> Bool {
+        ["fetch", "web fetch"].contains(prompt.title.lowercased())
+    }
+
+    /// A WebFetch dialog shows the record's url exactly (wrapping aside), then nothing or exactly its prompt.
+    private static func webFetchShows(_ shown: ArraySlice<String>, record: ToolRecord) -> Bool {
+        guard record.call.name == "WebFetch", let url = record.strings["url"], !url.isEmpty else { return false }
+        var lines = shown
+        guard consumeWrapped(&lines, matching: url) else { return false }
+        if lines.isEmpty { return true }
+        guard let prompt = record.strings["prompt"], !squeezed(prompt).isEmpty,
+              consumeWrapped(&lines, matching: prompt) else { return false }
+        return lines.isEmpty
+    }
+
+    /// A top-level argument on an MCP dialog: a name right after `(`'s start or a comma, then a colon.
+    private static let mcpKeyPattern = try! NSRegularExpression(pattern: #"(?:^|,)([A-Za-z_][A-Za-z0-9_]*):"#)
+
+    /// An MCP dialog shows `server - tool(key: value, …) (MCP)` (the `(MCP)` mark may also stand before the
+    /// arguments). Read with whitespace removed (wrapping), it matches `record` when:
+    /// - the server and tool, joined, are the record's `mcp__<server>__<tool>` joined (letters and digits
+    ///   only, case aside: `_` and `-` in names cannot be told apart from the separators);
+    /// - the argument names on screen are exactly the record's top-level tool_input keys, each once;
+    /// - each value shows whole, as `key:<value>` between commas or the parentheses (JSON text, or a string as is).
+    /// Anything cut (`…`) or not in this shape does not match.
+    private static func mcpShows(_ lines: ArraySlice<String>, record: ToolRecord) -> Bool {
+        var call = lines.map(compact).joined()
+        guard !call.isEmpty, !call.contains("…") else { return false }
+        if call.hasSuffix("(MCP)") {
+            call.removeLast("(MCP)".count)
+        } else if let mark = call.range(of: "(MCP)(") {
+            call.replaceSubrange(mark, with: "(")
+        } else {
+            return false
+        }
+        guard call.hasSuffix(")"), let open = call.firstIndex(of: "("), open < call.index(before: call.endIndex) else { return false }
+        func joined(_ name: String) -> String {
+            var scalars = String.UnicodeScalarView()
+            scalars.append(contentsOf: name.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+            return String(scalars).lowercased()
+        }
+        let header = joined(String(call[..<open]))
+        guard !header.isEmpty, header == joined(String(record.call.name.dropFirst("mcp__".count))) else { return false }
+        let args = String(call[call.index(after: open)..<call.index(before: call.endIndex)])
+        let keys = mcpKeyPattern.matches(in: args, range: NSRange(args.startIndex..., in: args)).compactMap {
+            Range($0.range(at: 1), in: args).map { String(args[$0]) }
+        }
+        guard keys.count == Set(keys).count, Set(keys) == Set(record.arguments.keys) else { return false }
+        let bounded = "," + args + ","
+        return record.arguments.allSatisfy { key, json in
+            var forms = [json]
+            if let string = record.strings[key] { forms.append(string) }
+            return forms.contains { bounded.contains("," + compact(key + ":" + $0) + ",") }
+        }
     }
 
     /// `text` with every run of whitespace (newlines too) as one space, trimmed.
@@ -624,8 +711,8 @@ enum FloatPromptAnswer {
     /// nil when `choice` may be pressed on `current` for `hash` by `by`; otherwise why not. `refusal` plus
     /// the record rule: an approval by the controller or an app needs a recorded call that the screen shows
     /// exactly (`matchingRecords`); none is `recordMismatchRefusal`. The policy then reads every matching
-    /// record (several can fit one screen) and any refusal wins. A recent unreadable record may be the call
-    /// on screen, so it is owner-only. The owner, and any denial, are judged as by `refusal` alone.
+    /// record (several can fit one screen) and any refusal wins. An unreadable record never matches and
+    /// blocks nothing else. The owner, and any denial, are judged as by `refusal` alone.
     static func answerRefusal(current: FloatPermissionPrompt?, hash: String, choice: Int, by: Answerer,
                               records: ToolRecords, cwd: String?, scrub: (String) -> String = phoneScrub) -> String? {
         if let refused = refusal(current: current, hash: hash, choice: choice, by: by, cwd: cwd, scrub: scrub) {
@@ -633,10 +720,6 @@ enum FloatPromptAnswer {
         }
         guard by != .owner, let current, let option = current.options.first(where: { $0.number == choice }),
               !isDenial(option) else { return nil }
-        if records.unreadable > 0 {
-            return refusal(current: current, hash: hash, choice: choice, by: by, toolInput: unreadableToolInput,
-                           cwd: cwd, scrub: scrub)
-        }
         let matches = matchingRecords(current, records: records.records, cwd: cwd)
         guard !matches.isEmpty else { return recordMismatchRefusal }
         for match in matches {

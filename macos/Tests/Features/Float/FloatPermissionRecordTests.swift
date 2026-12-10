@@ -122,7 +122,10 @@ struct FloatPermissionRecordTests {
         try run(json(id: "../x", input: ["command": "id"]))
         try run(json(id: nil, input: ["command": "id"]))
         #expect(FloatPromptAnswer.toolRecords(in: dir, now: Date()).records.count == 2)
-        // Bounded: only the newest records stay.
+        // Bounded: only the newest records stay, enough that a subagent burst does not evict the main call (D).
+        #expect(FloatPromptAnswer.maxToolRecords == 64)
+        #expect(FloatClaudeBridge.hookScript.contains(#"grep -vx -- "$tuid\.json""#))
+        #expect(FloatClaudeBridge.hookScript.contains("tail -n +\(FloatPromptAnswer.maxToolRecords)"))
         for n in 0..<(FloatPromptAnswer.maxToolRecords + 4) {
             try run(json(id: "toolu_n\(n)", input: ["command": "echo \(n)"]))
         }
@@ -172,8 +175,94 @@ struct FloatPermissionRecordTests {
         let proj = NSHomeDirectory() + "/float-test-proj"
         let edit = try #require(FloatPromptAnswer.toolRecord(json(id: "toolu_e", tool: "Edit", input: ["file_path": proj + "/src/a.swift"])))
         #expect(judge(try prompt(title: "Edit file", ["src/b.swift"]), records([edit]), cwd: proj) == mismatch)
-        // A dialog kind with no matcher (no command or file to compare): refused.
+        // A dialog kind with no matcher (no command, file, MCP call or URL to compare): refused.
         #expect(judge(try prompt(title: "Tool use", ["server - do_it(x: 1) (MCP)"]), records([main])) == mismatch)
+        #expect(judge(try prompt(title: "Search the web", ["swift testing"]), records([main])) == mismatch)
+    }
+
+    // MARK: File dialogs need an edit-type record (C)
+
+    @Test func aFileDialogMatchesOnlyAnEditTypeRecordForItsTitle() throws {
+        let proj = NSHomeDirectory() + "/float-test-proj"
+        let path = proj + "/src/a.swift"
+        let mismatch = FloatPromptAnswer.recordMismatchRefusal
+        func record(_ tool: String) throws -> FloatPromptAnswer.ToolRecord {
+            try #require(FloatPromptAnswer.toolRecord(json(id: "toolu_\(tool)", tool: tool, input: ["file_path": path])))
+        }
+        let editDialog = try prompt(title: "Edit file", ["src/a.swift"])
+        // A Read (or Grep-like) record with the same file_path cannot stand in for an edit.
+        #expect(judge(editDialog, records([try record("Read")]), cwd: proj) == mismatch)
+        #expect(judge(editDialog, records([try record("Write")]), cwd: proj) == mismatch)
+        #expect(judge(editDialog, records([try record("Edit")]), cwd: proj) == nil)
+        #expect(judge(editDialog, records([try record("MultiEdit")]), cwd: proj) == nil)
+        let createDialog = try prompt(title: "Create file", ["src/a.swift"])
+        #expect(judge(createDialog, records([try record("Write")]), cwd: proj) == nil)
+        #expect(judge(createDialog, records([try record("Edit")]), cwd: proj) == mismatch)
+        #expect(judge(createDialog, records([try record("Read")]), cwd: proj) == mismatch)
+    }
+
+    // MARK: MCP and WebFetch dialogs (A)
+
+    private func mcp(_ name: String, _ input: [String: Any]) throws -> FloatPromptAnswer.ToolRecord {
+        try #require(FloatPromptAnswer.toolRecord(json(id: "toolu_m", tool: name, input: input)))
+    }
+
+    @Test func anMCPDialogEqualToARecordedCallIsAllowed() throws {
+        let snapshot = try mcp("mcp__chrome-devtools__take_snapshot", ["verbose": false])
+        #expect(judge(try prompt(title: "Tool use", ["chrome-devtools - take_snapshot(verbose: false) (MCP)"]),
+                      records([snapshot])) == nil)
+        let navigate = try mcp("mcp__floatterm-browser__browser_navigate", ["url": "https://example.com/a", "wait": 2])
+        #expect(judge(try prompt(title: "Tool use", [#"floatterm-browser - browser_navigate(url: "https://example.com/a", wait: 2) (MCP)"#]),
+                      records([navigate])) == nil)
+        // Wrapped over two lines, keys in another order.
+        #expect(judge(try prompt(title: "Tool use", ["floatterm-browser - browser_navigate(wait: 2, url:",
+                                                     #""https://example.com/a") (MCP)"#]), records([navigate])) == nil)
+        // No arguments.
+        let list = try mcp("mcp__legal__law_search", [:])
+        #expect(judge(try prompt(title: "Tool use", ["legal - law_search() (MCP)"]), records([list])) == nil)
+    }
+
+    @Test func anMCPDialogThatDiffersFromTheRecordIsRefused() throws {
+        let mismatch = FloatPromptAnswer.recordMismatchRefusal
+        let navigate = try mcp("mcp__floatterm-browser__browser_navigate", ["url": "https://example.com/a", "wait": 2])
+        let shown = #"floatterm-browser - browser_navigate(url: "https://example.com/a", wait: 2) (MCP)"#
+        // Another tool or server.
+        let other = try mcp("mcp__floatterm-browser__browser_click", ["url": "https://example.com/a", "wait": 2])
+        #expect(judge(try prompt(title: "Tool use", [shown]), records([other])) == mismatch)
+        let otherServer = try mcp("mcp__other__browser_navigate", ["url": "https://example.com/a", "wait": 2])
+        #expect(judge(try prompt(title: "Tool use", [shown]), records([otherServer])) == mismatch)
+        // The screen lacks a recorded key, or shows a key the record does not have.
+        #expect(judge(try prompt(title: "Tool use", [#"floatterm-browser - browser_navigate(url: "https://example.com/a") (MCP)"#]),
+                      records([navigate])) == mismatch)
+        #expect(judge(try prompt(title: "Tool use", [#"floatterm-browser - browser_navigate(url: "https://example.com/a", wait: 2, x: 1) (MCP)"#]),
+                      records([navigate])) == mismatch)
+        // A value that differs, or only part of it.
+        #expect(judge(try prompt(title: "Tool use", [#"floatterm-browser - browser_navigate(url: "https://example.com/b", wait: 2) (MCP)"#]),
+                      records([navigate])) == mismatch)
+        #expect(judge(try prompt(title: "Tool use", [#"floatterm-browser - browser_navigate(url: "https://example.com/", wait: 2) (MCP)"#]),
+                      records([navigate])) == mismatch)
+        // A cut value (…): refused.
+        let long = try mcp("mcp__s__t", ["text": String(repeating: "a", count: 40)])
+        #expect(judge(try prompt(title: "Tool use", [#"s - t(text: "aaaaaaaaaa…") (MCP)"#]), records([long])) != nil)
+        // A Bash record never matches an MCP dialog.
+        #expect(judge(try prompt(title: "Tool use", [shown]), records([bash("toolu_b", shown)])) == mismatch)
+        // The matched record's input still goes through the owner-only rules.
+        let push = try mcp("mcp__s__run", ["cmd": "git push --force"])
+        #expect(judge(try prompt(title: "Tool use", [#"s - run(cmd: "git push --force") (MCP)"#]), records([push]))?.contains("강제 푸시") == true)
+    }
+
+    @Test func aWebFetchDialogMatchesTheRecordedURLExactly() throws {
+        let mismatch = FloatPromptAnswer.recordMismatchRefusal
+        let fetch = try #require(FloatPromptAnswer.toolRecord(json(id: "toolu_f", tool: "WebFetch",
+                                                                       input: ["url": "https://example.com/docs", "prompt": "Summarize the page"])))
+        #expect(judge(try prompt(title: "Fetch", ["https://example.com/docs"]), records([fetch])) == nil)
+        #expect(judge(try prompt(title: "Fetch", ["https://example.com/docs", "Summarize the page"]), records([fetch])) == nil)
+        // Another URL, a prefix of it, extra text, another prompt, or a non-WebFetch record.
+        #expect(judge(try prompt(title: "Fetch", ["https://example.com/doc"]), records([fetch])) == mismatch)
+        #expect(judge(try prompt(title: "Fetch", ["https://example.com/docs?x=1"]), records([fetch])) == mismatch)
+        #expect(judge(try prompt(title: "Fetch", ["https://example.com/docs", "Something else"]), records([fetch])) == mismatch)
+        let bashCurl = bash("toolu_c", "https://example.com/docs")
+        #expect(judge(try prompt(title: "Fetch", ["https://example.com/docs"]), records([bashCurl])) == mismatch)
     }
 
     @Test func noRecordIsRefused() throws {
@@ -183,9 +272,10 @@ struct FloatPermissionRecordTests {
         // The owner answers from the screen itself, and a denial never needs a record.
         #expect(judge(p, records([]), by: .owner) == nil)
         #expect(judge(p, records([]), choice: 3) == nil)
-        // An unreadable recent record (cut at 64 KB) may be the call on screen: owner-only.
+        // An unreadable recent record (cut at 64 KB) never matches, and never blocks other matches (B).
         let main = bash("toolu_main", "npm test", "Run tests")
-        #expect(judge(p, records([main], unreadable: 1))?.contains("도구 입력 확인 불가") == true)
+        #expect(judge(p, records([main], unreadable: 1)) == nil)
+        #expect(judge(p, records([], unreadable: 3)) == FloatPromptAnswer.recordMismatchRefusal)
         // Dialog checks still come first.
         #expect(FloatPromptAnswer.answerRefusal(current: p, hash: "other", choice: 1, by: .controller,
                                                 records: records([main]), cwd: nil, scrub: { $0 })?.contains("바뀌었") == true)
