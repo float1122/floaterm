@@ -687,6 +687,29 @@ struct FloatBrowserPolicyTests {
         #expect(FloatBrowserModel.fileReadRoot(for: atRoot, home: home) == atRoot)
     }
 
+    @Test func agentsOpenOnlyViewableLocalFilesOutsidePrivateFolders() {
+        let home = "/Users/tester"
+        let refused = [
+            "/Users/tester/.config/app/settings.json", "/Users/tester/.ssh/id_ed25519",
+            "/Users/tester/.claude/settings.json", "/Users/tester/proj/.env",
+            "/Users/tester/Library/Application Support/FloatTerm/claude-tokens/a.html",
+            "/Users/tester/proj/secret.token", "/Users/tester/proj/data.json", "/Users/tester/proj/README",
+            "/etc/hosts", "/private/etc/passwd.txt",
+        ]
+        for path in refused {
+            #expect(FloatBrowserModel.agentFileRefusal(URL(fileURLWithPath: path), home: home) != nil, "\(path)")
+        }
+        #expect(FloatBrowserModel.agentFileRefusal(URL(string: "file:///Users/tester/.config/x.html")!, home: home) != nil)
+        let allowed = [
+            "/Users/tester/proj/index.html", "/Users/tester/proj/report.pdf", "/Users/tester/proj/shot.PNG",
+            "/private/tmp/build/out.html", "/Volumes/SSD/work/notes.md",
+        ]
+        for path in allowed {
+            #expect(FloatBrowserModel.agentFileRefusal(URL(fileURLWithPath: path), home: home) == nil, "\(path)")
+        }
+        #expect(FloatBrowserModel.agentFileRefusal(URL(string: "https://example.com/.env")!, home: home) == nil)
+    }
+
     @Test func pagesCannotNavigateToOtherLocalFiles() {
         let loaded = URL(fileURLWithPath: "/Users/tester/proj/index.html")
         #expect(FloatBrowserModel.isAllowedFileNavigation(loaded, explicit: loaded))

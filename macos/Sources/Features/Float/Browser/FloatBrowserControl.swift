@@ -104,6 +104,12 @@ enum FloatBrowserControl {
 
         switch tool {
         case "browser_open", "browser_navigate":
+            // A local file outside page/document/media types, or in a hidden, Library or system
+            // folder, never opens for an agent: its text would reach the snapshot or a download.
+            if let target = (args["url"] as? String).flatMap(FloatBrowserModel.resolve),
+               let refusal = FloatBrowserModel.agentFileRefusal(target) {
+                return completion(.failure(.init(message: refusal)))
+            }
             // Opened by Claude: closes by itself after the turn ends and an idle window
             // with no browser calls, unless keep=true or the user takes it over.
             let model = store.ensure(for: paneID, owner: .claude)

@@ -171,6 +171,36 @@ final class FloatBrowserModel: NSObject, ObservableObject {
         return parent
     }
 
+    /// File types an agent may open as a local page: pages, documents and media to look at.
+    /// Anything else (.env, .token, .json, extensionless, ...) would either print in a snapshot or
+    /// download silently into the agent's upload folder.
+    static let agentFileExtensions: Set<String> = [
+        "html", "htm", "xhtml", "svg", "pdf", "png", "jpg", "jpeg", "gif", "webp",
+        "mp4", "mov", "webm", "txt", "md", "log", "csv",
+    ]
+
+    /// nil when an agent (MCP tool) may load `url`; otherwise the reason. Web URLs always pass.
+    /// A local file is refused when, after symlinks, it sits in a hidden folder (~/.config, ~/.ssh,
+    /// ~/.claude*, ...), in ~/Library (Floaterm's own tokens and data live there), under system
+    /// folders, or is not a page/document/media type.
+    static func agentFileRefusal(_ url: URL, home: String = NSHomeDirectory()) -> String? {
+        guard url.isFileURL else { return nil }
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let homePath = URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path
+        let refusal = "이 로컬 파일은 브라우저로 못 열어 (숨김·설정·Library 폴더나 문서가 아닌 파일). 웹 주소나 프로젝트 안 html·pdf·이미지만 열 수 있어"
+        if path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) { return refusal }
+        if path == homePath + "/Library" || path.hasPrefix(homePath + "/Library/") { return refusal }
+        for root in ["/etc", "/private", "/var", "/System", "/Library", "/usr", "/bin", "/sbin", "/dev"]
+        where path == root || path.hasPrefix(root + "/") {
+            // The scratch folders under /private/tmp and /private/var/folders hold build and
+            // test output an agent may want to view (symlink resolution may drop "/private").
+            if ["/private/tmp/", "/private/var/folders/", "/var/folders/"].contains(where: path.hasPrefix) { break }
+            return refusal
+        }
+        guard agentFileExtensions.contains(url.pathExtension.lowercased()) else { return refusal }
+        return nil
+    }
+
     /// file:// navigations are allowed only for the file the user or MCP tool
     /// loaded. A page cannot navigate its pane to other local files.
     static func isAllowedFileNavigation(_ url: URL, explicit: URL?) -> Bool {
