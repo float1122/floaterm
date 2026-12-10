@@ -477,6 +477,15 @@ enum FloatTodoRules {
         }
     }
 
+    /// Sets the title. Recorded as a change only when it differs, without the old or new text (a fix may remove
+    /// personal details that must not stay anywhere).
+    static func setTitle(_ todo: FloatTodo, to title: String, by: FloatTodoActor, now: Date) -> FloatTodo {
+        guard todo.title != title else { return todo }
+        var next = todo
+        next.title = title
+        return recorded(next, field: "title", from: nil, to: nil, by: by, now: now)
+    }
+
     /// Sets the detail text. Recorded as a change only when it differs.
     static func setDetail(_ todo: FloatTodo, to detail: String, by: FloatTodoActor, now: Date) -> FloatTodo {
         guard todo.detail != detail else { return todo }

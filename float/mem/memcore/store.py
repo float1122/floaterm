@@ -199,7 +199,7 @@ def scope_tags(conn, scope: str) -> List[str]:
 def add(conn, *, scope: str, source: str, text: str, kind: Optional[str] = None, ts: Optional[str] = None,
         project: Optional[str] = None, title: Optional[str] = None, from_role: Optional[str] = None,
         to_role: Optional[str] = None, tagger: Optional[Callable[[str], str]] = None,
-        supersedes: Optional[int] = None, replace_source: bool = False,
+        supersedes: Optional[int] = None, replace_source: bool = False, purge_previous: bool = False,
         base_tags: Optional[List[str]] = None, owner_words: Optional[List[str]] = None) -> AddResult:
     """Insert one memory (redacted). Idempotent on (source, text).
 
@@ -208,6 +208,10 @@ def add(conn, *, scope: str, source: str, text: str, kind: Optional[str] = None,
 
     replace_source=True: if the same source already has a different live text (an edited
     file), the new row supersedes the old one.
+
+    purge_previous=True (with replace_source): after that, the source's superseded rows in this
+    scope are deleted for good (the FTS entries go with them through mem_ad, links too), so an
+    edited text is kept nowhere. Off by default: other sources keep their history.
     """
     clean = redact(text or "").strip()
     if not clean:
@@ -223,6 +227,8 @@ def add(conn, *, scope: str, source: str, text: str, kind: Optional[str] = None,
                 conn.execute("UPDATE memories SET superseded_by=? WHERE source=? AND scope=? AND id<>? "
                              "AND superseded_by IS NULL", (row["id"], source, scope, row["id"]))
             conn.commit()
+        if replace_source and purge_previous and row["scope"] == scope:
+            _purge_superseded(conn, source, scope, keep=row["id"])
         return AddResult(row["id"], False)
     k = classify(clean, kind)
     if base_tags is None and tagger:
@@ -255,7 +261,20 @@ def add(conn, *, scope: str, source: str, text: str, kind: Optional[str] = None,
         old = supersedes
     _auto_link(conn, new_id, clean, source, scope)
     conn.commit()
+    if replace_source and purge_previous:
+        _purge_superseded(conn, source, scope, keep=new_id)
     return AddResult(new_id, True, old)
+
+
+def _purge_superseded(conn, source: str, scope: str, keep: int) -> int:
+    """Delete the source's superseded rows in one scope (mem_ad drops their FTS entries) and their links."""
+    ids = [r[0] for r in conn.execute("SELECT id FROM memories WHERE source=? AND scope=? AND id<>? "
+                                      "AND superseded_by IS NOT NULL", (source, scope, keep))]
+    for mid in ids:
+        conn.execute("DELETE FROM links WHERE src=? OR dst=?", (mid, mid))
+        conn.execute("DELETE FROM memories WHERE id=? AND scope=?", (mid, scope))
+    conn.commit()
+    return len(ids)
 
 
 _TG_REF = re.compile(r"\btg\s?(\d{3,6})\b", re.I)

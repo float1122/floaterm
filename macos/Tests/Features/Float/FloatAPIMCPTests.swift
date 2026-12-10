@@ -532,14 +532,17 @@ final class FloatAPIMCPTests: XCTestCase {
         // A Settings app still adds its own source after the tag.
         XCTAssertEqual(FloatTodoTools.Caller.app(id: "0a1b2c3d", name: "Local").source("x"), "app:Local · x")
         // Over the limits: refused, nothing stored.
-        for args: [String: Any] in [["title": String(repeating: "a", count: 201)],
-                                    ["title": "ok", "detail": String(repeating: "b", count: 2001)],
+        for args: [String: Any] in [["title": "ok", "detail": String(repeating: "b", count: 2001)],
                                     ["title": "ok", "detail": String(repeating: "b", count: 1990)],
                                     ["title": "ok", "assigneeSessionID": "role:ad"]] {
             if case .success = FloatTodoTools.add(args, store: store, live: [], now: Date(), recorder: { _, _, _, _ in },
                                                   caller: internet) { XCTFail("\(args.keys.sorted())") }
         }
         XCTAssertEqual(store.todos.count, 1)
+        // A long title is cut, not refused (assistants send one now and then).
+        _ = try FloatTodoTools.add(["title": String(repeating: "a", count: 201)], store: store, live: [], now: Date(),
+                                   recorder: { _, _, _, _ in }, caller: internet).get()
+        XCTAssertEqual(store.todos.first?.title.count, FloatTodoRules.maxTitle)
     }
 
     /// Review MED-1: one grapheme holding many scalars is refused by its UTF-8 size; newlines fold (LOW-2).
@@ -549,8 +552,8 @@ final class FloatAPIMCPTests: XCTestCase {
         let bomb = "a" + String(repeating: "\u{0301}", count: 300_000)
         XCTAssertEqual(bomb.count, 1)
         let limiter = FloatTodoAppWriteLimiter()
-        for args: [String: Any] in [["title": bomb], ["title": "ok", "detail": bomb],
-                                    ["title": String(repeating: "가", count: 201)]] {
+        // A title that is one grapheme of many scalars cuts down to nothing: refused.
+        for args: [String: Any] in [["title": bomb], ["title": "ok", "detail": bomb]] {
             if case .success = FloatTodoTools.add(args, store: store, live: [], now: Date(), recorder: { _, _, _, _ in },
                                                   caller: app, writeLimiter: limiter) { XCTFail("accepted a long text") }
         }
@@ -567,6 +570,10 @@ final class FloatAPIMCPTests: XCTestCase {
                                                  store: store, live: [], now: Date(), caller: app) {
             XCTFail("accepted a long note")
         }
+        // 201 Korean characters: cut to 200 (600 bytes).
+        _ = try FloatTodoTools.add(["title": String(repeating: "가", count: 201)], store: store, live: [], now: Date(),
+                                   recorder: { _, _, _, _ in }, caller: app, writeLimiter: limiter).get()
+        XCTAssertEqual(store.todos.first?.title, String(repeating: "가", count: 200))
         // The controller is unchanged: a multi-line title stays as is.
         _ = try FloatTodoTools.add(["title": "x\ny"], store: store, live: [], now: Date(), recorder: { _, _, _, _ in }).get()
         XCTAssertTrue(store.todos.contains { $0.title == "x\ny" })

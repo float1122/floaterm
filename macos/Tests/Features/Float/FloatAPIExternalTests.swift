@@ -418,4 +418,135 @@ final class FloatAPIExternalTests: XCTestCase {
         XCTAssertEqual(again.todo(id: answer.id)?.replyTo, mine.id)
         XCTAssertEqual(FloatTodoTools.row(answer, live: [])["replyTo"] as? String, mine.id)
     }
+
+    // MARK: Input tidying and fixing a to-do's text
+
+    private func reply(_ result: Result<String, FloatBrowserControl.ControlError>) throws -> [String: Any] {
+        try XCTUnwrap((try JSONSerialization.jsonObject(with: Data(try result.get().utf8))) as? [String: Any])
+    }
+
+    func testInternetAppsEmptyTitleComesFromTheDetailAndALongOneIsCut() throws {
+        let store = FloatTodoStore(file: root().appendingPathComponent("todos.json"))
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let app = FloatTodoTools.Caller.app(id: "0a1b2c3d", name: "helper", internet: true, ownTodosOnly: true)
+        let add = { (args: [String: Any]) in
+            FloatTodoTools.add(args, store: store, live: [], now: now, recorder: { _, _, _, _ in }, caller: app,
+                               writeLimiter: FloatTodoAppWriteLimiter())
+        }
+
+        let filled = try reply(add(["title": "  ", "detail": "\n## 1. **Book** the [room](https://example.com/x) `today`\nsecond line"]))
+        XCTAssertEqual(filled["warning"] as? String, "title 비어서 detail 첫 줄로 채움")
+        XCTAssertEqual(store.todos.first?.title, "Book the room today")
+        let long = String(repeating: "가", count: 120)
+        _ = try add(["detail": long])
+        XCTAssertEqual(store.todos.first?.title.count, FloatTodoInput.derivedTitleLimit)
+
+        let cut = try reply(add(["title": String(repeating: "나", count: 250)]))
+        XCTAssertEqual(cut["warning"] as? String, "title 이 길어서 200자 안으로 잘라 받음")
+        XCTAssertEqual(store.todos.first?.title.count, FloatTodoRules.maxTitle)
+
+        // Nothing to take a title from: still refused, and the controller's empty title is refused as before.
+        if case .success = add(["title": "", "detail": "  \n---\n"]) { XCTFail("no title and no text in the detail") }
+        if case .success = FloatTodoTools.add(["title": "", "detail": "x"], store: store, live: [], now: now,
+                                              recorder: { _, _, _, _ in }) { XCTFail("controller's empty title") }
+        if case .success = FloatTodoTools.add(["title": String(repeating: "x", count: 201)], store: store, live: [], now: now,
+                                              recorder: { _, _, _, _ in }) { XCTFail("controller's long title") }
+    }
+
+    func testControllerFixesTitleAndDetailAndTheOldTextStaysNowhere() throws {
+        let file = root().appendingPathComponent("todos.json")
+        let store = FloatTodoStore(file: file)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let app = FloatTodoTools.Caller.app(id: "0a1b2c3d", name: "helper", internet: true, ownTodosOnly: true)
+        let oldTitle = "call Fakename Person"
+        let oldDetail = "number 000-0000-0000 (fake)"
+        _ = try FloatTodoTools.add(["title": oldTitle, "detail": oldDetail], store: store, live: [], now: now,
+                                   recorder: { _, _, _, _ in }, caller: app, writeLimiter: FloatTodoAppWriteLimiter()).get()
+        let id = try XCTUnwrap(store.todos.first?.id)
+
+        // An app may not fix text, not even its own to-do's.
+        if case .success = FloatTodoTools.update(["id": id, "title": "x"], store: store, live: [], now: now, caller: app) {
+            XCTFail("an app fixed a title")
+        }
+        if case .success = FloatTodoTools.update(["id": id, "detail": "x"], store: store, live: [],
+                                                 now: now, caller: .app(id: "0a1b2c3d", name: "helper")) {
+            XCTFail("a local app fixed a detail")
+        }
+        if case .success = FloatTodoTools.update(["id": id, "title": " "], store: store, live: [], now: now) {
+            XCTFail("empty title")
+        }
+
+        let fixed = try reply(FloatTodoTools.update(["id": id, "title": "call a contact", "detail": "number removed"],
+                                                    store: store, live: [], now: now.addingTimeInterval(5)))
+        XCTAssertEqual((fixed["todo"] as? [String: Any])?["detail"] as? String, "number removed")
+        let todo = try XCTUnwrap(store.todo(id: id))
+        XCTAssertEqual(todo.title, "call a contact")
+        XCTAssertEqual(todo.detail, "number removed")
+        let changes = todo.history.filter { $0.field == "title" || $0.field == "detail" }
+        XCTAssertEqual(changes.count, 2)
+        XCTAssertTrue(changes.allSatisfy { $0.from == nil && $0.to == nil })
+
+        // Neither the saved list nor a reloaded one holds the old text anywhere.
+        let saved = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        for old in ["Fakename", "000-0000-0000"] {
+            XCTAssertFalse(saved.contains(old), old)
+            XCTAssertFalse(String(decoding: try JSONEncoder().encode(FloatTodoStore(file: file).todos), as: UTF8.self).contains(old), old)
+        }
+        // The event for the change carries no text.
+        var fields: [String: Any] = [:]
+        let before = try XCTUnwrap(store.todo(id: id))
+        var after = FloatTodoRules.setTitle(before, to: "another title", by: .controller, now: now)
+        after = FloatTodoRules.setDetail(after, to: "another detail", by: .controller, now: now)
+        FloatTodoTools.recordEvents(old: before, new: after, by: .controller, live: [], now: now) { _, _, f, _ in fields = f }
+        XCTAssertFalse(fields.values.contains { ($0 as? String).map { $0.contains("call a contact") || $0.contains("number removed") } ?? false })
+    }
+
+    func testInternetAppsTimeZoneNamesAndOffsetsBecomeKST() throws {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        // A time with its zone moves to KST.
+        XCTAssertEqual(FloatTodoInput.kst("call 15:00 UTC+5:30", now: now), "call 18:30 KST")
+        XCTAssertEqual(FloatTodoInput.kst("call 23:30 GMT+05:30", now: now), "call 03:00 KST (+1일)")
+        XCTAssertEqual(FloatTodoInput.kst("call 08:00 (UTC+11)", now: now), "call 06:00 KST")
+        XCTAssertEqual(FloatTodoInput.kst("call 03:15 UTC−5", now: now), "call 17:15 KST")
+        XCTAssertEqual(FloatTodoInput.kst("call 07:00 UTC+14", now: now), "call 02:00 KST")
+        XCTAssertEqual(FloatTodoInput.kst("call 01:00 UTC+12", now: now), "call 22:00 KST (-1일)")
+        // An IANA name the system knows: its offset (Etc/GMT-5 is UTC+5).
+        XCTAssertEqual(FloatTodoInput.kst("call 15:00 Etc/GMT-5", now: now), "call 19:00 KST")
+        // An ISO time with an offset: the same instant in KST.
+        XCTAssertEqual(FloatTodoInput.kst("due 2026-12-10T15:00+05:30", now: now), "due 2026-12-10T18:30 KST")
+        XCTAssertEqual(FloatTodoInput.kst("due 2030-12-31T23:04:05-01:00", now: now), "due 2031-01-01T09:04:05 KST")
+        // A range with a zone after it: both ends move.
+        XCTAssertEqual(FloatTodoInput.kst("meet 10:00-11:30 UTC+11", now: now), "meet 08:00-09:30 KST")
+        XCTAssertEqual(FloatTodoInput.kst("meet 22:00-23:30 UTC+5", now: now), "meet 02:00-03:30 KST (+1일)")
+        XCTAssertEqual(FloatTodoInput.kst("meet 19:30-21:00 UTC+5", now: now), "meet 23:30-01:00 KST (+1일)")
+        // A known zone with no time before it: the word only.
+        XCTAssertEqual(FloatTodoInput.kst("in Etc/GMT+5 and UTC −9:30", now: now), "in KST and KST")
+        XCTAssertEqual(FloatTodoInput.kst("based in GMT-3", now: now), "based in KST")
+        // An unknown zone or an offset out of range: time and word stay as written.
+        for text in ["15:00 UTC+15", "15:00 America/Nowhere", "UTC+99", "based in Asia/Faketown",
+                     "meet 15:00 Pacific/Nowhere_Town"] {
+            XCTAssertEqual(FloatTodoInput.kst(text, now: now), text)
+        }
+        // A date, a space and a time range is not an ISO offset.
+        for text in ["2026-12-10 10:00-12:00 회의", "2026-12-10 10:00-11:30 회의"] {
+            XCTAssertEqual(FloatTodoInput.kst(text, now: now), text)
+        }
+        // Digits glued to a letter, a dot or a colon are not a time.
+        XCTAssertEqual(FloatTodoInput.kst("v2:10 UTC+11", now: now), "v2:10 KST")
+        // Not time zones: ranges, plain words, paths.
+        for text in ["10:00-11:30", "and/or", "Europe trip", "docs/Asia.md", "UTC", "2030-01-02 10:00"] {
+            XCTAssertEqual(FloatTodoInput.kst(text), text)
+        }
+
+        let store = FloatTodoStore(file: root().appendingPathComponent("todos.json"))
+        let app = FloatTodoTools.Caller.app(id: "0a1b2c3d", name: "helper", internet: true, ownTodosOnly: true)
+        _ = try FloatTodoTools.add(["title": "call at 09:00 Asia/Faketown", "detail": "starts UTC-03:00"], store: store, live: [], now: now,
+                                   recorder: { _, _, _, _ in }, caller: app, writeLimiter: FloatTodoAppWriteLimiter()).get()
+        let todo = try XCTUnwrap(store.todos.first)
+        XCTAssertEqual(todo.title, "call at 09:00 Asia/Faketown")
+        XCTAssertTrue(todo.detail.hasSuffix("starts KST"))
+        // The controller's own text is left as written.
+        _ = try FloatTodoTools.add(["title": "log in UTC+11"], store: store, live: [], now: now, recorder: { _, _, _, _ in }).get()
+        XCTAssertEqual(store.todos.first?.title, "log in UTC+11")
+    }
 }

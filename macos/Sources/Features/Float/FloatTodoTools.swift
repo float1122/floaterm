@@ -277,11 +277,31 @@ enum FloatTodoTools {
     }
 
     static func add(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, mobileClientID: String? = nil, recorder: Recorder = FloatTodoTools.recordEvent, receipt: ((FloatTodo) -> Data?)? = nil, caller: Caller = .controller, writeLimiter: FloatTodoAppWriteLimiter = .shared) -> Result<String, FloatBrowserControl.ControlError> {
-        guard let raw = FloatTodoRules.validTitle(args["title"] as? String ?? "") else {
+        var titleArg = args["title"] as? String ?? ""
+        var detailArg = args["detail"] as? String ?? ""
+        // An internet app's text is tidied first: an assistant sends an empty title on its first try, or a long
+        // one, and writes time zones its own way (owner shows times in KST only).
+        var notices: [String] = []
+        if caller.internet {
+            titleArg = FloatTodoInput.kst(titleArg, now: now)
+            detailArg = FloatTodoInput.kst(detailArg, now: now)
+            let trimmed = titleArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty, let derived = FloatTodoInput.titleFromDetail(detailArg) {
+                titleArg = derived
+                notices.append("title 비어서 detail 첫 줄로 채움")
+            } else {
+                let cut = FloatTodoInput.cut(Caller.oneLine(trimmed), chars: FloatTodoRules.maxTitle, bytes: Caller.appTitleBytes)
+                if cut.count < trimmed.count {
+                    titleArg = cut
+                    notices.append("title 이 길어서 \(FloatTodoRules.maxTitle)자 안으로 잘라 받음")
+                }
+            }
+        }
+        guard let raw = FloatTodoRules.validTitle(titleArg) else {
             return refuse("title 이 비었거나 \(FloatTodoRules.maxTitle)자를 넘어")
         }
         let title = caller.by == .app ? Caller.oneLine(raw) : raw
-        guard let given = FloatTodoRules.validText(args["detail"] as? String ?? "", limit: FloatTodoRules.maxDetail),
+        guard let given = FloatTodoRules.validText(detailArg, limit: FloatTodoRules.maxDetail),
               let detail = caller.wrapped(given, limit: FloatTodoRules.maxDetail) else {
             return refuse("detail 이 \(FloatTodoRules.maxDetail)자를 넘어")
         }
@@ -337,7 +357,9 @@ enum FloatTodoTools {
         } else {
             recordEvents(old: nil, new: todo, by: caller.by, appID: caller.appID, live: live, now: now, recorder: recorder)
         }
-        return .success(json(["ok": true, "todo": callerRow(todo, live: live, caller: caller)]))
+        var body: [String: Any] = ["ok": true, "todo": callerRow(todo, live: live, caller: caller)]
+        if !notices.isEmpty { body["warning"] = notices.joined(separator: " · ") }
+        return .success(json(body))
     }
 
     static func update(_ args: [String: Any], store: FloatTodoStore, live: [FloatLiveSession], now: Date, caller: Caller = .controller) -> Result<String, FloatBrowserControl.ControlError> {
@@ -346,6 +368,27 @@ enum FloatTodoTools {
         }
         if let refusal = caller.ownershipRefusal(current) { return refuse(refusal) }
         var next = current
+        // Fixing the text is the controller's alone (to take out personal details an app wrote). The old text
+        // goes nowhere: the history entry has no values, the event has no text, and the phone's saved reply
+        // (which holds the first title) is dropped, so a retried phone add reads the row as it is now.
+        let newTitle = args["title"] as? String
+        let newDetail = args["detail"] as? String
+        if newTitle != nil || newDetail != nil {
+            guard caller.by == .controller else { return refuse("title·detail 고치기는 컨트롤러만 할 수 있어") }
+            if let newTitle {
+                guard let title = FloatTodoRules.validTitle(newTitle) else {
+                    return refuse("title 이 비었거나 \(FloatTodoRules.maxTitle)자를 넘어")
+                }
+                next = FloatTodoRules.setTitle(next, to: title, by: caller.by, now: now)
+            }
+            if let newDetail {
+                guard let detail = FloatTodoRules.validText(newDetail, limit: FloatTodoRules.maxDetail) else {
+                    return refuse("detail 이 \(FloatTodoRules.maxDetail)자를 넘어")
+                }
+                next = FloatTodoRules.setDetail(next, to: detail, by: caller.by, now: now)
+            }
+            if next.title != current.title || next.detail != current.detail { next.mobileReceipt = nil }
+        }
         if let raw = args["status"] as? String, !raw.isEmpty {
             guard let status = FloatTodoStatus(rawValue: raw) else { return refuse("status 는 todo, assigned, in_progress, blocked, done 중 하나야") }
             next = FloatTodoRules.setStatus(next, to: status, by: caller.by, now: now)
@@ -357,7 +400,7 @@ enum FloatTodoTools {
             next = FloatTodoRules.setAssignee(next, to: value, by: caller.by, now: now)
         case .invalid: return refuse("assigneeSessionID 를 찾을 수 없어 (panes_list 의 sessionID, \"controller\", 또는 \"owner\")")
         }
-        if let raw = args["note"] as? String {
+        if let raw = (args["note"] as? String).map({ caller.internet ? FloatTodoInput.kst($0, now: now) : $0 }) {
             guard let given = FloatTodoRules.validText(raw, limit: FloatTodoRules.maxNote),
                   caller.fits(given, bytes: Caller.appNoteBytes),
                   let note = caller.wrapped(given, limit: FloatTodoRules.maxNote) else {

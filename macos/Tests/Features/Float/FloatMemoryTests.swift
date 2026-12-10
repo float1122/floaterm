@@ -91,6 +91,16 @@ private func table() throws -> FloatMemoryRoleTable {
         let other = FloatMemoryText.todoLine(byController, assignee: "컨트롤러")
         #expect(other["from"] as? String == "controller")
         #expect(other["channel"] == nil)
+        // Only a rewritten title or detail asks mem to delete the old rows.
+        #expect(other["purge_previous"] == nil)
+        let edited = FloatMemoryText.todoLine(byController, assignee: "컨트롤러", textEdited: true)
+        #expect(edited["purge_previous"] as? Bool == true)
+        var renamed = byController
+        renamed.title = "y"
+        var moved = byController
+        moved.status = .done
+        #expect(FloatMemoryText.todoText(renamed) != FloatMemoryText.todoText(byController))
+        #expect(FloatMemoryText.todoText(moved) == FloatMemoryText.todoText(byController))
     }
 
     @Test func todoSignatureChangesOnlyWithContent() {

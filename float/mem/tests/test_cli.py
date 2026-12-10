@@ -105,6 +105,30 @@ def test_add_many_batch_with_owner_todo_and_retire(tmp_path, capsys, monkeypatch
     assert out[2] == {"retired_source": "todo:a"} and out[3] == {"error": "KeyError"}
 
 
+def test_add_many_purge_previous_deletes_old_todo_text(tmp_path, capsys, monkeypatch):
+    import io
+    from memcore import store
+    db = str(tmp_path / "m.db")
+
+    def feed(text, purge):
+        line = {"scope": "controller", "source": "todo:z", "text": text, "kind": "todo", "replace_source": True}
+        if purge:
+            line["purge_previous"] = True
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(line, ensure_ascii=False)))
+        run(capsys, "--db", db, "--no-tag", "add-many")
+
+    feed("할 일: Zorbfake 확인", False)
+    feed("할 일: 확인 — 상태: done", False)
+    c = store.connect(db)
+    assert c.execute("SELECT count(*) FROM memories WHERE source='todo:z'").fetchone()[0] == 2
+    c.close()
+    feed("할 일: 다른 제목", True)
+    c = store.connect(db)
+    assert [r[0] for r in c.execute("SELECT text FROM memories WHERE source='todo:z'")] == ["할 일: 다른 제목"]
+    assert list(c.execute("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", ('"Zorbfake"',))) == []
+    c.close()
+
+
 def test_config_command_sets_owner_values(tmp_path, capsys, monkeypatch):
     monkeypatch.setenv("MEM_CONFIG", str(tmp_path / "c.json"))
     db = str(tmp_path / "m.db")

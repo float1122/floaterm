@@ -125,7 +125,7 @@ Limits:
 | Scope | Tools |
 |---|---|
 | `read` | panes_list, events_since, presets_list, todo_list, todo_done_list, lists_all, list_get, schedule_list, hosts_list, peers_list, practice_summary, avatar_list, avatar_get, rpg_sheet, rpg_quests |
-| `todo:write` | todo_add, todo_update, todo_restore (an app changes, deletes and restores only the to-dos it made) |
+| `todo:write` | todo_add, todo_update, todo_restore (an app changes, deletes and restores only the to-dos it made; fixing a title or detail with todo_update is the controller's alone, and the old text is kept nowhere: no history value, no event text, and the memory's old rows for that to-do are deleted with their search entries. Not covered yet: a notice of an owner edit still waiting in the delivery queue keeps the old title until it is delivered, text already sent into a pane stays there, and a deleted to-do must be restored before its text can be fixed) |
 | `todo:delete` ⚠︎ | todo_delete |
 | `chat` | chat_send |
 | `pane:input` ⚠︎ | pane_send_text, pane_answer_prompt |
@@ -243,8 +243,21 @@ non-dangerous scopes only:
   outside the list are neither listed nor callable (not found). It never gets the event stream
   (`GET /v1/events` → 404).
 - `todo_add` is its one write, and only with the `todo:write` scope (an app with `read` alone never sees
-  it). Title ≤200 characters and 600 UTF-8 bytes, detail ≤2000 characters and 6000 bytes (longer is
-  refused); newlines and control characters in the title become spaces; at most 10 a minute and 200 a day
+  it). Title ≤200 characters and 600 UTF-8 bytes, detail ≤2000 characters and 6000 bytes (a longer detail is
+  refused); newlines and control characters in the title become spaces. Its text is tidied first:
+  - an empty title is taken from the detail's first line with text (markdown marks removed, ≤80 characters);
+  - a longer title is cut to fit;
+  - times in another zone are rewritten in KST: an ISO time with an offset (date and time joined by `T`)
+    becomes the same instant in KST (`2026-12-10T15:00+05:30` → `2026-12-10T18:30 KST`; `2026-12-10 10:00-12:00`
+    with a space is left alone); `HH:MM` or a range `HH:MM-HH:MM` right before `UTC±N`, `GMT±HH:MM` or an IANA
+    name (its offset now, daylight saving included) moves to KST, both ends of a range, with `(+1일)`/`(-1일)`
+    when the day changes (`23:30 GMT+05:30` → `03:00 KST (+1일)`, `10:00-11:30 UTC+11` → `08:00-09:30 KST`);
+    digits right after a letter, `.` or `:` are not a time (`v2:10`); a known zone with no time before it becomes
+    the word `KST`; an IANA name the system does not know or an offset outside UTC−12…UTC+14 stays as written,
+    time and word alike;
+  - the reply's `warning` says when the title was filled or cut.
+
+  At most 10 a minute and 200 a day
   per app, and at most 100 open to-dos made by the app (past either, refused); the source is always
   `app:<app name>`, whatever it sends; the detail is stored marked as untrusted; the assignee can only be
   the controller or the owner. The reply holds only the new to-do's `id` and `title`.

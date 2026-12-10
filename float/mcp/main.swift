@@ -362,14 +362,16 @@ let tools: [[String: Any]] = [
         "detail": ["type": "string", "description": "Details (≤2000 chars)"],
         "replyTo": ["type": "string", "description": "Outside assistants only: id of the to-do handed to you that this one answers"],
         "source": ["type": "string", "description": "Source (例: Telegram message number)"],
-        "title": ["type": "string", "description": "Title (≤200 chars)"],
+        "title": ["type": "string", "description": "Title (≤200 chars). Internet apps: an empty title is taken from the detail's first line, a longer one is cut (the reply's warning says so)"],
      ], required: ["title"])],
-    ["name": "todo_update", "description": "[controller only] Change a to-do's status·assignee·memo. status: todo|assigned|in_progress|blocked|done. assigneeSessionID: session ID, \"controller\", \"owner\"(the 오너 directly), or empty string (to controller). 完 → status done. note = one-line progress memo (commit SHA etc.).",
+    ["name": "todo_update", "description": "[controller only] Change a to-do's status·assignee·memo, or fix its title·detail. status: todo|assigned|in_progress|blocked|done. assigneeSessionID: session ID, \"controller\", \"owner\"(the 오너 directly), or empty string (to controller). 完 → status done. note = one-line progress memo (commit SHA etc.). title·detail: controller only (例: take out personal details an app wrote); the old text is kept nowhere: no history value, no event text, and the memory's old rows with their search entries are deleted. Not covered: an owner-edit notice still queued, text already sent into a pane, and a deleted to-do (restore it first).",
      "inputSchema": schema([
         "assigneeSessionID": ["type": "string", "description": "Session ID, \"controller\", \"owner\", or \"\" (controller)"],
+        "detail": ["type": "string", "description": "Controller only: new details (≤2000 chars); the old text is not kept"],
         "id": ["type": "string", "description": "to-do id (todo_list)"],
         "note": ["type": "string", "description": "One-line progress memo (≤500 chars)"],
         "status": ["type": "string", "description": "todo | assigned | in_progress | blocked | done"],
+        "title": ["type": "string", "description": "Controller only: new title (≤200 chars); the old text is not kept"],
      ], required: ["id"])],
     ["name": "todo_delete", "description": "[controller only] Delete a to-do. It leaves the list but stays in the log, so todo_restore can bring it back. Only when the 오너 says to delete.",
      "inputSchema": schema([

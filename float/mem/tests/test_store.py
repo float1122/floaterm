@@ -72,6 +72,37 @@ def test_replace_source_supersedes_previous_version():
     assert c.execute("SELECT superseded_by FROM memories WHERE id=?", (a,)).fetchone()[0] == b.id
 
 
+def test_purge_previous_deletes_old_rows_and_their_search_entries(tmp_path):
+    c = store.connect(str(tmp_path / "scratch.db"))
+    src = "todo:fake1"
+    a = store.add(c, scope="controller", source=src, text="할 일: Zorbfake 에게 전화",
+                  replace_source=True).id
+    b = store.add(c, scope="controller", source=src, text="할 일: Zorbfake 에게 전화 — 상태: done",
+                  replace_source=True).id
+    other = store.add(c, scope="controller", source="todo:fake2", text="할 일: Fakename 메모", replace_source=True).id
+    store.add(c, scope="controller", source="todo:fake2", text="할 일: 메모 v2", replace_source=True)
+    c.execute("INSERT INTO links(src, dst, rel, created_at) VALUES (?,?,'follows','x')", (b, a))
+    before = {x[0] for x in c.execute("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", ('"Zorbfake"',))}
+    assert before == {a, b}
+    r = store.add(c, scope="controller", source=src, text="할 일: 고객에게 전화", replace_source=True,
+                  purge_previous=True)
+    assert r.created
+    rows = c.execute("SELECT id FROM memories WHERE source=?", (src,)).fetchall()
+    assert [x[0] for x in rows] == [r.id]
+    fts = [x[0] for x in c.execute("SELECT rowid FROM memories_fts WHERE memories_fts MATCH ?", ('"Zorbfake"',))]
+    assert fts == []
+    assert c.execute("SELECT count(*) FROM links WHERE src IN (?,?) OR dst IN (?,?)", (a, b, a, b)).fetchone()[0] == 0
+    # another source keeps its history; off by default
+    assert c.execute("SELECT superseded_by FROM memories WHERE id=?", (other,)).fetchone()[0] is not None
+    # going back to an older text (now a fresh row) purges too
+    back = store.add(c, scope="controller", source=src, text="할 일: 고객에게 전화 v2", replace_source=True,
+                     purge_previous=True)
+    again = store.add(c, scope="controller", source=src, text="할 일: 고객에게 전화 v2", replace_source=True,
+                      purge_previous=True)
+    assert again.id == back.id
+    assert [x[0] for x in c.execute("SELECT id FROM memories WHERE source=?", (src,))] == [back.id]
+
+
 def test_role_filters():
     c = db()
     store.add(c, scope="controller", source="peer", text="[앱A → 컨트롤러] 배포 완료", from_role="appa", to_role="controller")

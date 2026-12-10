@@ -108,7 +108,7 @@ def _tagger(args):
 
 
 def _add_one(conn, roles, caller, tagger, *, text, scope, source, kind=None, project=None, from_role=None,
-             to_role=None, channel=None, supersedes=None, replace_source=False):
+             to_role=None, channel=None, supersedes=None, replace_source=False, purge_previous=False):
     if store.is_reserved_source(source):
         raise ValueError("source %r is reserved for dream" % source.split(":")[0])
     if store.is_ingest_source(source) and not _owner_allowed(caller, channel):
@@ -128,7 +128,8 @@ def _add_one(conn, roles, caller, tagger, *, text, scope, source, kind=None, pro
     if scope_key == "owner" and not _owner_allowed(caller, channel):
         scope_key = caller or sender or "peer"
     kw = dict(scope=scope_key, source=source, text=text, kind=kind, project=_role(roles, project),
-              from_role=sender, to_role=to_key, supersedes=supersedes, replace_source=replace_source)
+              from_role=sender, to_role=to_key, supersedes=supersedes, replace_source=replace_source,
+              purge_previous=purge_previous and caller is None)  # deleting is FloatTerm's own call only
     try:
         res = store.add(conn, tagger=tagger, **kw)
     except TaggerUnavailable as exc:
@@ -150,7 +151,8 @@ def cmd_add(args, conn, roles):
 
 
 def cmd_add_many(args, conn, roles):
-    """JSON lines on stdin: {scope, source, text, kind?, from?, to?, channel?, replace_source?, retire_source?}."""
+    """JSON lines on stdin: {scope, source, text, kind?, from?, to?, channel?, replace_source?, purge_previous?,
+    retire_source?}. purge_previous deletes the source's superseded rows (an edited to-do keeps no old text)."""
     caller, tagger, results = caller_role(roles), _tagger(args), []
     for line in sys.stdin:
         line = line.strip()
@@ -171,7 +173,8 @@ def cmd_add_many(args, conn, roles):
             results.append(_add_one(conn, roles, caller, tagger, text=item["text"], scope=item["scope"],
                                     source=item["source"], kind=item.get("kind"), from_role=item.get("from"),
                                     to_role=item.get("to"), channel=item.get("channel"),
-                                    replace_source=bool(item.get("replace_source"))))
+                                    replace_source=bool(item.get("replace_source")),
+                                    purge_previous=item.get("purge_previous") is True))
         except (KeyError, ValueError) as exc:
             results.append({"error": type(exc).__name__})
     _out(json.dumps(results, ensure_ascii=False))

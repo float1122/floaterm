@@ -212,11 +212,14 @@ enum FloatMemoryText {
     }
 
     /// One `mem add-many` line for a to-do. Owner-created to-dos travel on the owner channel.
-    static func todoLine(_ todo: FloatTodo, assignee: String) -> [String: Any] {
+    /// textEdited: the title or detail was rewritten, so mem deletes the old rows for good
+    /// (an edited to-do keeps its old text nowhere, not even in search).
+    static func todoLine(_ todo: FloatTodo, assignee: String, textEdited: Bool = false) -> [String: Any] {
         var line: [String: Any] = [
             "scope": "controller", "source": "todo:\(todo.id)", "kind": "todo",
             "text": Self.todo(todo, assignee: assignee), "replace_source": true,
         ]
+        if textEdited { line["purge_previous"] = true }
         switch todo.createdBy {
         case .owner:
             line["from"] = "owner"
@@ -244,6 +247,11 @@ enum FloatMemoryText {
     static func todoSignature(_ todo: FloatTodo) -> String {
         [todo.title, todo.detail, todo.status.rawValue, todo.assignee?.stored ?? "", todo.ownerReply ?? ""]
             .joined(separator: "\u{1F}")
+    }
+
+    /// The part only the controller can rewrite; a change here means the old text must go.
+    static func todoText(_ todo: FloatTodo) -> String {
+        [todo.title, todo.detail].joined(separator: "\u{1F}")
     }
 
     /// How a finished turn may be fed. Only the pane's own transcript carries the owner token.
@@ -416,6 +424,7 @@ final class FloatMemory {
     private var timers: [Timer] = []
     private var todoObserver: NSObjectProtocol?
     private var todoSnapshot: [String: String] = [:]
+    private var todoTextSnapshot: [String: String] = [:]
     private var inboxStamp: Date?
     /// The inbox changed and its bundle has not been ingested after closing yet.
     private var inboxOpen = false
@@ -464,6 +473,7 @@ final class FloatMemory {
         scopes = FloatMemoryScopes.load(FloatMemoryScopes.file)
         refreshPaneRoles()
         todoSnapshot = [:]
+        todoTextSnapshot = [:]
         recordTodoChanges()
         todoObserver = NotificationCenter.default.addObserver(
             forName: FloatTodoStore.didChange, object: nil, queue: .main) { [weak self] _ in
@@ -708,20 +718,25 @@ final class FloatMemory {
         let live = FloatTodoSessions.live()
         var lines: [[String: Any]] = []
         var next: [String: String] = [:]
+        var nextText: [String: String] = [:]
         // Archived (done) ones too, so finishing a to-do still reaches memory.
         for todo in store.todos + store.archived {
             // Another Floaterm's text stays out of memory.
             guard !todo.createdBy.isUntrusted else { continue }
             let signature = FloatMemoryText.todoSignature(todo)
+            let text = FloatMemoryText.todoText(todo)
             next[todo.id] = signature
+            nextText[todo.id] = text
             guard todoSnapshot[todo.id] != signature else { continue }
+            let edited = todoTextSnapshot[todo.id].map { $0 != text } ?? false
             lines.append(FloatMemoryText.todoLine(todo, assignee: FloatMemoryText.assigneeLabel(
-                todo.assignee, live: live, controllerPaneID: FloatController.paneID)))
+                todo.assignee, live: live, controllerPaneID: FloatController.paneID), textEdited: edited))
         }
         for id in todoSnapshot.keys where next[id] == nil && store.deletedTodo(id: id) != nil {
             lines.append(["retire_source": "todo:\(id)"])
         }
         todoSnapshot = next
+        todoTextSnapshot = nextText
         addMany(lines, ownerToken: true)
     }
 
