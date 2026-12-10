@@ -166,7 +166,8 @@ enum FloatAssistantGuard {
             FloatEvents.record("assistant_guard_refused", paneID: paneID, fields: ["tool": tool, "kind": "eval", "mode": "refused"])
             then(message, nil)
         case .check:
-            let elementKey = tool == "browser_click" || tool == "browser_click_at" ? UUID().uuidString : nil
+            let clicks: Set<String> = ["browser_click", "browser_click_at", "browser_upload_file"]
+            let elementKey = clicks.contains(tool) ? UUID().uuidString : nil
             read(tool: tool, model: model, args: args, elementKey: elementKey) { read in
                 let decision = FloatAssistant.decide(role: role, read: read, config: FloatAssistantGuard.config(paneID: paneID),
                                                      approvals: &FloatAssistantTools.approvals, pane: paneID, now: Date())
@@ -194,6 +195,9 @@ enum FloatAssistantGuard {
             // No pending dialog: the tool only reports that there is none.
             return done(.label(model.pendingDialog?.shown ?? ""))
         case "browser_click_at":
+            return readPoint(webView, args["x"], args["y"], keep: elementKey, done: done)
+        case "browser_upload_file" where args["x"] != nil && args["y"] != nil:
+            // The upload's own click goes to x/y (FloatBrowserUpload.upload): read that point.
             return readPoint(webView, args["x"], args["y"], keep: elementKey, done: done)
         case "browser_drag":
             return readPoint(webView, args["from_x"], args["from_y"]) { from in

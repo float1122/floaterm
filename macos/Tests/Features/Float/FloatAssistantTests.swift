@@ -168,7 +168,8 @@ struct FloatAssistantTests {
     }
 
     @Test func guardChecksClicksDragsSelectsDialogsAndSubmits() {
-        for tool in ["browser_click", "browser_click_at", "browser_drag", "browser_select", "browser_dialog"] {
+        // browser_upload_file clicks its target (or x/y) for real, so it is checked like a click.
+        for tool in ["browser_click", "browser_click_at", "browser_drag", "browser_select", "browser_dialog", "browser_upload_file"] {
             #expect(A.guardPlan(tool: tool, role: "assistant", args: [:]) == .check, "\(tool)")
         }
         #expect(A.guardPlan(tool: "browser_dialog", role: "assistant", args: ["accept": false]) == .pass)

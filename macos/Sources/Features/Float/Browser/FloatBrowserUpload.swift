@@ -93,7 +93,9 @@ extension FloatBrowserControl {
     /// browser_upload_file: arms this pane's file chooser with one checked file for the tool's own
     /// click only (target or x/y), bound to the page origin at arm time; WebKit's open panel gets the
     /// file instead of showing a dialog. Disarmed when the click is over.
-    static func upload(model: FloatBrowserModel, args: [String: Any], completion: @escaping Completion) {
+    /// `judged`: what the assistant guard allowed (assistant panes); the click goes only to that element.
+    static func upload(model: FloatBrowserModel, args: [String: Any], judged: FloatAssistantGuard.Judged? = nil,
+                       completion: @escaping Completion) {
         guard let path = args["path"] as? String else { return completion(.failure(.init(message: "path 필요"))) }
         let hasPoint = args["x"] != nil && args["y"] != nil
         let hasTarget = ["ref", "selector", "text_match"].contains { args[$0] != nil }
@@ -123,9 +125,9 @@ extension FloatBrowserControl {
             }
         }
         if hasPoint {
-            pointerTool("browser_click_at", model: model, args: args, completion: clicked)
+            pointerTool("browser_click_at", model: model, args: args, judged: judged, completion: clicked)
         } else {
-            clickTarget(model: model, args: args, completion: clicked)
+            clickTarget(model: model, args: args, judged: judged, completion: clicked)
         }
     }
 

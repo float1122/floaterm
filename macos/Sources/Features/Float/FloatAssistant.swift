@@ -198,7 +198,8 @@ enum FloatAssistant {
     }
 
     /// Tools that act on what is under a target and so go through the guard in assistant panes.
-    static let checkedTools: Set<String> = ["browser_click", "browser_click_at", "browser_drag", "browser_select"]
+    /// browser_upload_file is one of them: its own click (target or x/y) is a real click on the page.
+    static let checkedTools: Set<String> = ["browser_click", "browser_click_at", "browser_drag", "browser_select", "browser_upload_file"]
 
     static let evalRefusal = "비서 가드: 비서 칸에서는 browser_eval 을 쓸 수 없어. browser_click / browser_type / browser_select 로 해. "
         + "/ Assistant guard: browser_eval is not available in assistant panes; use browser_click, browser_type or browser_select."

@@ -224,7 +224,7 @@ enum FloatBrowserControl {
             clickTarget(model: model, args: args, judged: judged, completion: completion)
 
         case "browser_upload_file":
-            upload(model: model, args: args, completion: completion)
+            upload(model: model, args: args, judged: judged, completion: completion)
 
         case "browser_type":
             let completion = notFoundHelp(model, completion)
