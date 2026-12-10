@@ -125,7 +125,11 @@ def _ts(entry: dict) -> float:
 
 
 _CROSS_PRESENT = re.compile(r"<cross-session-message\b")
-INJECTED_PREFIXES = ("[FloatTerm]", "[Floaterm]", "This session is being continued from a previous conversation")
+# Lines FloatTerm itself types into a pane. "[Floaterm" with no closing bracket on purpose: schedule
+# lines ("[Floaterm 예약 · id=…]"), to-do alerts ("[Floaterm 할 일 알림 · …]") and every other
+# "[Floaterm …]" header are injected too, and must never count as the owner's words.
+INJECTED_PREFIXES = ("[floaterm", "[floatterm", "꿈꾸는중... [floaterm", "/rename ",
+                     "this session is being continued from a previous conversation")
 
 
 def _is_automated(entry: dict, text: str) -> bool:
@@ -139,8 +143,9 @@ def _is_automated(entry: dict, text: str) -> bool:
     # Context-compaction summaries are written by Claude Code, not typed by the owner.
     if entry.get("isCompactSummary"):
         return True
-    # Old transcripts carry "[FloatTerm]"; new injections say "[Floaterm]". Both count.
-    return (text or "").lstrip().startswith(INJECTED_PREFIXES)
+    # Old transcripts carry "[FloatTerm]" or "[FloaTerm]"; new injections say "[Floaterm …]". All count
+    # (case-insensitive, any text after the name).
+    return (text or "").lstrip().lower().startswith(INJECTED_PREFIXES)
 
 
 def transcript_events(entries: Iterable[dict], assistant_role: str, user_role: str = "owner",
