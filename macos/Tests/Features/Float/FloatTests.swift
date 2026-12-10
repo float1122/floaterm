@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Security
 import Testing
@@ -2877,6 +2878,17 @@ private extension Result {
 
 struct FloatControllerTests {
     @Test func onlyTheDesignatedPaneIsAuthorized() {
+        // The stored designation counts only with a valid stamp (audit 12/11): a pair written by
+        // another process (`defaults write`) has none, or one for different IDs.
+        let key = SymmetricKey(size: .bits256)
+        let stamp = FloatControllerStamp.mac(pane: "ABC-1", session: "s1", key: key)
+        #expect(FloatControllerStamp.verified(pane: "ABC-1", session: "s1", stamp: stamp, key: key)! == ("ABC-1", "s1"))
+        #expect(FloatControllerStamp.verified(pane: "EVIL-9", session: "s1", stamp: stamp, key: key) == nil)
+        #expect(FloatControllerStamp.verified(pane: "ABC-1", session: "s2", stamp: stamp, key: key) == nil)
+        #expect(FloatControllerStamp.verified(pane: "ABC-1", session: "s1", stamp: nil, key: key) == nil)
+        #expect(FloatControllerStamp.verified(pane: "ABC-1", session: "s1", stamp: stamp, key: SymmetricKey(size: .bits256)) == nil)
+        #expect(FloatControllerStamp.verified(pane: "ABC-1", session: "s1", stamp: stamp, key: nil) == nil)
+        #expect(FloatControllerStamp.message(pane: "a\n1", session: "b") != FloatControllerStamp.message(pane: "a", session: "1\nb"))
         #expect(FloatController.isAuthorized(caller: "ABC-1", controller: "abc-1"))
         #expect(!FloatController.isAuthorized(caller: "DEF-2", controller: "ABC-1"))
         #expect(!FloatController.isAuthorized(caller: "ABC-1", controller: nil))

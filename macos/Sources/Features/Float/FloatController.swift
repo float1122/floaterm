@@ -1,22 +1,48 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 /// The controller pane: the one Claude session allowed to drive the other FloatTerm
 /// panes through the controller tools. Persisted as UserDefaults "controllerPaneID".
+///
+/// Any process of the user can `defaults write` those keys, so they are never read live:
+/// the designation is held in memory while the app runs, and at launch the stored pair counts
+/// only when its MAC (keyed by a self-only Keychain secret) matches. A pane cannot make
+/// itself the controller by editing the defaults.
 enum FloatController {
     static let defaultsKey = "controllerPaneID"
     /// The controller's Claude session. Pane IDs change on every relaunch, so this is what finds the pane again.
     static let sessionDefaultsKey = "controllerSessionID"
+    /// Hex HMAC-SHA256 over the pane and session IDs (FloatControllerStamp).
+    static let stampDefaultsKey = "controllerStamp"
     static let notDesignated = "이 패널은 컨트롤러가 아니야. ⋯ 메뉴 ▸ 이 창을 컨트롤러로 지정을 먼저 해줘."
 
-    static var paneID: String? {
-        UserDefaults.standard.string(forKey: defaultsKey).flatMap { $0.isEmpty ? nil : $0 }
+    private struct Designation { var pane: String?; var session: String? }
+    private static let lock = NSLock()
+    /// nil until first read; then the in-memory designation (never re-read from the defaults).
+    private static var current: Designation?
+
+    private static func read() -> Designation {
+        lock.lock(); defer { lock.unlock() }
+        if let current { return current }
+        let loaded = FloatControllerStamp.load(UserDefaults.standard)
+        current = loaded.map { Designation(pane: $0.pane, session: $0.session) } ?? Designation()
+        return current!
     }
 
-    /// Canonical lowercase session ID of the controller's Claude, when known.
-    static var sessionID: String? {
-        UserDefaults.standard.string(forKey: sessionDefaultsKey).flatMap { $0.isEmpty ? nil : $0 }
+    private static func write(_ change: (inout Designation) -> Void) {
+        lock.lock()
+        var value = current ?? FloatControllerStamp.load(UserDefaults.standard).map { Designation(pane: $0.pane, session: $0.session) } ?? Designation()
+        change(&value)
+        current = value
+        lock.unlock()
+        FloatControllerStamp.save(pane: value.pane, session: value.session, to: UserDefaults.standard)
     }
+
+    static var paneID: String? { read().pane }
+
+    /// Canonical lowercase session ID of the controller's Claude, when known.
+    static var sessionID: String? { read().session }
 
     /// Designates `id` as controller, or clears the designation when `id` already is.
     static func toggle(paneID id: String) {
@@ -29,23 +55,18 @@ enum FloatController {
 
     /// Makes `id` the controller, remembering the Claude session it runs (nil = none known yet).
     static func designate(paneID id: String, sessionID session: String?) {
-        UserDefaults.standard.set(id, forKey: defaultsKey)
-        storeSessionID(session)
+        write { $0.pane = id.isEmpty ? nil : id; $0.session = session.flatMap { $0.isEmpty ? nil : $0 } }
         if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint(controllerPaneID: id) }
     }
 
     static func clear() {
-        UserDefaults.standard.removeObject(forKey: defaultsKey)
-        UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+        write { $0 = Designation() }
         if !FloatTerm.isUnitTestHost { FloatAvatarStore.refreshHint(controllerPaneID: nil) }
     }
 
     /// Stores the controller's session ID; nil removes it.
     static func storeSessionID(_ session: String?) {
-        guard let session, !session.isEmpty else {
-            return UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
-        }
-        UserDefaults.standard.set(session, forKey: sessionDefaultsKey)
+        write { $0.session = session.flatMap { $0.isEmpty ? nil : $0 } }
     }
 
     static func isController(_ id: String) -> Bool {
@@ -1101,5 +1122,86 @@ enum FloatControllerTools {
     static func json(_ value: Any) -> String {
         let data = (try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])) ?? Data("null".utf8)
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// The integrity stamp of the stored controller designation (audit 12/11): the pane and session IDs
+/// plus a hex HMAC-SHA256 keyed by 32 random bytes in a self-only login Keychain item. A pair
+/// written by another process has no valid stamp and loads as "no controller".
+enum FloatControllerStamp {
+    static let keyLength = 32
+
+    static var service: String { (Bundle.main.bundleIdentifier ?? "do.float.term") + ".controller" }
+
+    static func store() -> FloatSecretStore {
+        FloatKeychainSecretStore(service: service, account: "hmac", label: "Floaterm controller designation key")
+    }
+
+    /// The key, created on first use; nil in the unit-test host or when the Keychain refuses
+    /// (then nothing is trusted from the defaults and the owner designates again after a relaunch).
+    static func key(store: FloatSecretStore = store(),
+                    selfApp: String? = FloatKeychainAccessCheck.selfApp) -> SymmetricKey? {
+        keyMaybeNew(store: store, selfApp: selfApp)?.key
+    }
+
+    /// The key and whether this call created it. Created = the first launch of a build with stamps
+    /// (or the item was lost): the designation stored before then is taken over once and stamped.
+    static func keyMaybeNew(store: FloatSecretStore = store(),
+                            selfApp: String? = FloatKeychainAccessCheck.selfApp) -> (key: SymmetricKey, created: Bool)? {
+        guard !FloatTerm.isUnitTestHost else { return nil }
+        switch store.trustedRead(selfApp: selfApp) {
+        case .found(let data):
+            return data.count == keyLength ? (SymmetricKey(data: data), false) : nil
+        case .missing:
+            let bytes = FloatAPIAppStore.secureRandom(keyLength)
+            return store.replace(with: bytes) == .added ? (SymmetricKey(data: bytes), true) : nil
+        case .failed:
+            return nil
+        }
+    }
+
+    /// Pure: the bytes the MAC covers. Length-prefixed so pane and session can't be re-split.
+    static func message(pane: String?, session: String?) -> Data {
+        let parts = ["floaterm-controller-v1", pane ?? "", session ?? ""]
+        return Data(parts.map { "\($0.utf8.count):\($0)" }.joined(separator: "\n").utf8)
+    }
+
+    static func mac(pane: String?, session: String?, key: SymmetricKey) -> String {
+        FloatAPIAppStore.hex(Data(HMAC<SHA256>.authenticationCode(for: message(pane: pane, session: session), using: key)))
+    }
+
+    /// Pure: the stored pair when its stamp verifies; nil otherwise (or when nothing is stored).
+    static func verified(pane: String?, session: String?, stamp: String?, key: SymmetricKey?) -> (pane: String?, session: String?)? {
+        let pane = pane.flatMap { $0.isEmpty ? nil : $0 }, session = session.flatMap { $0.isEmpty ? nil : $0 }
+        guard pane != nil || session != nil else { return nil }
+        guard let key, let stored = stamp.flatMap(FloatAPIAppStore.unhex), stored.count == 32,
+              HMAC<SHA256>.isValidAuthenticationCode(stored, authenticating: message(pane: pane, session: session), using: key)
+        else { return nil }
+        return (pane, session)
+    }
+
+    static func load(_ defaults: UserDefaults) -> (pane: String?, session: String?)? {
+        guard let found = keyMaybeNew() else { return nil }
+        let pane = defaults.string(forKey: FloatController.defaultsKey)
+        let session = defaults.string(forKey: FloatController.sessionDefaultsKey)
+        if found.created, defaults.string(forKey: FloatController.stampDefaultsKey) == nil {
+            // First launch with stamps: take over the designation an earlier build stored, once.
+            save(pane: pane, session: session, to: defaults, key: found.key)
+        }
+        let stamp = defaults.string(forKey: FloatController.stampDefaultsKey)
+        let result = verified(pane: pane, session: session, stamp: stamp, key: found.key)
+        if result == nil, pane?.isEmpty == false || session?.isEmpty == false, !FloatTerm.isUnitTestHost {
+            FloatEvents.record("controller_stamp_rejected", paneID: "")
+        }
+        return result
+    }
+
+    static func save(pane: String?, session: String?, to defaults: UserDefaults, key: SymmetricKey? = key()) {
+        func set(_ value: String?, _ name: String) {
+            if let value, !value.isEmpty { defaults.set(value, forKey: name) } else { defaults.removeObject(forKey: name) }
+        }
+        set(pane, FloatController.defaultsKey)
+        set(session, FloatController.sessionDefaultsKey)
+        set(key.map { mac(pane: pane, session: session, key: $0) }, FloatController.stampDefaultsKey)
     }
 }
