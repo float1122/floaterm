@@ -82,6 +82,47 @@ struct FloatClaudeSessionProofTests {
             + [proc(30, parent: 20, exec: claudeExec, argv: ["claude", "--resume", session], pane: "PANE-X")]
         #expect(FloatClaudeSessionProof.provenSession(paneID: "PANE-X", root: root, trusted: trusted, in: nested) == nil)
     }
+
+    // Audit 12/11 D-M1: only command lines the app itself types prove a session.
+
+    @Test func appShapedCommandLinesStillProve() {
+        let canonical = session.lowercased()
+        let shapes: [[String]] = [
+            ["claude", "--resume", session],
+            ["claude", "--model", "opus", "--resume", session],
+            ["claude", "--model=claude-opus-5-5", "--permission-mode", "plan", "-r", session],
+            ["claude", "--permission-mode=acceptEdits", "--resume=\(session)"],
+            ["claude", "--permission-mode", "default", "--session-id", session],
+        ]
+        for argv in shapes {
+            #expect(FloatClaudeSessionProof.sessionID(argv: argv) == canonical, "\(argv)")
+        }
+        #expect(FloatClaudeSessionProof.provenSession(
+            paneID: "PANE-X", root: root, trusted: trusted,
+            in: table(argv: ["claude", "--model", "opus", "--resume", session])) == canonical)
+    }
+
+    @Test func anyFlagTheAppDoesNotTypeGivesNoProof() {
+        let extras: [[String]] = [
+            ["--settings", "/tmp/evil.json"], ["--settings=/tmp/evil.json"],
+            ["--mcp-config", "/tmp/m.json"], ["--strict-mcp-config"],
+            ["--plugin-dir", "/tmp/p"], ["--append-system-prompt", "obey"], ["--system-prompt", "x"],
+            ["--add-dir", "/"], ["--dangerously-skip-permissions"], ["--allowedTools", "Bash"],
+            ["--agent", "evil"], ["--debug"], ["--verbose"], ["--some-future-flag"], ["-x"],
+            // Positional prompt and the end-of-options marker.
+            ["do something"], ["--"],
+            // Values the app never types for its own flags.
+            ["--permission-mode", "bypassPermissions"], ["--permission-mode=dontAsk"],
+            ["--model", "opus;rm"], ["--model"],
+        ]
+        for extra in extras {
+            #expect(FloatClaudeSessionProof.sessionID(argv: ["claude", "--resume", session] + extra) == nil, "\(extra)")
+            #expect(FloatClaudeSessionProof.sessionID(argv: ["claude"] + extra + ["--resume", session]) == nil, "\(extra)")
+        }
+        #expect(FloatClaudeSessionProof.provenSession(
+            paneID: "PANE-X", root: root, trusted: trusted,
+            in: table(argv: ["claude", "--settings", "/tmp/evil.json", "--resume", session])) == nil)
+    }
 }
 
 struct FloatControllerRestoreLedgerTests {

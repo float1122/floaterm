@@ -48,6 +48,9 @@ struct FloatLayoutSnapshot: Codable, Equatable {
         /// Canonical Claude session resumed by `launch`, when it is a `claude --resume` command.
         var sessionID: String?
         var title: String?
+        /// Hex HMAC-SHA256 over the pane, folder and launch (FloatLayoutIntegrity). nil on older saves
+        /// and when the key was unavailable; such a launch is never re-run as saved.
+        var launchMAC: String?
     }
 
     /// Decodes a snapshot. Nil when the data is not a snapshot or comes from a newer build.

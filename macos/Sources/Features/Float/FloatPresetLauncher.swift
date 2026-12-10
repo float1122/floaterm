@@ -46,13 +46,17 @@ enum FloatPresetLauncher {
 
     /// Restore path: re-run a saved launch command in the restored surface.
     static func surfaceConfiguration(restoring launch: FloatLaunch, workingDirectory: String?,
-                                     autoMemoryOff: Bool = FloatAutoMemory.isOff()) -> Ghostty.SurfaceConfiguration {
-        restoration(of: launch, workingDirectory: workingDirectory, autoMemoryOff: autoMemoryOff).config
+                                     autoMemoryOff: Bool = FloatAutoMemory.isOff(),
+                                     trustFolder: Bool = true) -> Ghostty.SurfaceConfiguration {
+        restoration(of: launch, workingDirectory: workingDirectory, autoMemoryOff: autoMemoryOff,
+                    trustFolder: trustFolder).config
     }
 
     /// Restore path: the saved launch is re-run with today's login decision, so its token flag is re-decided too.
+    /// `trustFolder` false (a launch whose saved MAC did not verify, FloatLayoutIntegrity): the folder is not
+    /// auto-trusted, so a forged folder's project settings still meet Claude's own trust question.
     static func restoration(of launch: FloatLaunch, workingDirectory: String?,
-                            autoMemoryOff: Bool = FloatAutoMemory.isOff())
+                            autoMemoryOff: Bool = FloatAutoMemory.isOff(), trustFolder: Bool = true)
         -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch) {
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = workingDirectory
@@ -72,7 +76,9 @@ enum FloatPresetLauncher {
         config.initialInput = adapter.initialInput(command: launch.command, profile: profile, designated: store.designated,
                                            tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
         adapter.applyProfile(launch.profileID, store: store, to: &config)
-        trustFolder(command: launch.command, folder: workingDirectory, profile: profile)
+        if trustFolder {
+            Self.trustFolder(command: launch.command, folder: workingDirectory, profile: profile)
+        }
         var restored = launch
         restored.tokenInjected = typesToken(command: launch.command, tokenFile: tokenFile)
         // A saved fallback flag says nothing about this launch: re-decided like the injected one.

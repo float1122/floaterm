@@ -55,7 +55,8 @@ final class FloatLayoutStore {
     func saveNow() -> Bool {
         debouncer.cancel()
         guard isReady else { return false }
-        let snapshot = FloatLayoutCapture.snapshot()
+        // Every leaf's launch is signed, so a restore re-runs only launches this app saved (audit 12/11 D-M1).
+        let snapshot = FloatLayoutIntegrity.signed(FloatLayoutCapture.snapshot(), key: FloatLayoutIntegrity.currentKey())
         guard let data = try? snapshot.encoded() else {
             Self.logger.error("layout encode failed")
             return false

@@ -1161,6 +1161,15 @@ enum FloatControllerStamp {
         }
     }
 
+    /// The key only when it already exists; never creates one, so the `created` signal behind
+    /// `LoadDecision.askAdopt` stays with `load`. Used to sign the saved layout (FloatLayoutIntegrity).
+    static func existingKey(store: FloatSecretStore = store(),
+                            selfApp: String? = FloatKeychainAccessCheck.selfApp) -> SymmetricKey? {
+        guard !FloatTerm.isUnitTestHost else { return nil }
+        guard case .found(let data) = store.trustedRead(selfApp: selfApp), data.count == keyLength else { return nil }
+        return SymmetricKey(data: data)
+    }
+
     /// Pure: the bytes the MAC covers. Length-prefixed so pane and session can't be re-split.
     static func message(pane: String?, session: String?) -> Data {
         let parts = ["floaterm-controller-v1", pane ?? "", session ?? ""]

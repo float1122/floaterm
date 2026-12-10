@@ -1893,6 +1893,7 @@ extension Ghostty {
             case title
             case isUserSetTitle
             case floatLaunch
+            case floatLaunchMAC
         }
 
         required convenience init(from decoder: Decoder) throws {
@@ -1904,9 +1905,11 @@ extension Ghostty {
             }
 
             let container = try decoder.container(keyedBy: CodingKeys.self)
-            let uuid = UUID(uuidString: try container.decode(String.self, forKey: .uuid))
+            let uuidString = try container.decode(String.self, forKey: .uuid)
+            let uuid = UUID(uuidString: uuidString)
             var config = Ghostty.SurfaceConfiguration()
-            config.workingDirectory = try container.decode(String?.self, forKey: .pwd)
+            let savedDirectory = try container.decode(String?.self, forKey: .pwd)
+            config.workingDirectory = savedDirectory
             let fallbackDirectory = FloatRestoreDirectoryProbe.unreachableDirectory(config.workingDirectory)
             if let fallbackDirectory {
                 config.workingDirectory = nil
@@ -1915,11 +1918,22 @@ extension Ghostty {
             }
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
             let isUserSetTitle = try container.decodeIfPresent(Bool.self, forKey: .isUserSetTitle) ?? false
-            let floatLaunch = try container.decodeIfPresent(FloatLaunch.self, forKey: .floatLaunch)
+            // The restoration state is a plain file too: only a launch this app signed is re-run as saved
+            // (audit 12/11 D-M1, FloatLayoutIntegrity).
+            let checked = FloatLayoutIntegrity.checkedLaunch(
+                paneID: uuidString, cwd: savedDirectory,
+                launch: try container.decodeIfPresent(FloatLaunch.self, forKey: .floatLaunch),
+                mac: try container.decodeIfPresent(String.self, forKey: .floatLaunchMAC),
+                key: FloatLayoutIntegrity.currentKey())
+            if let rejection = checked.rejection {
+                FloatLayoutIntegrity.record([rejection], source: "window_restore")
+            }
+            let floatLaunch = checked.launch
             if let floatLaunch {
                 config = FloatPresetLauncher.surfaceConfiguration(
                     restoring: floatLaunch,
-                    workingDirectory: config.workingDirectory)
+                    workingDirectory: config.workingDirectory,
+                    trustFolder: checked.rejection == nil)
             }
             config = FloatRestoreDirectoryProbe.restoredConfiguration(
                 config, probeFellBack: fallbackDirectory != nil, hasLaunch: floatLaunch != nil)
@@ -1947,6 +1961,11 @@ extension Ghostty {
             try container.encode(title, forKey: .title)
             try container.encode(titleFromTerminal != nil, forKey: .isUserSetTitle)
             try container.encodeIfPresent(floatLaunch, forKey: .floatLaunch)
+            if let floatLaunch, let key = FloatLayoutIntegrity.currentKey() {
+                let mac = FloatLayoutIntegrity.mac(paneID: id.uuidString, cwd: floatSavedDirectory,
+                                                   launch: floatLaunch, key: key)
+                try container.encode(mac, forKey: .floatLaunchMAC)
+            }
         }
     }
 }

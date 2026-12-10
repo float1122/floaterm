@@ -10,6 +10,8 @@ enum FloatSessionRestorePlanner {
         let sessionID: String
         let launch: FloatLaunch
         let folder: String?
+        /// False for a layout leaf whose saved launch did not verify: its folder is not auto-trusted.
+        var trustFolder: Bool = true
     }
 
     enum Outcome: Equatable {
@@ -35,13 +37,15 @@ enum FloatSessionRestorePlanner {
     }
 
     /// Distinct sessions from the layouts, then the presets. Non-Claude commands are left out.
+    /// Layout leaves come checked (FloatLayoutIntegrity.checkedLeaves): only a verified one keeps its MAC.
     static func candidates(layouts: [FloatLayoutSnapshot.Leaf], presets: [FloatPreset]) -> [Candidate] {
         var seen = Set<String>()
         var result: [Candidate] = []
         for leaf in layouts {
             guard let launch = leaf.launch, let sessionID = FloatLayoutRules.resumeSessionID(in: launch.command),
                   seen.insert(sessionID).inserted else { continue }
-            result.append(Candidate(sessionID: sessionID, launch: launch, folder: leaf.cwd))
+            result.append(Candidate(sessionID: sessionID, launch: launch, folder: leaf.cwd,
+                                    trustFolder: leaf.launchMAC != nil))
         }
         for preset in presets {
             guard let sessionID = FloatLayoutRules.resumeSessionID(in: preset.command),
@@ -108,9 +112,13 @@ enum FloatSessionsRestoreTool {
     /// Leaves of the current and previous saved layouts. The previous file keeps the last good state if a save went wrong.
     private static func savedLeaves() -> [FloatLayoutSnapshot.Leaf] {
         let snapshots = [FloatLayoutStore.loadForRestore(), FloatLayoutStore.read(from: FloatLayoutStore.previousFileURL)]
-        return snapshots.compactMap { $0 }.flatMap { snapshot in
+        let leaves = snapshots.compactMap { $0 }.flatMap { snapshot in
             snapshot.windows.flatMap { $0.tabs.flatMap { FloatLayoutTree.leaves($0.root) } }
         }
+        // Unsigned or tampered leaves reopen only in the safe shape (audit 12/11 D-M1).
+        let checked = FloatLayoutIntegrity.checkedLeaves(leaves, key: FloatLayoutIntegrity.currentKey())
+        FloatLayoutIntegrity.record(checked.rejections, source: "sessions_restore_all")
+        return checked.leaves
     }
 
     static func directoryRefusal(
@@ -125,7 +133,8 @@ enum FloatSessionsRestoreTool {
 
     /// One tab in the key window (or a new window when none), running the session on its own login.
     private static func open(_ candidate: FloatSessionRestorePlanner.Candidate, ghostty: Ghostty.App) -> Ghostty.SurfaceView? {
-        let restored = FloatPresetLauncher.restoration(of: candidate.launch, workingDirectory: candidate.folder)
+        let restored = FloatPresetLauncher.restoration(of: candidate.launch, workingDirectory: candidate.folder,
+                                                       trustFolder: candidate.trustFolder)
         let parent = NSApp.keyWindow ?? TerminalController.all.first?.window
         let controller = TerminalController.newTab(ghostty, from: parent, withBaseConfig: restored.config)
             ?? TerminalController.newWindow(ghostty, withBaseConfig: restored.config)

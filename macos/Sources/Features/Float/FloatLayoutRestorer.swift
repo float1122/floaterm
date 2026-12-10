@@ -36,10 +36,18 @@ final class FloatLayoutRestorer {
         guard decision == .restore || decision == .appKitWindowsOpen,
               let snapshot, let app = ghostty.app else { return false }
         let open = Set(TerminalController.all.flatMap { $0.surfaceTree.map { $0.id.uuidString } })
-        let missing = FloatLayoutRules.withoutOpenPanes(snapshot, open: open)
+        // Only launches this app signed are re-run as saved; the rest restore in the safe shape (audit 12/11 D-M1).
+        let checked = FloatLayoutIntegrity.checked(
+            FloatLayoutRules.withoutOpenPanes(snapshot, open: open), key: FloatLayoutIntegrity.currentKey())
+        FloatLayoutIntegrity.record(checked.rejections, source: "layout_restore")
+        unverifiedPanes = Set(checked.rejections.map(\.paneID))
+        let missing = checked.snapshot
         guard FloatLayoutRules.hasRestorableTabs(missing) else { return false }
         return restore(missing, ghostty: ghostty, app: app)
     }
+
+    /// Panes whose saved launch did not verify: their folder is not auto-trusted on restore.
+    private var unverifiedPanes: Set<String> = []
 
     private func restore(_ snapshot: FloatLayoutSnapshot, ghostty: Ghostty.App, app: ghostty_app_t) -> Bool {
         let screens = NSScreen.screens.map {
@@ -116,7 +124,8 @@ final class FloatLayoutRestorer {
     }
 
     private func makeSurface(_ leaf: FloatLayoutSnapshot.Leaf, app: ghostty_app_t) -> Ghostty.SurfaceView {
-        let (config, launch, fallbackDirectory) = Self.surfaceConfiguration(for: leaf)
+        let (config, launch, fallbackDirectory) = Self.surfaceConfiguration(
+            for: leaf, trustFolder: !unverifiedPanes.contains(leaf.paneID))
         let view = Ghostty.SurfaceView(app, baseConfig: config, uuid: UUID(uuidString: leaf.paneID))
         view.floatLaunch = launch
         view.floatRestoreFallbackDirectory = fallbackDirectory
@@ -125,8 +134,10 @@ final class FloatLayoutRestorer {
         return view
     }
 
+    /// `leaf` must already be checked (FloatLayoutIntegrity.checked); `trustFolder` false for an unverified one.
     static func surfaceConfiguration(
         for leaf: FloatLayoutSnapshot.Leaf,
+        trustFolder: Bool = true,
         reachable: (String) -> Bool = { FloatRestoreDirectoryProbe.reachable($0) }
     ) -> (config: Ghostty.SurfaceConfiguration, launch: FloatLaunch?, fallbackDirectory: String?) {
         let fallbackDirectory = FloatRestoreDirectoryProbe.unreachableDirectory(leaf.cwd, reachable: reachable)
@@ -139,7 +150,8 @@ final class FloatLayoutRestorer {
         var config: Ghostty.SurfaceConfiguration
         let launch: FloatLaunch?
         if let saved = leaf.launch {
-            let restored = FloatPresetLauncher.restoration(of: saved, workingDirectory: workingDirectory)
+            let restored = FloatPresetLauncher.restoration(of: saved, workingDirectory: workingDirectory,
+                                                           trustFolder: trustFolder)
             config = restored.config
             launch = restored.launch
         } else {

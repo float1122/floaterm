@@ -90,29 +90,74 @@ enum FloatControllerRedesignation {
 /// Limits: a Claude started without a session on its command line (plain `claude`, `--continue`,
 /// or one whose session changed later, e.g. after /clear) has no proof; the owner is asked then.
 enum FloatClaudeSessionProof {
+    /// Session flags: each takes a session UUID.
+    static let sessionFlags: Set<String> = ["--resume", "-r", "--session-id"]
+    /// Flags without a value that the app types (FloatPaneOpenCommand, FloatResumeNudgeRules).
+    static let bareFlags: Set<String> = ["--continue", "-c"]
+    /// Flags with a value that the app types (FloatPaneOpenCommand.validate).
+    static let valueFlags: Set<String> = ["--model", "--permission-mode"]
+
+    /// Whether `value` is one the app types for the value flag `flag`.
+    static func isAppValue(_ value: String, for flag: String) -> Bool {
+        switch flag {
+        case "--model": return !value.isEmpty && value.unicodeScalars.allSatisfy(isModelScalar)
+        case "--permission-mode": return FloatPaneOpenCommand.permissionModes.contains(value)
+        default: return false
+        }
+    }
+
     /// The session one Claude command line names: `--resume <id>`, `-r <id>`, `--session-id <id>`
-    /// or their `=` forms. nil when none is named, two different ones are, or `--fork-session`
-    /// makes Claude run a new session. argv[0] is the program; scanning stops at "--".
+    /// or their `=` forms. argv[0] is the program. nil when none is named, two different ones are,
+    /// or the line carries anything the app does not type itself (audit 12/11 D-M1): only the session
+    /// flags, `--continue`/`-c`, `--model <alnum.->` and `--permission-mode <default|acceptEdits|plan>`
+    /// pass. Any other flag (`--settings`, `--mcp-config`, `--plugin-dir`, `--append-system-prompt`,
+    /// `--dangerously-skip-permissions`, `--fork-session`, unknown ones), a positional prompt, "--" or a
+    /// malformed value gives no proof (fail closed): a forged launch command cannot load extra
+    /// settings, hooks or MCP servers into a pane that then proves the controller session.
     static func sessionID(argv: [String]) -> String? {
-        let flags: Set<String> = ["--resume", "-r", "--session-id"]
         var found: Set<String> = []
         var index = 1
         while index < argv.count {
             let word = argv[index]
-            if word == "--" { break }
-            if word == "--fork-session" { return nil }
-            if flags.contains(word) {
-                if index + 1 < argv.count, let id = FloatPaneResume.sessionID(argv[index + 1]) {
-                    found.insert(id)
-                    index += 1
-                }
-            } else if let equals = word.firstIndex(of: "="), flags.contains(String(word[..<equals])),
-                      let id = FloatPaneResume.sessionID(String(word[word.index(after: equals)...])) {
+            let name: String, inline: String?
+            if word.hasPrefix("-"), let equals = word.firstIndex(of: "=") {
+                name = String(word[..<equals])
+                inline = String(word[word.index(after: equals)...])
+            } else {
+                name = word
+                inline = nil
+            }
+            if bareFlags.contains(name), inline == nil {
+                index += 1
+                continue
+            }
+            let isSession = sessionFlags.contains(name)
+            guard isSession || valueFlags.contains(name) else { return nil }
+            let value: String
+            if let inline {
+                value = inline
+            } else {
+                guard index + 1 < argv.count else { return nil }
+                value = argv[index + 1]
+                index += 1
+            }
+            if isSession {
+                guard let id = FloatPaneResume.sessionID(value) else { return nil }
                 found.insert(id)
+            } else if !isAppValue(value, for: name) {
+                return nil
             }
             index += 1
         }
         return found.count == 1 ? found.first : nil
+    }
+
+    /// ASCII letters, digits, '-' and '.' (the pane_open rule for `--model`).
+    private static func isModelScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar {
+        case "a"..."z", "A"..."Z", "0"..."9", "-", ".": true
+        default: false
+        }
     }
 
     /// The session the pane's single top-level, pane-rooted, trusted Claude runs; nil = no proof.
