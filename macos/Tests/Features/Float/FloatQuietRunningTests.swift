@@ -126,10 +126,13 @@ struct FloatQuietRunningTests {
         #expect(flight(home)?.openCalls == 0)
         #expect((flight(home)?.lastStart ?? 0) > 0)
 
-        // AskUserQuestion keeps its old meaning: a question with its pending call.
-        #expect(try run(home, event: "PreToolUse", input: #"{"tool_name":"AskUserQuestion","tool_input":{}}"#) == 0)
+        // AskUserQuestion keeps its old meaning: a question, with its call kept as a per-call record
+        // (`<pane>.tools/<tool_use_id>.json`; the old per-pane `.tool` slot is gone).
+        let ask = #"{"tool_name":"AskUserQuestion","tool_use_id":"toolu_ask1","tool_input":{}}"#
+        #expect(try run(home, event: "PreToolUse", input: ask) == 0)
         #expect(read(home, "state")?.hasPrefix("question ") == true)
-        #expect(read(home, "tool") != nil)
+        #expect(read(home, "tool") == nil)
+        #expect(read(home, "tools/toolu_ask1.json") != nil)
 
         #expect(flight(home)?.openCalls == 1)
         // The turn's end clears any open call.
