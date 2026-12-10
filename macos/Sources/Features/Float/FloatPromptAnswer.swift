@@ -470,17 +470,6 @@ enum FloatPromptAnswer {
         return values?.volumeSupportsCaseSensitiveNames ?? true
     }()
 
-    /// file_path (or notebook_path) of the pane's pending tool call, if recent.
-    static func pendingToolFilePath(paneID: String, now: Date = Date()) -> String? {
-        let url = FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tool")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attrs[.modificationDate] as? Date, now.timeIntervalSince(modified) < 600,
-              let data = try? Data(contentsOf: url),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let input = json["tool_input"] as? [String: Any] else { return nil }
-        return (input["file_path"] ?? input["notebook_path"]) as? String
-    }
-
     static func isFileDialog(_ prompt: FloatPermissionPrompt) -> Bool {
         ["edit", "create", "write", "update"].contains { prompt.title.lowercased().hasPrefix($0) }
     }
@@ -490,15 +479,6 @@ enum FloatPromptAnswer {
         let name: String
         let command: String?
         let description: String?
-    }
-
-    /// The tool call the pane's PreToolUse hook recorded, if recent and readable.
-    static func pendingToolCall(paneID: String, now: Date = Date()) -> ToolCall? {
-        let url = FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tool")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attrs[.modificationDate] as? Date, now.timeIntervalSince(modified) < 600,
-              let data = try? Data(contentsOf: url) else { return nil }
-        return toolCall(data)
     }
 
     static func toolCall(_ data: Data) -> ToolCall? {
@@ -511,13 +491,161 @@ enum FloatPromptAnswer {
     /// Marks a recent tool record that cannot be read (cut at 64 KB, or not JSON): owner-only.
     static let unreadableToolInput = "\u{0}unreadable-tool-input"
 
-    /// The tool call the pane's PreToolUse hook recorded (name and input values), if recent.
-    static func pendingToolInput(paneID: String, now: Date = Date()) -> String? {
-        let url = FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tool")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let modified = attrs[.modificationDate] as? Date, now.timeIntervalSince(modified) < 600 else { return nil }
-        guard let data = try? Data(contentsOf: url) else { return unreadableToolInput }
-        return toolInputText(data) ?? unreadableToolInput
+    // MARK: Per-call records (M4, audit 12/11)
+
+    /// One tool call the pane's PreToolUse hook recorded, keyed by its tool_use_id. Every PreToolUse of the
+    /// pane's Claude process (subagents too) adds its own record, so none replaces another.
+    struct ToolRecord: Equatable {
+        let id: String
+        let call: ToolCall
+        /// file_path (or notebook_path) of the input, if any.
+        let filePath: String?
+        /// `toolInputText`: the tool name and every string of the input, one per line.
+        let inputText: String
+    }
+
+    /// The pane's recent records, plus how many recent record files could not be read.
+    struct ToolRecords: Equatable {
+        var records: [ToolRecord]
+        var unreadable: Int
+    }
+
+    /// The hook keeps at most this many records per pane (the newest).
+    static let maxToolRecords = 16
+    /// Records older than this are not read.
+    static let toolRecordMaxAge: TimeInterval = 600
+
+    /// Told when an approval names a dialog that is none of the recorded calls (`answerRefusal`).
+    static let recordMismatchRefusal = "화면의 명령이 기록된 도구 호출과 정확히 같지 않아서 컨트롤러가 허용할 수 없어. pane_prompt_ask_owner 로 오너에게 물어"
+
+    /// Folder of the pane's per-call records (`<usage>/<pane>.tools/<tool_use_id>.json`, FloatClaudeBridge.hookScript).
+    static func toolRecordsDirectory(paneID: String) -> URL {
+        FloatPaths.usageDirectory.appendingPathComponent("\(paneID).tools", isDirectory: true)
+    }
+
+    /// A hook record (the PreToolUse input JSON): nil without tool_use_id or tool_name, or when not JSON.
+    static func toolRecord(_ data: Data) -> ToolRecord? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let id = json["tool_use_id"] as? String, !id.isEmpty,
+              let call = toolCall(data), let text = toolInputText(data) else { return nil }
+        let input = json["tool_input"] as? [String: Any]
+        return ToolRecord(id: id, call: call, filePath: (input?["file_path"] ?? input?["notebook_path"]) as? String,
+                          inputText: text)
+    }
+
+    /// The `.json` records in `directory` changed within `toolRecordMaxAge` of `now`, newest first,
+    /// at most `maxToolRecords`. A recent file that is not a record counts as unreadable.
+    static func toolRecords(in directory: URL, now: Date) -> ToolRecords {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return ToolRecords(records: [], unreadable: 0) }
+        let recent: [(url: URL, at: Date)] = names.filter { $0.hasSuffix(".json") }.compactMap { name in
+            let url = directory.appendingPathComponent(name)
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let at = attrs[.modificationDate] as? Date,
+                  now.timeIntervalSince(at) < toolRecordMaxAge else { return nil }
+            return (url, at)
+        }
+        var result = ToolRecords(records: [], unreadable: 0)
+        for file in recent.sorted(by: { $0.at > $1.at }).prefix(maxToolRecords) {
+            if let data = try? Data(contentsOf: file.url), let record = toolRecord(data) {
+                result.records.append(record)
+            } else {
+                result.unreadable += 1
+            }
+        }
+        return result
+    }
+
+    /// The pane's recent per-call records.
+    static func pendingToolRecords(paneID: String, now: Date = Date()) -> ToolRecords {
+        toolRecords(in: toolRecordsDirectory(paneID: paneID), now: now)
+    }
+
+    /// The records whose call is exactly what `prompt` shows (`screenShows`).
+    static func matchingRecords(_ prompt: FloatPermissionPrompt, records: [ToolRecord], cwd: String?) -> [ToolRecord] {
+        records.filter { screenShows(prompt, record: $0, cwd: cwd) }
+    }
+
+    /// True when `prompt` shows exactly `record`'s call. A Bash dialog: the lines under the title are the
+    /// record's command, then exactly its description (lines after that are warnings); with no description,
+    /// nothing more. Only screen wrapping is forgiven: runs of whitespace count as one space, and a line
+    /// break may stand for one space or none (`consumeWrapped`). A file dialog: the path line, resolved against
+    /// `cwd` when relative, is the record's file_path. Any other dialog: false (nothing to compare).
+    static func screenShows(_ prompt: FloatPermissionPrompt, record: ToolRecord, cwd: String?) -> Bool {
+        var lines = prompt.policyText.split(separator: "\n").dropFirst().map(String.init)[...]
+        if isBashDialog(prompt) {
+            guard record.call.name == "Bash", let command = record.call.command,
+                  consumeWrapped(&lines, matching: command) else { return false }
+            if let description = record.call.description, !squeezed(description).isEmpty {
+                return consumeWrapped(&lines, matching: description)
+            }
+            return lines.isEmpty
+        }
+        if isFileDialog(prompt) {
+            guard let recorded = record.filePath, !recorded.isEmpty,
+                  let shown = lines.first?.trimmingCharacters(in: .whitespaces), !shown.isEmpty else { return false }
+            let expanded = (shown as NSString).expandingTildeInPath
+            let absolute: String
+            if expanded.hasPrefix("/") {
+                absolute = expanded
+            } else {
+                guard let cwd, !cwd.isEmpty else { return false }
+                absolute = URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)).path
+            }
+            func standard(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.path }
+            return standard(absolute) == standard(recorded)
+        }
+        return false
+    }
+
+    /// `text` with every run of whitespace (newlines too) as one space, trimmed.
+    private static func squeezed(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Takes whole leading lines that together are exactly `text` (`squeezed`), each line break standing
+    /// for one space or none (the screen wraps at a space or inside a word).
+    private static func consumeWrapped(_ lines: inout ArraySlice<String>, matching text: String) -> Bool {
+        let target = squeezed(text)
+        guard !target.isEmpty else { return false }
+        var rest = Substring(target)
+        while let line = lines.first {
+            let piece = squeezed(line)
+            guard !piece.isEmpty, rest.hasPrefix(piece) else { return false }
+            rest = rest.dropFirst(piece.count)
+            lines = lines.dropFirst()
+            if rest.isEmpty { return true }
+            if rest.first == " " { rest = rest.dropFirst() }
+        }
+        return false
+    }
+
+    /// nil when `choice` may be pressed on `current` for `hash` by `by`; otherwise why not. `refusal` plus
+    /// the record rule: an approval by the controller or an app needs a recorded call that the screen shows
+    /// exactly (`matchingRecords`); none is `recordMismatchRefusal`. The policy then reads every matching
+    /// record (several can fit one screen) and any refusal wins. A recent unreadable record may be the call
+    /// on screen, so it is owner-only. The owner, and any denial, are judged as by `refusal` alone.
+    static func answerRefusal(current: FloatPermissionPrompt?, hash: String, choice: Int, by: Answerer,
+                              records: ToolRecords, cwd: String?, scrub: (String) -> String = phoneScrub) -> String? {
+        if let refused = refusal(current: current, hash: hash, choice: choice, by: by, cwd: cwd, scrub: scrub) {
+            return refused
+        }
+        guard by != .owner, let current, let option = current.options.first(where: { $0.number == choice }),
+              !isDenial(option) else { return nil }
+        if records.unreadable > 0 {
+            return refusal(current: current, hash: hash, choice: choice, by: by, toolInput: unreadableToolInput,
+                           cwd: cwd, scrub: scrub)
+        }
+        let matches = matchingRecords(current, records: records.records, cwd: cwd)
+        guard !matches.isEmpty else { return recordMismatchRefusal }
+        for match in matches {
+            if let refused = refusal(current: current, hash: hash, choice: choice, by: by, toolInput: match.inputText,
+                                     toolFilePath: match.filePath, toolCall: match.call, cwd: cwd, scrub: scrub) {
+                return refused
+            }
+        }
+        return nil
     }
 
     /// "tool_name" plus every string in "tool_input", one per line (pure, tested).
@@ -681,9 +809,20 @@ enum FloatPromptAnswer {
             return .failure(.init(message: reason))
         }
         let current = FloatPermissionWatch.current(paneID: paneID)
-        if let refusal = refusal(current: current, hash: hash, choice: choice, by: by,
-                                 toolInput: pendingToolInput(paneID: paneID), toolFilePath: pendingToolFilePath(paneID: paneID),
-                                 toolCall: pendingToolCall(paneID: paneID), cwd: FloatUsageMonitor.shared.byPane[paneID]?.cwd) {
+        let records = pendingToolRecords(paneID: paneID)
+        if let refusal = answerRefusal(current: current, hash: hash, choice: choice, by: by, records: records,
+                                       cwd: FloatUsageMonitor.shared.byPane[paneID]?.cwd) {
+            if refusal == recordMismatchRefusal {
+                var fields: [String: Any] = ["choice": choice, "by": by.rawValue, "records": records.records.count]
+                if let appID { fields["app"] = appID }
+                if let current {
+                    let shown = current.eventFields()
+                    fields["hash"] = current.hash
+                    fields["title"] = shown["title"]
+                }
+                logger.notice("prompt record mismatch pane=\(paneID, privacy: .public) by=\(by.rawValue, privacy: .public)")
+                FloatEvents.record("prompt_record_mismatch", paneID: paneID, fields: fields)
+            }
             record(paneID: paneID, prompt: current, choice: choice, by: by, appID: appID, outcome: "refused")
             return .failure(.init(message: refusal))
         }

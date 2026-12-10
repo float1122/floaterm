@@ -187,9 +187,22 @@ enum FloatClaudeBridge {
     if [ "$ev" = PreToolUse ]; then
       tool=$(printf '%s' "$input" | grep -o '"tool_name" *: *"[A-Za-z_]*"' | head -n 1 | tr -d '" ' | cut -d: -f2)
       flight start
+      # Every call's name and input, one file per tool_use_id (FloatPromptAnswer.toolRecords): a permission
+      # dialog is approved by the controller or an app only when it shows one of these calls exactly. A
+      # subagent's call adds its own file and never replaces another. Newest 16 kept; no usable id, no record.
+      tuid=$(printf '%s' "$input" | grep -o '"tool_use_id" *: *"[A-Za-z0-9_-]*"' | head -n 1 | sed 's/.*"\\([A-Za-z0-9_-]*\\)"$/\\1/')
+      case "$tuid" in
+        ""|*[!A-Za-z0-9_-]*) ;;
+        *)
+          tdir="$dir/$id.tools"
+          ( umask 077; mkdir -p "$tdir" && printf '%s' "$input" | head -c 65536 > "$tdir/$tuid.tmp" && mv -f "$tdir/$tuid.tmp" "$tdir/$tuid.json" )
+          ls -t "$tdir" 2>/dev/null | grep '^[A-Za-z0-9_-]*\\.json$' | grep -vx "$tuid\\.json" | tail -n +16 | while read -r old; do
+            rm -f "$tdir/$old"
+          done ;;
+      esac
       case "$tool" in
         AskUserQuestion) ;;
-        # Any other tool only marks the flight: no state change, no pending-call record.
+        # Any other tool only marks the flight and keeps its record above: no state change.
         *) exit 0 ;;
       esac
     fi
@@ -240,10 +253,6 @@ enum FloatClaudeBridge {
         prune_subids
         ;;
     esac
-    if [ "$ev" = PreToolUse ]; then
-      # The pending tool call (name and input) for FloatTerm's permission-answer policy.
-      ( umask 077; printf '%s' "$input" | head -c 65536 > "$dir/$id.tool.tmp" ) && mv -f "$dir/$id.tool.tmp" "$dir/$id.tool"
-    fi
     case "$ev" in
       UserPromptSubmit|PostToolUse|PostToolUseFailure) state=running ;;
       PreToolUse) state=question ;;
