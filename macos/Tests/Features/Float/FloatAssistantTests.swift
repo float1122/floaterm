@@ -167,6 +167,13 @@ struct FloatAssistantTests {
         #expect(message.contains("browser_type"))
     }
 
+    @Test func formlessSubmitReadsAsSend() {
+        // A submitting browser_type into a box with no <form> (chat, DM, comment) is judged as a send.
+        let script = FloatAssistantGuard.Scripts.ofTarget
+        #expect(script.contains("else agLabel += ' 보내기 send';"))
+        #expect(A.kinds(inLabel: "메시지 입력 보내기 send") == [.send])
+    }
+
     @Test func guardChecksClicksDragsSelectsDialogsAndSubmits() {
         // browser_upload_file clicks its target (or x/y) for real, so it is checked like a click.
         for tool in ["browser_click", "browser_click_at", "browser_drag", "browser_select", "browser_dialog", "browser_upload_file"] {

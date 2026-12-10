@@ -288,6 +288,9 @@ enum FloatAssistantGuard {
         if (submitting) {
           const form = el.form || (el.closest && el.closest('form'));
           if (form) for (const b of form.querySelectorAll('button:not([type=button]):not([type=reset]),input[type=submit]')) agLabel += ' ' + agText(b);
+          // No form: the Enter goes to the page's own key handler, which in chat, DM and comment
+          // boxes sends. What it does can't be read, so it counts as a send (needs approval).
+          else agLabel += ' 보내기 send';
         }
         return { kind: 'label', label: agLabel.slice(0, 1000) };
         """
