@@ -124,37 +124,64 @@ enum FloatClaudeSessionProof {
         return sessionID(argv: claude.args.argv)
     }
 
-    /// Live: reads the process table now. Main thread (the pane roots are read there).
-    static func liveProvenSession(paneID: String) -> String? {
-        provenSession(paneID: paneID, root: FloatPaneRoots.shared.root(for: paneID),
-                      trusted: FloatPeerAuth.trustedClaudeExecutables(),
-                      in: FloatControllerTools.clientCandidates())
+    /// Live proof reader for one status publish: the process table is read once, lazily, on the
+    /// first pane that needs a proof, and shared by later calls of the same closure. Main thread.
+    static func liveProof() -> (String) -> String? {
+        var candidates: [FloatProcessCandidate]?
+        var trusted: [String]?
+        return { paneID in
+            let table = candidates ?? FloatControllerTools.clientCandidates()
+            candidates = table
+            let paths = trusted ?? FloatPeerAuth.trustedClaudeExecutables()
+            trusted = paths
+            return provenSession(paneID: paneID, root: FloatPaneRoots.shared.root(for: paneID),
+                                 trusted: paths, in: table)
+        }
     }
 }
 
 /// Per-launch decisions for keeping the controller on its session (audit 12/11 H1). Pure value type;
-/// the app keeps one in FloatUpdateResume. A status file alone never designates or stores anything:
-/// the pane's process must prove the session, otherwise the owner is asked once per pane and session.
+/// the app keeps one in FloatUpdateResume. A status file is only a hint of where to look: designating,
+/// storing a session and the ambiguity rule count argv proofs (FloatClaudeSessionProof) only.
+/// Unproven claims go to the owner, at most one sheet at a time and `maxAsks` per launch.
 struct FloatControllerRestoreLedger {
     enum Decision: Equatable {
         case none
         case designate(pane: String)
         /// No process proof: ask the owner (in app, Touch ID). `reason` is "no_proof" or "mismatch".
         case askOwner(pane: String, reason: String)
-        /// More than one pane matched the stored session within this launch: never designate.
+        /// Unproven, but no owner sheet: one is already open, the per-launch cap is used up, or several
+        /// panes claim the session ("several_claims", a forger could pick the pane). Record the event only.
+        case unproven(panes: [String], reason: String)
+        /// More than one pane proved the stored session within this launch: never designate.
         case refuseAmbiguous(panes: [String])
+        /// The controller pane is open and another pane proves the same session: event only, no change.
+        case conflict(panes: [String])
     }
 
     enum SessionUpdate: Equatable {
         case none
         case store(String)
         case askOwner(session: String, reason: String)
+        /// Unproven, no sheet (one open, or the cap is used up): event only.
+        case unproven(session: String, reason: String)
     }
 
-    /// Stored session → open panes whose status ever named it this launch (uppercase).
-    private var matched: [String: Set<String>] = [:]
+    /// How long one pane's process proof is reused before the process table is read again.
+    static let proofTTL: TimeInterval = 5
+    /// Owner sheets per launch for the controller restore (re-designation and session updates together).
+    static let maxAsks = 3
+
+    /// Stored session → panes whose live Claude proved it this launch (uppercase).
+    private var proven: [String: Set<String>] = [:]
     private var refused: Set<String> = []
     private var asked: Set<String> = []
+    private var conflicts: Set<String> = []
+    /// Pane → (proven session, read at). Keyed by pane only: the proof is the pane's own session,
+    /// whatever session the status claims, so a status rotating IDs cannot force a fresh scan each time.
+    private var proofCache: [String: (session: String?, at: Date)] = [:]
+    private(set) var asksUsed = 0
+    private(set) var sheetOpen = false
 
     static func unprovenReason(_ proven: String?) -> String {
         proven == nil ? "no_proof" : "mismatch"
@@ -164,41 +191,99 @@ struct FloatControllerRestoreLedger {
         FloatPaneResume.sessionID(session).map { refused.contains($0) } ?? false
     }
 
-    /// After a relaunch: the pane to re-designate when the stored controller pane is not open.
+    /// The owner sheet that `askOwner` opened is closed (any answer).
+    mutating func askFinished() {
+        sheetOpen = false
+    }
+
+    private mutating func proofOf(_ pane: String, now: Date, _ proof: (String) -> String?) -> String? {
+        if let cached = proofCache[pane] {
+            let age = now.timeIntervalSince(cached.at)
+            if age >= 0, age < Self.proofTTL { return cached.session }
+        }
+        let value = proof(pane)
+        proofCache[pane] = (value, now)
+        return value
+    }
+
+    /// nil: already handled for this key. true: open a sheet now. false: event only.
+    private mutating func claimAsk(_ key: String) -> Bool? {
+        guard asked.insert(key).inserted else { return nil }
+        guard !sheetOpen, asksUsed < Self.maxAsks else { return false }
+        sheetOpen = true
+        asksUsed += 1
+        return true
+    }
+
+    /// Every status publish. With the stored controller pane closed: the pane to re-designate.
+    /// With it open: watches for a second pane proving the controller's session (conflict).
     /// `proof` returns the process-proven session of an (uppercase) pane, nil when unproven; it is
-    /// called only for the one candidate.
+    /// called only for panes whose status names the stored session, never for one already asked about.
     mutating func decide(storedSessionID: String?, currentPaneID: String?, openPaneIDs: Set<String>,
-                         sessionByPane: [String: String], proof: (String) -> String?) -> Decision {
-        guard let stored = FloatPaneResume.sessionID(storedSessionID), !refused.contains(stored) else { return .none }
+                         sessionByPane: [String: String], now: Date = Date(),
+                         proof: (String) -> String?) -> Decision {
+        guard let stored = FloatPaneResume.sessionID(storedSessionID) else { return .none }
         let open = Set(openPaneIDs.map { $0.uppercased() })
-        if let currentPaneID, open.contains(currentPaneID.uppercased()) { return .none }
-        let now = Set(sessionByPane.compactMap { pane, raw -> String? in
+        let current = currentPaneID?.uppercased()
+        let currentOpen = current.map { open.contains($0) } ?? false
+        if !currentOpen, refused.contains(stored) { return .none }
+        let hinted = sessionByPane.compactMap { pane, raw -> String? in
             let key = pane.uppercased()
-            return open.contains(key) && FloatPaneResume.sessionID(raw) == stored ? key : nil
-        })
-        let seen = matched[stored, default: []].union(now)
-        matched[stored] = seen
+            return key != current && open.contains(key) && FloatPaneResume.sessionID(raw) == stored ? key : nil
+        }.sorted()
+        var provenNow: [String] = []
+        var unprovenNow: [(pane: String, proven: String?)] = []
+        for pane in hinted where !asked.contains(Self.designateKey(pane, stored)) {
+            let session = proofOf(pane, now: now, proof)
+            if session == stored { provenNow.append(pane) } else { unprovenNow.append((pane, session)) }
+        }
+        if let current, currentOpen {
+            guard !provenNow.isEmpty, proofOf(current, now: now, proof) == stored else { return .none }
+            let panes = ([current] + provenNow).sorted()
+            proven[stored, default: []].formUnion(panes)
+            guard conflicts.insert(panes.joined(separator: ",")).inserted else { return .none }
+            return .conflict(panes: panes)
+        }
+        let seen = proven[stored, default: []].union(provenNow)
+        proven[stored] = seen
         if seen.count > 1 {
             refused.insert(stored)
             return .refuseAmbiguous(panes: seen.sorted())
         }
-        guard now.count == 1, let pane = now.first else { return .none }
-        let proven = proof(pane)
-        if proven == stored { return .designate(pane: pane) }
-        guard asked.insert("designate|\(pane)|\(stored)").inserted else { return .none }
-        return .askOwner(pane: pane, reason: Self.unprovenReason(proven))
+        if let pane = provenNow.first { return .designate(pane: pane) }
+        if unprovenNow.count > 1 {
+            let fresh = unprovenNow.map(\.pane).filter { asked.insert(Self.designateKey($0, stored)).inserted }
+            return fresh.isEmpty ? .none : .unproven(panes: fresh, reason: "several_claims")
+        }
+        guard let only = unprovenNow.first else { return .none }
+        let reason = Self.unprovenReason(only.proven)
+        switch claimAsk(Self.designateKey(only.pane, stored)) {
+        case nil: return .none
+        case true?: return .askOwner(pane: only.pane, reason: reason)
+        case false?: return .unproven(panes: [only.pane], reason: reason)
+        }
     }
 
     /// While the controller pane is open and its status names another session than the stored one.
     mutating func sessionUpdate(controllerPaneID: String, statusSession: String?, storedSession: String?,
-                                proof: (String) -> String?) -> SessionUpdate {
+                                now: Date = Date(), proof: (String) -> String?) -> SessionUpdate {
         guard let status = FloatPaneResume.sessionID(statusSession),
               status != FloatPaneResume.sessionID(storedSession) else { return .none }
         let pane = controllerPaneID.uppercased()
-        let proven = proof(pane)
-        if proven == status { return .store(status) }
-        guard asked.insert("session|\(pane)|\(status)").inserted else { return .none }
-        return .askOwner(session: status, reason: Self.unprovenReason(proven))
+        let key = "session|\(pane)|\(status)"
+        guard !asked.contains(key) else { return .none }
+        let session = proofOf(pane, now: now, proof)
+        if session == status { return .store(status) }
+        let reason = Self.unprovenReason(session)
+        switch claimAsk(key) {
+        case nil: return .none
+        case true?: return .askOwner(session: status, reason: reason)
+        case false?: return .unproven(session: status, reason: reason)
+        }
+    }
+
+    private static func designateKey(_ pane: String, _ session: String) -> String {
+        "designate|\(pane)|\(session)"
     }
 }
 
@@ -310,14 +395,14 @@ final class FloatUpdateResume {
             result[entry.key.uppercased()] = session
         }
         let controller = FloatController.paneID?.uppercased()
+        // One lazy process-table read per publish, shared by every proof below.
+        let proof = FloatClaudeSessionProof.liveProof()
         if let controller, open.contains(controller) {
-            syncControllerSession(controller: controller, statusSession: sessionByPane[controller])
-            return
+            syncControllerSession(controller: controller, statusSession: sessionByPane[controller], proof: proof)
         }
         let stored = FloatController.sessionID
         let decision = restoreLedger.decide(storedSessionID: stored, currentPaneID: controller,
-                                            openPaneIDs: open, sessionByPane: sessionByPane,
-                                            proof: FloatClaudeSessionProof.liveProvenSession)
+                                            openPaneIDs: open, sessionByPane: sessionByPane, proof: proof)
         switch decision {
         case .none:
             return
@@ -328,12 +413,22 @@ final class FloatUpdateResume {
         case .refuseAmbiguous(let panes):
             FloatEvents.record("controller_restore_refused", paneID: "",
                                fields: ["reason": "ambiguous", "panes": panes.count])
-            Self.logger.error("controller restore refused: several panes claimed the controller session")
+            Self.logger.error("controller restore refused: several panes proved the controller session")
+        case .conflict(let panes):
+            FloatEvents.record("controller_restore_conflict", paneID: controller ?? "",
+                               fields: ["panes": panes.count])
+            Self.logger.error("another pane proves the controller session; designation left unchanged")
+        case .unproven(let panes, let reason):
+            for pane in panes {
+                FloatEvents.record("controller_restore_unproven", paneID: pane,
+                                   fields: ["reason": reason, "kind": "redesignate", "asked": false])
+            }
         case .askOwner(let pane, let reason):
             FloatEvents.record("controller_restore_unproven", paneID: pane,
-                               fields: ["reason": reason, "kind": "redesignate"])
+                               fields: ["reason": reason, "kind": "redesignate", "asked": true])
             Self.logger.error("controller restore unproven; asking the owner")
             FloatControllerOwnerAsk.ask(.redesignate(pane: pane, session: stored)) { [weak self] yes in
+                self?.restoreLedger.askFinished()
                 FloatEvents.record("controller_restore_owner", paneID: pane,
                                    fields: ["kind": "redesignate", "granted": yes])
                 guard yes, let self, !self.restoreLedger.isRefused(session: stored),
@@ -347,19 +442,22 @@ final class FloatUpdateResume {
         }
     }
 
-    private func syncControllerSession(controller: String, statusSession: String?) {
+    private func syncControllerSession(controller: String, statusSession: String?, proof: (String) -> String?) {
         let update = restoreLedger.sessionUpdate(controllerPaneID: controller, statusSession: statusSession,
-                                                 storedSession: FloatController.sessionID,
-                                                 proof: FloatClaudeSessionProof.liveProvenSession)
+                                                 storedSession: FloatController.sessionID, proof: proof)
         switch update {
         case .none:
             return
         case .store(let session):
             FloatController.storeSessionID(session)
+        case .unproven(_, let reason):
+            FloatEvents.record("controller_restore_unproven", paneID: controller,
+                               fields: ["reason": reason, "kind": "session_update", "asked": false])
         case .askOwner(let session, let reason):
             FloatEvents.record("controller_restore_unproven", paneID: controller,
-                               fields: ["reason": reason, "kind": "session_update"])
-            FloatControllerOwnerAsk.ask(.storeSession(pane: controller, session: session)) { yes in
+                               fields: ["reason": reason, "kind": "session_update", "asked": true])
+            FloatControllerOwnerAsk.ask(.storeSession(pane: controller, session: session)) { [weak self] yes in
+                self?.restoreLedger.askFinished()
                 FloatEvents.record("controller_restore_owner", paneID: controller,
                                    fields: ["kind": "session_update", "granted": yes])
                 guard yes, FloatController.isController(controller) else { return }

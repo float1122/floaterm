@@ -128,22 +128,87 @@ struct FloatControllerRestoreLedgerTests {
                               sessionByPane: ["A": stored], proof: { _ in self.stored }) == .none)
     }
 
-    @Test func refusesWhenADifferentPaneMatchesLaterInTheSameLaunch() {
+    @Test func aStatusOnlyClaimOnAnotherPaneNeitherRefusesNorBlocksTheProvenPane() {
         var ledger = FloatControllerRestoreLedger()
-        // The real pane matched first without proof (owner asked) ...
-        #expect(ledger.decide(storedSessionID: session, currentPaneID: "OLD", openPaneIDs: ["REAL", "EVIL"],
-                              sessionByPane: ["REAL": stored, "EVIL": other], proof: { _ in nil })
-                == .askOwner(pane: "REAL", reason: "no_proof"))
-        // ... then the forger overwrites the real pane's status and claims the session for itself.
-        #expect(ledger.decide(storedSessionID: session, currentPaneID: "OLD", openPaneIDs: ["REAL", "EVIL"],
-                              sessionByPane: ["REAL": other, "EVIL": stored], proof: { _ in self.stored })
-                == .refuseAmbiguous(panes: ["EVIL", "REAL"]))
+        // Review 2: a forged status file naming the stored session is not a match for the ambiguity rule.
+        let pick = ledger.decide(storedSessionID: session, currentPaneID: "OLD", openPaneIDs: ["REAL", "EVIL"],
+                                 sessionByPane: ["REAL": stored, "EVIL": stored],
+                                 proof: { $0 == "REAL" ? self.stored : nil })
+        #expect(pick == .designate(pane: "REAL"))
+        #expect(!ledger.isRefused(session: session))
+    }
+
+    @Test func refusesWhenADifferentPaneProvesTheSessionLaterInTheSameLaunch() {
+        var ledger = FloatControllerRestoreLedger()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: "OLD", openPaneIDs: ["A"],
+                              sessionByPane: ["A": stored], now: t0, proof: { _ in self.stored })
+                == .designate(pane: "A"))
+        // A was designated and later closed; now B proves the same session: two proven panes in one launch.
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: "A", openPaneIDs: ["B"],
+                              sessionByPane: ["B": stored], now: t0.addingTimeInterval(60), proof: { _ in self.stored })
+                == .refuseAmbiguous(panes: ["A", "B"]))
+    }
+
+    @Test func checksAskedBeforeScanningAndCachesTheProofBriefly() {
+        // Review 1: no process scan for a pane that was already asked about.
+        var ledger = FloatControllerRestoreLedger()
+        var scans = 0
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["EVIL"],
+                              sessionByPane: ["EVIL": stored], now: t0, proof: { _ in scans += 1; return nil })
+                == .askOwner(pane: "EVIL", reason: "no_proof"))
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["EVIL"],
+                              sessionByPane: ["EVIL": stored], now: t0.addingTimeInterval(30),
+                              proof: { _ in scans += 1; return nil }) == .none)
+        #expect(scans == 1)
+        // The proof of one pane is reused for a few seconds, then read again.
+        var cached = FloatControllerRestoreLedger()
+        var reads = 0
+        let read: (String) -> String? = { _ in reads += 1; return self.stored }
+        _ = cached.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["A"],
+                          sessionByPane: ["A": stored], now: t0, proof: read)
+        _ = cached.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["A"],
+                          sessionByPane: ["A": stored], now: t0.addingTimeInterval(1), proof: read)
+        #expect(reads == 1)
+        _ = cached.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["A"],
+                          sessionByPane: ["A": stored],
+                          now: t0.addingTimeInterval(FloatControllerRestoreLedger.proofTTL + 1), proof: read)
+        #expect(reads == 2)
+    }
+
+    @Test func severalUnprovenClaimsAskNobody() {
+        var ledger = FloatControllerRestoreLedger()
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["A", "B"],
+                              sessionByPane: ["A": stored, "B": stored], proof: { _ in nil })
+                == .unproven(panes: ["A", "B"], reason: "several_claims"))
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["A", "B"],
+                              sessionByPane: ["A": stored, "B": stored], proof: { _ in nil }) == .none)
+        #expect(!ledger.isRefused(session: session))
+    }
+
+    @Test func reportsAConflictWhenAnotherPaneProvesTheOpenControllersSession() {
+        // Review 3: tracking goes on while the controller pane is open; no automatic change.
+        var ledger = FloatControllerRestoreLedger()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: "ctl", openPaneIDs: ["CTL", "TWIN"],
+                              sessionByPane: ["CTL": stored, "TWIN": stored], now: t0, proof: { _ in self.stored })
+                == .conflict(panes: ["CTL", "TWIN"]))
+        // Reported once per launch.
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: "CTL", openPaneIDs: ["CTL", "TWIN"],
+                              sessionByPane: ["CTL": stored, "TWIN": stored], now: t0.addingTimeInterval(60),
+                              proof: { _ in self.stored }) == .none)
+        // Both proofs count: closing the controller later does not hand the role to the twin.
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: "CTL", openPaneIDs: ["TWIN"],
+                              sessionByPane: ["TWIN": stored], now: t0.addingTimeInterval(120),
+                              proof: { _ in self.stored }) == .refuseAmbiguous(panes: ["CTL", "TWIN"]))
     }
 
     @Test func leavesAnOpenDesignationAndMissingSessionsAlone() {
         var ledger = FloatControllerRestoreLedger()
+        // Another pane only claims the controller's session in its status file: no proof, no change.
         #expect(ledger.decide(storedSessionID: session, currentPaneID: "a", openPaneIDs: ["A", "B"],
-                              sessionByPane: ["B": stored], proof: { _ in self.stored }) == .none)
+                              sessionByPane: ["B": stored], proof: { $0 == "A" ? self.stored : nil }) == .none)
         #expect(ledger.decide(storedSessionID: nil, currentPaneID: nil, openPaneIDs: ["A"],
                               sessionByPane: ["A": stored], proof: { _ in self.stored }) == .none)
         #expect(ledger.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["A"],
@@ -156,13 +221,15 @@ struct FloatControllerRestoreLedgerTests {
     @Test func storesANewControllerSessionOnlyWithProcessProof() {
         var ledger = FloatControllerRestoreLedger()
         let otherCanonical = other.lowercased()
-        #expect(ledger.sessionUpdate(controllerPaneID: "ctl", statusSession: other, storedSession: stored,
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        #expect(ledger.sessionUpdate(controllerPaneID: "ctl", statusSession: other, storedSession: stored, now: t0,
                                      proof: { $0 == "CTL" ? otherCanonical : nil }) == .store(otherCanonical))
         // Forged status: the controller's Claude still runs the stored session.
-        #expect(ledger.sessionUpdate(controllerPaneID: "CTL", statusSession: other, storedSession: stored,
+        let later = t0.addingTimeInterval(60)
+        #expect(ledger.sessionUpdate(controllerPaneID: "CTL", statusSession: other, storedSession: stored, now: later,
                                      proof: { _ in self.stored }) == .askOwner(session: otherCanonical, reason: "mismatch"))
         #expect(ledger.sessionUpdate(controllerPaneID: "CTL", statusSession: other, storedSession: stored,
-                                     proof: { _ in self.stored }) == .none)
+                                     now: later.addingTimeInterval(60), proof: { _ in self.stored }) == .none)
         var fresh = FloatControllerRestoreLedger()
         #expect(fresh.sessionUpdate(controllerPaneID: "CTL", statusSession: other, storedSession: nil,
                                     proof: { _ in nil }) == .askOwner(session: otherCanonical, reason: "no_proof"))
@@ -172,6 +239,41 @@ struct FloatControllerRestoreLedgerTests {
         #expect(fresh.sessionUpdate(controllerPaneID: "CTL", statusSession: "junk", storedSession: stored,
                                     proof: { _ in nil }) == .none)
     }
+
+    @Test func ownerSheetsAreOneAtATimeAndCappedPerLaunch() {
+        // Review 4: a status file rotating session IDs must not flood Touch ID sheets.
+        var ledger = FloatControllerRestoreLedger()
+        var scans = 0
+        let proof: (String) -> String? = { _ in scans += 1; return nil }
+        func update() -> FloatControllerRestoreLedger.SessionUpdate {
+            ledger.sessionUpdate(controllerPaneID: "CTL", statusSession: UUID().uuidString, storedSession: stored,
+                                 now: Date(timeIntervalSince1970: 1_000), proof: proof)
+        }
+        func isAsk(_ update: FloatControllerRestoreLedger.SessionUpdate) -> Bool {
+            if case .askOwner = update { return true }
+            return false
+        }
+        func isEventOnly(_ update: FloatControllerRestoreLedger.SessionUpdate) -> Bool {
+            if case .unproven(_, let reason) = update { return reason == "no_proof" }
+            return false
+        }
+        #expect(isAsk(update()))
+        #expect(isEventOnly(update()))   // a sheet is still open
+        ledger.askFinished()
+        #expect(isAsk(update()))
+        ledger.askFinished()
+        #expect(isAsk(update()))
+        ledger.askFinished()
+        #expect(FloatControllerRestoreLedger.maxAsks == 3)
+        #expect(isEventOnly(update()))   // the per-launch cap is used up
+        #expect(isEventOnly(update()))
+        // One scan of the controller pane per cache window, not one per publish.
+        #expect(scans == 1)
+        // The cap and the open sheet are shared with the re-designation question.
+        #expect(ledger.decide(storedSessionID: session, currentPaneID: nil, openPaneIDs: ["X"],
+                              sessionByPane: ["X": stored], proof: { _ in nil })
+                == .unproven(panes: ["X"], reason: "no_proof"))
+    }
 }
 
 struct FloatControllerStampLoadTests {
@@ -180,10 +282,10 @@ struct FloatControllerStampLoadTests {
     @Test func missingKeyAndMissingStampRejectsAndAsksInsteadOfAdopting() {
         let decision = FloatControllerStamp.loadDecision(pane: "PANE-1", session: "s1", stamp: nil,
                                                          key: key, keyCreated: true)
-        #expect(decision == .askAdopt(pane: "PANE-1", session: "s1"))
+        #expect(decision == .askAdopt(pane: "PANE-1", session: "s1", reason: "missing_stamp"))
         #expect(decision.rejectReason == "missing_stamp")
         #expect(FloatControllerStamp.loadDecision(pane: nil, session: "s1", stamp: "", key: key, keyCreated: true)
-                == .askAdopt(pane: nil, session: "s1"))
+                == .askAdopt(pane: nil, session: "s1", reason: "missing_stamp"))
     }
 
     @Test func missingStampWithAnExistingKeyIsRejectedWithoutAsking() {
@@ -198,11 +300,16 @@ struct FloatControllerStampLoadTests {
         let decision = FloatControllerStamp.loadDecision(pane: "PANE-1", session: "s1", stamp: forged,
                                                          key: key, keyCreated: false)
         #expect(decision == .reject(reason: "bad_stamp"))
-        // A stamp under a key that was just re-created never verifies either.
-        #expect(FloatControllerStamp.loadDecision(pane: "PANE-1", session: "s1",
-                                                  stamp: FloatControllerStamp.mac(pane: "PANE-1", session: "s1",
-                                                                                  key: SymmetricKey(size: .bits256)),
-                                                  key: key, keyCreated: true) == .reject(reason: "bad_stamp"))
+    }
+
+    @Test func wrongStampUnderAFreshKeyIsRejectedAndAsked() {
+        // Review 5: the Keychain item was lost, so an old (now unverifiable) stamp goes to the owner too.
+        let decision = FloatControllerStamp.loadDecision(
+            pane: "PANE-1", session: "s1",
+            stamp: FloatControllerStamp.mac(pane: "PANE-1", session: "s1", key: SymmetricKey(size: .bits256)),
+            key: key, keyCreated: true)
+        #expect(decision == .askAdopt(pane: "PANE-1", session: "s1", reason: "bad_stamp"))
+        #expect(decision.rejectReason == "bad_stamp")
     }
 
     @Test func validStampIsTrustedAndNothingStoredIsNothing() {

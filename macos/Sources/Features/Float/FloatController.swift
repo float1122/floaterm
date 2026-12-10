@@ -1181,23 +1181,24 @@ enum FloatControllerStamp {
         return (pane, session)
     }
 
-    /// What `load` does with the stored pair (audit 12/11 M1). An unstamped pair is never adopted
-    /// silently: with a freshly created key (first launch with stamps, or the Keychain item was lost)
-    /// the owner is asked in the app; otherwise it is rejected.
+    /// What `load` does with the stored pair (audit 12/11 M1). A pair that does not verify is never
+    /// adopted silently: with a freshly created key (first launch with stamps, or the Keychain item was
+    /// lost, so an old stamp can no longer verify) the owner is asked in the app; otherwise it is rejected.
     enum LoadDecision: Equatable {
         /// Nothing stored.
         case none
         case trust(pane: String?, session: String?)
         case reject(reason: String)
-        /// Rejected for now (missing_stamp); adopted only after the owner confirms with Touch ID.
-        case askAdopt(pane: String?, session: String?)
+        /// Rejected for now (`reason`: missing_stamp or bad_stamp); adopted only after the owner
+        /// confirms with Touch ID.
+        case askAdopt(pane: String?, session: String?, reason: String)
 
         /// The `controller_stamp_rejected` reason, nil when nothing is rejected.
         var rejectReason: String? {
             switch self {
             case .none, .trust: return nil
             case .reject(let reason): return reason
-            case .askAdopt: return "missing_stamp"
+            case .askAdopt(_, _, let reason): return reason
             }
         }
     }
@@ -1210,10 +1211,8 @@ enum FloatControllerStamp {
         if let trusted = verified(pane: pane, session: session, stamp: stamp, key: key) {
             return .trust(pane: trusted.pane, session: trusted.session)
         }
-        guard let stamp, !stamp.isEmpty else {
-            return keyCreated ? .askAdopt(pane: pane, session: session) : .reject(reason: "missing_stamp")
-        }
-        return .reject(reason: "bad_stamp")
+        let reason = (stamp?.isEmpty ?? true) ? "missing_stamp" : "bad_stamp"
+        return keyCreated ? .askAdopt(pane: pane, session: session, reason: reason) : .reject(reason: reason)
     }
 
     /// Called under FloatController's lock: never shows UI here. The owner question runs later on main.
@@ -1229,7 +1228,7 @@ enum FloatControllerStamp {
         switch decision {
         case .trust(let pane, let session):
             return (pane, session)
-        case .askAdopt(let pane, let session):
+        case .askAdopt(let pane, let session, _):
             if !FloatTerm.isUnitTestHost {
                 DispatchQueue.main.async { askToAdopt(pane: pane, session: session) }
             }
