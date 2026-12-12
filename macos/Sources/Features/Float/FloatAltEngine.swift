@@ -207,19 +207,20 @@ enum FloatAltEngine {
     }
 
     /// Stop parents before enumerating so a waiting shell cannot launch its next command.
-    private static func terminateTree(_ root: pid_t) {
+    static func terminateTree(_ root: pid_t) {
         var visited = Set<pid_t>()
         func stop(_ pid: pid_t) {
             guard pid > 1, visited.insert(pid).inserted else { return }
             _ = kill(pid, SIGSTOP)
+            // proc_listchildpids returns a PID count, not a byte count (see FloatProcessTable.children).
             let needed = proc_listchildpids(pid, nil, 0)
             if needed > 0 {
-                var children = [pid_t](repeating: 0, count: Int(needed) / MemoryLayout<pid_t>.size + 32)
-                let bytes = children.withUnsafeMutableBytes { buffer in
+                var children = [pid_t](repeating: 0, count: Int(needed) + 32)
+                let count = children.withUnsafeMutableBytes { buffer in
                     proc_listchildpids(pid, buffer.baseAddress, Int32(buffer.count))
                 }
-                if bytes > 0 {
-                    for child in children.prefix(Int(bytes) / MemoryLayout<pid_t>.size) where child > 1 {
+                if count > 0 {
+                    for child in children.prefix(min(Int(count), children.count)) where child > 1 {
                         stop(child)
                     }
                 }

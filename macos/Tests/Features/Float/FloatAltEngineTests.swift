@@ -276,4 +276,38 @@ struct FloatAltEngineTests {
         #expect(!text.contains("\\"))
         #expect(!text.contains("\u{001B}"))
     }
+
+    /// A timed-out status command dies with all its children (proc_listchildpids returns a count, not bytes).
+    @Test func terminateTreeKillsEveryChild() throws {
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", "sleep 60 & sleep 60 & sleep 60 & sleep 60 & wait"]
+        try shell.run()
+        var children: [Int32] = []
+        for _ in 0..<200 where children.count < 4 {
+            Thread.sleep(forTimeInterval: 0.02)
+            children = FloatProcessTable.children(of: shell.processIdentifier).map(\.pid)
+        }
+        #expect(children.count == 4)
+        defer { for pid in children { kill(pid, SIGKILL) } }
+        FloatAltEngine.terminateTree(shell.processIdentifier)
+        shell.waitUntilExit()
+        for _ in 0..<100 where children.contains(where: { Self.alive($0) }) { Thread.sleep(forTimeInterval: 0.02) }
+        #expect(children.filter { Self.alive($0) }.isEmpty)
+    }
+
+    /// Running and not a zombie (a killed orphan waits for launchd to reap it).
+    private static func alive(_ pid: Int32) -> Bool {
+        guard kill(pid, 0) == 0 else { return false }
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-o", "stat=", "-p", String(pid)]
+        let out = Pipe()
+        ps.standardOutput = out
+        try? ps.run()
+        ps.waitUntilExit()
+        let stat = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !stat.isEmpty && !stat.hasPrefix("Z")
+    }
 }
