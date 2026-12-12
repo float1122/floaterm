@@ -470,22 +470,37 @@ final class FloatProxyDecisionCenter {
         if slept { didWake() }
     }
 
+    /// The latest moment the owner was told the card could run. A card posted during quiet hours was told
+    /// "not now, asked again when they end", so for it that is no earlier than the end of those quiet hours.
+    private func lastToldRun(_ r: P.Record, settings: P.Settings) -> Date? {
+        guard let last = r.deadline ?? r.firstDeadline else { return nil }
+        guard r.quiet, let end = P.quietEnd(after: r.createdAt, settings: settings) else { return last }
+        return max(last, end)
+    }
+
     /// Open auto cards not already stale wait out the quiet hours.
     private func pauseForQuiet(now: Date) {
+        let settings = deps.settings()
         locked {
             for r in current() where r.state == .pending && r.mode == .auto && !quietPaused.contains(r.id) {
-                guard let last = r.deadline ?? r.firstDeadline, now.timeIntervalSince(last) < P.staleAutoExpiry else { continue }
+                guard let last = lastToldRun(r, settings: settings), now.timeIntervalSince(last) < P.staleAutoExpiry else { continue }
                 quietPaused.insert(r.id)
             }
         }
     }
 
-    /// Quiet hours ended: each paused card gets a fresh window and the question again, not silent.
+    /// Quiet hours ended: each paused card gets a fresh window and the question again, not silent. A card
+    /// posted during quiet hours that this run never paused (posted just before they ended, or read back
+    /// after a restart; its `quiet` mark is in the signed card line) is still owed that question.
     private func resumeAfterQuiet(now: Date) {
         let settings = deps.settings()
         let ask: [P.Record] = locked {
-            guard !quietPaused.isEmpty else { return [] }
-            let ids = quietPaused
+            var ids = quietPaused
+            for r in current() where r.state == .pending && r.mode == .auto && r.quiet && !ids.contains(r.id) {
+                guard let last = lastToldRun(r, settings: settings), now.timeIntervalSince(last) < P.staleAutoExpiry else { continue }
+                ids.insert(r.id)
+            }
+            guard !ids.isEmpty else { return [] }
             quietPaused = []
             resumeIDs.subtract(ids)
             var out: [P.Record] = []

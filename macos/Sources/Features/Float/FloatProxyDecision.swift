@@ -1649,6 +1649,19 @@ enum FloatProxyDecision {
         return start < end ? (start..<end).contains(minute) : (minute >= start || minute < end)
     }
 
+    /// The first moment after `date` that is outside quiet hours (`date` itself when it is not quiet);
+    /// nil when no quiet hours are set.
+    static func quietEnd(after date: Date, settings: Settings, timeZone: TimeZone = .current) -> Date? {
+        guard settings.quietStart != nil, settings.quietEnd != nil, settings.quietStart != settings.quietEnd else { return nil }
+        guard isQuiet(date, settings: settings, timeZone: timeZone) else { return date }
+        let minuteStart = Date(timeIntervalSince1970: (date.timeIntervalSince1970 / 60).rounded(.down) * 60)
+        for step in 1...1440 {
+            let candidate = minuteStart.addingTimeInterval(TimeInterval(step) * 60)
+            if !isQuiet(candidate, settings: settings, timeZone: timeZone) { return candidate }
+        }
+        return nil
+    }
+
     // MARK: Records and the state machine
 
     struct Record: Equatable {
