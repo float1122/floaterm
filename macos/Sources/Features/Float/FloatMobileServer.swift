@@ -220,7 +220,10 @@ struct FloatMobileEnvironment {
 final class FloatMobileConnection {
     let fd: Int32
     let address: String
+    /// Guards `closed` and `device` only; never held across socket I/O.
     private let lock = NSLock()
+    /// Serializes writers so frames never interleave. `cut()` never takes it, so cutting a stuck phone does not wait.
+    private let writeLock = NSLock()
     private var closed = false
     private(set) var device: String?
 
@@ -238,13 +241,16 @@ final class FloatMobileConnection {
     /// Writes all bytes (serialized with other writers); false when closed or not every byte went out in time.
     @discardableResult
     func write(_ data: Data, timeout: TimeInterval = 10) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return false }
-        return FloatPeerListener.write(all: data, to: fd, deadline: Date().addingTimeInterval(timeout))
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard !isCut else { return false }
+        let ok = FloatPeerListener.write(all: data, to: fd, deadline: Date().addingTimeInterval(timeout))
+        // A cut during the write shut the socket down: never report that write as complete.
+        return ok && !isCut
     }
 
-    /// Wakes any reader and stops further writes. The serving thread closes the descriptor.
+    /// Wakes any reader and any blocked writer and stops further writes, without waiting for a writer.
+    /// The serving thread closes the descriptor.
     func cut() {
         lock.lock()
         closed = true
