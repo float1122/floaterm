@@ -561,16 +561,46 @@ struct FloatOwnerLinkPinTests {
                                       entries: FloatOwnerLinkConfig.entries,
                                       confirm: { _, _, _ in asked += 1 })
         let config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        #expect(FloatOwnerLinkStore.save(config, to: url, guardian: guardian) == nil)
+        let approved = FakeOwnerPresence(.approved)
+        var result: String?? = .none
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: approved) { result = $0 }
+        #expect(result == .some(nil))
+        #expect(approved.calls == 1)
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         #expect(FloatWorkRoots.privateListText(url) == config.text())
         #expect(FloatOwnerLinkStore.activeConfig(guardian) == config)
         #expect(asked == 0)
-        // An invalid config is not written.
+        // An invalid config is not written, and the owner is not asked for it.
         var bad = config
         bad.send = "relative/tool"
-        #expect(FloatOwnerLinkStore.save(bad, to: url, guardian: guardian) != nil)
+        let unused = FakeOwnerPresence(.approved)
+        result = .none
+        FloatOwnerLinkStore.save(bad, to: url, guardian: guardian, presence: unused) { result = $0 }
+        #expect(result != .some(nil) && result != .none)
+        #expect(unused.calls == 0)
         #expect(FloatWorkRoots.privateListText(url) == config.text())
+    }
+
+    /// Saving in Settings pins the file, and a pane's child can press 「저장」 through Accessibility: the save
+    /// counts only after Touch ID or the Mac password. A failure or a cancel writes and pins nothing.
+    @Test func savingNeedsOwnerPresenceAndAFailedCheckChangesNothing() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-home-\(UUID().uuidString)")
+        let url = dir.appendingPathComponent(".config/floaterm/owner-link")
+        let guardian = FloatListGuard(name: "owner-link", store: MemoryStore(),
+                                      readFile: { FloatWorkRoots.privateListText(url) },
+                                      entries: FloatOwnerLinkConfig.entries,
+                                      confirm: { _, _, _ in })
+        let config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        for outcome in [FloatOwnerPresenceResult.failed, .cancelled] {
+            let presence = FakeOwnerPresence(outcome)
+            var result: String?? = .none
+            FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { result = $0 }
+            #expect(presence.calls == 1)
+            #expect(result != .some(nil) && result != .none)
+            #expect(FloatWorkRoots.privateListText(url) == nil)
+            #expect(!guardian.isPinned(config.text()))
+            #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
+        }
     }
 }
