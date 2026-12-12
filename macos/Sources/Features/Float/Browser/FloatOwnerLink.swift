@@ -343,21 +343,27 @@ enum FloatOwnerLinkStore {
         return (text, try? FloatOwnerLinkConfig.parse(text).get())
     }
 
-    /// Writes `config` as a private file (0600) and pins it: saving in Settings is the owner's own
-    /// confirmation. Returns an error text, or nil on success. Invalid configs are not written.
-    static func save(_ config: FloatOwnerLinkConfig, to url: URL = url, guardian: FloatListGuard) -> String? {
+    /// Writes `config` as a private file (0600) and pins it. Saving pins without the in-app trust question, and a
+    /// pane's child can press 「저장」 through Accessibility, so it happens only after Touch ID or the Mac password
+    /// (FloatOwnerPresenceGate); a failure or a cancel writes and pins nothing. `done` gets an error text, or nil on
+    /// success. Invalid configs are refused before the owner is asked. An already pinned file is not asked about again.
+    static func save(_ config: FloatOwnerLinkConfig, to url: URL = url, guardian: FloatListGuard,
+                     presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
+                     done: @escaping (String?) -> Void) {
         let text = config.text()
-        switch FloatOwnerLinkConfig.parse(text) {
-        case .failure(let error): return describe(error)
-        case .success: break
+        if case .failure(let error) = FloatOwnerLinkConfig.parse(text) { return done(describe(error)) }
+        FloatOwnerPresenceGate.confirm(true, reason: "오너 봇 연결 설정을 저장하려면 본인 확인이 필요해", presence: presence) { approved in
+            guard approved else {
+                return done("본인 확인이 안 돼서 저장하지 않았어 / Not saved: owner check failed or was cancelled")
+            }
+            do {
+                try write(text, to: url)
+            } catch {
+                return done("설정 파일을 쓰지 못했어 / Could not write the file: \(error.localizedDescription)")
+            }
+            guardian.pin(text)
+            done(nil)
         }
-        do {
-            try write(text, to: url)
-        } catch {
-            return "설정 파일을 쓰지 못했어 / Could not write the file: \(error.localizedDescription)"
-        }
-        guardian.pin(text)
-        return nil
     }
 
     static func write(_ text: String, to url: URL) throws {
