@@ -76,6 +76,11 @@ final class FloatProxyDecisionCenter {
     }
 
     static let tickInterval: TimeInterval = 5
+
+    /// Runs `body` on the main thread and returns its result (same hop as FloatMobileServer).
+    static func onMain<T>(_ body: () -> T) -> T {
+        Thread.isMainThread ? body() : DispatchQueue.main.sync(execute: body)
+    }
     private static let logger = Logger(subsystem: "do.float.term", category: "proxy-decision")
 
     static let shared = FloatProxyDecisionCenter(deps: .live)
@@ -107,11 +112,17 @@ final class FloatProxyDecisionCenter {
     /// Main thread. Starts the tick, takes phone answers to proxy cards and watches for wake.
     func start() {
         guard timer == nil else { return }
+        // The mobile server calls these from its own threads; card state, timers and
+        // channel cancels are main-thread only, so hop there before touching them.
         FloatMobileDecisions.proxyAnswer = { [weak self] file, id, option, note in
-            guard let self, file.standardizedFileURL == self.deps.file().standardizedFileURL else { return .notFound }
-            return self.phoneAnswer(id: id, option: option, note: note)
+            Self.onMain {
+                guard let self, file.standardizedFileURL == self.deps.file().standardizedFileURL else { return .notFound }
+                return self.phoneAnswer(id: id, option: option, note: note)
+            }
         }
-        FloatMobileDecisions.proxyState = { [weak self] file, id in self?.cardState(file: file, id: id) ?? .unknown }
+        FloatMobileDecisions.proxyState = { [weak self] file, id in
+            Self.onMain { self?.cardState(file: file, id: id) ?? .unknown }
+        }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.didWake() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in self?.tick() }

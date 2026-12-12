@@ -24,7 +24,13 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
             return id
         }
 
-        func cancel(_ id: UUID) { cancelled.append(id) }
+        /// Whether each cancel ran on the main thread (the owner bot is main-thread only).
+        var cancelledOnMain: [Bool] = []
+
+        func cancel(_ id: UUID) {
+            cancelled.append(id)
+            cancelledOnMain.append(Thread.isMainThread)
+        }
 
         func reply(_ index: Int, _ text: String, by: String = "telegram") { asks[index].reply(text, by) }
     }
@@ -302,6 +308,33 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         defer { FloatMobileDecisions.proxyAnswer = nil }
         XCTAssertEqual(FloatMobileDecisions.answer(id: "pd-1", option: "ok", note: nil, file: file, chat: chat), .answered("pd-1"))
         XCTAssertEqual(c.record("pd-1")?.state, .confirmed)
+    }
+
+    func testPhoneAnswerFromAWorkerThreadRunsOnMain() throws {
+        // The mobile server answers on its worker queue; the center (owner bot, events) is main-thread only.
+        phonePaired = true
+        let c = center()
+        _ = try decide(c)
+        c.start()
+        defer {
+            FloatMobileDecisions.proxyAnswer = nil
+            FloatMobileDecisions.proxyState = nil
+        }
+        let answered = expectation(description: "worker answer")
+        var result: FloatMobileDecisions.AnswerResult?
+        var state: FloatMobileDecisions.ProxyCardState?
+        let file = self.file!
+        DispatchQueue.global().async {
+            state = FloatMobileDecisions.proxyState?(file, "pd-1")
+            result = FloatMobileDecisions.proxyAnswer?(file, "pd-1", "ok", nil)
+            answered.fulfill()
+        }
+        wait(for: [answered], timeout: 5)
+        XCTAssertNotNil(state)
+        XCTAssertEqual(result, .answered("pd-1"))
+        XCTAssertEqual(c.record("pd-1")?.state, .confirmed)
+        XCTAssertFalse(channel.cancelledOnMain.isEmpty, "confirming closes the open question")
+        XCTAssertEqual(channel.cancelledOnMain, channel.cancelledOnMain.map { _ in true }, "owner bot touched off main")
     }
 
     // MARK: Integrity
