@@ -225,20 +225,36 @@ def _exact_versions(data, name: str) -> list:
     return [r for r in rows if _s(r.get("법령약칭명")) == name]
 
 
-def _versions_search(ctx: _Ctx, name: str, nw: str, ef_range: str = "") -> list:
+def _versions_search(ctx: _Ctx, name: str, nw: str, ef_range: str = "", collect: list | None = None) -> list:
+    """Exact-name versions. By default stops at the first page with a match. With collect=[] it keeps
+    reading pages (up to MAX_SEARCH_PAGES) so versions on later pages are not dropped, and appends
+    True to collect when pages were left unread."""
     params = {"target": "eflaw", "query": name, "nw": nw, "display": VERSIONS_DISPLAY, "sort": "efdes"}
     if ef_range:
         params["efYd"] = ef_range
     seen_names: set = set()
+    all_rows: list = []
+    found = False
     for page in range(1, MAX_SEARCH_PAGES + 1):
         data = ctx.get("search", dict(params, page=page) if page > 1 else params)
         rows = _exact_versions(data, name)
-        if rows:
+        if rows and collect is None:
             return rows
+        found = found or bool(rows)
+        known = {_s(r.get("법령일련번호")) for r in all_rows}
+        fresh = [r for r in _dicts(data, "법령일련번호") if _s(r.get("법령일련번호")) not in known]
+        all_rows.extend(fresh)
+        if page > 1 and not fresh:
+            break  # page repeated what we already have: nothing more to read
         seen_names |= {_s(r.get("법령명한글")) for r in _dicts(data, "법령일련번호")}
         total = _total(data)
         if total is None or total <= page * VERSIONS_DISPLAY:
             break
+    else:
+        if collect is not None:
+            collect.append(True)
+    if found:
+        return _exact_versions(all_rows, name)
     names = sorted(n for n in seen_names if n)[:10]
     hint = f" — 비슷한 이름: {', '.join(names)}" if names else ""
     raise NotFound(f"법령명 「{name}」과 정확히 같은 법령을 찾지 못함 (최대 {MAX_SEARCH_PAGES}쪽 확인){hint}")
@@ -410,6 +426,8 @@ def _addendum_article(lines: list, n: int) -> list:
 def _law_addendum(ctx: _Ctx, a: dict, name: str, n: int) -> str:
     as_of = parse_date(a["as_of"]) if a.get("as_of") else ""
     no = parse_addendum_no(a["addendum_no"]) if "addendum_no" in a else ""
+    if n and not no:
+        raise InputError("addendum_no: 「부칙 제N조」는 어느 부칙인지 공포번호가 필요함 — 먼저 article=「부칙」으로 목록을 봐")
     ctx.args = {"law": name, "article": "부칙" + (f" 제{n}조" if n else ""),
                 **({"addendum_no": no} if no else {}), **({"as_of": as_of} if as_of else {})}
     ver = _law_version(ctx, name, as_of)
@@ -417,8 +435,6 @@ def _law_addendum(ctx: _Ctx, a: dict, name: str, n: int) -> str:
     adds = _addenda(data)
     head = [f"[법령 부칙] {_s(info.get('법령명_한글')) or name}"] + _version_lines(info, ver, as_of)
     if not no:
-        if n:
-            raise InputError("addendum_no: 「부칙 제N조」는 어느 부칙인지 공포번호가 필요함 — 먼저 article=「부칙」으로 목록을 봐")
         lst = [f"- 공포번호 {pn} | 공포일자 {pd} | {lines[0] if lines else ''}" for pn, pd, lines in adds]
         return "\n".join(head + ["", f"부칙 {len(adds)}건 (addendum_no=공포번호로 본문):"] + lst) + _footer(ctx.urls)
     hit = [x for x in adds if x[0].isdigit() and int(x[0]) == int(no)]
@@ -481,14 +497,15 @@ def _law_history(ctx: _Ctx, a: dict) -> str:
     name = clean_keyword(a["law"], "law")
     art = parse_article(a["article"]) if a.get("article") not in (None, "") else None
     ctx.args = {"law": name, **({"article": _article_label(art[1], art[2])} if art else {})}
-    rows = _versions_search(ctx, name, "1,2,3")
+    more: list = []
+    rows = _versions_search(ctx, name, "1,2,3", collect=None if art else more)
     if not art:
         out = [f"[법령 연혁] {name} — 판 {len(rows)}개 (시행일 내림차순, 연혁·현행·시행예정)"]
         for r in sorted(rows, key=lambda r: _s(r.get("시행일자")), reverse=True):
             out.append(f"- 시행 {_s(r.get('시행일자'))} | 공포 {_s(r.get('공포일자'))} 제{_s(r.get('공포번호'))}호 | "
                        f"{_s(r.get('제개정구분명'))} | {_s(r.get('현행연혁코드'))} | MST {_s(r.get('법령일련번호'))}")
-        if len(rows) >= VERSIONS_DISPLAY:
-            out.append(f"(상위 {VERSIONS_DISPLAY}개만 — 더 오래된 판은 생략)")
+        if more:
+            out.append(f"(검색 결과 {MAX_SEARCH_PAGES}쪽까지만 확인 — 더 오래된 판은 생략)")
         return "\n".join(out) + _footer(ctx.urls)
     jo, num, branch = art
     law_id = _s(rows[0].get("법령ID"))

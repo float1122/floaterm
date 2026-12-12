@@ -124,10 +124,6 @@ class ProtocolTest(unittest.TestCase):
             self.assertNotIn(FAKE_KEY, blob)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RobustnessTest(unittest.TestCase):
     """Malformed stdin lines must never kill the server (security review MEDIUM-1)."""
 
@@ -162,3 +158,7 @@ class RobustnessTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         lines = [json.loads(x) for x in proc.stdout.decode().splitlines()]
         self.assertEqual(lines[-1]["result"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
