@@ -118,6 +118,34 @@ enum FloatFileConflict {
     }
 }
 
+/// Writes the viewer's edits back to disk, atomically, keeping the file's mode, ACL and extended attributes
+/// (a plain `.atomic` write gave a 0600 .env the default 0644 and took +x off scripts).
+enum FloatFileSave {
+    static func write(_ data: Data, to url: URL) throws {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else {
+            // New file: nothing to keep.
+            try data.write(to: url, options: .atomic)
+            return
+        }
+        let fm = FileManager.default
+        let temp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).float-save-\(UUID().uuidString)")
+        // Owner-only while it holds the new bytes; the original mode comes below.
+        guard fm.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        // ACL and xattrs only: COPYFILE_STAT would also copy the old modification time.
+        guard copyfile(url.path, temp.path, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) == 0,
+              chmod(temp.path, info.st_mode & 0o7777) == 0,
+              rename(temp.path, url.path) == 0 else {
+            let code = errno
+            try? fm.removeItem(at: temp)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+}
+
 /// Reads a file for the viewer. Text over the large-file limit gives only its first bytes, flagged as truncated.
 enum FloatFilePreview {
     struct Result: Equatable {
@@ -374,7 +402,7 @@ final class FloatFileViewer: NSObject, NSWindowDelegate, NSTextViewDelegate, WKN
             }
         }
         do {
-            try Data(text.utf8).write(to: url, options: .atomic)
+            try FloatFileSave.write(Data(text.utf8), to: url)
         } catch {
             showError("저장하지 못했어: \(error.localizedDescription)")
             return
