@@ -86,6 +86,32 @@ enum FloatFileOpening: Equatable {
     static func choose(viewable: Bool) -> FloatFileOpening {
         viewable ? .viewer : .revealInFinder
     }
+
+    /// Where an open-URL action from the terminal goes (OSC 8 links are handled before this, by
+    /// UntrustedURL). Cmd+click links arrive as `.unknown` and get the same local-path guard as `.text`:
+    /// an existing local path goes to `choose`, and a local-looking path that cannot be found is opened
+    /// nowhere, so NSWorkspace.open never launches an app or script the terminal printed.
+    static func route(kind: Ghostty.Action.OpenURL.Kind, raw: String, cwd: String?, home: String) -> FloatLinkRoute {
+        switch kind {
+        case .text, .unknown: break
+        case .html, .osc8: return .passThrough
+        }
+        if let found = FloatFilePath.locate(raw, cwd: cwd, home: home) { return .local(found) }
+        guard kind == .unknown else { return .passThrough }
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        if let scheme = URL(string: text)?.scheme, scheme.lowercased() != "file" { return .passThrough }
+        return .refuse
+    }
+}
+
+/// The outcome of `FloatFileOpening.route`.
+enum FloatLinkRoute: Equatable {
+    /// An existing local path: shown in the viewer or selected in Finder, never launched.
+    case local(URL)
+    /// Not a local path (a web or app link): the usual opener.
+    case passThrough
+    /// Looks like a local path but cannot be found: not opened at all.
+    case refuse
 }
 
 extension FloatFilePath {

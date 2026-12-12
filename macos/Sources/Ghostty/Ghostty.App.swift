@@ -828,7 +828,14 @@ extension Ghostty {
             // when it is an existing text, Markdown or image file. Everything else opens as before.
             // A local path is never launched. The viewer shows it when it can; otherwise it is only selected in
             // Finder (an app, script or binary is revealed, not run). Reading the head is off the main thread.
-            if action.kind == .text, let found = FloatFilePath.locate(action.url, cwd: cwd, home: NSHomeDirectory()) {
+            // Cmd+click links arrive as `.unknown` and get the same guard (FloatFileOpening.route).
+            switch FloatFileOpening.route(kind: action.kind, raw: action.url, cwd: cwd, home: NSHomeDirectory()) {
+            case .passThrough:
+                break
+            case .refuse:
+                Ghostty.logger.notice("did not open a local path that could not be found")
+                return true
+            case .local(let found):
                 DispatchQueue.global(qos: .userInitiated).async {
                     let viewable = FloatFileRoute.viewableFile(action.url, cwd: cwd) != nil
                     DispatchQueue.main.async {
