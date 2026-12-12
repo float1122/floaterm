@@ -126,10 +126,6 @@ class _RouteOpener(FakeOpener):
         return FakeResponse(self.by_endpoint[ep], url)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MiddleDotNameTest(unittest.TestCase):
     """Found on real data: NFKC turned 「ㆍ」(U+318D) into U+119E, so 「표시ㆍ광고의 공정화에 관한 법률」 never
     matched exactly. PII checks still run on the NFKC copy; the returned keyword keeps the original form."""
@@ -144,3 +140,7 @@ class MiddleDotNameTest(unittest.TestCase):
         for s in ("９００１０１-１２３４５６７", "user" + chr(0xFF20) + "naver"):
             with self.assertRaises(InputError):
                 clean_keyword(s)
+
+
+if __name__ == "__main__":
+    unittest.main()

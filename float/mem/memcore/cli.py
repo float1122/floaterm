@@ -127,6 +127,10 @@ def _add_one(conn, roles, caller, tagger, *, text, scope, source, kind=None, pro
     scope_key = _role(roles, scope)
     if scope_key == "owner" and not _owner_allowed(caller, channel):
         scope_key = caller or sender or "peer"
+    if supersedes:
+        why = hide_allowed(conn, caller, supersedes, scope_key)
+        if why:
+            raise ValueError(why)
     kw = dict(scope=scope_key, source=source, text=text, kind=kind, project=_role(roles, project),
               from_role=sender, to_role=to_key, supersedes=supersedes, replace_source=replace_source,
               purge_previous=purge_previous and caller is None)  # deleting is FloatTerm's own call only
@@ -164,6 +168,10 @@ def cmd_add_many(args, conn, roles):
             results.append({"error": "bad json"})
             continue
         if item.get("retire_source"):
+            why = retire_source_allowed(conn, caller, item.get("channel"), item["retire_source"])
+            if why:
+                results.append({"error": "not_allowed"})
+                continue
             conn.execute("UPDATE memories SET superseded_by=? WHERE source=? AND superseded_by IS NULL",
                          (ingest.REMOVED, item["retire_source"]))
             conn.commit()
@@ -272,7 +280,8 @@ def _transcript_prompts(path, n: int = topic_state.MAX_PROMPTS) -> List[str]:
             f.seek(0, os.SEEK_END)
             start = max(0, f.tell() - TRANSCRIPT_TAIL_BYTES)
             f.seek(start)
-            tail = f.read().decode("utf-8", "replace").splitlines()
+            # split bytes, not text: str.splitlines() also breaks on U+2028/U+0085 left raw inside JSON strings
+            tail = [ln.decode("utf-8", "replace") for ln in f.read().splitlines()]
             if start:
                 tail = tail[1:]  # the first line was cut in the middle
     except OSError:
@@ -409,6 +418,34 @@ def link_allowed(caller: Optional[str], src_scope: str, dst_scope: str, rel: str
         return None
     if src_scope != caller or dst_scope != caller:
         return "세션은 자기 scope(%s) 기억끼리만 연결해" % caller
+    return None
+
+
+def _scope_of(conn, mid) -> Optional[str]:
+    r = conn.execute("SELECT scope FROM memories WHERE id=?", (mid,)).fetchone()
+    return r["scope"] if r else None
+
+
+def hide_allowed(conn, caller: Optional[str], old_id: int, new_scope: Optional[str] = None) -> Optional[str]:
+    """Hiding a row (supersede / retire / add --supersedes) follows the same rule as `mem link --rel replaces`."""
+    if caller is None:
+        return None
+    old_scope = _scope_of(conn, old_id)
+    if old_scope is None:
+        return None  # nothing to hide; the store call reports it
+    return link_allowed(caller, new_scope or old_scope, old_scope, "replaces")
+
+
+def retire_source_allowed(conn, caller: Optional[str], channel: Optional[str], source: str) -> Optional[str]:
+    """A session may retire a source only when it could hide every live row under it."""
+    if caller is None:
+        return None
+    if store.is_ingest_source(source) and not _owner_allowed(caller, channel):
+        return "source %s 은 ingest / 오너 채널 것이라 세션이 못 지워" % source.split(":")[0]
+    for r in conn.execute("SELECT DISTINCT scope FROM memories WHERE source=? AND superseded_by IS NULL", (source,)):
+        why = link_allowed(caller, r["scope"], r["scope"], "replaces")
+        if why:
+            return why
     return None
 
 
@@ -657,6 +694,9 @@ def cmd_config(args, conn, roles):
 
 
 def cmd_supersede(args, conn, roles):
+    why = hide_allowed(conn, caller_role(roles), args.old, _scope_of(conn, args.new))
+    if why:
+        raise SystemExit("mem supersede: %s" % why)
     store.supersede(conn, args.old, args.new)
     _out(json.dumps({"old": args.old, "superseded_by": args.new}))
 
@@ -762,7 +802,11 @@ def cmd_feed_transcript(args, conn, roles):
 
 
 def cmd_retire(args, conn, roles):
+    caller = caller_role(roles)
     if args.source:
+        why = retire_source_allowed(conn, caller, getattr(args, "channel", None), args.source)
+        if why:
+            raise SystemExit("mem retire: %s" % why)
         cur = conn.execute("UPDATE memories SET superseded_by=? WHERE source=? AND superseded_by IS NULL",
                            (ingest.REMOVED, args.source))
         conn.commit()
@@ -770,6 +814,9 @@ def cmd_retire(args, conn, roles):
         return
     if args.id is None:
         raise SystemExit("mem retire: give an id or --source")
+    why = hide_allowed(conn, caller, args.id)
+    if why:
+        raise SystemExit("mem retire: %s" % why)
     store.supersede(conn, args.id, ingest.REMOVED)
     _out(json.dumps({"retired": args.id}))
 

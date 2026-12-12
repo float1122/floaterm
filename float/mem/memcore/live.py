@@ -143,9 +143,12 @@ def feed_transcript(conn, key: str, path: str, assistant_role: str, final: bool 
         f.seek(offset)
         chunk = f.read()
     cut = chunk.rfind(b"\n") + 1  # whole lines only
-    lines = chunk[:cut].decode("utf-8", errors="replace").splitlines(keepends=True)
+    # Split the bytes on newlines, not the decoded text: str.splitlines() also breaks on U+2028/U+2029/U+0085,
+    # which JSON.stringify leaves raw inside strings, and would cut one record into two undecodable halves.
+    raw = chunk[:cut].splitlines(keepends=True)
+    lines = [ln.decode("utf-8", errors="replace") for ln in raw]
     keep = len(lines) if final else _complete_prefix([ln.strip() for ln in lines])
-    consumed = sum(len(ln.encode("utf-8")) for ln in lines[:keep])
+    consumed = sum(len(ln) for ln in raw[:keep])
     entries = []
     for line in lines[:keep]:
         try:

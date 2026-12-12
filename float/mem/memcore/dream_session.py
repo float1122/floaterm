@@ -421,6 +421,8 @@ def schema_errors(reply: dict) -> int:
                 errs += 1
                 continue
             errs += sum(1 for k in it if k not in keys)
+            if action == "stale" and not (_is_id(it.get("old")) and _is_id(it.get("new"))):
+                errs += 1  # a list/dict id would crash the pair lookup after the packet is claimed
             if action == "merge":
                 tl = it.get("timeline", [])
                 if not isinstance(tl, list) or any(not isinstance(t, dict) for t in tl):

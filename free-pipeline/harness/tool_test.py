@@ -99,9 +99,15 @@ def run_one(model: str, timeout: int = 600) -> dict:
     return {
         "model": model, "pass": all(checks.values()), "checks": checks, "tools": tools, "turns": turns,
         "result": result, "seconds": round(time.time() - t0), "served": served,
-        "only_this_model": bool(served) and all(s.split(":")[0].endswith(model) for s in served if s.endswith("success")),
+        "only_this_model": only_this_model(served, model),
         "stderr_tail": err[-300:] if err else "", "tested_at": time.strftime("%Y-%m-%d %H:%M"),
     }
+
+
+def only_this_model(served: list[str], model: str) -> bool:
+    """True when every successful call was served by `model`. Entries are `platform/model:status` and model ids
+    may contain ':' themselves (`...:free`, `gpt-oss:20b`), so the status is split off at the last ':'."""
+    return bool(served) and all(s.rsplit(":", 1)[0].endswith(model) for s in served if s.endswith("success"))
 
 
 def main(argv: list[str]) -> int:
