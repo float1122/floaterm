@@ -52,6 +52,8 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
     /// Seconds the Mac slept: the uptime clock follows `clock` minus this.
     var slept: TimeInterval = 0
     var tagTerms: [String] = []
+    /// Set when the center read its settings file or sent an event off the main thread.
+    var touchedOffMain = false
 
     static let notice = "결과 도착 — owner_decide_status로 확인"
 
@@ -76,7 +78,10 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
 
     func center() -> FloatProxyDecisionCenter {
         FloatProxyDecisionCenter(deps: .init(
-            file: { [unowned self] in self.file },
+            file: { [unowned self] in
+                if !Thread.isMainThread { self.touchedOffMain = true }
+                return self.file
+            },
             settings: { [unowned self] in self.settings },
             now: { [unowned self] in self.clock },
             uptime: { [unowned self] in self.clock.timeIntervalSince1970 - self.slept },
@@ -93,7 +98,10 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
                 self.typed.append(line)
                 return true
             },
-            event: { [unowned self] in self.events.append(($0, $1)) },
+            event: { [unowned self] in
+                if !Thread.isMainThread { self.touchedOffMain = true }
+                self.events.append(($0, $1))
+            },
             makeID: { [unowned self] in
                 self.counter += 1
                 return "pd-\(self.counter)"
@@ -316,25 +324,67 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         let c = center()
         _ = try decide(c)
         c.start()
-        defer {
-            FloatMobileDecisions.proxyAnswer = nil
-            FloatMobileDecisions.proxyState = nil
-        }
+        defer { c.stop() }
         let answered = expectation(description: "worker answer")
         var result: FloatMobileDecisions.AnswerResult?
-        var state: FloatMobileDecisions.ProxyCardState?
+        var states: [String: FloatMobileDecisions.ProxyCardState]?
         let file = self.file!
         DispatchQueue.global().async {
-            state = FloatMobileDecisions.proxyState?(file, "pd-1")
+            states = FloatMobileDecisions.proxyStates?(file, ["pd-1"])
             result = FloatMobileDecisions.proxyAnswer?(file, "pd-1", "ok", nil)
             answered.fulfill()
         }
         wait(for: [answered], timeout: 5)
-        XCTAssertNotNil(state)
+        XCTAssertEqual(states?["pd-1"], .open)
         XCTAssertEqual(result, .answered("pd-1"))
         XCTAssertEqual(c.record("pd-1")?.state, .confirmed)
         XCTAssertFalse(channel.cancelledOnMain.isEmpty, "confirming closes the open question")
         XCTAssertEqual(channel.cancelledOnMain, channel.cancelledOnMain.map { _ in true }, "owner bot touched off main")
+        XCTAssertFalse(touchedOffMain, "settings and events stay on main")
+    }
+
+    func testLatePhoneAnswerFromAWorkerThreadAfterTheTimerRanStaysOnMain() throws {
+        let c = center()
+        _ = try decide(c)
+        c.start()
+        defer { c.stop() }
+        clock = clock.addingTimeInterval(300)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .autoExecuted)
+        let answered = expectation(description: "late worker answer")
+        var result: FloatMobileDecisions.AnswerResult?
+        let file = self.file!
+        DispatchQueue.global().async {
+            result = FloatMobileDecisions.proxyAnswer?(file, "pd-1", P.changeOption.id, "Friday")
+            answered.fulfill()
+        }
+        wait(for: [answered], timeout: 5)
+        XCTAssertEqual(result, .answered("pd-1"))
+        XCTAssertTrue(eventTypes().contains("decision_overridden_late"))
+        XCTAssertFalse(touchedOffMain, "the late answer ran on main")
+    }
+
+    func testStopEndsTheTimerAndTheHooks() {
+        let c = center()
+        c.start()
+        c.stop()
+        XCTAssertNil(FloatMobileDecisions.proxyAnswer)
+        XCTAssertNil(FloatMobileDecisions.proxyStates)
+    }
+
+    func testAnsweringAPlainCardNeverAsksTheCenterForProxyStates() throws {
+        // The answer path takes the chat lock; asking the center from there would wait for main under that lock.
+        _ = try decide(center())
+        try appendRaw(["id": "q-1", "title": "Plain", "options": [["id": "a", "label": "A"]]])
+        var asked = 0
+        FloatMobileDecisions.proxyStates = { _, _ in asked += 1; return [:] }
+        defer { FloatMobileDecisions.proxyStates = nil }
+        let chat = FloatMobileChat(config: .init(inbox: dir.appendingPathComponent("inbox.jsonl"),
+                                                 chat: dir.appendingPathComponent("chat.jsonl"), decisions: file))
+        _ = FloatMobileDecisions.answer(id: "q-1", option: "a", note: nil, file: file, chat: chat)
+        XCTAssertEqual(asked, 0)
+        _ = FloatMobileDecisions.cards(file: file)
+        XCTAssertEqual(asked, 1, "one batched ask for every proxy card in the list")
     }
 
     // MARK: Integrity
@@ -784,8 +834,8 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
                                          topic: "t", createdAt: clock, deadline: clock, quiet: false, state: .pending))
         forged["title"] = "forged"
         try appendRaw(forged)
-        FloatMobileDecisions.proxyState = { url, id in c.cardState(file: url, id: id) }
-        defer { FloatMobileDecisions.proxyState = nil }
+        FloatMobileDecisions.proxyStates = { url, ids in c.cardStates(file: url, ids: ids) }
+        defer { FloatMobileDecisions.proxyStates = nil }
         let cards = FloatMobileDecisions.cards(file: file)
         XCTAssertNil(cards.first { $0.id == "pd-1" }?.answer, "an unsigned answer line does not hide the card")
         XCTAssertNotNil(cards.first { $0.id == "pd-x" }?.answer, "a card the center does not know is not shown as open")

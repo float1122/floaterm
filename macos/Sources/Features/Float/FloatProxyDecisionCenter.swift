@@ -120,12 +120,22 @@ final class FloatProxyDecisionCenter {
                 return self.phoneAnswer(id: id, option: option, note: note)
             }
         }
-        FloatMobileDecisions.proxyState = { [weak self] file, id in
-            Self.onMain { self?.cardState(file: file, id: id) ?? .unknown }
+        FloatMobileDecisions.proxyStates = { [weak self] file, ids in
+            Self.onMain { self?.cardStates(file: file, ids: ids) ?? [:] }
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.didWake() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    /// Main thread. Undoes `start`: the tick, the wake observer and the phone hooks.
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
+        FloatMobileDecisions.proxyAnswer = nil
+        FloatMobileDecisions.proxyStates = nil
     }
 
     /// The Mac woke: nothing runs right away; the next tick restarts the silence window.
@@ -142,11 +152,20 @@ final class FloatProxyDecisionCenter {
     /// How the phone list shows a proxy card: from the signed state only, never from unsigned answer lines.
     /// A card this center does not know (unsigned or forged) shows as answered, so it is never offered as open.
     func cardState(file: URL, id: String) -> FloatMobileDecisions.ProxyCardState {
-        guard file.standardizedFileURL == deps.file().standardizedFileURL else { return .unknown }
-        guard let r = record(id) else { return .answered("unverified") }
-        if r.state.isOpen { return .open }
-        return .answered(P.resolutionLine(id: id, state: r.state, text: nil, by: "", now: r.createdAt)["option"] as? String
-                         ?? r.state.rawValue)
+        cardStates(file: file, ids: [id])[id] ?? .unknown
+    }
+
+    /// Phone-list state of several proxy cards with one settings read. Empty when the center does not handle `file`.
+    func cardStates(file: URL, ids: [String]) -> [String: FloatMobileDecisions.ProxyCardState] {
+        guard file.standardizedFileURL == deps.file().standardizedFileURL else { return [:] }
+        var out: [String: FloatMobileDecisions.ProxyCardState] = [:]
+        for id in ids {
+            guard let r = record(id) else { out[id] = .answered("unverified"); continue }
+            out[id] = r.state.isOpen ? .open
+                : .answered(P.resolutionLine(id: id, state: r.state, text: nil, by: "", now: r.createdAt)["option"] as? String
+                            ?? r.state.rawValue)
+        }
+        return out
     }
 
     /// Rebuilds the records when the file changed name (settings) or on first use. Under `lock`.

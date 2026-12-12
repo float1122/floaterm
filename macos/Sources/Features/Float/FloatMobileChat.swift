@@ -579,7 +579,9 @@ enum FloatMobileDecisions {
     }
 
     /// Every card, oldest first, with its answer when one was appended.
-    static func cards(file: URL) -> [Card] {
+    /// `resolveProxy`: false skips asking the proxy center (callers that only need ids, kinds or plain cards,
+    /// and anything under the chat lock, which must never wait for main).
+    static func cards(file: URL, resolveProxy: Bool = true) -> [Card] {
         guard let data = try? Data(contentsOf: file), data.count <= 8 * 1024 * 1024 else { return [] }
         var cards: [Card] = []
         var answers: [String: String] = [:]
@@ -601,11 +603,14 @@ enum FloatMobileDecisions {
                               createdAt: object["createdAt"] as? String ?? "", source: object["source"] as? String,
                               kind: object["kind"] as? String, quiet: object["quiet"] as? Bool ?? false))
         }
+        // Proxy cards: answered or open from the proxy center's signed state, never from an unsigned answer line.
+        // One ask for every proxy card in the list.
+        let proxyIDs = cards.filter { $0.kind == "proxy" }.map(\.id)
+        let states = resolveProxy && !proxyIDs.isEmpty ? proxyStates?(file, proxyIDs) ?? [:] : [:]
         return cards.map { card in
             var card = card
             card.answer = answers[card.id]
-            // Proxy cards: answered or open from the proxy center's signed state, never from an unsigned answer line.
-            if card.kind == "proxy", let state = proxyState?(file, card.id) {
+            if card.kind == "proxy", let state = states[card.id] {
                 switch state {
                 case .unknown: break
                 case .open: card.answer = nil
@@ -623,8 +628,8 @@ enum FloatMobileDecisions {
         case answered(String)
     }
 
-    /// Set by FloatProxyDecisionCenter.start: how a proxy card (file, id) shows in the phone list.
-    nonisolated(unsafe) static var proxyState: ((URL, String) -> ProxyCardState)?
+    /// Set by FloatProxyDecisionCenter.start: how the proxy cards (file, ids) show in the phone list, by id.
+    nonisolated(unsafe) static var proxyStates: ((URL, [String]) -> [String: ProxyCardState])?
 
     static func list(file: URL, includeAnswered: Bool) -> [[String: Any]] {
         Array(cards(file: file).filter { includeAnswered || $0.answer == nil }.suffix(maxCards)).map { $0.json() }
@@ -646,11 +651,13 @@ enum FloatMobileDecisions {
         guard isValidID(id), isValidID(option) else { return .invalid }
         let cleanNote = note.flatMap { FloatMobileChat.cleanText($0) }.map { String($0.prefix(1000)) }
         if let note, !note.isEmpty, cleanNote == nil { return .invalid }
-        if cards(file: file).first(where: { $0.id == id })?.kind == "proxy" {
+        if cards(file: file, resolveProxy: false).first(where: { $0.id == id })?.kind == "proxy" {
             return proxyAnswer?(file, id, option, cleanNote) ?? .notFound
         }
         return chat.withLock {
-            guard let card = cards(file: file).first(where: { $0.id == id }), card.answer == nil else { return .notFound }
+            // Under the chat lock: never ask the proxy center (that would wait for main while holding the lock).
+            guard let card = cards(file: file, resolveProxy: false).first(where: { $0.id == id }),
+                  card.kind != "proxy", card.answer == nil else { return .notFound }
             guard let picked = card.options.first(where: { $0.id == option }) else { return .invalid }
             var line: [String: Any] = ["answer": id, "option": option, "ts": FloatMobileProtocol.timestamp(chat.now()), "by": "mobile"]
             if let cleanNote { line["note"] = cleanNote }
