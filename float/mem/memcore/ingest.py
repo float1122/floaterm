@@ -113,7 +113,9 @@ def telegram_items(path: str, roles, now: float, window: float = DEFAULT_WINDOW,
         items.append(Item(
             scope="owner", source="tg:%s" % (ids[0] if ids else int(b.first_ts)), text=text,
             kind=store.classify(owner_text), ts=_iso(b.first_ts), project=roles.infer_project(owner_text),
-            from_role="owner", to_role="controller", replace_source=True, owner_words=[e.text for e in owners if e.channel == TG_VERIFIED],
+            # only the owner's own chat is trusted owner speech; any unverified message makes the bundle untrusted
+            from_role="owner" if all(e.channel == TG_VERIFIED for e in owners) else TG_UNVERIFIED,
+            to_role="controller", replace_source=True, owner_words=[e.text for e in owners if e.channel == TG_VERIFIED],
             title="tg %s" % ("–".join(dict.fromkeys([ids[0], ids[-1]])) if ids else "")))
     return items
 
