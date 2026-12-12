@@ -102,7 +102,28 @@ def read_capped(repo: Path, rel: Path = TO_CONTROLLER) -> str:
     except FileNotFoundError:
         return ""
     with os.fdopen(fd, "rb") as f:
+        # New entries are appended: keep the newest MAX_FILE bytes, starting at a whole line.
+        size = os.fstat(f.fileno()).st_size
+        if size > MAX_FILE:
+            f.seek(size - MAX_FILE)
+            data = f.read(MAX_FILE)
+            return data[data.find(b"\n") + 1:].decode("utf-8", "replace")
         return f.read(MAX_FILE).decode("utf-8", "replace")
+
+
+def max_reply_number(repo: Path) -> int:
+    """Highest C-nnn in from-controller.md, read line by line over the whole file (not capped)."""
+    try:
+        fd = _open_in_repo(repo, FROM_CONTROLLER, os.O_RDONLY)
+    except FileNotFoundError:
+        return 0
+    best = 0
+    with os.fdopen(fd, "rb") as f:
+        for line in f:
+            m = REPLY_HEADER.match(line.decode("utf-8", "replace"))
+            if m:
+                best = max(best, int(m.group(1)[2:]))
+    return best
 
 
 def entries(text: str) -> list[tuple[str, str, bool]]:
@@ -188,9 +209,7 @@ def reply(repo: Path, eid: str, text: str) -> str:
     """Append a controller entry `## [C-nnn] re: F-xxx` (eid "new" = a new job, not a reply)."""
     if eid != "new" and not re.fullmatch(r"F-\d{1,5}", eid):
         raise SystemExit(f"bad entry id: {eid} (use F-nnn or new)")
-    current = read_capped(repo, FROM_CONTROLLER)
-    nums = [int(m.group(1)[2:]) for m in REPLY_HEADER.finditer(current)]
-    cid = f"C-{(max(nums) + 1 if nums else 1):03d}"
+    cid = f"C-{max_reply_number(repo) + 1:03d}"
     fd = _open_in_repo(repo, FROM_CONTROLLER, os.O_WRONLY | os.O_APPEND | os.O_CREAT, create_dirs=True)
     with os.fdopen(fd, "a") as f:
         if os.fstat(f.fileno()).st_size == 0:

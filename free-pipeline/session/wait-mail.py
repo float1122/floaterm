@@ -10,7 +10,9 @@ import re
 import sys
 import time
 
-MAILBOX = os.path.join("docs", "agent-bridge", "from-controller.md")
+# The launcher sets FLH_REPO; the model may have cd'ed into a subdirectory (Bash keeps its cwd).
+ROOT = os.environ.get("FLH_REPO") or "."
+MAILBOX = os.path.join(ROOT, "docs", "agent-bridge", "from-controller.md")
 STATE = os.path.join(os.path.expanduser("~"), ".wait-mail-seen.json")
 HEADER = re.compile(r"^## \[(C-\d{1,5})\][^\n]*$", re.M)
 MAX_BYTES = 512 * 1024
@@ -22,7 +24,15 @@ def entries():
     except OSError:
         return []
     with os.fdopen(fd, "rb") as f:
-        text = f.read(MAX_BYTES).decode("utf-8", "replace")
+        # new entries are appended: read the newest MAX_BYTES, from a whole line
+        size = os.fstat(f.fileno()).st_size
+        if size > MAX_BYTES:
+            f.seek(size - MAX_BYTES)
+            data = f.read(MAX_BYTES)
+            data = data[data.find(b"\n") + 1:]
+        else:
+            data = f.read(MAX_BYTES)
+        text = data.decode("utf-8", "replace")
     heads = list(HEADER.finditer(text))
     return [(m.group(1), text[m.start():(heads[i + 1].start() if i + 1 < len(heads) else len(text))].strip())
             for i, m in enumerate(heads)]
@@ -30,7 +40,7 @@ def entries():
 
 def main():
     timeout = float(sys.argv[1]) if len(sys.argv) > 1 else 600.0
-    repo = os.path.realpath(".")
+    repo = os.path.realpath(ROOT)
     try:
         with open(STATE) as f:
             state = json.load(f)
