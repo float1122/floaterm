@@ -4,12 +4,12 @@
 //   generate.sh --check  exit 1 (and name the files) when a derived file is out of date
 //
 // Derived files:
-//   float/mcp/main.swift                                    the MCP helper's tool table (base + private overlay)
+//   float/mcp/main.swift                                    the MCP helper's tool table (base only, never the overlay)
 //   macos/Sources/Features/Float/FloatAPIToolsData.swift    the base file embedded in the app
 //   docs/floaterm/api/openapi.json                          the public OpenAPI export (base only, never the overlay)
 //
-// float/api/tools.private.json (optional, private builds only) adds tools and scopes. It never reaches the
-// embedded data or the OpenAPI export; the app reads it from its Resources at launch.
+// float/api/tools.private.json (optional, private builds only) adds tools and scopes. It never reaches a tracked
+// derived file; the app and the MCP helper read it from the app's Resources at launch.
 import Foundation
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -39,7 +39,7 @@ do {
 
 let mainURL = path("float/mcp/main.swift")
 guard let mainSource = try? String(contentsOf: mainURL, encoding: .utf8) else { fail("float/mcp/main.swift not found") }
-guard let newMain = FloatAPIRegistry.replacingTable(in: mainSource, with: FloatAPIRegistry.swiftTable(registry.mcpTools)) else {
+guard let newMain = FloatAPIRegistry.replacingTable(in: mainSource, with: FloatAPIRegistry.swiftTable(registry.publicOnly.mcpTools)) else {
     fail("float/mcp/main.swift has no \(FloatAPIRegistry.beginMarker) … \(FloatAPIRegistry.endMarker) block")
 }
 

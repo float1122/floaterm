@@ -93,8 +93,11 @@ final class FloatAPIDriftTests: XCTestCase {
         let root = try sourceRoot()
         let base = try Data(contentsOf: root.appendingPathComponent("float/api/tools.json"))
         let overlay = try? Data(contentsOf: root.appendingPathComponent("float/api/tools.private.json"))
-        let registry = try FloatAPIRegistry.load(base: base, overlay: overlay)
+        // The tracked helper source holds the public table only; private builds read the overlay at launch.
+        let registry = try FloatAPIRegistry.load(base: base, overlay: overlay).publicOnly
         let main = try String(contentsOf: root.appendingPathComponent("float/mcp/main.swift"), encoding: .utf8)
+        XCTAssertTrue(main.contains("forResource: \"tools\", withExtension: \"private.json\""),
+                      "the helper must still list the overlay's MCP tools in private builds")
         let begin = try XCTUnwrap(main.range(of: FloatAPIRegistry.beginMarker))
         let end = try XCTUnwrap(main.range(of: FloatAPIRegistry.endMarker, range: begin.upperBound..<main.endIndex))
         let lineStart = main[..<begin.lowerBound].lastIndex(of: "\n").map { main.index(after: $0) } ?? main.startIndex
@@ -184,7 +187,7 @@ final class FloatAPIOverlayTests: XCTestCase {
         }
         let parsed = try FloatAPIRegistry.parse(data, isPrivate: true)
         let publicFiles = ["float/api/tools.json", "docs/floaterm/api/openapi.json", "docs/floaterm/API.md",
-                           "macos/Sources/Features/Float/FloatAPIToolsData.swift"]
+                           "macos/Sources/Features/Float/FloatAPIToolsData.swift", "float/mcp/main.swift"]
         for path in publicFiles {
             let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
             for tool in parsed.tools {
