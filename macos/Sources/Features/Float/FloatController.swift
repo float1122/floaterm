@@ -120,6 +120,19 @@ enum FloatNudgeGate {
         ignoreBackgroundShells ? false : probe()
     }
 
+    /// nil when Claude's process group is the terminal's foreground job; otherwise the reason in Korean.
+    /// Typed text goes to the foreground job: a stopped Claude (Ctrl-Z) leaves the login shell there, which
+    /// would run the text as a command, and a prompt that took the terminal would eat it. Unreadable refuses.
+    static func foregroundRefusal(claudeGroup: Int32?, terminalForeground: Int32?) -> String? {
+        guard let claudeGroup, let terminalForeground, claudeGroup > 0 else {
+            return "Claude가 터미널 앞에 있는지 못 읽어서 안 보냈어"
+        }
+        guard claudeGroup == terminalForeground else {
+            return "Claude가 터미널 앞에 없어서 안 보냈어 (멈췄거나 다른 프로그램이 터미널을 잡고 있어)"
+        }
+        return nil
+    }
+
     /// True when a hook state stamped `stateAt` (whole seconds) was written at or after `moment`.
     static func writtenAfter(_ stateAt: Date, _ moment: Date) -> Bool {
         stateAt.timeIntervalSince1970 >= moment.timeIntervalSince1970.rounded(.down)
@@ -1033,19 +1046,30 @@ enum FloatControllerTools {
         }
         // Live checks, not the cached state alone: the Claude process must exist right now.
         // Claude must be a real, pane-rooted process right now (not inferred from env or a stale file).
-        let claudeStart = FloatPaneRoots.shared.root(for: paneID).flatMap { root in
-            FloatPeerAuth.liveClaudeStartMicros(paneID: paneID, root: root,
-                                                trusted: FloatPeerAuth.trustedClaudeExecutables(),
-                                                in: FloatProcessTable.candidates())
+        let root = FloatPaneRoots.shared.root(for: paneID)
+        let trusted = FloatPeerAuth.trustedClaudeExecutables()
+        let candidates = root == nil ? [] : FloatProcessTable.candidates()
+        let claudeStart = root.flatMap { root in
+            FloatPeerAuth.liveClaudeStartMicros(paneID: paneID, root: root, trusted: trusted, in: candidates)
         }.map { Date(timeIntervalSince1970: TimeInterval($0) / 1_000_000) }
         let monitor = FloatUsageMonitor.shared
-        return FloatNudgeGate.refusal(
+        if let refusal = FloatNudgeGate.refusal(
             state: monitor.states[paneID],
             claudeStartedAt: claudeStart,
             subagents: monitor.runningSubagents(paneID: paneID),
             backgroundBusy: FloatNudgeGate.backgroundBusy(ignoreBackgroundShells: ignoreBackgroundShells) {
                 FloatBackgroundWork.paneHasBackgroundShells(paneID: paneID)
-            })
+            }) {
+            return refusal
+        }
+        // The text goes to the terminal's foreground job: it must be the newest top-level Claude's group.
+        let newest = root.flatMap { root in
+            FloatPeerAuth.paneTopClaudes(paneID: paneID, root: root, trusted: trusted, in: candidates)
+                .max { ($0.startTime ?? 0) < ($1.startTime ?? 0) }
+        }
+        let snapshot = newest.map { FloatProcessTable.shellSnapshot(pid: $0.pid) }
+        return FloatNudgeGate.foregroundRefusal(claudeGroup: snapshot?.processGroup,
+                                                terminalForeground: snapshot?.foregroundGroup)
     }
 
     /// Paste semantics: Ghostty wraps the text in bracketed paste when the terminal enabled mode 2004.

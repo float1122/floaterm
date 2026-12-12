@@ -3312,6 +3312,47 @@ struct FloatNudgeStateTests {
                                        subagents: 0, backgroundBusy: messageBusy) != nil)
     }
 
+    @Test func onlyAClaudeHoldingTheTerminalTakesInput() {
+        // Typed text goes to the terminal's foreground job. A stopped Claude (Ctrl-Z) leaves the login shell
+        // there, which would run the text as a command; a background prompt reading /dev/tty would eat it.
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: 4242, terminalForeground: 4242) == nil)
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: 4242, terminalForeground: 100) != nil, "stopped: the shell holds it")
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: 4242, terminalForeground: 5555) != nil, "another job holds it")
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: 4242, terminalForeground: 0) != nil, "no terminal")
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: nil, terminalForeground: 4242) != nil, "unreadable refuses")
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: 4242, terminalForeground: nil) != nil, "unreadable refuses")
+    }
+
+    @Test func aProcessWithoutATerminalIsNotForeground() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer { child.terminate() }
+        let snapshot = FloatProcessTable.shellSnapshot(pid: child.processIdentifier)
+        #expect(FloatNudgeGate.foregroundRefusal(claudeGroup: snapshot.processGroup,
+                                                 terminalForeground: snapshot.foregroundGroup) != nil)
+    }
+
+    @Test(.needsSourceTree) func messagesSkipBackgroundShellsButEveryNudgeChecksTheForeground() throws {
+        // The four message paths ignore background shells; every other nudge still waits for them.
+        let dir = "macos/Sources/Features/Float/"
+        let messages = ["FloatController.swift", "FloatSchedule.swift", "FloatTodoDelivery.swift", "FloatMobileCommands.swift"]
+        let others = ["FloatUpdateResume.swift", "FloatCloudLoginRelaunch.swift", "FloatDreamTrigger.swift",
+                      "FloatProxyDecisionCenter.swift", "FloatPreNotice.swift", "FloatCloudConnect.swift"]
+        for name in messages {
+            let source = try String(contentsOf: FloatTestSource.url(dir + name), encoding: .utf8)
+            #expect(source.contains("ignoreBackgroundShells: true)"), "\(name) sends a message")
+        }
+        for name in others {
+            let source = try String(contentsOf: FloatTestSource.url(dir + name), encoding: .utf8)
+            #expect(source.contains("liveNudgeRefusal(paneID:"), "\(name) still nudges")
+            #expect(!source.contains("ignoreBackgroundShells: true"), "\(name) waits for background shells")
+        }
+        let controller = try String(contentsOf: FloatTestSource.url(dir + "FloatController.swift"), encoding: .utf8)
+        #expect(controller.contains("FloatNudgeGate.foregroundRefusal(claudeGroup:"), "the live gate checks the foreground")
+    }
+
     @Test func stateOlderThanTheLiveProcessIsStale() {
         // Idle/done written by an earlier Claude in the same pane must not license a send.
         #expect(FloatNudgeGate.refusal(state: state(.done, at: 999), claudeStartedAt: claudeStart, subagents: 0, backgroundBusy: false) != nil)
