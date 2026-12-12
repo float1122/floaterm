@@ -393,6 +393,19 @@ final class FloatClientJobsTests: XCTestCase {
         XCTAssertEqual(result.cwd, resolvedCwd)
     }
 
+    /// M11: finished jobs are pruned, so the store never fills up with old results until restart.
+    func testFinishedJobsArePrunedSoTheStoreNeverFills() throws {
+        let jobs = FloatClientJobs(home: FloatExecJobFixture.home, loginPath: FloatExecJobFixture.loginPath, executable: { nil })
+        var ids: [String] = []
+        for _ in 0..<300 {
+            let id = try jobs.start(client: "codex", cwd: cwd, prompt: "task").id
+            XCTAssertEqual(try wait(jobs, id).state, .failed)
+            ids.append(id)
+        }
+        XCTAssertNotNil(jobs.status(ids[ids.count - 1]), "the newest result stays readable")
+        XCTAssertNil(jobs.status(ids[0]), "the oldest finished result is pruned")
+    }
+
     /// MED-2: a queued job whose folder is swapped for a link to a protected folder never starts.
     func testQueuedCodeJobIsCheckedAgainBeforeItStarts() throws {
         let fm = FileManager.default

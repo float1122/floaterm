@@ -763,6 +763,7 @@ final class FloatClientJobs: @unchecked Sendable {
     private func enqueue(_ job: Job, prepare: () throws -> Void = {}) throws -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
+        pruneFinishedLocked()
         guard jobs.count < 256 else {
             throw InputError.invalid("Job store full (256 jobs); restart the app to clear it")
         }
@@ -804,6 +805,19 @@ final class FloatClientJobs: @unchecked Sendable {
         guard let job = jobs[id] else { return nil }
         stopLocked(job, state: .cancelled)
         return job.result
+    }
+
+    /// Finished results kept for status reads; older ones (and their buffered output) are dropped.
+    static let finishedKeep = 64
+
+    /// Drops the oldest finished jobs beyond `finishedKeep`. Queued and running jobs are never touched.
+    private func pruneFinishedLocked() {
+        let finished = jobs.values.filter { $0.result.state != .queued && $0.result.state != .running }
+        guard finished.count > Self.finishedKeep else { return }
+        let oldest = finished.sorted { ($0.result.endedAt ?? .distantPast) < ($1.result.endedAt ?? .distantPast) }
+        for job in oldest.prefix(finished.count - Self.finishedKeep) where job.process?.isRunning != true {
+            jobs.removeValue(forKey: job.result.id)
+        }
     }
 
     private func scheduleLocked() {
