@@ -1008,9 +1008,20 @@ class AppDelegate: NSObject,
         willPresent: UNNotification,
         withCompletionHandler: (UNNotificationPresentationOptions) -> Void
     ) {
-        let shouldPresent = ghostty.shouldPresentNotification(notification: willPresent)
-        let options: UNNotificationPresentationOptions = shouldPresent ? [.banner, .sound] : []
+        let options = Self.foregroundPresentation(userInfo: willPresent.request.content.userInfo) {
+            ghostty.shouldPresentNotification(notification: willPresent)
+        }
         withCompletionHandler(options)
+    }
+
+    /// How a notice shows while Floaterm is frontmost. App-level notices (no `surface`: login expired,
+    /// account switch, auto-login) always show; surface notices keep Ghostty's focus rule.
+    static func foregroundPresentation(
+        userInfo: [AnyHashable: Any],
+        surfaceWantsPresent: () -> Bool
+    ) -> UNNotificationPresentationOptions {
+        guard userInfo["surface"] != nil else { return [.banner, .list, .sound] }
+        return surfaceWantsPresent() ? [.banner, .sound] : []
     }
 
     // MARK: - GhosttyAppDelegate
