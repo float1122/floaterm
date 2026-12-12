@@ -404,6 +404,7 @@ export class Messenger {
 
   /** Forgets one thread token locally (does not delete anything on the relay). */
   forgetThread(threadId: string): void {
+    this.refresh();
     const next = this.state.threads.filter((t) => t.id !== threadId);
     if (next.length === this.state.threads.length) return;
     this.state = { visitorId: this.state.visitorId, threads: next };
@@ -426,17 +427,26 @@ export class Messenger {
 
   // --- internals ---
 
+  /** Re-reads stored state so a save never overwrites what another tab (same storage) saved meanwhile. */
+  private refresh(): void {
+    const disk = this.store.load();
+    if (disk) this.state = disk;
+  }
+
   private tokenFor(threadId: string): string | null {
+    if (!this.state.threads.some((t) => t.id === threadId)) this.refresh();
     return this.state.threads.find((t) => t.id === threadId)?.token ?? null;
   }
 
   private remember(threadId: string, token: string): void {
+    this.refresh();
     const rest = this.state.threads.filter((t) => t.id !== threadId);
     this.state = { visitorId: this.state.visitorId, threads: [{ id: threadId, token }, ...rest].slice(0, 10) };
     this.store.save(this.state);
   }
 
   private touch(threadId: string): void {
+    this.refresh();
     const t = this.state.threads.find((x) => x.id === threadId);
     if (t && this.state.threads[0]?.id !== threadId) this.remember(threadId, t.token);
   }
@@ -489,7 +499,7 @@ export class Messenger {
       try {
         return await this.parse(res);
       } catch (err) {
-        if (isMessengerError(err) && init.threadId !== undefined && (err.code === "not_found" || err.code === "unauthorized")) {
+        if (isMessengerError(err) && init.threadId !== undefined && err.fromRelay && (err.code === "not_found" || err.code === "unauthorized")) {
           // expired, deleted or revoked: the stored token is useless now
           this.forgetThread(init.threadId);
         }
