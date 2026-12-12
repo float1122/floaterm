@@ -112,6 +112,14 @@ enum FloatNudgeGate {
         return nil
     }
 
+    /// Whether background shells hold this input back. A message (pane_send_text, schedule, to-do, phone)
+    /// waits only for Claude itself: a Monitor or run_in_background shell can live for the whole session,
+    /// so counting it refused those forever. Restart and resume nudges still wait for them.
+    /// `probe` (the process scan) runs only when the shells count.
+    static func backgroundBusy(ignoreBackgroundShells: Bool, probe: () -> Bool) -> Bool {
+        ignoreBackgroundShells ? false : probe()
+    }
+
     /// True when a hook state stamped `stateAt` (whole seconds) was written at or after `moment`.
     static func writtenAfter(_ stateAt: Date, _ moment: Date) -> Bool {
         stateAt.timeIntervalSince1970 >= moment.timeIntervalSince1970.rounded(.down)
@@ -883,7 +891,7 @@ enum FloatControllerTools {
             return sendCodex(text, program: program, force: (args["force"] as? Bool) == true, paneID: paneID,
                              pane: pane, callerPaneID: callerPaneID, completion: completion)
         }
-        if let refusal = liveNudgeRefusal(paneID: paneID) {
+        if let refusal = liveNudgeRefusal(paneID: paneID, ignoreBackgroundShells: true) {
             return completion(refuse(paneID: paneID, refusal))
         }
         guard typeAndSubmit(text, to: pane) else {
@@ -1018,7 +1026,8 @@ enum FloatControllerTools {
 
     /// The live gate every nudge passes (pane_send_text and the update resume nudge). Main thread only.
     /// nil when the pane may take input right now; otherwise the reason in Korean.
-    static func liveNudgeRefusal(paneID: String) -> String? {
+    /// `ignoreBackgroundShells`: true for messages (see `FloatNudgeGate.backgroundBusy`).
+    static func liveNudgeRefusal(paneID: String, ignoreBackgroundShells: Bool = false) -> String? {
         if let reason = FloatClientAdapters.readinessRefusal(for: surface(paneID)?.floatLaunch?.client) {
             return reason
         }
@@ -1034,7 +1043,9 @@ enum FloatControllerTools {
             state: monitor.states[paneID],
             claudeStartedAt: claudeStart,
             subagents: monitor.runningSubagents(paneID: paneID),
-            backgroundBusy: FloatBackgroundWork.paneHasBackgroundShells(paneID: paneID))
+            backgroundBusy: FloatNudgeGate.backgroundBusy(ignoreBackgroundShells: ignoreBackgroundShells) {
+                FloatBackgroundWork.paneHasBackgroundShells(paneID: paneID)
+            })
     }
 
     /// Paste semantics: Ghostty wraps the text in bracketed paste when the terminal enabled mode 2004.

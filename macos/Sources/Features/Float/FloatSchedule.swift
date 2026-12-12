@@ -424,7 +424,7 @@ final class FloatScheduleDelivery {
                                                 roleOf: { FloatPaneRoleStore.shared.role(of: $0) }),
                   !typedInto.contains(paneID),
                   let surface = FloatControllerTools.surface(paneID),
-                  FloatControllerTools.liveNudgeRefusal(paneID: paneID) == nil else { continue }
+                  FloatControllerTools.liveNudgeRefusal(paneID: paneID, ignoreBackgroundShells: true) == nil else { continue }
             typedInto.insert(paneID)
             // Stored first, so a crash right after never types the same slot twice.
             store.recordDelivery(entry, now: now)

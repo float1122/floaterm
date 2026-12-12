@@ -180,7 +180,7 @@ final class FloatTodoDeliveryController {
         let ready = FloatTodoDelivery.due(
             store.pending,
             paneFor: { FloatTodoDelivery.paneID(for: $0, live: live, controllerPaneID: controllerPane) },
-            canTakeInput: { FloatControllerTools.liveNudgeRefusal(paneID: $0) == nil })
+            canTakeInput: { FloatControllerTools.liveNudgeRefusal(paneID: $0, ignoreBackgroundShells: true) == nil })
         for target in ready {
             // No pane or surface: the queue stays as it is and is tried again on a later tick.
             guard let paneID = FloatTodoDelivery.paneID(for: target, live: live, controllerPaneID: controllerPane),

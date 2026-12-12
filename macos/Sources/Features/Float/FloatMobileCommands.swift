@@ -229,7 +229,7 @@ enum FloatMobileLiveCommands {
         onMain {
             guard let pane = FloatControllerTools.surface(paneID) else { return .notFound }
             if let problem = FloatNudgeGate.validate(text) { return .invalid(problem) }
-            if let refusal = FloatControllerTools.liveNudgeRefusal(paneID: paneID) {
+            if let refusal = FloatControllerTools.liveNudgeRefusal(paneID: paneID, ignoreBackgroundShells: true) {
                 FloatEvents.record("nudge_refused", paneID: paneID,
                                    fields: FloatPaneEvidence.fields(paneID: paneID).merging(["reason": refusal]) { $1 })
                 return .refused(refusal)

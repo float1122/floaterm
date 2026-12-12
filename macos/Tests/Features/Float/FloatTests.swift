@@ -3291,6 +3291,27 @@ struct FloatNudgeStateTests {
         #expect(FloatNudgeGate.refusal(state: state(.off, at: 2_000), claudeStartedAt: claudeStart, subagents: 0, backgroundBusy: false) != nil)
     }
 
+    @Test func messagesIgnoreBackgroundShellsButRestartsWaitForThem() {
+        // A Monitor or run_in_background shell lives for the whole session; a message (send, schedule,
+        // to-do, phone) must still reach an idle Claude. Restart and resume nudges keep waiting.
+        var probed = false
+        let shellsRunning = { () -> Bool in probed = true; return true }
+        let messageBusy = FloatNudgeGate.backgroundBusy(ignoreBackgroundShells: true, probe: shellsRunning)
+        #expect(messageBusy == false)
+        #expect(probed == false)
+        #expect(FloatNudgeGate.refusal(state: state(.idle, at: 2_000), claudeStartedAt: claudeStart,
+                                       subagents: 0, backgroundBusy: messageBusy) == nil)
+        let restartBusy = FloatNudgeGate.backgroundBusy(ignoreBackgroundShells: false, probe: shellsRunning)
+        #expect(restartBusy == true)
+        #expect(FloatNudgeGate.refusal(state: state(.idle, at: 2_000), claudeStartedAt: claudeStart,
+                                       subagents: 0, backgroundBusy: restartBusy) != nil)
+        // Subagents and a busy Claude still hold a message back.
+        #expect(FloatNudgeGate.refusal(state: state(.idle, at: 2_000), claudeStartedAt: claudeStart,
+                                       subagents: 1, backgroundBusy: messageBusy) != nil)
+        #expect(FloatNudgeGate.refusal(state: state(.running, at: 2_000), claudeStartedAt: claudeStart,
+                                       subagents: 0, backgroundBusy: messageBusy) != nil)
+    }
+
     @Test func stateOlderThanTheLiveProcessIsStale() {
         // Idle/done written by an earlier Claude in the same pane must not license a send.
         #expect(FloatNudgeGate.refusal(state: state(.done, at: 999), claudeStartedAt: claudeStart, subagents: 0, backgroundBusy: false) != nil)
