@@ -70,7 +70,12 @@ export async function getSite(db: D1Database, siteId: string, fresh = false): Pr
   const hit = siteCache.get(siteId);
   if (!fresh && hit && now - hit.at < SITE_CACHE_MS) return hit.rec;
   // Known ids (cached, even if stale) always refresh; unknown ones only while the miss budget lasts.
-  if (!hit?.rec && !missAllowed(now)) return null;
+  // A refused lookup is "try again", never "unknown site": answering not-found here would let anyone lock
+  // real, uncached sites out by spending the budget with random ids.
+  if (!hit?.rec && !missAllowed(now)) {
+    const wait = Math.max(1, Math.ceil((missWindow.start + MISS_BUDGET.windowMs - now) / 1000));
+    throw new ApiError("rate_limited", "too many lookups, try again shortly", wait);
+  }
   const row = await db.prepare("SELECT * FROM sites WHERE site_id = ?").bind(siteId).first<SiteRow>();
   const rec = row ? rowToSite(row) : null;
   if (!rec) missWindow.count++;
