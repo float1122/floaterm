@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Testing
+import WebKit
 @testable import Ghostty
 
 /// Assistant mode: config file, guard words, one-time approvals and the MCP tool.
@@ -185,6 +186,19 @@ struct FloatAssistantTests {
         #expect(A.guardPlan(tool: "browser_type", role: "assistant", args: ["text": "hi\n"]) == .check)
         #expect(A.guardPlan(tool: "browser_type", role: "assistant", args: ["text": "hi\rthere"]) == .check)
         #expect(A.guardPlan(tool: "browser_snapshot", role: "assistant", args: [:]) == .pass)
+    }
+
+    /// Reload, back or forward onto a POST result resubmits the form: in an assistant pane that would repeat
+    /// a purchase or send approved once, so it is refused there. Other navigations and other panes are unchanged.
+    @Test func formResubmissionIsRefusedInAssistantPanes() {
+        #expect(!FloatBrowserModel.allowsNavigation(.formResubmitted, role: "assistant"))
+        #expect(!FloatBrowserModel.allowsNavigation(.formResubmitted, role: "assistant-2"))
+        for type in [WKNavigationType.reload, .backForward, .linkActivated, .formSubmitted, .other] {
+            #expect(FloatBrowserModel.allowsNavigation(type, role: "assistant"), "\(type.rawValue)")
+        }
+        for role in [nil, "control-room", "assistants", "worker"] as [String?] {
+            #expect(FloatBrowserModel.allowsNavigation(.formResubmitted, role: role), "\(role ?? "nil")")
+        }
     }
 
     @Test func otherPanesPassEveryToolUnchanged() {

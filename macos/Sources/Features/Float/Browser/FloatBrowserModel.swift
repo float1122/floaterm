@@ -215,6 +215,13 @@ final class FloatBrowserModel: NSObject, ObservableObject {
         userInitiated || requested
     }
 
+    /// Pure: whether a page navigation may go ahead in a pane with `role`. In assistant panes a form
+    /// resubmission (reload, back or forward onto a POST result) is refused: it would send that form again,
+    /// e.g. repeat a purchase or send approved once, without a new approval. Everything else is unchanged.
+    static func allowsNavigation(_ type: WKNavigationType, role: String?) -> Bool {
+        !(type == .formResubmitted && FloatAssistant.isAssistantRole(role))
+    }
+
     static func resolve(_ input: String) -> URL? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -417,6 +424,12 @@ extension FloatBrowserModel: WKNavigationDelegate {
         if let url, secretRegistry.urlCarriesSecret(url) {
             let kind = action.navigationType == .formSubmitted ? "form submit" : "navigation"
             Self.logger.notice("blocked a \(kind, privacy: .public) carrying a filled secret in its URL")
+            decisionHandler(.cancel)
+            return
+        }
+        if !Self.allowsNavigation(action.navigationType, role: FloatPaneRoleStore.shared.role(of: paneID)) {
+            Self.logger.notice("blocked a form resubmission in an assistant pane")
+            noteEvent("폼 재전송(새로고침·뒤로·앞으로로 같은 POST 다시 보내기)을 막았어: 비서 칸에서는 승인된 결제·보내기가 반복될 수 있어. 다시 하려면 assistant_confirm 후 버튼을 새로 눌러.")
             decisionHandler(.cancel)
             return
         }
