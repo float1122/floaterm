@@ -5730,6 +5730,37 @@ private extension Result {
         #expect(FloatFilePath.locate("https://example.com", cwd: dir.path, home: "/nowhere") == nil)
         #expect(FloatFilePath.locate("missing.app", cwd: dir.path, home: "/nowhere") == nil)
     }
+
+    /// Cmd+click links arrive as `.unknown` (src/Surface.zig processLinks): a printed script or app
+    /// is a local path and must never reach NSWorkspace.open, which would run it.
+    @Test func cmdClickLinksGetTheLocalPathGuard() throws {
+        let dir = try scratchDirectory()
+        try Data("#!/bin/sh\necho hi\n".utf8).write(to: dir.appendingPathComponent("run.command"))
+        let bundle = dir.appendingPathComponent("Tool.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let script = try #require(FloatFilePath.locate("run.command", cwd: dir.path, home: "/nowhere"))
+        let app = try #require(FloatFilePath.locate("Tool.app", cwd: dir.path, home: "/nowhere"))
+
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "./run.command", cwd: dir.path, home: "/nowhere") == .local(script))
+        #expect(FloatFileOpening.route(kind: .unknown, raw: bundle.path, cwd: nil, home: "/nowhere") == .local(app))
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "file://" + bundle.path, cwd: nil, home: "/nowhere") == .local(app))
+        #expect(FloatFileOpening.route(kind: .text, raw: "run.command", cwd: dir.path, home: "/nowhere") == .local(script))
+    }
+
+    @Test func cmdClickLocalPathsThatCannotBeFoundAreNotOpened() throws {
+        // A relative path with no pane folder would resolve against the app's own folder: never opened.
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "Applications/Calculator.app", cwd: nil, home: "/nowhere") == .refuse)
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "/nowhere/missing.command", cwd: nil, home: "/nowhere") == .refuse)
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "file:///nowhere/missing.app", cwd: nil, home: "/nowhere") == .refuse)
+    }
+
+    @Test func cmdClickWebLinksStillOpen() {
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "https://example.com/a", cwd: "/tmp", home: "/nowhere") == .passThrough)
+        #expect(FloatFileOpening.route(kind: .unknown, raw: "mailto:a@example.com", cwd: nil, home: "/nowhere") == .passThrough)
+        // Text and HTML kinds keep their own handling when nothing local is found.
+        #expect(FloatFileOpening.route(kind: .text, raw: "/nowhere/missing.txt", cwd: nil, home: "/nowhere") == .passThrough)
+        #expect(FloatFileOpening.route(kind: .html, raw: "/nowhere/page.html", cwd: nil, home: "/nowhere") == .passThrough)
+    }
 }
 
 @Suite struct FloatMenuLayoutTests {
