@@ -81,14 +81,14 @@ struct FloatPresetManagerView: View {
 }
 
 private struct FloatPresetEditor: View {
+    let preset: FloatPreset
     let store: FloatPresetStore
-    @State private var draft: FloatPreset
     // Observed so accounts added in the 계정 tab show up right away.
     @ObservedObject private var profiles: FloatProfileStore = .shared
 
     init(preset: FloatPreset, store: FloatPresetStore) {
+        self.preset = preset
         self.store = store
-        self._draft = State(initialValue: preset)
     }
 
     var body: some View {
@@ -96,7 +96,7 @@ private struct FloatPresetEditor: View {
             // Full-width stacked fields: no Form label column, so no duplicate
             // labels and no half-width fields. The caption above is the only label.
             fieldBlock("이름") {
-                TextField("", text: $draft.name)
+                TextField("", text: binding(for: \.name))
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
             }
@@ -109,7 +109,8 @@ private struct FloatPresetEditor: View {
             fieldBlock("명령") {
                 // Grows with its content up to 8 lines; a longer command scrolls inside the field, and hidden
                 // characters (bidi, zero-width) are not made visible here.
-                TextField("", text: $draft.command, prompt: Text(isClaude ? "claude --resume 세션ID" : "실행 명령"), axis: .vertical)
+                TextField("", text: binding(for: \.command),
+                          prompt: Text(isClaude ? "claude --resume 세션ID" : "실행 명령"), axis: .vertical)
                     .labelsHidden()
                     .lineLimit(1...8)
                     .fixedSize(horizontal: false, vertical: true)
@@ -119,7 +120,7 @@ private struct FloatPresetEditor: View {
             }
             fieldBlock("폴더") {
                 HStack(spacing: 8) {
-                    TextField("", text: $draft.folder, prompt: Text("~ (홈)"))
+                    TextField("", text: binding(for: \.folder), prompt: Text("~ (홈)"))
                         .labelsHidden()
                         .multilineTextAlignment(.leading)
                         .font(.body.monospaced())
@@ -128,8 +129,8 @@ private struct FloatPresetEditor: View {
                 }
             }
             if isClaude {
-                FloatCommandBuilder(command: $draft.command)
-                Picker("Claude 계정", selection: $draft.profileID) {
+                FloatCommandBuilder(command: binding(for: \.command))
+                Picker("Claude 계정", selection: binding(for: \.profileID)) {
                     Text("기본 계정 (설정 기준)").tag(String?.none)
                     ForEach(profiles.all) { profile in
                         Text(accountLabel(profile)).tag(Optional(profile.id))
@@ -140,7 +141,7 @@ private struct FloatPresetEditor: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if FloatPresetStore.hasHiddenCharacters(draft) {
+            if FloatPresetStore.hasHiddenCharacters(preset) {
                 Label("숨은 문자가 있어서 서명 안 됨 — 기본 모양으로 열려 / Hidden characters: not signed, opens in the basic shape",
                       systemImage: "exclamationmark.shield")
                     .font(.caption)
@@ -157,29 +158,42 @@ private struct FloatPresetEditor: View {
 
             Section("열기") {
                 HStack {
-                    Button("새 탭") { FloatPresetLauncher.launch(draft, target: .tab) }
-                    Button("오른쪽 분할") { FloatPresetLauncher.launch(draft, target: .split(.right)) }
-                    Button("아래 분할") { FloatPresetLauncher.launch(draft, target: .split(.down)) }
-                    Button("새 창") { FloatPresetLauncher.launch(draft, target: .window) }
+                    Button("새 탭") { FloatPresetLauncher.launch(preset, target: .tab) }
+                    Button("오른쪽 분할") { FloatPresetLauncher.launch(preset, target: .split(.right)) }
+                    Button("아래 분할") { FloatPresetLauncher.launch(preset, target: .split(.down)) }
+                    Button("새 창") { FloatPresetLauncher.launch(preset, target: .window) }
                 }
             }
         }
         .formStyle(.grouped)
-        // An owner edit in the editor is trusted and signed (FloatPresetIntegrity). The command field shows up to
-        // 8 lines before scrolling and does not reveal hidden characters.
-        .onChange(of: draft) { store.update($0, trusted: true) }
     }
 
-    private var isClaude: Bool { !FloatClientAdapters.isNonClaude(draft.client) }
+    private var isClaude: Bool { !FloatClientAdapters.isNonClaude(preset.client) }
+
+    private func binding<Value>(for field: WritableKeyPath<FloatPreset, Value>) -> Binding<Value> {
+        Binding(get: { preset[keyPath: field] }, set: { value in
+            edit { $0[keyPath: field] = value }
+        })
+    }
+
+    // Use the displayed values to identify the owner's edit. Only edits to the visible command, folder,
+    // or client can establish trust; name and account changes carry forward the current preset's trust.
+    private func edit(_ change: (inout FloatPreset) -> Void) {
+        var edited = preset
+        change(&edited)
+        store.ownerEdit(previous: preset, edited: edited)
+    }
 
     private var clientSelection: Binding<FloatClient> {
-        Binding(get: { draft.client?.effectiveClient ?? .claude }, set: { client in
-            draft.client = client
-            switch client {
-            case .claude: draft.command = "claude"
-            case .codex: draft.command = "codex"
-            case .gemini: draft.command = "agy"
-            default: draft.command = ""
+        Binding(get: { preset.client?.effectiveClient ?? .claude }, set: { client in
+            edit { edited in
+                edited.client = client
+                switch client {
+                case .claude: edited.command = "claude"
+                case .codex: edited.command = "codex"
+                case .gemini: edited.command = "agy"
+                default: edited.command = ""
+                }
             }
         })
     }
@@ -203,7 +217,7 @@ private struct FloatPresetEditor: View {
 
     private var folderExists: Bool {
         var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: draft.resolvedFolder, isDirectory: &isDir) && isDir.boolValue
+        return FileManager.default.fileExists(atPath: preset.resolvedFolder, isDirectory: &isDir) && isDir.boolValue
     }
 
     private func chooseFolder() {
@@ -211,10 +225,10 @@ private struct FloatPresetEditor: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: draft.resolvedFolder)
+        panel.directoryURL = URL(fileURLWithPath: preset.resolvedFolder)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let home = NSHomeDirectory()
-        draft.folder = url.path.hasPrefix(home) ? "~" + url.path.dropFirst(home.count) : url.path
+        edit { $0.folder = url.path.hasPrefix(home) ? "~" + url.path.dropFirst(home.count) : url.path }
     }
 }
 

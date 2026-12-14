@@ -421,7 +421,36 @@ final class FloatPresetStore: ObservableObject {
         return commit(presets + [preset])
     }
 
-    /// `trusted`: true for an owner edit in the preset editor or a preset the app rebuilt from a live pane;
+    /// An owner edit establishes trust only when it changes a launch field the editor shows (command, folder,
+    /// client); any other edit returns nil so `update` keeps the trust of the value it replaces.
+    static func ownerEditTrust(previous: FloatPreset?, edited: FloatPreset) -> Bool? {
+        guard let previous else { return nil }
+        if previous.command != edited.command || previous.folder != edited.folder || previous.client != edited.client {
+            return true
+        }
+        return nil
+    }
+
+    func ownerEdit(previous: FloatPreset, edited: FloatPreset) {
+        guard previous.id == edited.id, let stored = presets.first(where: { $0.id == edited.id }) else { return }
+
+        // Apply only the editor's changes so a stale snapshot cannot overwrite a session update.
+        var merged = stored
+        if previous.name != edited.name { merged.name = edited.name }
+        if previous.profileID != edited.profileID { merged.profileID = edited.profileID }
+        if previous.command != edited.command { merged.command = edited.command }
+        if previous.folder != edited.folder { merged.folder = edited.folder }
+        if previous.client != edited.client { merged.client = edited.client }
+
+        // Newly trusted launch fields must match what the owner saw or edited.
+        let launchFieldsMatch = Self.ownerEditTrust(previous: edited, edited: merged) == nil
+        let trust = launchFieldsMatch ? Self.ownerEditTrust(previous: previous, edited: edited) : nil
+        guard merged != stored || trust == true else { return }
+        update(merged, trusted: trust)
+    }
+
+    /// `trusted`: true for an owner edit of a launch field in the preset editor (see ownerEdit) or a preset the
+    /// app rebuilt from a live pane;
     /// nil (automatic updates such as session follow or login sync) keeps the trust of the value it replaces,
     /// so an unverified preset never becomes signed through them.
     func update(_ preset: FloatPreset, trusted explicit: Bool? = nil) {
