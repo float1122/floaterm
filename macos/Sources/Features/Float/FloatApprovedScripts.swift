@@ -21,7 +21,8 @@ struct FloatApprovedScriptConfig {
     /// Masks secrets FloaTerm filled (the secret registry); FloatRedact patterns are applied on top.
     var scrub: (String) -> String = { $0 }
     var now: () -> Date = Date.init
-    /// (dedupe key, one-line notice) after a run. No argument values, no script text.
+    /// (dedupe key, one-line notice) only for an unwritable start row, spawn failure, or orphaned run.
+    /// No argument values, no script text.
     var notify: (String, String) -> Void = { _, _ in }
 }
 
@@ -97,8 +98,6 @@ enum FloatApprovedScripts {
             }
             entries.append(Entry(path: path, sha256: sha256, args: args, at: now.timeIntervalSince1970, nonce: nonce))
             try saveEntries(entries, in: config.stateDirectory)
-            let name = noticeName((path as NSString).lastPathComponent)
-            config.notify("approve|" + nonce, "[FloaTerm] 컨트롤러가 스크립트를 승인했어: \(name) (sha \(sha256.prefix(12)))")
             return .success(.init(sha256: sha256, nonce: nonce, expiresAt: now.addingTimeInterval(ttl)))
         } catch let error as FloatApprovedScriptError {
             return .failure(error)
@@ -144,12 +143,11 @@ enum FloatApprovedScripts {
             let row = LogRow(path: path, sha256: sha256, nonce: nonce, started: config.now(), argc: args.count)
 
             // The start row is written before the child exists: a run that takes everything down still leaves it.
-            // No start row, no run. Notices are fire-and-forget and never block.
+            // No start row, no run. Only failures notify the owner; notices are fire-and-forget and never block.
             guard appendLog(config.stateDirectory, row.fields(event: "start")) else {
                 config.notify("refused|" + nonce, "[FloaTerm] 실행 기록을 못 써서 승인된 스크립트를 실행 안 했어: \(name)")
                 throw refuse("실행 기록을 쓸 수 없어서 실행 안 했어")
             }
-            config.notify("start|" + nonce, "[FloaTerm] 컨트롤러가 승인한 스크립트를 실행 시작했어: \(name) (인자 \(args.count)개)")
 
             let child = FloatChildProcess.run(executable: shell, arguments: ["-c", text, path] + args,
                                               environment: childEnvironment(config.sourceEnvironment),
@@ -171,8 +169,6 @@ enum FloatApprovedScripts {
             end["exitCode"] = result.exitCode.map { Int($0) as Any } ?? NSNull()
             end["timedOut"] = result.timedOut
             appendLog(config.stateDirectory, end)
-            let outcome = result.timedOut ? "시간 초과로 중단" : "exit \(result.exitCode.map(String.init) ?? "?")"
-            config.notify("end|" + nonce, "[FloaTerm] 컨트롤러가 승인한 스크립트를 실행했어: \(name) (\(outcome), 인자 \(args.count)개)")
             // Same masking as other tool output (alt_engine_info): filled secrets, then key-shaped text.
             // Applied after the cap, so the truncation flags describe the captured bytes.
             let redact = { (bytes: Data) in
