@@ -50,13 +50,15 @@ final class FloatOwnerLinkDraft: ObservableObject {
     }
 
     func save(bot: FloatOwnerBot) {
-        if let error = FloatOwnerLinkStore.save(config, guardian: .ownerLink) {
-            message = error
-            return
+        FloatOwnerLinkStore.save(config, guardian: .ownerLink) { [self] error in
+            if let error {
+                message = error
+                return
+            }
+            bot.linkChanged()
+            load()
+            message = "저장했어요 / Saved"
         }
-        bot.linkChanged()
-        load()
-        message = "저장했어요 / Saved"
     }
 
     static func lines(_ args: [String]) -> String { args.joined(separator: "\n") }
