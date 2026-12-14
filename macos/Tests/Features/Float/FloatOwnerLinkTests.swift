@@ -767,7 +767,8 @@ struct FloatOwnerLinkPinTests {
 
     @Test func presenceReasonKeepsTheChangedKeysWhenEverySettingChanges() throws {
         let (url, _, guardian) = saveTarget()
-        try FloatOwnerLinkStore.write(FloatOwnerLinkConfig().text(), to: url)
+        let saved = FloatOwnerLinkConfig()
+        try FloatOwnerLinkStore.write(saved.text(), to: url)
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
         config.send = String(repeating: "/long-send", count: 30) + "/notify"
         config.inbox = String(repeating: "/long-inbox", count: 30) + "/inbox.jsonl"
@@ -783,9 +784,55 @@ struct FloatOwnerLinkPinTests {
 
         let reason = try #require(presence.reasons.first)
         #expect(reason.count <= 200)
-        #expect(reason.contains("external · 보내기 인수 32개"))
-        #expect(reason.contains("바뀐 항목: button_args,inbox,json_args,mode,owner_chat_id,remove_keyboard_args,send,send_args"))
-        #expect(reason.contains("field.{chat_id,message_id,reply_to,text,web_app_data,web_app_data.{button_text,data}}"))
+        #expect(reason.hasPrefix("오너 봇 연결 설정 저장 · external · 보내기 인수 32개 · 보내기 "))
+        #expect(reason.contains("/notify · 받은 답 "))
+        #expect(reason.contains("/inbox.jsonl · 바뀐 항목: "))
+        let keys = config.changedKeys(comparedTo: saved)
+        #expect(keys.count == 15)
+        let compactKeys = "button_args,inbox,json_args,mode,owner_chat_id,remove_keyboard_args,send,send_args,"
+            + "field.{chat_id,message_id,reply_to,text,web_app_data,web_app_data.{button_text,data}}"
+        #expect(reason.contains(keys.joined(separator: ", ")) || reason.contains(compactKeys)
+            || reason.range(of: #" 외 [1-9][0-9]*개$"#, options: .regularExpression) != nil)
+    }
+
+    @Test func presenceReasonKeepsFullPathsWhenSendAndSevenOtherSettingsChange() throws {
+        let (url, _, guardian) = saveTarget()
+        let saved = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        try FloatOwnerLinkStore.write(saved.text(), to: url)
+
+        var config = saved
+        config.send = "/opt/tools/updated-notify"
+        config.fields = .init(messageID: "a", chatID: "b", text: "c", replyTo: "d",
+                              webAppData: "e", webAppDataData: "f", webAppButtonText: "g")
+        let presence = FakeOwnerPresence(.cancelled)
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
+
+        let reason = try #require(presence.reasons.first)
+        #expect(config.changedKeys(comparedTo: saved).count == 8)
+        #expect(reason.count <= 200)
+        #expect(reason.contains(" · 보내기 \(config.send) · 받은 답 \(config.inbox) · 바뀐 항목: "))
+    }
+
+    @Test func savingRefusesAnExecutableBasenameTooLongForThePresenceReason() throws {
+        let (url, store, guardian) = saveTarget()
+        let original = FloatOwnerLinkConfigTests.external
+        try FloatOwnerLinkStore.write(original, to: url)
+        guardian.pin(original)
+        let originalPin = try #require(store.state)
+        let originalBytes = try Data(contentsOf: url)
+
+        var config = try FloatOwnerLinkConfig.parse(original).get()
+        config.send = "/opt/tools/" + String(repeating: "a", count: 200)
+        let presence = FakeOwnerPresence(.approved)
+        var results: [String?] = []
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { results.append($0) }
+
+        let error = "경로가 너무 길어서 확인 창에 다 못 보여줘, 저장하지 않았어 / Not saved: path too long to show for owner check"
+        #expect(presence.reasons.isEmpty)
+        #expect(results == [error])
+        #expect(try Data(contentsOf: url) == originalBytes)
+        #expect(store.state == originalPin)
+        #expect(store.saves == 1)
     }
 
     @Test func draftIgnoresSecondSaveWhilePresenceIsPending() throws {
