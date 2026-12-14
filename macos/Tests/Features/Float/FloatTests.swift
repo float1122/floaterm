@@ -5556,6 +5556,32 @@ private extension Result {
         #expect(FloatFileRoute.viewableFile("none.md", cwd: dir.path, home: "/nowhere") == nil)
     }
 
+    // Saving an edit keeps the file's mode and extended attributes (a 0600 .env stays 0600, a script keeps +x).
+    @Test func saveKeepsModeAndExtendedAttributes() throws {
+        let dir = try scratchDirectory()
+        let file = try write("A=1\n", named: ".env", in: dir)
+        #expect(chmod(file.path, 0o600) == 0)
+        let tag = Array("kept".utf8)
+        #expect(setxattr(file.path, "do.float.test", tag, tag.count, 0, 0) == 0)
+        let script = try write("#!/bin/sh\n", named: "run.sh", in: dir)
+        #expect(chmod(script.path, 0o750) == 0)
+
+        try FloatFileSave.write(Data("A=2\n".utf8), to: file)
+        try FloatFileSave.write(Data("#!/bin/sh\necho\n".utf8), to: script)
+
+        #expect(try String(contentsOf: file, encoding: .utf8) == "A=2\n")
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o600)
+        var buffer = [UInt8](repeating: 0, count: 16)
+        let length = getxattr(file.path, "do.float.test", &buffer, buffer.count, 0, 0)
+        #expect(length == tag.count)
+        #expect(Array(buffer.prefix(max(length, 0))) == tag)
+        let scriptMode = try FileManager.default.attributesOfItem(atPath: script.path)[.posixPermissions] as? NSNumber
+        #expect(scriptMode?.intValue == 0o750)
+        // No temporary file is left next to it.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == [".env", "run.sh"])
+    }
+
     @Test func conflictIsDetectedWhenTheDiskCopyChanged() {
         let loaded = FloatFileSnapshot(modified: Date(timeIntervalSince1970: 100), size: 10)
         #expect(!FloatFileConflict.changed(loaded: loaded, current: loaded))
