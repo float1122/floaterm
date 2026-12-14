@@ -15,11 +15,19 @@ final class FloatOwnerLinkDraft: ObservableObject {
     @Published var message: String?
     @Published var savedMode: FloatOwnerLinkMode = .builtin
     @Published var status = ""
+    @Published private(set) var saving = false
 
-    init() { load() }
+    private let url: URL
+    private let guardian: FloatListGuard
+
+    init(url: URL = FloatOwnerLinkStore.url, guardian: FloatListGuard = .ownerLink) {
+        self.url = url
+        self.guardian = guardian
+        load()
+    }
 
     func load() {
-        let file = FloatOwnerLinkStore.fileConfig()
+        let file = FloatOwnerLinkStore.fileConfig(at: url)
         let config = file?.config ?? FloatOwnerLinkConfig()
         mode = config.mode
         savedMode = config.mode
@@ -31,7 +39,7 @@ final class FloatOwnerLinkDraft: ObservableObject {
         buttonArgs = Self.lines(config.buttonArgs)
         removeKeyboardArgs = Self.lines(config.removeKeyboardArgs)
         fields = config.fields
-        status = Self.status(file: file)
+        status = Self.status(file: file, guardian: guardian)
     }
 
     var config: FloatOwnerLinkConfig {
@@ -49,8 +57,11 @@ final class FloatOwnerLinkDraft: ObservableObject {
         return config
     }
 
-    func save(bot: FloatOwnerBot) {
-        FloatOwnerLinkStore.save(config, guardian: .ownerLink) { [self] error in
+    func save(bot: FloatOwnerBot, presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared) {
+        guard !saving else { return }
+        saving = true
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { [self] error in
+            defer { saving = false }
             if let error {
                 message = error
                 return
@@ -67,13 +78,13 @@ final class FloatOwnerLinkDraft: ObservableObject {
         text.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
-    private static func status(file: (text: String, config: FloatOwnerLinkConfig?)?) -> String {
+    private static func status(file: (text: String, config: FloatOwnerLinkConfig?)?, guardian: FloatListGuard) -> String {
         guard let file else { return "외부 연결 설정 없음 — 내장 봇을 써요 / No external connection: the built-in bot is used" }
         guard let config = file.config else {
             return "설정 파일을 읽을 수 없어요. 다시 저장해 주세요 / The settings file is invalid; save again"
         }
         guard config.mode == .external else { return "내장 봇을 써요 / Using the built-in bot" }
-        return FloatListGuard.ownerLink.isPinned(file.text)
+        return guardian.isPinned(file.text)
             ? "외부 연결 사용 중 — 질문이 앱 창과 보내기 명령으로 함께 가요 / External connection in use: questions go to the app and your send command"
             : "파일이 앱 밖에서 바뀌었어요. 허용하거나 여기서 다시 저장하기 전에는 쓰지 않아요 / Changed outside the app: unused until allowed or saved here"
     }

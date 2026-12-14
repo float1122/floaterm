@@ -351,8 +351,12 @@ enum FloatOwnerLinkStore {
                      presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
                      done: @escaping (String?) -> Void) {
         let text = config.text()
-        if case .failure(let error) = FloatOwnerLinkConfig.parse(text) { return done(describe(error)) }
-        FloatOwnerPresenceGate.confirm(true, reason: "오너 봇 연결 설정을 저장하려면 본인 확인이 필요해", presence: presence) { approved in
+        let savedConfig: FloatOwnerLinkConfig
+        switch FloatOwnerLinkConfig.parse(text) {
+        case .success(let parsed): savedConfig = parsed
+        case .failure(let error): return done(describe(error))
+        }
+        FloatOwnerPresenceGate.confirm(true, reason: saveReason(savedConfig), presence: presence) { approved in
             guard approved else {
                 return done("본인 확인이 안 돼서 저장하지 않았어 / Not saved: owner check failed or was cancelled")
             }
@@ -364,6 +368,24 @@ enum FloatOwnerLinkStore {
             guardian.pin(text)
             done(nil)
         }
+    }
+
+    private static func saveReason(_ config: FloatOwnerLinkConfig) -> String {
+        let sendLabel = "오너 봇 연결 설정 저장 · 보내기 "
+        let inboxLabel = " · 받은 답 "
+        let pathLimit = (200 - sendLabel.count - inboxLabel.count) / 2
+        return sendLabel + displayedPath(config.send, limit: pathLimit)
+            + inboxLabel + displayedPath(config.inbox, limit: pathLimit)
+    }
+
+    private static func displayedPath(_ path: String, limit: Int) -> String {
+        guard !path.isEmpty else { return "없음" }
+        let home = NSHomeDirectory()
+        let abbreviated = path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+        let line = abbreviated.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
+        guard line.count > limit else { return line }
+        let prefixLength = (limit - 1) / 2
+        return "\(line.prefix(prefixLength))…\(line.suffix(limit - 1 - prefixLength))"
     }
 
     static func write(_ text: String, to url: URL) throws {

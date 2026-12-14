@@ -31,6 +31,7 @@ struct FloatOwnerBotSettingsView: View {
                         }
                         Spacer()
                         Button("저장 / Save") { link.save(bot: bot) }
+                            .disabled(link.saving)
                     }
                 }
             } header: {
