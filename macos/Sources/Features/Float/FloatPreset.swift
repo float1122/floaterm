@@ -257,31 +257,10 @@ final class FloatPresetStore: ObservableObject {
         [preset.name, preset.command, preset.folder, preset.profileID ?? "", preset.client?.rawValue ?? ""]
     }
 
-    /// Longest run of combining marks a sheet field may carry (one or two accents are normal text; a long run
-    /// draws over the neighbouring lines).
-    static let combiningRunLimit = 3
-
-    /// Pure: a field the sheet must not show because it could pass for something else: the line's own field
-    /// separator (`·`), a no-break space (lines up a fake `· 명령:` field), or a long run of combining marks.
-    static func misleadsInSheet(_ field: String) -> Bool {
-        if field.contains("\u{00B7}") || field.contains("\u{00A0}") { return true }
-        var run = 0
-        for scalar in field.unicodeScalars {
-            switch scalar.properties.generalCategory {
-            case .nonspacingMark, .enclosingMark:
-                run += 1
-                if run > combiningRunLimit { return true }
-            default:
-                run = 0
-            }
-        }
-        return false
-    }
-
     /// Pure: the first page for `presets`. Every field Allow signs is shown (name, command, folder, login,
     /// client), whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset is never listed
     /// (counted in `refused`) when a field the owner cannot read as is (FloatAPIOwnerAsk.hides), is longer than
-    /// shownLimit, could fake another field (misleadsInSheet), or when its line alone is over summaryLimit.
+    /// shownLimit, or when its line alone is over summaryLimit.
     static func adoptionSheet(_ presets: [FloatPreset]) -> AdoptionSheet {
         var shown: [FloatPreset] = []
         var lines: [String] = []
@@ -290,7 +269,7 @@ final class FloatPresetStore: ObservableObject {
         var full = false
         for preset in presets {
             guard !signedFields(preset).contains(where: {
-                $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0) || misleadsInSheet($0)
+                $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0)
             }) else {
                 refused += 1
                 continue

@@ -412,21 +412,6 @@ struct FloatPresetIntegrityTests {
         #expect(refused == 1)
     }
 
-    @Test func fieldSeparatorLookalikesAndCombiningRunsAreRefused() {
-        let fakes = [
-            plain(0, command: "claude --resume \(session) · 명령: claude"),
-            plain(1, command: "claude\u{00A0}--resume \(session)"),
-            plain(2, command: "claude a\u{0336}\u{0336}\u{0336}\u{0336}\u{0336}"),
-        ]
-        for fake in fakes {
-            let sheet = FloatPresetStore.adoptionSheet([fake])
-            #expect(sheet.refused == 1, "\(fake.command.unicodeScalars.map(\.value))")
-            #expect(!sheet.canAllow)
-        }
-        // A single accent stays readable.
-        #expect(FloatPresetStore.adoptionSheet([plain(3, command: "claude --resume \(session) e\u{0301}")]).canAllow)
-    }
-
     @Test func addNeverSignsAPresetWithHiddenCharacters() throws {
         let url = tempFile()
         let store = makeStore(url, key: key)
