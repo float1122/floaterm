@@ -346,7 +346,8 @@ enum FloatOwnerLinkStore {
     /// Writes `config` as a private file (0600) and pins it. Saving pins without the in-app trust question, and a
     /// pane's child can press 「저장」 through Accessibility, so it happens only after Touch ID or the Mac password
     /// (FloatOwnerPresenceGate); a failure or a cancel writes and pins nothing. `done` gets an error text, or nil on
-    /// success. Invalid configs are refused before the owner is asked. An already pinned file is not asked about again.
+    /// success. Invalid configs and paths that cannot fit in the reason are refused before the owner is asked.
+    /// An already pinned file is not asked about again.
     static func save(_ config: FloatOwnerLinkConfig, to url: URL = url, guardian: FloatListGuard,
                      presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
                      done: @escaping (String?) -> Void) {
@@ -356,7 +357,10 @@ enum FloatOwnerLinkStore {
         case .success(let parsed): savedConfig = parsed
         case .failure(let error): return done(describe(error))
         }
-        let reason = saveReason(savedConfig, comparedTo: fileConfig(at: url)?.config)
+        guard let reason = saveReason(savedConfig, comparedTo: fileConfig(at: url)?.config) else {
+            return done("경로가 너무 길어서 확인 창에 다 못 보여줘, 저장하지 않았어 / "
+                + "Not saved: path too long to show for owner check")
+        }
         FloatOwnerPresenceGate.confirm(true, reason: reason, presence: presence) { approved in
             guard approved else {
                 return done("본인 확인이 안 돼서 저장하지 않았어 / Not saved: owner check failed or was cancelled")
@@ -371,25 +375,38 @@ enum FloatOwnerLinkStore {
         }
     }
 
-    private static func saveReason(_ config: FloatOwnerLinkConfig, comparedTo saved: FloatOwnerLinkConfig?) -> String {
+    private static func saveReason(_ config: FloatOwnerLinkConfig, comparedTo saved: FloatOwnerLinkConfig?) -> String? {
         let limit = 200
+        let minimumPathBudget = 48
         let title = "오너 봇 연결 설정 저장 · "
-        let details = "\(config.mode.rawValue) · 보내기 인수 \(config.sendArgs.count)개 · 바뀐 항목: "
-        let keys = saved.map { config.changedKeys(comparedTo: $0) } ?? []
-        var summary = title + details + (keys.isEmpty ? "없음" : keys.joined(separator: ", "))
-        if summary.count > limit {
-            // The full keys can exceed the limit on their own. Share dotted prefixes to retain every name.
-            let compact = details + compactChangedKeys(keys)
-            summary = title.count + compact.count <= limit ? title + compact : compact
-        }
+        let details = "\(config.mode.rawValue) · 보내기 인수 \(config.sendArgs.count)개"
+        let send = shortenedPath(displayedPath(config.send), budget: minimumPathBudget)
+        let inbox = shortenedPath(displayedPath(config.inbox), budget: minimumPathBudget)
+        let reason = title + details + " · 보내기 \(send) · 받은 답 \(inbox)"
+        guard reason.count <= limit else { return nil }
 
-        let sendLabel = " · 보내기 "
-        let inboxLabel = " · 받은 답 "
-        let pathBudget = limit - summary.count - sendLabel.count - inboxLabel.count
-        guard pathBudget >= 4 else { return String(summary.prefix(limit)) }
-        let send = displayedPath(config.send)
-        let inbox = shortenedPath(displayedPath(config.inbox), limit: pathBudget - min(pathBudget / 2, send.count))
-        return summary + sendLabel + shortenedPath(send, limit: pathBudget - inbox.count) + inboxLabel + inbox
+        let keys = saved.map { config.changedKeys(comparedTo: $0) } ?? []
+        let changedLabel = " · 바뀐 항목: "
+        let summary = changedKeysSummary(keys, limit: limit - reason.count - changedLabel.count)
+        return summary.map { reason + changedLabel + $0 } ?? reason
+    }
+
+    private static func changedKeysSummary(_ keys: [String], limit: Int) -> String? {
+        let full = keys.isEmpty ? "없음" : keys.joined(separator: ", ")
+        if full.count <= limit { return full }
+        guard !keys.isEmpty else { return nil }
+
+        let compact = compactChangedKeys(keys)
+        if compact.count <= limit { return compact }
+
+        // Match the compact order and remove whole names so the omitted count stays accurate.
+        let compactOrder = keys.filter { !$0.hasPrefix("field.") } + keys.filter { $0.hasPrefix("field.") }
+        for shown in stride(from: keys.count - 1, through: 1, by: -1) {
+            let summary = compactChangedKeys(Array(compactOrder.prefix(shown))) + " 외 \(keys.count - shown)개"
+            if summary.count <= limit { return summary }
+        }
+        let omitted = "외 \(keys.count)개"
+        return omitted.count <= limit ? omitted : nil
     }
 
     private static func compactChangedKeys(_ keys: [String]) -> String {
@@ -411,10 +428,18 @@ enum FloatOwnerLinkStore {
         return abbreviated.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
     }
 
-    private static func shortenedPath(_ path: String, limit: Int) -> String {
-        guard path.count > limit else { return path }
-        let prefixLength = (limit - 1) / 2
-        return "\(path.prefix(prefixLength))…\(path.suffix(limit - 1 - prefixLength))"
+    private static func shortenedPath(_ path: String, budget: Int) -> String {
+        guard path.count > budget else { return path }
+        let scalars = path.unicodeScalars
+        guard let last = scalars.lastIndex(where: { $0 != "/" }),
+              let separator = scalars[..<last].lastIndex(of: "/") else { return path }
+        let directory = String(scalars[..<separator])
+        let basenameWithSeparator = String(scalars[separator...])
+        // Let the basename exceed the path budget when needed. The full reason still has to fit.
+        let directoryBudget = max(0, budget - basenameWithSeparator.count - 1)
+        let prefixLength = (directoryBudget + 1) / 2
+        let suffixLength = directoryBudget - prefixLength
+        return "\(directory.prefix(prefixLength))…\(directory.suffix(suffixLength))\(basenameWithSeparator)"
     }
 
     static func write(_ text: String, to url: URL) throws {
