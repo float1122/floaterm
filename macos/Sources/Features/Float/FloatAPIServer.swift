@@ -814,11 +814,13 @@ enum FloatAPIOwnerAsk {
     }
 
     /// Main thread: the preset a preset_launch call would start, resolved the way the handler resolves it.
-    static func presetInfo(tool: String, args: [String: Any]) -> PresetInfo? {
+    /// The command shown is the one FloatPresetLauncher.launch will run: the safe shape for an unverified preset.
+    static func presetInfo(tool: String, args: [String: Any], store: FloatPresetStore = .shared) -> PresetInfo? {
         guard tool == "preset_launch" else { return nil }
         let key = (args["preset"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, case .success(let preset) = FloatControllerPresets.resolve(key, in: FloatPresetStore.shared.presets)
+        guard !key.isEmpty, case .success(let saved) = FloatControllerPresets.resolve(key, in: store.presets)
         else { return nil }
+        let preset = store.launchable(saved).preset
         return PresetInfo(name: preset.name, command: preset.command, folder: preset.folder, profileID: preset.profileID, id: preset.id)
     }
 

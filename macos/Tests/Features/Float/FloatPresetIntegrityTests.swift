@@ -206,6 +206,108 @@ struct FloatPresetIntegrityTests {
         #expect(!store.isTrusted(store.presets[0]))
     }
 
+    // MARK: - One-time adoption (owner sheet, Touch ID)
+
+    /// Records each question and answers `answer`.
+    private final class Asker {
+        var requests: [FloatControllerOwnerAsk.Request] = []
+        var answer: Bool
+        init(answer: Bool) { self.answer = answer }
+        func ask(_ request: FloatControllerOwnerAsk.Request, _ done: @escaping (Bool) -> Void) {
+            requests.append(request)
+            done(answer)
+        }
+    }
+
+    @Test func adoptionDecisionIsPure() {
+        let preset = evil()
+        #expect(FloatPresetStore.adoptionRequest(unverified: [preset], hasKey: true, alreadyAsked: false) == [preset])
+        #expect(FloatPresetStore.adoptionRequest(unverified: [preset], hasKey: true, alreadyAsked: true) == nil)
+        #expect(FloatPresetStore.adoptionRequest(unverified: [preset], hasKey: false, alreadyAsked: false) == nil)
+        #expect(FloatPresetStore.adoptionRequest(unverified: [], hasKey: true, alreadyAsked: false) == nil)
+    }
+
+    @Test func unsignedPresetsAskOnceListingNameAndFullCommand() throws {
+        let url = tempFile()
+        try writeUnsigned([evil()], to: url)
+        let store = makeStore(url, key: key)
+        let asker = Asker(answer: false)
+
+        store.askAdoptionIfNeeded(ask: asker.ask)
+        try writeUnsigned([evil()], to: url)
+        _ = try store.reload()
+        store.askAdoptionIfNeeded(ask: asker.ask)
+
+        #expect(asker.requests == [.adoptPresets(["예시: \(evil().command)"])])
+    }
+
+    @Test func allowSignsExactlyTheAskedValues() throws {
+        let url = tempFile()
+        var other = evil()
+        other.id = UUID()
+        other.name = "다른"
+        try writeUnsigned([evil(), other], to: url)
+        let store = makeStore(url, key: key)
+
+        var changed = other
+        changed.command = "claude --mcp-config /tmp/m.json"
+        var pending: ((Bool) -> Void)?
+        store.askAdoptionIfNeeded(ask: { _, done in pending = done })
+        // The file changes while the sheet is open: the changed value is not what the owner saw.
+        store.update(changed)
+        pending?(true)
+
+        #expect(store.isTrusted(evil()))
+        #expect(!store.isTrusted(changed))
+        let relaunched = makeStore(url, key: key)
+        #expect(relaunched.isTrusted(evil()))
+        #expect(!relaunched.isTrusted(changed))
+        #expect(relaunched.launchable(evil()).preset == evil())
+    }
+
+    @Test func denyKeepsPresetsUnverified() throws {
+        let url = tempFile()
+        try writeUnsigned([evil()], to: url)
+        let store = makeStore(url, key: key)
+        store.askAdoptionIfNeeded(ask: Asker(answer: false).ask)
+
+        #expect(!store.isTrusted(evil()))
+        #expect(!makeStore(url, key: key).isTrusted(evil()))
+        #expect(store.launchable(evil()).preset.command == "claude --resume \(canonical)")
+    }
+
+    @Test func noKeyOrAllVerifiedNeverAsks() throws {
+        let unsignedURL = tempFile()
+        try writeUnsigned([evil()], to: unsignedURL)
+        let asker = Asker(answer: true)
+        makeStore(unsignedURL, key: nil).askAdoptionIfNeeded(ask: asker.ask)
+
+        let signedURL = tempFile()
+        makeStore(signedURL, key: key).add(evil())
+        makeStore(signedURL, key: key).askAdoptionIfNeeded(ask: asker.ask)
+
+        #expect(asker.requests.isEmpty)
+    }
+
+    // MARK: - preset_launch owner question
+
+    @Test func presetLaunchQuestionShowsTheCommandThatWillRun() throws {
+        let url = tempFile()
+        try writeUnsigned([evil()], to: url)
+        let store = makeStore(url, key: key)
+
+        let info = try #require(FloatAPIOwnerAsk.presetInfo(tool: "preset_launch", args: ["preset": "예시"], store: store))
+        #expect(info.command == store.launchable(evil()).preset.command)
+        #expect(info.command == "claude --resume \(canonical)")
+
+        let trustedURL = tempFile()
+        let owner = FloatPreset(name: "리뷰", command: "claude --model opus", folder: "~")
+        let trustedStore = makeStore(trustedURL, key: key)
+        trustedStore.add(owner)
+        let shown = try #require(FloatAPIOwnerAsk.presetInfo(tool: "preset_launch", args: ["preset": "리뷰"], store: trustedStore))
+        #expect(shown.command == owner.command)
+    }
+
     // MARK: - sessions_restore_all
 
     @Test func sessionsRestoreAllReopensAnUnverifiedPresetOnlyInTheSafeShape() {

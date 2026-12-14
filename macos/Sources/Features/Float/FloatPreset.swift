@@ -186,6 +186,50 @@ final class FloatPresetStore: ObservableObject {
         return (FloatPresetIntegrity.safePreset(preset), false, reason)
     }
 
+    // MARK: One-time adoption
+
+    /// Set once the owner was asked in this run (the shared store lives for one launch).
+    private(set) var adoptionAsked = false
+
+    /// Pure: the presets to put to the owner, nil when there is nothing to ask. With no key nothing could
+    /// be signed, so nothing is asked; the owner is asked at most once per launch.
+    static func adoptionRequest(unverified: [FloatPreset], hasKey: Bool, alreadyAsked: Bool) -> [FloatPreset]? {
+        guard hasKey, !alreadyAsked, !unverified.isEmpty else { return nil }
+        return unverified
+    }
+
+    /// Presets from the file whose MAC is missing or wrong (not the no-key case).
+    func unverifiedPresets() -> [FloatPreset] {
+        presets.filter { !isTrusted($0) && ["unsigned", "bad_mac"].contains(reasons[$0] ?? "") }
+    }
+
+    /// Asks the owner once (in-app sheet, default Deny, Allow needs Touch ID) whether the unverified presets
+    /// may run as saved. Allow trusts and signs exactly the values shown; a value changed meanwhile stays
+    /// unverified. Deny or a closed sheet keeps the safe shape until the next launch asks again. Main thread.
+    func askAdoptionIfNeeded(ask: (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void
+                             = FloatControllerOwnerAsk.ask) {
+        guard let shown = Self.adoptionRequest(unverified: unverifiedPresets(), hasKey: key() != nil,
+                                               alreadyAsked: adoptionAsked) else { return }
+        adoptionAsked = true
+        ask(.adoptPresets(shown.map { "\($0.name): \($0.command)" })) { [weak self] yes in
+            if !FloatTerm.isUnitTestHost {
+                FloatEvents.record("preset_adopt", paneID: "", fields: ["granted": yes, "count": shown.count])
+            }
+            guard yes, let self else { return }
+            self.adopt(exactly: shown)
+        }
+    }
+
+    /// Trusts the given values that are still in the list unchanged, and saves (signs) them.
+    private func adopt(exactly values: [FloatPreset]) {
+        let current = Set(presets)
+        let still = values.filter { current.contains($0) }
+        guard !still.isEmpty else { return }
+        trusted.formUnion(still)
+        for value in still { reasons[value] = nil }
+        commit(presets)
+    }
+
     /// False when the file could not be saved (the in-memory list still has the preset).
     /// Every caller builds the preset in the app (UI, controller tools, onboarding), so it is trusted and signed.
     @discardableResult

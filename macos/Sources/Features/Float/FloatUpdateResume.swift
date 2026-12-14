@@ -520,6 +520,8 @@ enum FloatControllerOwnerAsk {
         case redesignate(pane: String, session: String?)
         case storeSession(pane: String, session: String)
         case adopt(pane: String?, session: String?)
+        /// presets.json entries whose MAC did not verify, as "name: full command" (FloatPresetStore).
+        case adoptPresets([String])
     }
 
     /// Injectable for tests; the app uses `liveAsk`. Main thread.
@@ -539,7 +541,7 @@ enum FloatControllerOwnerAsk {
         alert.informativeText = body
         FloatSafeAlert.add(buttons, to: alert)
         let gated: (Bool) -> Void = { yes in
-            FloatOwnerPresenceGate.confirm(yes, reason: "컨트롤러 지정을 바꾸려면 본인 확인이 필요해", done: done)
+            FloatOwnerPresenceGate.confirm(yes, reason: gateReason(request), done: done)
         }
         let allowed: (NSApplication.ModalResponse) -> Bool = { $0 == .alertSecondButtonReturn }
         if let window = pane.flatMap({ FloatControllerTools.surface($0)?.window }) ?? NSApp.mainWindow ?? NSApp.keyWindow {
@@ -549,6 +551,11 @@ enum FloatControllerOwnerAsk {
             FloatSafeAlert.arm(alert)
             gated(allowed(alert.runModal()))
         }
+    }
+
+    private static func gateReason(_ request: Request) -> String {
+        if case .adoptPresets = request { return "서명 없는 프리셋을 그대로 쓰려면 본인 확인이 필요해" }
+        return "컨트롤러 지정을 바꾸려면 본인 확인이 필요해"
     }
 
     private static func short(_ id: String?) -> String {
@@ -569,6 +576,12 @@ enum FloatControllerOwnerAsk {
             return ("저장된 컨트롤러 지정을 이어받을까? / Keep the stored controller designation?",
                     "패널 \(short(pane)) · 세션 \(short(session))\n\n서명(스탬프) 없이 저장된 지정이야. 다른 프로그램이 썼을 수 있어. / "
                     + "This designation has no stamp and may have been written by another program.", nil)
+        case .adoptPresets(let lines):
+            return ("서명 없는 프리셋을 저장된 그대로 쓸까? / Run these unsigned presets as saved?",
+                    lines.map { "• " + $0 }.joined(separator: "\n")
+                    + "\n\npresets.json은 다른 프로그램도 쓸 수 있어. 거절하면 이 프리셋들은 `claude --resume <세션>` 모양으로만 열려. "
+                    + "모르는 명령이면 거절해. / presets.json can be written by other programs. Denied presets open only as "
+                    + "`claude --resume <session>`. Deny if you do not recognize a command.", nil)
         }
     }
 }

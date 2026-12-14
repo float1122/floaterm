@@ -776,6 +776,8 @@ enum FloatTerm {
         // Load the saved limits before any UI shows quota (fallback when a login is offline).
         _ = FloatLimitStore.shared
         FloatMenu.shared.install()
+        // Unsigned presets.json entries: one owner question per launch (FloatPresetIntegrity).
+        DispatchQueue.main.async { FloatPresetStore.shared.askAdoptionIfNeeded() }
         FloatCloudMenu.shared.install()
         FloatUpgradeMenu.shared.install()
         FloatWelcomeWindowController.installAndShowIfFirstLaunch()
