@@ -13,11 +13,15 @@ enum FloatSessionPreset {
 
     enum PlanError: Error, Equatable {
         case noSession
+        /// The session ID is not a UUID, so it cannot go into a `claude --resume` command.
+        case invalidSession
 
         var message: String {
             switch self {
             case .noSession:
                 "아직 세션 ID를 모르겠어 — Claude에게 메시지를 한 번 보낸 뒤 다시 해줘."
+            case .invalidSession:
+                "세션 ID 형식이 맞지 않아서(UUID가 아니라서) 프리셋으로 저장하지 않았어."
             }
         }
     }
@@ -45,6 +49,7 @@ enum FloatSessionPreset {
         guard let sessionID = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionID.isEmpty else {
             throw PlanError.noSession
         }
+        guard FloatAPIOwnerAsk.isUUID(sessionID) else { throw PlanError.invalidSession }
         let launchedName = launch?.presetName ?? ""
 
         if mode == .updateCurrent, !launchedName.isEmpty,
@@ -87,12 +92,17 @@ enum FloatSessionPreset {
     }
 
     /// Korean confirmation shown in the notification and returned to the MCP caller.
-    static func confirmation(for plan: Plan) -> String {
+    /// `signed` false (the store would not trust and sign the saved value, e.g. hidden characters): one more line
+    /// saying it opens in the basic shape.
+    static func confirmation(for plan: Plan, signed: Bool = true) -> String {
         let headline = plan.isUpdate
             ? "프리셋 '\(plan.preset.name)'을 이 세션으로 업데이트했어"
             : "프리셋 '\(plan.preset.name)'으로 저장했어"
-        return "\(headline)\n명령: \(plan.preset.command)\n폴더: \(plan.preset.folder)"
+        let text = "\(headline)\n명령: \(plan.preset.command)\n폴더: \(plan.preset.folder)"
+        return signed ? text : text + "\n" + unsignedNote
     }
+
+    static let unsignedNote = "서명 안 됨 — 기본 모양으로 열려 / unsigned, opens in the basic shape"
 }
 
 /// Pane and store glue for saving a session as a preset (menu and MCP tool).
@@ -134,7 +144,8 @@ enum FloatSessionPresetAction {
     static func saveFromMenu(pane: Ghostty.SurfaceView, mode: FloatSessionPreset.Mode) {
         do {
             let plan = try save(pane: pane, mode: mode, requestedName: nil)
-            pane.showUserNotification(title: "📌 프리셋", body: FloatSessionPreset.confirmation(for: plan), requireFocus: false)
+            let body = FloatSessionPreset.confirmation(for: plan, signed: FloatPresetStore.shared.isTrusted(plan.preset))
+            pane.showUserNotification(title: "📌 프리셋", body: body, requireFocus: false)
         } catch let error as FloatSessionPreset.PlanError {
             pane.showUserNotification(title: "프리셋으로 저장하지 못했어", body: error.message, requireFocus: false)
         } catch {
@@ -154,7 +165,8 @@ enum FloatSessionPresetAction {
         }
         do {
             let plan = try save(pane: pane, mode: mode, requestedName: args["name"] as? String)
-            return .success(.init(text: FloatSessionPreset.confirmation(for: plan)))
+            return .success(.init(text: FloatSessionPreset.confirmation(
+                for: plan, signed: FloatPresetStore.shared.isTrusted(plan.preset))))
         } catch let error as FloatSessionPreset.PlanError {
             return .failure(.init(message: error.message))
         } catch {

@@ -1219,7 +1219,7 @@ private extension Result {
 
 struct FloatSessionPresetTests {
     private let work = "work"
-    private let sid = "new-sid"
+    private let sid = "1130a260-02b8-4d06-ab7c-37059e642635"
 
     @Test func newPresetKeepsPaneFlagsAndResumesSession() throws {
         let launch = FloatLaunch(presetName: "", command: "claude --model opus --resume 'old'", profileID: nil)
@@ -1227,7 +1227,7 @@ struct FloatSessionPresetTests {
                                                folder: "~/proj", profileID: work, existing: [])
         #expect(plan.isUpdate == false)
         #expect(plan.preset.name == "proj")
-        #expect(plan.preset.command == "claude --model opus --resume 'new-sid'")
+        #expect(plan.preset.command == "claude --model opus --resume '\(sid)'")
         #expect(plan.preset.folder == "~/proj")
         #expect(plan.preset.profileID == work)
     }
@@ -1235,7 +1235,7 @@ struct FloatSessionPresetTests {
     @Test func plainPaneStartsFromBareClaude() throws {
         let plan = try FloatSessionPreset.plan(sessionID: sid, mode: .new, requestedName: nil, launch: nil,
                                                folder: "~", profileID: nil, existing: [])
-        #expect(plan.preset.command == "claude --resume 'new-sid'")
+        #expect(plan.preset.command == "claude --resume '\(sid)'")
         #expect(plan.preset.profileID == nil)
     }
 
@@ -1306,7 +1306,7 @@ struct FloatSessionPresetTests {
         #expect(plan.preset.name == "앱B")
         #expect(plan.preset.folder == "~/x")
         #expect(plan.preset.profileID == work)
-        #expect(plan.preset.command == "claude --model opus --resume 'new-sid'")
+        #expect(plan.preset.command == "claude --model opus --resume '\(sid)'")
     }
 
     @Test func updateCurrentFallsBackToNewWithoutLaunchingPreset() throws {
@@ -1339,7 +1339,31 @@ struct FloatSessionPresetTests {
                                                folder: "~/proj", profileID: nil, existing: [])
         let text = FloatSessionPreset.confirmation(for: plan)
         #expect(text.contains("'리뷰'"))
-        #expect(text.contains("claude --resume 'new-sid'"))
+        #expect(text.contains("claude --resume '\(sid)'"))
+        #expect(!text.contains("서명 안 됨"))
+    }
+
+    @Test func confirmationSaysWhenThePresetWasNotSigned() throws {
+        let plan = try FloatSessionPreset.plan(sessionID: sid, mode: .new, requestedName: "p0", launch: nil,
+                                               folder: "~/proj", profileID: nil, existing: [])
+        #expect(FloatSessionPreset.confirmation(for: plan) == FloatSessionPreset.confirmation(for: plan, signed: true))
+        let unsigned = FloatSessionPreset.confirmation(for: plan, signed: false)
+        #expect(unsigned.hasPrefix(FloatSessionPreset.confirmation(for: plan)))
+        #expect(unsigned.hasSuffix("\n서명 안 됨 — 기본 모양으로 열려 / unsigned, opens in the basic shape"))
+    }
+
+    @Test func sessionIDThatIsNotAUUIDIsAnError() {
+        for bad in ["new-sid", "x; rm -rf ~", "'\(sid)'", "\(sid)x", "--settings"] {
+            #expect(throws: FloatSessionPreset.PlanError.invalidSession, "\(bad)") {
+                try FloatSessionPreset.plan(sessionID: bad, mode: .new, requestedName: nil, launch: nil,
+                                            folder: "~", profileID: nil, existing: [])
+            }
+        }
+        // Surrounding whitespace is trimmed before the check.
+        #expect((try? FloatSessionPreset.plan(sessionID: "  \(sid)\n", mode: .new, requestedName: nil, launch: nil,
+                                               folder: "~", profileID: nil, existing: []))?.preset.command
+                == "claude --resume '\(sid)'")
+        #expect(FloatSessionPreset.PlanError.invalidSession.message.contains("세션 ID"))
     }
 }
 

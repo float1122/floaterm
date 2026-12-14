@@ -428,6 +428,24 @@ struct FloatPresetIntegrityTests {
 
     // MARK: - Owner edit with hidden characters
 
+    @Test func automaticUpdateBringingHiddenCharactersDropsTrust() throws {
+        let url = tempFile()
+        let store = makeStore(url, key: key)
+        let readable = plain(0)
+        store.add(readable)
+        #expect(store.isTrusted(readable))
+
+        var followed = readable
+        followed.command = "claude\u{202E} --resume \(session)"
+        store.update(followed)
+
+        #expect(!store.isTrusted(followed))
+        let written = try String(contentsOf: url, encoding: .utf8)
+        #expect(!written.contains("\"mac\""))
+        #expect(!makeStore(url, key: key).isTrusted(followed))
+        #expect(!store.launchable(followed).trustFolder)
+    }
+
     @Test func ownerEditNeverSignsAPresetWithHiddenCharacters() throws {
         let url = tempFile()
         let hidden = plain(0, command: "claude\u{202E} --resume \(session)")

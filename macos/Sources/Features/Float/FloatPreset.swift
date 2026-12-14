@@ -396,12 +396,13 @@ final class FloatPresetStore: ObservableObject {
     /// so an unverified preset never becomes signed through them.
     func update(_ preset: FloatPreset, trusted explicit: Bool? = nil) {
         let previous = presets.first { $0.id == preset.id }
-        // An owner edit is not trusted while any field has characters the editor does not reveal
-        // (bidi, zero-width, controls): the preset stays in the safe shape and unsigned.
-        let ownerEditHidden = explicit == true && Self.hasHiddenCharacters(preset)
-        if !ownerEditHidden, explicit ?? previous.map(isTrusted) ?? false {
+        // No update is trusted while any field has characters the editor does not reveal (bidi, zero-width,
+        // controls): neither an owner edit nor an automatic one (session follow, login sync, preset_save_session
+        // update_current). The preset stays in the safe shape and unsigned.
+        let hidden = Self.hasHiddenCharacters(preset)
+        if !hidden, explicit ?? previous.map(isTrusted) ?? false {
             trusted.insert(preset)
-        } else if ownerEditHidden {
+        } else if hidden {
             reasons[preset] = "unsigned"
         } else if let previous {
             reasons[preset] = reasons[previous]
