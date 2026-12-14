@@ -257,9 +257,31 @@ final class FloatPresetStore: ObservableObject {
         [preset.name, preset.command, preset.folder, preset.profileID ?? "", preset.client?.rawValue ?? ""]
     }
 
+    /// Longest run of combining marks a sheet field may carry (one or two accents are normal text; a long run
+    /// draws over the neighbouring lines).
+    static let combiningRunLimit = 3
+
+    /// Pure: a field the sheet must not show because it could pass for something else: the line's own field
+    /// separator (`·`), a no-break space (lines up a fake `· 명령:` field), or a long run of combining marks.
+    static func misleadsInSheet(_ field: String) -> Bool {
+        if field.contains("\u{00B7}") || field.contains("\u{00A0}") { return true }
+        var run = 0
+        for scalar in field.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .enclosingMark:
+                run += 1
+                if run > combiningRunLimit { return true }
+            default:
+                run = 0
+            }
+        }
+        return false
+    }
+
     /// Pure: the first page for `presets`. Every field Allow signs is shown (name, command, folder, login,
-    /// client), whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset with a field
-    /// the owner cannot read as is (FloatAPIOwnerAsk.hides) or longer than shownLimit is never listed.
+    /// client), whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset is never listed
+    /// (counted in `refused`) when a field the owner cannot read as is (FloatAPIOwnerAsk.hides), is longer than
+    /// shownLimit, could fake another field (misleadsInSheet), or when its line alone is over summaryLimit.
     static func adoptionSheet(_ presets: [FloatPreset]) -> AdoptionSheet {
         var shown: [FloatPreset] = []
         var lines: [String] = []
@@ -268,17 +290,22 @@ final class FloatPresetStore: ObservableObject {
         var full = false
         for preset in presets {
             guard !signedFields(preset).contains(where: {
-                $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0)
+                $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0) || misleadsInSheet($0)
             }) else {
                 refused += 1
                 continue
             }
-            if full || shown.count >= adoptionMaxEntries { full = true; continue }
             let line = "이름: \(FloatAPIOwnerAsk.oneLine(preset.name))"
                 + " · 명령: \(preset.command.isEmpty ? "(셸만)" : FloatAPIOwnerAsk.oneLine(preset.command))"
                 + " · 폴더: \(preset.folder.isEmpty ? "(홈)" : FloatAPIOwnerAsk.oneLine(preset.folder))"
                 + " · 계정: \(preset.profileID.map(FloatAPIOwnerAsk.oneLine) ?? "(기본)")"
                 + " · 클라이언트: \(preset.client?.rawValue ?? "(기본)")"
+            // A line that can never fit any page is refused, so it does not hold back the presets after it.
+            guard line.utf16.count <= FloatAPIOwnerAsk.summaryLimit else {
+                refused += 1
+                continue
+            }
+            if full || shown.count >= adoptionMaxEntries { full = true; continue }
             guard total + line.utf16.count <= FloatAPIOwnerAsk.summaryLimit else { full = true; continue }
             total += line.utf16.count
             shown.append(preset)
@@ -372,10 +399,16 @@ final class FloatPresetStore: ObservableObject {
     }
 
     /// False when the file could not be saved (the in-memory list still has the preset).
-    /// Every caller builds the preset in the app (UI, controller tools, onboarding), so it is trusted and signed.
+    /// Every caller builds the preset in the app (UI, controller tools, onboarding, preset_save_session), so it is
+    /// trusted and signed, unless a field has hidden characters (then it stays unsigned and opens in the safe shape).
     @discardableResult
     func add(_ preset: FloatPreset) -> Bool {
-        trusted.insert(preset)
+        // As in update(trusted: true): a value with characters the owner cannot read is never trusted or signed.
+        if Self.hasHiddenCharacters(preset) {
+            reasons[preset] = "unsigned"
+        } else {
+            trusted.insert(preset)
+        }
         return commit(presets + [preset])
     }
 

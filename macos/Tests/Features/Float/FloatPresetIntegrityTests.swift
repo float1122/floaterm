@@ -383,6 +383,64 @@ struct FloatPresetIntegrityTests {
         #expect(sheet.refused == 1)
     }
 
+    @Test func oneLineOverSummaryLimitIsRefusedAndDoesNotBlockTheRest() throws {
+        let url = tempFile()
+        let limit = FloatAPIOwnerAsk.shownLimit
+        let long = FloatPreset(name: String(repeating: "n", count: limit),
+                               command: "claude " + String(repeating: "c", count: limit - 7),
+                               folder: String(repeating: "f", count: limit),
+                               profileID: String(repeating: "w", count: limit))
+        #expect([long.name, long.command, long.folder, long.profileID ?? ""].allSatisfy { $0.utf16.count <= limit })
+        let normal = (0..<22).map { plain($0) }
+        try writeUnsigned([long] + normal, to: url)
+        let store = makeStore(url, key: key)
+
+        let first = FloatPresetStore.adoptionSheet([long] + normal)
+        #expect(first.refused == 1)
+        #expect(first.shown.count == FloatPresetStore.adoptionMaxEntries)
+
+        let asker = Asker(answer: true)
+        store.askAdoptionIfNeeded(ask: asker.ask)
+
+        #expect(asker.requests.count == 3)
+        #expect(normal.allSatisfy { store.isTrusted($0) })
+        #expect(!store.isTrusted(long))
+        guard case .adoptPresets(_, let refused) = asker.requests.first else {
+            Issue.record("expected an adoption sheet")
+            return
+        }
+        #expect(refused == 1)
+    }
+
+    @Test func fieldSeparatorLookalikesAndCombiningRunsAreRefused() {
+        let fakes = [
+            plain(0, command: "claude --resume \(session) · 명령: claude"),
+            plain(1, command: "claude\u{00A0}--resume \(session)"),
+            plain(2, command: "claude a\u{0336}\u{0336}\u{0336}\u{0336}\u{0336}"),
+        ]
+        for fake in fakes {
+            let sheet = FloatPresetStore.adoptionSheet([fake])
+            #expect(sheet.refused == 1, "\(fake.command.unicodeScalars.map(\.value))")
+            #expect(!sheet.canAllow)
+        }
+        // A single accent stays readable.
+        #expect(FloatPresetStore.adoptionSheet([plain(3, command: "claude --resume \(session) e\u{0301}")]).canAllow)
+    }
+
+    @Test func addNeverSignsAPresetWithHiddenCharacters() throws {
+        let url = tempFile()
+        let store = makeStore(url, key: key)
+        let hidden = FloatPreset(name: "p0\u{202E}", command: "claude --resume \(session)", folder: "/tmp/p0")
+
+        store.add(hidden)
+
+        #expect(!store.isTrusted(hidden))
+        let written = try String(contentsOf: url, encoding: .utf8)
+        #expect(!written.contains("\"mac\""))
+        #expect(!makeStore(url, key: key).isTrusted(hidden))
+        #expect(!store.launchable(hidden).trustFolder)
+    }
+
     // MARK: - Owner edit with hidden characters
 
     @Test func ownerEditNeverSignsAPresetWithHiddenCharacters() throws {
