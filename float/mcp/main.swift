@@ -524,6 +524,25 @@ let tools: [[String: Any]] = [
 ]
 // END GENERATED TOOLS
 
+/// Private builds: the overlay's MCP tools, read at launch from the app's Resources (float/build.sh copies
+/// float/api/tools.private.json there). They are never written into this tracked file. The app validates the same
+/// overlay when it loads its registry; here only well-formed new names are added.
+func overlayTools(_ data: Data?, after base: [[String: Any]]) -> [[String: Any]] {
+    guard let data, let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let list = root["tools"] as? [[String: Any]] else { return [] }
+    var known = Set(base.compactMap { $0["name"] as? String })
+    return list.compactMap { raw in
+        guard raw["mcp"] as? Bool ?? true, let name = raw["name"] as? String, !name.isEmpty, name.count <= 64,
+              name.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "_") }), !name.hasPrefix("_"),
+              let description = raw["description"] as? String, let inputSchema = raw["inputSchema"] as? [String: Any],
+              known.insert(name).inserted else { return nil }
+        return ["name": name, "description": description, "inputSchema": inputSchema]
+    }
+}
+
+let allTools = tools + overlayTools(
+    Bundle.main.url(forResource: "tools", withExtension: "private.json").flatMap { try? Data(contentsOf: $0) }, after: tools)
+
 // MARK: Socket call
 
 func callFloatTerm(tool: String, args: [String: Any]) -> [String: Any] {
@@ -599,7 +618,7 @@ func handle(_ message: [String: Any]) {
     case "ping":
         result(id, [:])
     case "tools/list":
-        result(id, ["tools": paneID.isEmpty ? [] : tools])
+        result(id, ["tools": paneID.isEmpty ? [] : allTools])
     case "tools/call":
         let name = params["name"] as? String ?? ""
         // Private socket requests (leading underscore) are never reachable as MCP tools.
