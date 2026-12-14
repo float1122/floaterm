@@ -702,6 +702,9 @@ struct FloatOwnerLinkPinTests {
         let reason = try #require(presence.reasons.first)
         #expect(reason.contains("~/tools/notify"))
         #expect(reason.contains(config.inbox))
+        #expect(reason.contains("external"))
+        #expect(reason.contains("보내기 인수 2개"))
+        #expect(reason.contains("바뀐 항목: 없음"))
         #expect(!reason.contains(NSHomeDirectory()))
         #expect(!reason.contains("dummy-"))
         #expect(!reason.contains("987654321"))
@@ -724,6 +727,65 @@ struct FloatOwnerLinkPinTests {
         #expect(reason.contains("/long-inbox"))
         #expect(reason.contains("/inbox.jsonl"))
         presence.finish(.cancelled)
+    }
+
+    @Test func presenceReasonNamesChangedSettingsWithoutValues() throws {
+        let (url, _, guardian) = saveTarget()
+        var saved = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        saved.ownerChatID = "123456789"
+        try FloatOwnerLinkStore.write(saved.text(), to: url)
+
+        var updated = saved
+        updated.mode = .builtin
+        updated.sendArgs[0] = "test-argument-value"
+        updated.ownerChatID = nil
+        let presence = FakeOwnerPresence(.cancelled)
+        FloatOwnerLinkStore.save(updated, to: url, guardian: guardian, presence: presence) { _ in }
+
+        let reason = try #require(presence.reasons.first)
+        #expect(reason.contains("builtin"))
+        #expect(reason.contains("보내기 인수 3개"))
+        #expect(reason.contains("바뀐 항목: mode, owner_chat_id, send_args"))
+        #expect(!reason.contains("123456789"))
+        #expect(!reason.contains("test-argument-value"))
+    }
+
+    @Test func presenceReasonComparesSettingValuesAndSanitizesPaths() throws {
+        let (url, _, guardian) = saveTarget()
+        let text = FloatOwnerLinkConfigTests.external.replacingOccurrences(of: "notify", with: "no\u{0007}\u{202E}tify")
+        try FloatOwnerLinkStore.write(text, to: url)
+        let config = try FloatOwnerLinkConfig.parse(text).get()
+        let presence = FakeOwnerPresence(.cancelled)
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
+
+        let reason = try #require(presence.reasons.first)
+        #expect(reason.contains("바뀐 항목: 없음"))
+        #expect(reason.contains("/opt/tools/no  tify"))
+        #expect(!reason.contains("\u{0007}"))
+        #expect(!reason.contains("\u{202E}"))
+    }
+
+    @Test func presenceReasonKeepsTheChangedKeysWhenEverySettingChanges() throws {
+        let (url, _, guardian) = saveTarget()
+        try FloatOwnerLinkStore.write(FloatOwnerLinkConfig().text(), to: url)
+        var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        config.send = String(repeating: "/long-send", count: 30) + "/notify"
+        config.inbox = String(repeating: "/long-inbox", count: 30) + "/inbox.jsonl"
+        config.sendArgs = Array(repeating: "test-argument", count: FloatOwnerLinkConfig.maxArgs)
+        config.ownerChatID = "123456789"
+        config.jsonArgs = []
+        config.buttonArgs = []
+        config.removeKeyboardArgs = []
+        config.fields = .init(messageID: "a", chatID: "b", text: "c", replyTo: "d",
+                              webAppData: "e", webAppDataData: "f", webAppButtonText: "g")
+        let presence = FakeOwnerPresence(.cancelled)
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
+
+        let reason = try #require(presence.reasons.first)
+        #expect(reason.count <= 200)
+        #expect(reason.contains("external · 보내기 인수 32개"))
+        #expect(reason.contains("바뀐 항목: button_args,inbox,json_args,mode,owner_chat_id,remove_keyboard_args,send,send_args"))
+        #expect(reason.contains("field.{chat_id,message_id,reply_to,text,web_app_data,web_app_data.{button_text,data}}"))
     }
 
     @Test func draftIgnoresSecondSaveWhilePresenceIsPending() throws {

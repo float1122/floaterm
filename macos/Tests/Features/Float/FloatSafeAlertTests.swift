@@ -68,6 +68,76 @@ struct FloatSafeAlertTests {
         #expect(realQueueRan, "the main queue stayed blocked while the alert was up")
     }
 
+    @Test func externalAssistantConfirmationSchedulesItsModal() {
+        expectDeferredDenial(keys: ["\r", ""]) { modal, done in
+            FloatAssistantTools.confirmLinkAnswerInApp(paneID: "pane", kind: .send, summary: "Send a draft",
+                                                        modal: modal, done: done)
+        }
+    }
+
+    @Test func externalPromptConfirmationSchedulesItsModal() {
+        expectDeferredDenial(keys: ["\u{1b}", ""]) { modal, done in
+            FloatPromptAnswer.confirmLinkAnswerInApp(paneID: "pane", choice: 1, label: "Run",
+                                                      modal: modal, done: done)
+        }
+    }
+
+    @Test func telegramRegistrationConfirmationSchedulesItsModal() {
+        let user = FloatTelegram.User(id: 1, isBot: false, firstName: "Test", lastName: nil, username: nil)
+        expectDeferredDenial(keys: ["\r", ""]) { modal, done in
+            FloatOwnerBot.confirmInApp(user, modal: modal, done)
+        }
+    }
+
+    private func expectDeferredDenial(
+        keys: [String], present: (FloatSafeAlert.Modal, @escaping (Bool) -> Void) -> Void
+    ) {
+        var scheduled: [() -> Void] = []
+        var modalRuns = 0
+        var result: Bool?
+        let modal = FloatSafeAlert.Modal(schedule: { scheduled.append($0) }, run: { alert in
+            modalRuns += 1
+            #expect(alert.buttons.map(\.keyEquivalent) == keys)
+            return .cancel
+        })
+        present(modal) { result = $0 }
+        #expect(modalRuns == 0)
+        #expect(result == nil)
+        #expect(scheduled.count == 1)
+        scheduled.first?()
+        #expect(modalRuns == 1)
+        #expect(result == false)
+    }
+
+    @Test func controllerAsksWithoutAWindowFinishInRequestOrder() {
+        var scheduled: [() -> Void] = []
+        var events: [String] = []
+        let second = FloatSafeAlert.Modal(schedule: { scheduled.append($0) }, run: { _ in
+            events.append("show second")
+            return .alertFirstButtonReturn
+        })
+        let first = FloatSafeAlert.Modal(schedule: { scheduled.append($0) }, run: { _ in
+            events.append("show first")
+            FloatControllerOwnerAsk.liveAsk(.adopt(pane: nil, session: nil), modal: second) { granted in
+                #expect(!granted)
+                events.append("finish second")
+            }
+            #expect(scheduled.isEmpty, "keep the second ask queued while the first modal runs")
+            return .cancel
+        })
+        FloatControllerOwnerAsk.liveAsk(.adopt(pane: nil, session: nil), modal: first) { granted in
+            #expect(!granted)
+            events.append("finish first")
+        }
+        #expect(scheduled.count == 1)
+        #expect(events.isEmpty)
+        if !scheduled.isEmpty { scheduled.removeFirst()() }
+        #expect(events == ["show first", "finish first"])
+        #expect(scheduled.count == 1)
+        if !scheduled.isEmpty { scheduled.removeFirst()() }
+        #expect(events == ["show first", "finish first", "show second", "finish second"])
+    }
+
     @Test func denyIsTheDefaultAndAllowStillNeedsOwnerPresence() {
         let request = FloatControllerOwnerAsk.Request.adoptPresets(lines: ["a"], refused: 0)
         // Deny (first, Escape) and a closed alert are a no without asking for Touch ID.

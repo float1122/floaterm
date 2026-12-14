@@ -2393,6 +2393,82 @@ extension FloatAPIAppStoreTests {
         XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id])
     }
 
+    func testPendingRevocationsSurviveRestartAndEachCanBeRetried() throws {
+        let f = try FloatAPIFixture()
+        let (first, firstToken) = try f.app(["read"])
+        let (second, secondToken) = try f.app(["read"], name: "Second")
+        let (kept, keptToken) = try f.app(["read"], name: "Kept")
+        let folder = f.store.file.deletingLastPathComponent()
+        let journal = folder.appendingPathComponent("api-apps-pending-revocations.json")
+        XCTAssertEqual(chmod(folder.path, 0o755), 0)
+
+        f.generation.failWrites = true
+        XCTAssertFalse(f.store.revoke(id: first.id))
+        XCTAssertFalse(f.store.revoke(id: second.id))
+        let reopened = f.reopened()
+        XCTAssertTrue(reopened.authenticate(firstToken) == .unknown(id8: first.id))
+        XCTAssertTrue(reopened.authenticate(secondToken) == .unknown(id8: second.id))
+        if case .ok = reopened.authenticate(keptToken) {} else { XCTFail("The kept app was lost") }
+        XCTAssertEqual(reopened.apps.map(\.id), [kept.id])
+        XCTAssertEqual(reopened.pendingRevocationIDs, [first.id, second.id].sorted())
+
+        func pendingOnDisk() throws -> [String] {
+            try JSONDecoder().decode([String].self, from: Data(contentsOf: journal))
+        }
+        XCTAssertEqual(try pendingOnDisk(), [first.id, second.id].sorted())
+        let fm = FileManager.default
+        XCTAssertEqual(try fm.attributesOfItem(atPath: journal.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int, 0o700)
+
+        f.generation.failWrites = false
+        XCTAssertTrue(reopened.revoke(id: first.id))
+        XCTAssertEqual(reopened.pendingRevocationIDs, [second.id])
+        XCTAssertEqual(try pendingOnDisk(), [second.id])
+        let restarted = f.reopened()
+        XCTAssertTrue(restarted.revoke(id: second.id))
+        XCTAssertTrue(restarted.pendingRevocationIDs.isEmpty)
+        XCTAssertEqual(try pendingOnDisk(), [])
+        XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id])
+    }
+
+    func testPendingRevocationJournalReplacesTheLinkWithoutFollowingIt() throws {
+        let f = try FloatAPIFixture()
+        let (removed, token) = try f.app(["read"])
+        let folder = f.store.file.deletingLastPathComponent()
+        let journal = folder.appendingPathComponent("api-apps-pending-revocations.json")
+        let target = f.root.appendingPathComponent("other-file")
+        let original = Data("[]".utf8)
+        try original.write(to: target)
+        XCTAssertEqual(chmod(target.path, 0o644), 0)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(at: journal, withDestinationURL: target)
+
+        f.generation.failWrites = true
+        XCTAssertFalse(f.store.revoke(id: removed.id))
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int, 0o644)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: journal.path)[.type] as? FileAttributeType, .typeRegular)
+        XCTAssertTrue(f.reopened().authenticate(token) == .unknown(id8: removed.id))
+    }
+
+    func testRetryAfterLandedCounterDoesNotOverwriteAnUntrustedAppFile() throws {
+        let f = try FloatAPIFixture()
+        let (removed, token) = try f.app(["read"])
+        _ = try f.app(["read"], name: "Kept")
+        let before = try Data(contentsOf: f.store.file)
+        f.generation.advanceOnWriteFailure = true
+        f.generation.failWrites = true
+        XCTAssertFalse(f.store.revoke(id: removed.id))
+
+        f.generation.failWrites = false
+        let restarted = f.reopened()
+        XCTAssertTrue(restarted.authenticate(token) == .unknown(id8: removed.id))
+        XCTAssertEqual(restarted.pendingRevocationIDs, [removed.id])
+        XCTAssertFalse(restarted.revoke(id: removed.id))
+        XCTAssertEqual(restarted.pendingRevocationIDs, [removed.id])
+        XCTAssertTrue(try Data(contentsOf: f.store.file) == before)
+    }
+
     func testCounterRecoveryKeepsTheAppsAfterAFailedFileWrite() throws {
         let f = try FloatAPIFixture()
         let (removed, _) = try f.app(["read"])

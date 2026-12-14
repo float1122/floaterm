@@ -112,10 +112,18 @@ struct FloatListGuardTests {
         for result in [FloatOwnerPresenceResult.failed, .cancelled] {
             #expect(guardian.current() == pinned)
             try #require(h.pending.count == 1)
+            h.now = h.now.addingTimeInterval(15)
             FloatListGuard.ownerAnswer(true, name: guardian.name, presence: FakeOwnerPresence(result),
                                        h.pending.removeFirst())
             #expect(h.store.saves == 1)
             #expect(h.store.state?.declinedHashes.isEmpty == true)
+            #expect(guardian.current() == pinned)
+            #expect(h.pending.isEmpty)
+
+            h.now = h.now.addingTimeInterval(119)
+            #expect(guardian.current() == pinned)
+            #expect(h.pending.isEmpty)
+            h.now = h.now.addingTimeInterval(1)
         }
 
         #expect(guardian.current() == pinned)
