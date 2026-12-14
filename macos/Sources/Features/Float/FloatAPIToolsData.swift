@@ -459,7 +459,7 @@ enum FloatAPIToolsData {
     {
       "name": "presets_unsigned",
       "scope": "never",
-      "description": "[controller only] List unsigned or invalidly signed launch presets for review. Returns items with id, line (the full one-line adoption summary), and fp. Presets with hidden characters or text too long to review appear only in the refused count. The total includes refused presets. The list has no page limit.",
+      "description": "[controller only] List unsigned or invalidly signed launch presets for review. Returns items with id, line (the full one-line adoption summary), fp (a 64-character lowercase hexadecimal SHA-256 fingerprint), name, command, folder, profileID and client. Missing profileID or client values are null. Presets with hidden characters or text too long to review appear only in the refused count. The total includes refused presets. The list has no page limit.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -469,7 +469,7 @@ enum FloatAPIToolsData {
     {
       "name": "presets_sign",
       "scope": "never",
-      "description": "[controller only] Sign selected launch presets after reviewing their full summaries with presets_unsigned. Each still-unverified value must match the reviewed fingerprint and be displayable in full. Returns signed, changed, not_found, refused and already_trusted lists with IDs and names where available.",
+      "description": "[controller only] Sign selected launch presets after reviewing their full summaries with presets_unsigned. Each ID may appear once. Each still-unverified value must match the reviewed fingerprint and be displayable in full. Returns signed, changed, not_found, refused and already_trusted lists with IDs and names where available.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -481,7 +481,7 @@ enum FloatAPIToolsData {
               "type": "object",
               "properties": {
                 "id": {"type": "string", "format": "uuid", "description": "Preset ID from presets_unsigned"},
-                "fp": {"type": "string", "description": "16-character fingerprint from presets_unsigned"}
+                "fp": {"type": "string", "description": "64-character lowercase hexadecimal fingerprint from presets_unsigned"}
               },
               "required": ["id", "fp"]
             }
