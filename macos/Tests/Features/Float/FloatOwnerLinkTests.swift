@@ -820,20 +820,26 @@ struct FloatOwnerLinkPinTests {
     @Test(arguments: ["\u{2028}#", "\u{2029}", "\u{0085}", "\r", "\u{200E}", "\u{202E}", "\u{FEFF}"])
     func savingRefusesHiddenCharactersInEveryValue(character: String) throws {
         let value = "first\(character)rest"
-        for (key, path): (String, WritableKeyPath<FloatOwnerLinkConfig, [String]>) in [
-            ("send_args", \.sendArgs), ("json_args", \.jsonArgs), ("button_args", \.buttonArgs),
-            ("remove_keyboard_args", \.removeKeyboardArgs),
-        ] {
+        let arrayKeys: [(String, WritableKeyPath<FloatOwnerLinkConfig, [String]>)] = [
+            ("send_args", \FloatOwnerLinkConfig.sendArgs), ("json_args", \FloatOwnerLinkConfig.jsonArgs),
+            ("button_args", \FloatOwnerLinkConfig.buttonArgs),
+            ("remove_keyboard_args", \FloatOwnerLinkConfig.removeKeyboardArgs),
+        ]
+        for (key, path) in arrayKeys {
             var invalid = FloatOwnerLinkConfig()
             invalid[keyPath: path] = [value]
             try expectSaveRefused(invalid, error: FloatOwnerLinkStore.describe(.invalidCharacter(key)))
         }
-        for (key, path): (String, WritableKeyPath<FloatOwnerLinkConfig, String>) in [
-            ("send", \.send), ("inbox", \.inbox), ("field.message_id", \.fields.messageID),
-            ("field.chat_id", \.fields.chatID), ("field.text", \.fields.text), ("field.reply_to", \.fields.replyTo),
-            ("field.web_app_data", \.fields.webAppData), ("field.web_app_data.data", \.fields.webAppDataData),
-            ("field.web_app_data.button_text", \.fields.webAppButtonText),
-        ] {
+        let stringKeys: [(String, WritableKeyPath<FloatOwnerLinkConfig, String>)] = [
+            ("send", \FloatOwnerLinkConfig.send), ("inbox", \FloatOwnerLinkConfig.inbox),
+            ("field.message_id", \FloatOwnerLinkConfig.fields.messageID),
+            ("field.chat_id", \FloatOwnerLinkConfig.fields.chatID), ("field.text", \FloatOwnerLinkConfig.fields.text),
+            ("field.reply_to", \FloatOwnerLinkConfig.fields.replyTo),
+            ("field.web_app_data", \FloatOwnerLinkConfig.fields.webAppData),
+            ("field.web_app_data.data", \FloatOwnerLinkConfig.fields.webAppDataData),
+            ("field.web_app_data.button_text", \FloatOwnerLinkConfig.fields.webAppButtonText),
+        ]
+        for (key, path) in stringKeys {
             var invalid = FloatOwnerLinkConfig()
             invalid[keyPath: path] = value
             try expectSaveRefused(invalid, error: FloatOwnerLinkStore.describe(.invalidCharacter(key)))
