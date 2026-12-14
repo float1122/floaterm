@@ -798,6 +798,80 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-1")?.state, .autoExecuted)
     }
 
+    /// Minute of day of `clock` in the local time zone (what `isQuiet` reads).
+    func clockMinute() -> Int {
+        let parts = Calendar.current.dateComponents([.hour, .minute], from: clock)
+        return (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+    }
+
+    func testACardPostedRightBeforeQuietEndsIsAskedAgainOutLoudBeforeItRuns() throws {
+        let minute = clockMinute()
+        settings.quietStart = (minute + 1440 - 60) % 1440
+        settings.quietEnd = (minute + 1) % 1440
+        let c = center()
+        _ = try decide(c)
+        XCTAssertTrue(channel.asks[0].silent)
+        XCTAssertTrue(channel.asks[0].text.contains(P.quietWaitText))
+        // Quiet hours end before the first tick sees the card.
+        clock = clock.addingTimeInterval(120)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .pending)
+        XCTAssertEqual(channel.asks.count, 2, "the promised question comes when quiet hours end")
+        guard channel.asks.count == 2 else { return }
+        XCTAssertFalse(channel.asks[1].silent)
+        XCTAssertTrue(channel.asks[1].text.contains("5분 뒤 실행"))
+        XCTAssertEqual(c.record("pd-1")?.deadline, clock.addingTimeInterval(300))
+        clock = clock.addingTimeInterval(299)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .pending, "never runs on the window the quiet card never showed")
+        clock = clock.addingTimeInterval(1)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .autoExecuted)
+    }
+
+    func testAQuietCardStaysPausedAcrossARestartAndIsAskedAgainOutLoud() throws {
+        let minute = clockMinute()
+        settings.quietStart = minute
+        settings.quietEnd = (minute + 7 * 60) % 1440
+        _ = try decide(center())
+        XCTAssertTrue(channel.asks[0].silent)
+        // Restart after quiet hours ended.
+        clock = clock.addingTimeInterval(7 * 3600 + 60)
+        let restarted = center()
+        restarted.tick()
+        XCTAssertEqual(restarted.record("pd-1")?.state, .pending, "nothing runs right after a restart")
+        XCTAssertEqual(channel.asks.count, 2)
+        guard channel.asks.count == 2 else { return }
+        XCTAssertFalse(channel.asks[1].silent, "the re-ask after quiet hours is out loud")
+        XCTAssertFalse(channel.asks[1].text.contains(P.quietWaitText))
+        XCTAssertTrue(channel.asks[1].text.contains("5분 뒤 실행"))
+        XCTAssertEqual(restarted.record("pd-1")?.quiet, false)
+        clock = clock.addingTimeInterval(300)
+        restarted.tick()
+        XCTAssertEqual(restarted.record("pd-1")?.state, .autoExecuted)
+    }
+
+    func testARestartDuringQuietHoursKeepsTheCardPausedUntilTheyEnd() throws {
+        let minute = clockMinute()
+        settings.quietStart = minute
+        settings.quietEnd = (minute + 7 * 60) % 1440
+        _ = try decide(center())
+        clock = clock.addingTimeInterval(3600)
+        let restarted = center()
+        restarted.tick()
+        XCTAssertEqual(channel.asks.count, 1, "no question while quiet")
+        clock = clock.addingTimeInterval(3 * 3600)
+        restarted.tick()
+        XCTAssertEqual(restarted.record("pd-1")?.state, .pending, "the timer waits during quiet hours after a restart")
+        clock = clock.addingTimeInterval(3 * 3600 + 60)
+        restarted.tick()
+        XCTAssertEqual(restarted.record("pd-1")?.state, .pending)
+        XCTAssertEqual(channel.asks.count, 2)
+        guard channel.asks.count == 2 else { return }
+        XCTAssertFalse(channel.asks[1].silent)
+        XCTAssertTrue(channel.asks[1].text.contains("5분 뒤 실행"))
+    }
+
     func testASleepSeenByTheClockGivesAFreshWindowBeforeTheTimerRuns() throws {
         let c = center()
         _ = try decide(c)
