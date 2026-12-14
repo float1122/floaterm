@@ -5873,6 +5873,26 @@ private extension Result {
         #expect(fields == ["profile_email": "a3@example.com", "screen_email": "other@example.com"])
     }
 
+    // The mismatch event names both addresses for the controller; an app reading /v1/events gets neither.
+    @Test func accountMismatchEventGivesAppsNoEmail() throws {
+        var fields: [String: Any] = FloatPaneLoginRules.accountEventFields(profileEmail: "a3@example.com", screenEmail: "other@example.com")
+        fields["host"] = "claude.ai"
+        let context = FloatEventRecord.Context(sessionID: nil, sessionName: nil, cwd: nil, profileID: "p1", profileName: nil, email: nil)
+        let data = try #require(FloatEventRecord.line(type: "pane_login_account_mismatch", paneID: "pane-1", context: context,
+                                                       fields: fields, at: Date(timeIntervalSince1970: 1_800_000_000)))
+        let line = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+        #expect(line.contains("other@example.com"), "the controller's feed keeps them")
+        let app = FloatAPIApp(id: "0a1b2c3d", name: "x", scopes: ["read"], askScopes: [], allowedOrigins: [], createdAt: Date(),
+                              expiresAt: nil, secret: .init(salt: "", hash: "", validUntil: nil), previous: nil, lastUsedAt: nil)
+        let event = try #require(FloatAPIService.streamEvent(line: line, app: app, scrub: { $0 }))
+        #expect(!event.json.contains("@"), "\(event.json)")
+        #expect(!event.json.contains("_email"))
+        #expect(event.json.contains("claude.ai"))
+        let nested = try #require(FloatAPIService.streamEvent(
+            line: #"{"type":"x","detail":{"owner_email":"a@b.c","accountEmail":"d@e.f"}}"#, app: app, scrub: { $0 }))
+        #expect(!nested.json.contains("@"), "\(nested.json)")
+    }
+
     @Test func unreadableAccountIsTreatedAsUnconfirmed() {
         // Page shows no address at all.
         let account = FloatPaneLoginRules.accountCheck(profileEmail: "a3@example.com", pageText: "Authorize Claude Code")

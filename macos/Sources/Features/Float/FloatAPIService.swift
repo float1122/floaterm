@@ -752,13 +752,18 @@ final class FloatAPIService {
     /// folder keeps only its last component.
     static let droppedEventKeys: Set<String> = ["email", "profileName"]
 
+    /// Any key naming an address goes too (pane_login_account_mismatch's profile_email and screen_email).
+    static func isDroppedEventKey(_ key: String) -> Bool {
+        droppedEventKeys.contains(key) || key.lowercased().hasSuffix("email")
+    }
+
     static func sanitized(_ value: Any) -> Any {
         switch value {
         case let list as [Any]:
             return list.map(sanitized)
         case let object as [String: Any]:
             var out: [String: Any] = [:]
-            for (key, inner) in object where !droppedEventKeys.contains(key) {
+            for (key, inner) in object where !isDroppedEventKey(key) {
                 if key == "cwd", let path = inner as? String {
                     out[key] = lastComponent(path)
                 } else {
