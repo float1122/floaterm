@@ -384,14 +384,18 @@ enum FloatControllerTools {
         .union(FloatPeerTools.names)
         .union(FloatMobileTools.names)
         .union(FloatAPIIssueTool.names)
+        .union(FloatPresetSignTools.names)
 
     static func handles(_ tool: String) -> Bool {
         names.contains(tool)
     }
 
-    static func run(tool: String, callerPaneID: String, args: [String: Any], completion: @escaping FloatBrowserControl.Completion) {
-        guard FloatController.isAuthorized(caller: callerPaneID, controller: FloatController.paneID) else {
-            FloatEvents.record("controller_denied", paneID: callerPaneID, fields: ["tool": tool, "reason": "not_controller"])
+    static func run(tool: String, callerPaneID: String, args: [String: Any],
+                    controllerPaneID: () -> String? = { FloatController.paneID },
+                    recordDenied: FloatEvents.Recorder = { FloatEvents.record($0, paneID: $1, fields: $2) },
+                    completion: @escaping FloatBrowserControl.Completion) {
+        guard FloatController.isAuthorized(caller: callerPaneID, controller: controllerPaneID()) else {
+            recordDenied("controller_denied", callerPaneID, ["tool": tool, "reason": "not_controller"])
             return completion(.failure(.init(message: FloatController.notDesignated)))
         }
         perform(tool: tool, callerPaneID: callerPaneID, args: args, completion: completion)
@@ -399,7 +403,8 @@ enum FloatControllerTools {
 
     /// The tools themselves, without the controller check. Reached only through `run` (controller pane) and the
     /// local API (FloatAPIDispatch), which checks the app's scope instead; `callerPaneID` is then `api:<id>`.
-    static func perform(tool: String, callerPaneID: String, args: [String: Any], completion: @escaping FloatBrowserControl.Completion) {
+    static func perform(tool: String, callerPaneID: String, args: [String: Any],
+                        presetStore: () -> FloatPresetStore = { .shared }, completion: @escaping FloatBrowserControl.Completion) {
         switch tool {
         case _ where FloatClientJobs.names.contains(tool):
             completion(FloatClientExecTools.run(tool: tool, args: args, caller: callerPaneID))
@@ -443,6 +448,11 @@ enum FloatControllerTools {
                 return completion(.failure(.init(message: "앱은 다른 앱을 연결할 수 없어")))
             }
             completion(FloatAPIIssueTool.run(args))
+        case _ where FloatPresetSignTools.names.contains(tool):
+            guard !FloatAPIDispatch.isAPICaller(callerPaneID) else {
+                return completion(.failure(.init(message: "앱은 프리셋 서명 도구를 쓸 수 없어")))
+            }
+            completion(FloatPresetSignTools.run(tool: tool, callerPaneID: callerPaneID, args: args, store: presetStore()))
         default:
             completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
         }

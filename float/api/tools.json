@@ -452,6 +452,40 @@
       }
     },
     {
+      "name": "presets_unsigned",
+      "scope": "never",
+      "description": "[controller only] List unsigned or invalidly signed launch presets for review. Returns items with id, line (the full one-line adoption summary), and fp. Presets with hidden characters or text too long to review appear only in the refused count. The total includes refused presets. The list has no page limit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "presets_sign",
+      "scope": "never",
+      "description": "[controller only] Sign selected launch presets after reviewing their full summaries with presets_unsigned. Each still-unverified value must match the reviewed fingerprint and be displayable in full. Returns signed, changed, not_found, refused and already_trusted lists with IDs and names where available.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {"type": "string", "format": "uuid", "description": "Preset ID from presets_unsigned"},
+                "fp": {"type": "string", "description": "16-character fingerprint from presets_unsigned"}
+              },
+              "required": ["id", "fp"]
+            }
+          }
+        },
+        "required": ["items"]
+      }
+    },
+    {
       "name": "browser_open",
       "scope": "never",
       "description": "Open this terminal pane's embedded browser (shown next to the terminal) and optionally load a URL. Cookies/logins persist. Use this for web pages, artifacts, sign-in flows. Use keep=true for sign-in or multi-step flows that wait on the user (e.g. sign-up that waits for an email code): the browser then stays open across turns until browser_close, the user closes it, or critical memory pressure. Without keep, it closes after your turn ends and 10 minutes with no browser calls. Done with the browser → call browser_close.",

@@ -102,6 +102,12 @@ let tools: [[String: Any]] = [
         "scopes": ["type": "array", "description": "Non-dangerous scopes, e.g. [\"read\"]", "items": ["type": "string"]],
         "tools": ["type": "array", "description": "Tool allowlist inside the scopes, only from [\"panes_list\",\"todo_list\",\"schedule_list\",\"lists_all\",\"list_get\",\"todo_add\"] (todo_add needs todo:write); default = those inside the scopes", "items": ["type": "string"]],
      ], required: ["name", "scopes"])],
+    ["name": "presets_unsigned", "description": "[controller only] List unsigned or invalidly signed launch presets for review. Returns items with id, line (the full one-line adoption summary), and fp. Presets with hidden characters or text too long to review appear only in the refused count. The total includes refused presets. The list has no page limit.",
+     "inputSchema": schema()],
+    ["name": "presets_sign", "description": "[controller only] Sign selected launch presets after reviewing their full summaries with presets_unsigned. Each still-unverified value must match the reviewed fingerprint and be displayable in full. Returns signed, changed, not_found, refused and already_trusted lists with IDs and names where available.",
+     "inputSchema": schema([
+        "items": ["type": "array", "items": ["type": "object", "properties": ["fp": ["type": "string", "description": "16-character fingerprint from presets_unsigned"], "id": ["type": "string", "description": "Preset ID from presets_unsigned", "format": "uuid"]], "required": ["id", "fp"]], "maxItems": 50, "minItems": 1],
+     ], required: ["items"])],
     ["name": "browser_open", "description": "Open this terminal pane's embedded browser (shown next to the terminal) and optionally load a URL. Cookies/logins persist. Use this for web pages, artifacts, sign-in flows. Use keep=true for sign-in or multi-step flows that wait on the user (e.g. sign-up that waits for an email code): the browser then stays open across turns until browser_close, the user closes it, or critical memory pressure. Without keep, it closes after your turn ends and 10 minutes with no browser calls. Done with the browser → call browser_close.",
      "inputSchema": schema([
         "keep": ["type": "boolean", "description": "Keep the browser open across turns (sign-in or multi-step flows waiting on the user). Closed only by browser_close, the user, or critical memory pressure."],

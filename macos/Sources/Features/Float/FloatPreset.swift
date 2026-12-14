@@ -75,6 +75,8 @@ enum FloatPaths {
 /// Loads and saves presets as JSON. A corrupt file is backed up and replaced
 /// with an empty list instead of crashing the app.
 final class FloatPresetStore: ObservableObject {
+    typealias OwnerAsk = (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void
+
     static let shared = FloatPresetStore(fileURL: FloatPaths.presetsFile)
 
     private static let logger = Logger(subsystem: "do.float.term", category: "presets")
@@ -85,6 +87,7 @@ final class FloatPresetStore: ObservableObject {
 
     /// The signing key (FloatPresetIntegrity); never creates one.
     private let key: () -> SymmetricKey?
+    private let ownerAsk: OwnerAsk
 
     /// Exact preset values that may run as saved: verified from the file, or saved by the app in this run.
     /// Keyed by the whole value, so any field changed outside the app's save path drops the trust.
@@ -93,9 +96,11 @@ final class FloatPresetStore: ObservableObject {
     /// Why an untrusted preset from the file did not verify (unsigned / bad_mac / no_key), by value.
     private var reasons: [FloatPreset: String] = [:]
 
-    init(fileURL: URL, key: @escaping () -> SymmetricKey? = { FloatLayoutIntegrity.currentKey() }) {
+    init(fileURL: URL, key: @escaping () -> SymmetricKey? = { FloatLayoutIntegrity.currentKey() },
+         ownerAsk: @escaping OwnerAsk = { FloatControllerOwnerAsk.ask($0, $1) }) {
         self.fileURL = fileURL
         self.key = key
+        self.ownerAsk = ownerAsk
         let loaded = Self.loadSigned(from: fileURL)
         self.presets = loaded.map { $0.preset }
         adopt(loaded)
@@ -193,6 +198,7 @@ final class FloatPresetStore: ObservableObject {
 
     /// Set once the owner was asked in this run (the shared store lives for one launch).
     private(set) var adoptionAsked = false
+    private var unsignedWaitingRecorded = false
 
     /// Pure: the presets to put to the owner, nil when there is nothing to ask. With no key nothing could
     /// be signed, so nothing is asked; the owner is asked at most once per launch.
@@ -206,20 +212,26 @@ final class FloatPresetStore: ObservableObject {
         presets.filter { !isTrusted($0) && ["unsigned", "bad_mac"].contains(reasons[$0] ?? "") }
     }
 
+    /// Launch reports pending presets without interrupting the owner.
+    func handleLaunch(record: FloatEvents.Recorder = FloatEvents.recordWithoutPaneContext) {
+        let count = unverifiedPresets().count
+        guard !unsignedWaitingRecorded, count > 0, key() != nil else { return }
+        unsignedWaitingRecorded = true
+        record("preset_unsigned_waiting", "", ["count": count])
+    }
+
     /// Asks the owner (in-app sheet, default Deny, Allow needs Touch ID) whether the unverified presets may run
     /// as saved, one page at a time. Allow trusts and signs exactly the page shown (a value changed meanwhile
     /// stays unverified) and asks the next page right away. Deny or a closed sheet stops asking for this launch;
     /// the next launch asks again. Presets with hidden characters or a too-long value are never on a page. Main thread.
-    func askAdoptionIfNeeded(ask: @escaping (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void
-                             = FloatControllerOwnerAsk.ask) {
+    func askAdoptionIfNeeded(ask: OwnerAsk? = nil) {
         guard let unverified = Self.adoptionRequest(unverified: unverifiedPresets(), hasKey: key() != nil,
                                                     alreadyAsked: adoptionAsked) else { return }
         adoptionAsked = true
-        askPage(Self.adoptionSheet(unverified), ask: ask)
+        askPage(Self.adoptionSheet(unverified), ask: ask ?? ownerAsk)
     }
 
-    private func askPage(_ sheet: AdoptionSheet,
-                         ask: @escaping (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void) {
+    private func askPage(_ sheet: AdoptionSheet, ask: @escaping OwnerAsk) {
         ask(.adoptPresets(lines: sheet.lines, refused: sheet.refused)) { [weak self] yes in
             if !FloatTerm.isUnitTestHost {
                 FloatEvents.record("preset_adopt", paneID: "", fields: [
@@ -259,6 +271,19 @@ final class FloatPresetStore: ObservableObject {
         [preset.name, preset.command, preset.folder, preset.profileID ?? "", preset.client?.rawValue ?? ""]
     }
 
+    /// The complete line both adoption paths review. Nil means it cannot be shown in full.
+    static func adoptionLine(_ preset: FloatPreset) -> String? {
+        guard !signedFields(preset).contains(where: {
+            $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0)
+        }) else { return nil }
+        let line = "이름: \(FloatAPIOwnerAsk.oneLine(preset.name))"
+            + " · 명령: \(preset.command.isEmpty ? "(셸만)" : FloatAPIOwnerAsk.oneLine(preset.command))"
+            + " · 폴더: \(preset.folder.isEmpty ? "(홈)" : FloatAPIOwnerAsk.oneLine(preset.folder))"
+            + " · 계정: \(preset.profileID.map(FloatAPIOwnerAsk.oneLine) ?? "(기본)")"
+            + " · 클라이언트: \(preset.client?.rawValue ?? "(기본)")"
+        return line.utf16.count <= FloatAPIOwnerAsk.summaryLimit ? line : nil
+    }
+
     /// Pure: the first page for `presets`. Every field Allow signs is shown (name, command, folder, login,
     /// client), whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset is never listed
     /// (counted in `refused`) when a field the owner cannot read as is (FloatAPIOwnerAsk.hides), is longer than
@@ -270,19 +295,8 @@ final class FloatPresetStore: ObservableObject {
         var refused = 0
         var full = false
         for preset in presets {
-            guard !signedFields(preset).contains(where: {
-                $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0)
-            }) else {
-                refused += 1
-                continue
-            }
-            let line = "이름: \(FloatAPIOwnerAsk.oneLine(preset.name))"
-                + " · 명령: \(preset.command.isEmpty ? "(셸만)" : FloatAPIOwnerAsk.oneLine(preset.command))"
-                + " · 폴더: \(preset.folder.isEmpty ? "(홈)" : FloatAPIOwnerAsk.oneLine(preset.folder))"
-                + " · 계정: \(preset.profileID.map(FloatAPIOwnerAsk.oneLine) ?? "(기본)")"
-                + " · 클라이언트: \(preset.client?.rawValue ?? "(기본)")"
             // A line that can never fit any page is refused, so it does not hold back the presets after it.
-            guard line.utf16.count <= FloatAPIOwnerAsk.summaryLimit else {
+            guard let line = adoptionLine(preset) else {
                 refused += 1
                 continue
             }
@@ -367,15 +381,29 @@ final class FloatPresetStore: ObservableObject {
         return true
     }
 
+    /// The controller has reviewed these exact values. Report success only after the MACs reach disk.
+    func signUnverified(_ values: [FloatPreset]) -> Bool {
+        guard let signingKey = key() else { return false }
+        let pending = Set(unverifiedPresets())
+        guard values.allSatisfy({ pending.contains($0) }) else { return false }
+        return adopt(exactly: values, signingKey: signingKey) == values.count
+    }
+
     /// Trusts the given values that are still in the list unchanged, and saves (signs) them. Returns how many.
     @discardableResult
-    private func adopt(exactly values: [FloatPreset]) -> Int {
+    private func adopt(exactly values: [FloatPreset], signingKey: SymmetricKey? = nil) -> Int {
         let current = Set(presets)
         let still = values.filter { current.contains($0) && !Self.hasHiddenCharacters($0) }
         guard !still.isEmpty else { return 0 }
+        let previousTrusted = trusted
+        let previousReasons = reasons
         trusted.formUnion(still)
         for value in still { reasons[value] = nil }
-        commit(presets)
+        if !commit(presets, signingKey: signingKey), signingKey != nil {
+            trusted = previousTrusted
+            reasons = previousReasons
+            return 0
+        }
         return still.count
     }
 
@@ -423,12 +451,12 @@ final class FloatPresetStore: ObservableObject {
     }
 
     @discardableResult
-    private func commit(_ next: [FloatPreset]) -> Bool {
+    private func commit(_ next: [FloatPreset], signingKey: SymmetricKey? = nil) -> Bool {
         presets = next
         trusted.formIntersection(next)
         reasons = reasons.filter { next.contains($0.key) }
         // Only trusted values get a MAC; an unverified preset is written back unsigned.
-        let key = key()
+        let key = signingKey ?? key()
         let stored = next.map { preset in
             Stored(preset: preset, mac: isTrusted(preset) ? key.map { FloatPresetIntegrity.mac(preset, key: $0) } : nil)
         }
