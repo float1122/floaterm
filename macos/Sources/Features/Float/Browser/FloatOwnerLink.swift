@@ -351,6 +351,10 @@ enum FloatOwnerLinkStore {
     static func save(_ config: FloatOwnerLinkConfig, to url: URL = url, guardian: FloatListGuard,
                      presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
                      done: @escaping (String?) -> Void) {
+        // Check raw values before the line-based format can consume a path's control characters.
+        for (key, path) in [("send", config.send), ("inbox", config.inbox)] where !path.isEmpty {
+            if let error = FloatOwnerLinkConfig.pathError(path, key: key) { return done(describe(error)) }
+        }
         let text = config.text()
         let savedConfig: FloatOwnerLinkConfig
         switch FloatOwnerLinkConfig.parse(text) {
@@ -377,18 +381,17 @@ enum FloatOwnerLinkStore {
 
     private static func saveReason(_ config: FloatOwnerLinkConfig, comparedTo saved: FloatOwnerLinkConfig?) -> String? {
         let limit = 200
-        let minimumPathBudget = 48
         let title = "오너 봇 연결 설정 저장 · "
         let details = "\(config.mode.rawValue) · 보내기 인수 \(config.sendArgs.count)개"
-        let send = shortenedPath(displayedPath(config.send), budget: minimumPathBudget)
-        let inbox = shortenedPath(displayedPath(config.inbox), budget: minimumPathBudget)
+        let send = displayedPath(config.send)
+        let inbox = displayedPath(config.inbox)
         let reason = title + details + " · 보내기 \(send) · 받은 답 \(inbox)"
         guard reason.count <= limit else { return nil }
 
         let keys = saved.map { config.changedKeys(comparedTo: $0) } ?? []
         let changedLabel = " · 바뀐 항목: "
-        let summary = changedKeysSummary(keys, limit: limit - reason.count - changedLabel.count)
-        return summary.map { reason + changedLabel + $0 } ?? reason
+        guard let summary = changedKeysSummary(keys, limit: limit - reason.count - changedLabel.count) else { return nil }
+        return reason + changedLabel + summary
     }
 
     private static func changedKeysSummary(_ keys: [String], limit: Int) -> String? {
@@ -405,8 +408,7 @@ enum FloatOwnerLinkStore {
             let summary = compactChangedKeys(Array(compactOrder.prefix(shown))) + " 외 \(keys.count - shown)개"
             if summary.count <= limit { return summary }
         }
-        let omitted = "외 \(keys.count)개"
-        return omitted.count <= limit ? omitted : nil
+        return nil
     }
 
     private static func compactChangedKeys(_ keys: [String]) -> String {
@@ -424,22 +426,7 @@ enum FloatOwnerLinkStore {
     private static func displayedPath(_ path: String) -> String {
         guard !path.isEmpty else { return "없음" }
         let home = NSHomeDirectory()
-        let abbreviated = path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
-        return abbreviated.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
-    }
-
-    private static func shortenedPath(_ path: String, budget: Int) -> String {
-        guard path.count > budget else { return path }
-        let scalars = path.unicodeScalars
-        guard let last = scalars.lastIndex(where: { $0 != "/" }),
-              let separator = scalars[..<last].lastIndex(of: "/") else { return path }
-        let directory = String(scalars[..<separator])
-        let basenameWithSeparator = String(scalars[separator...])
-        // Let the basename exceed the path budget when needed. The full reason still has to fit.
-        let directoryBudget = max(0, budget - basenameWithSeparator.count - 1)
-        let prefixLength = (directoryBudget + 1) / 2
-        let suffixLength = directoryBudget - prefixLength
-        return "\(directory.prefix(prefixLength))…\(directory.suffix(suffixLength))\(basenameWithSeparator)"
+        return path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
     static func write(_ text: String, to url: URL) throws {
@@ -462,6 +449,9 @@ enum FloatOwnerLinkStore {
         case .unknownKey(let key): "모르는 설정 \(key) / Unknown key \(key)"
         case .badValue(let key): "\(key) 값이 이상해 / Bad value for \(key)"
         case .relativePath(let key): "\(key) 는 절대 경로여야 해 / \(key) must be an absolute path"
+        case .invalidPath(let key):
+            "\(key)에 인쇄 가능한 ASCII 문자로 된 실제 절대 경로를 입력해 / "
+                + "Invalid \(key) path: use a canonical absolute path with printable ASCII"
         case .missing(let key): "\(key) 가 필요해 / \(key) is required"
         }
     }

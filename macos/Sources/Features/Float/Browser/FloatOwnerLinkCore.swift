@@ -47,6 +47,7 @@ struct FloatOwnerLinkConfig: Equatable {
         case unknownKey(String)
         case badValue(String)
         case relativePath(String)
+        case invalidPath(String)
         case missing(String)
     }
 
@@ -64,13 +65,15 @@ struct FloatOwnerLinkConfig: Equatable {
     static func parse(_ text: String) -> Result<FloatOwnerLinkConfig, ParseError> {
         var config = FloatOwnerLinkConfig()
         var seen: Set<String> = []
-        for raw in text.split(whereSeparator: \.isNewline) {
+        for raw in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, !line.hasPrefix("#") else { continue }
-            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let parts = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
             guard parts.count == 2 else { return .failure(.badValue(key)) }
-            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            // Keep non-ASCII whitespace and controls in path values for validation.
+            let padding: CharacterSet = key == "send" || key == "inbox" ? CharacterSet(charactersIn: " ") : .whitespaces
+            let value = parts[1].trimmingCharacters(in: padding)
             guard seen.insert(key).inserted else { return .failure(.badValue(key)) }
             if let error = config.apply(key: key, value: value) { return .failure(error) }
         }
@@ -86,7 +89,7 @@ struct FloatOwnerLinkConfig: Equatable {
             guard let mode = FloatOwnerLinkMode(rawValue: value.lowercased()) else { return .badValue(key) }
             self.mode = mode
         case "send", "inbox":
-            guard Self.isAbsolutePath(value) else { return value.isEmpty || value.contains("\0") ? .badValue(key) : .relativePath(key) }
+            if let error = Self.pathError(value, key: key) { return error }
             if key == "send" { send = value } else { inbox = value }
         case "owner_chat_id":
             guard Self.isChatID(value) else { return .badValue(key) }
@@ -161,6 +164,35 @@ struct FloatOwnerLinkConfig: Equatable {
 
     static func isAbsolutePath(_ value: String) -> Bool {
         value.hasPrefix("/") && !value.contains("\0") && value.count <= maxArgLength
+    }
+
+    static func pathError(_ path: String, key: String) -> ParseError? {
+        guard !path.isEmpty else { return .badValue(key) }
+        guard path.utf8.allSatisfy({ (0x20...0x7E).contains($0) }) else { return .invalidPath(key) }
+        guard path.hasPrefix("/") else { return .relativePath(key) }
+        guard isAbsolutePath(path),
+              path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              isCanonicalPath(path, checkParentIfMissing: key == "inbox") else { return .invalidPath(key) }
+        return nil
+    }
+
+    private static func isCanonicalPath(_ path: String, checkParentIfMissing: Bool) -> Bool {
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return strcmp(resolved, path) == 0
+        }
+        guard errno == ENOENT else { return false }
+
+        // A dangling symlink still exists as a directory entry.
+        var info = stat()
+        guard lstat(path, &info) == -1, errno == ENOENT else { return false }
+        guard checkParentIfMissing else { return true }
+
+        let parent = (path as NSString).deletingLastPathComponent
+        guard let resolved = realpath(parent, nil) else { return false }
+        defer { free(resolved) }
+        return strcmp(resolved, parent) == 0
     }
 
     static func isChatID(_ value: String) -> Bool {
