@@ -133,6 +133,14 @@ enum FloatNudgeGate {
         return nil
     }
 
+    static func foregroundRefusal(snapshot: FloatShellSnapshot?, claudeStart: Int64?, paneTTY: Int32?) -> String? {
+        guard let snapshot, let claudeStart, snapshot.startTime == claudeStart,
+              snapshot.controllingTTY.map({ $0 == paneTTY }) ?? true else {
+            return foregroundRefusal(claudeGroup: nil, terminalForeground: nil)
+        }
+        return foregroundRefusal(claudeGroup: snapshot.processGroup, terminalForeground: snapshot.foregroundGroup)
+    }
+
     /// True when a hook state stamped `stateAt` (whole seconds) was written at or after `moment`.
     static func writtenAfter(_ stateAt: Date, _ moment: Date) -> Bool {
         stateAt.timeIntervalSince1970 >= moment.timeIntervalSince1970.rounded(.down)
@@ -1068,8 +1076,10 @@ enum FloatControllerTools {
                 .max { ($0.startTime ?? 0) < ($1.startTime ?? 0) }
         }
         let snapshot = newest.map { FloatProcessTable.shellSnapshot(pid: $0.pid) }
-        return FloatNudgeGate.foregroundRefusal(claudeGroup: snapshot?.processGroup,
-                                                terminalForeground: snapshot?.foregroundGroup)
+        let paneTTY = root.flatMap { root in
+            candidates.first { $0.pid == root.pid && $0.startTime == root.startTime }?.controllingTTY
+        }
+        return FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: newest?.startTime, paneTTY: paneTTY)
     }
 
     /// Paste semantics: Ghostty wraps the text in bracketed paste when the terminal enabled mode 2004.

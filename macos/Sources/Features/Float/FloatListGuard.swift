@@ -32,7 +32,11 @@ final class FloatListGuard {
         case ask(fallback: String, added: [String], hash: String)
     }
 
-    typealias Confirm = (_ name: String, _ added: [String], _ answer: @escaping (Bool) -> Void) -> Void
+    enum Confirmation: String {
+        case approved, declined, unverified
+    }
+
+    typealias Confirm = (_ name: String, _ added: [String], _ answer: @escaping (Confirmation) -> Void) -> Void
 
     let name: String
     private let store: FloatListPinStore
@@ -119,13 +123,13 @@ final class FloatListGuard {
             let revision = pinRevision
             lock.unlock()
             if first, let text {
-                confirm(name, added) { [weak self] yes in
+                confirm(name, added) { [weak self] answer in
                     guard let self else { return }
                     self.lock.lock()
                     defer { self.lock.unlock() }
                     self.asking = false
                     guard self.pinRevision == revision else { return }
-                    self.record(yes, text: text, hash: hash)
+                    self.record(answer, text: text, hash: hash)
                 }
             }
             return fallback
@@ -138,7 +142,7 @@ final class FloatListGuard {
         defer { lock.unlock() }
         loadIfNeeded()
         pinRevision += 1
-        record(true, text: text, hash: Self.hash(text))
+        record(.approved, text: text, hash: Self.hash(text))
     }
 
     /// Whether `text` is the confirmed content (no question is raised).
@@ -157,10 +161,11 @@ final class FloatListGuard {
     }
 
     /// Call with `lock` held.
-    private func record(_ yes: Bool, text: String, hash: String) {
-        if !yes { lastDeclineAt = now() }
+    private func record(_ answer: Confirmation, text: String, hash: String) {
+        guard answer != .unverified else { return }
+        if answer == .declined { lastDeclineAt = now() }
         var next = state ?? FloatListPinState()
-        if yes {
+        if answer == .approved {
             next.confirmedHash = hash
             next.confirmedText = text
             next.declinedHashes.removeAll { $0 == hash }
@@ -201,7 +206,7 @@ extension FloatListGuard {
     /// where the question just stays open (the new content stays unused).
     static func askOwnerInApp(_ name: String, _ added: [String], title: String = workRootsTitle,
                               details: String = "추가된 항목",
-                              _ answer: @escaping (Bool) -> Void) {
+                              _ answer: @escaping (Confirmation) -> Void) {
         guard !FloatTerm.isUnitTestHost else { return }
         logger.notice("trust list \(name, privacy: .public) changed: asking the owner")
         DispatchQueue.main.async {
@@ -214,20 +219,26 @@ extension FloatListGuard {
             NSApp.activate(ignoringOtherApps: true)
             alert.addButton(withTitle: "거부")
             alert.addButton(withTitle: "허용")
-            let yes = alert.runModal() == .alertSecondButtonReturn
-            ownerAnswer(yes, name: name) { allowed in
-                logger.notice("trust list \(name, privacy: .public) change \(allowed ? "allowed" : "declined", privacy: .public)")
-                answer(allowed)
+            let complete: (Confirmation) -> Void = { result in
+                logger.notice("trust list \(name, privacy: .public) change \(result.rawValue, privacy: .public)")
+                answer(result)
+            }
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: ownerAnswer(false, name: name, complete)
+            case .alertSecondButtonReturn: ownerAnswer(true, name: name, complete)
+            default: complete(.unverified)
             }
         }
     }
 
     /// The alert's answer as the owner's: a pane's child can press 「허용」 through Accessibility, so a yes counts
-    /// only after Touch ID or the Mac password (FloatOwnerPresenceGate). A no, a failure or a cancel is a no.
+    /// only after Touch ID or the Mac password (FloatOwnerPresenceGate). An unverified yes can be asked again.
     static func ownerAnswer(_ yes: Bool, name: String, presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
-                            _ answer: @escaping (Bool) -> Void) {
-        FloatOwnerPresenceGate.confirm(yes, reason: "신뢰 목록(\(name)) 변경을 허용하려면 본인 확인이 필요해",
-                                       presence: presence, done: answer)
+                            _ answer: @escaping (Confirmation) -> Void) {
+        guard yes else { return answer(.declined) }
+        presence.verify(reason: "신뢰 목록(\(name)) 변경을 허용하려면 본인 확인이 필요해") { result in
+            answer(result == .approved ? .approved : .unverified)
+        }
     }
 }
 

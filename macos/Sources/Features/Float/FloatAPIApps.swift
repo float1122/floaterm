@@ -115,6 +115,10 @@ final class FloatAPIAppStore {
     /// The generation read with the file (kept outside it); the next save writes one more.
     private var generation: FloatAPIAppsGeneration.Read?
     private var cache: [FloatAPIApp]?
+    // Recover the last trusted list if the Keychain confirms either side of an interrupted save.
+    private var pendingSave: (previous: FloatAPIAppsGeneration.Read, attempted: UInt64, apps: [FloatAPIApp])?
+    // Revocations without a confirmed new generation stay denied until an owner save seals them.
+    private var pendingRevocations = Set<String>()
     private var observers: [() -> Void] = []
     private var reportedDrop = false
     private static let logger = Logger(subsystem: "do.float.term", category: "api")
@@ -149,7 +153,7 @@ final class FloatAPIAppStore {
     var apps: [FloatAPIApp] {
         lock.lock()
         defer { lock.unlock() }
-        return loadLocked()
+        return loadLocked() ?? []
     }
 
     func app(id: String) -> FloatAPIApp? { apps.first { $0.id == id } }
@@ -192,10 +196,10 @@ final class FloatAPIAppStore {
         }
         lock.lock()
         defer { lock.unlock() }
-        var list = loadLocked()
+        guard var list = loadLocked() else { return .failure(.saveFailed) }
         guard list.count < Self.maxApps else { return .failure(.tooMany) }
         var id = Self.hex(random(4))
-        while list.contains(where: { $0.id == id }) { id = Self.hex(random(4)) }
+        while pendingRevocations.contains(id) || list.contains(where: { $0.id == id }) { id = Self.hex(random(4)) }
         let secret = Self.makeSecret(random(32))
         let app = FloatAPIApp(id: id, name: name, scopes: wanted,
                               // Forced-ask scopes always ask (FloatAPIRegistry.forcedAsk); shown so in Settings.
@@ -215,10 +219,11 @@ final class FloatAPIAppStore {
     func revoke(id: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        var list = loadLocked()
-        guard let index = list.firstIndex(where: { $0.id == id }) else { return false }
-        list.remove(at: index)
-        guard saveLocked(list) else { return false }
+        guard var list = loadLocked(), pendingRevocations.contains(id) || list.contains(where: { $0.id == id }) else {
+            return false
+        }
+        list.removeAll { $0.id == id }
+        guard saveLocked(list, revoking: id) else { return false }
         notify()
         return true
     }
@@ -227,7 +232,7 @@ final class FloatAPIAppStore {
     func rotate(id: String) -> Result<String, Problem> {
         lock.lock()
         defer { lock.unlock() }
-        var list = loadLocked()
+        guard var list = loadLocked() else { return .failure(.saveFailed) }
         guard let index = list.firstIndex(where: { $0.id == id }) else { return .failure(.notFound) }
         let secret = Self.makeSecret(random(32))
         var old = list[index].secret
@@ -247,8 +252,7 @@ final class FloatAPIAppStore {
         let at = now()
         lock.lock()
         defer { lock.unlock() }
-        let list = loadLocked()
-        guard let app = list.first(where: { $0.id == parts.id }) else { return .unknown(id8: parts.id) }
+        guard let app = loadLocked()?.first(where: { $0.id == parts.id }) else { return .unknown(id8: parts.id) }
         let current = Self.matches(parts.secret, app.secret)
         let previous = app.previous.map { old in Self.matches(parts.secret, old) && (old.validUntil.map { at < $0 } ?? false) } ?? false
         guard current || previous else { return .unknown(id8: parts.id) }
@@ -270,8 +274,8 @@ final class FloatAPIAppStore {
         let at = now()
         lock.lock()
         defer { lock.unlock() }
-        var list = loadLocked()
-        guard let index = list.firstIndex(where: { $0.id == id }) else { return }
+        guard var list = loadLocked(), pendingRevocations.isEmpty,
+              let index = list.firstIndex(where: { $0.id == id }) else { return }
         if let last = list[index].lastUsedAt, at.timeIntervalSince(last) < Self.touchEvery { return }
         list[index].lastUsedAt = at
         // Expired rotation leftovers go at the same time.
@@ -379,14 +383,30 @@ final class FloatAPIAppStore {
     }
 
     private func generationLocked() -> FloatAPIAppsGeneration.Read {
-        if let generation { return generation }
+        if let generation, generation != .failed { return generation }
         let read = generationStore.read()
         generation = read
+        if read == .failed { cache = nil }
         return read
     }
 
-    private func loadLocked() -> [FloatAPIApp] {
+    private func loadLocked() -> [FloatAPIApp]? {
         if let cache { return cache }
+        if generation == .failed, generationLocked() == .failed { return nil }
+        if let pending = pendingSave {
+            guard generation == pending.previous || generation == .value(pending.attempted) else {
+                generation = .failed
+                return nil
+            }
+            let apps = pending.apps.filter { !pendingRevocations.contains($0.id) }
+            cache = apps
+            // The counter took the attempted value, so the file is behind it: write the trusted list (revocations
+            // applied, nothing new) at that value. Until it is written, a restart trusts nothing (fail closed).
+            if generation == .value(pending.attempted), saveLocked(apps, bumpGeneration: false) {
+                pendingRevocations.removeAll()
+            }
+            return cache
+        }
         var list: [FloatAPIApp] = []
         if let data = try? Data(contentsOf: file) {
             // Owner-only, whatever happened to the file in between.
@@ -394,7 +414,10 @@ final class FloatAPIAppStore {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let body = try? decoder.decode(FileBody.self, from: data) {
-                list = Self.trusted(body, key: keyLocked(), generation: generationLocked())
+                let key = keyLocked()
+                let read = generationLocked()
+                guard read != .failed else { return nil }
+                list = Self.trusted(body, key: key, generation: read)
                 if list.count != body.apps.count, !reportedDrop {
                     reportedDrop = true
                     // Counts only: never names, ids or hashes.
@@ -402,6 +425,7 @@ final class FloatAPIAppStore {
                 }
             }
         }
+        list.removeAll { pendingRevocations.contains($0.id) }
         cache = list
         return list
     }
@@ -426,10 +450,11 @@ final class FloatAPIAppStore {
 
     /// `bumpGeneration` false (a use being recorded): the file is rewritten at the stored generation and the
     /// Keychain is not written; only owner actions (create, revoke, rotate) move the counter.
-    private func saveLocked(_ list: [FloatAPIApp], bumpGeneration: Bool = true) -> Bool {
+    private func saveLocked(_ list: [FloatAPIApp], bumpGeneration: Bool = true, revoking: String? = nil) -> Bool {
         guard let key = keyLocked() else { return false }
         let next: UInt64
-        switch generationLocked() {
+        let previous = generationLocked()
+        switch previous {
         case .failed: return false
         case .missing:
             // A version-1 file is upgraded by an owner save only.
@@ -455,22 +480,25 @@ final class FloatAPIAppStore {
         // stored generation behind, so an older copy put back after a restart matched it again.
         if bumpGeneration {
             guard generationStore.write(next) else {
-                // Unknown whether the Keychain took it: read it again next time, trust nothing until then.
-                generation = nil
-                cache = []
+                // The write may have landed. Either result retains the last trusted apps.
+                if let cache { pendingSave = (previous, next, cache) }
+                if let revoking { pendingRevocations.insert(revoking) }
+                generation = .failed
+                cache = nil
                 return false
             }
             generation = .value(next)
+            pendingRevocations.removeAll()
         }
         guard (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else {
-            // Same generation: the file still holds the trusted list; the cache stays.
-            guard bumpGeneration else { return false }
-            // The file is now behind the counter, so a restart trusts nothing. This run keeps the list the owner
-            // asked for (a revoked app stays revoked) instead of none: one failed write no longer locks every app
-            // out, and the next owner save writes these entries back rather than a list of one.
-            cache = sealed
+            // Keep the previously trusted apps after a failed create or rotation. Revocations keep the reduced list.
+            if bumpGeneration, let retained = revoking == nil ? cache : list {
+                cache = retained
+                pendingSave = (.value(next), next, retained)
+            }
             return false
         }
+        pendingSave = nil
         // The cache holds what a reload would give (dates at whole seconds, like the file).
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

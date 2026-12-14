@@ -111,8 +111,9 @@ struct FloatAPIRegistry {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw LoadError.malformed("not a JSON object")
         }
+        guard let rawScopes = (root["scopes"] ?? []) as? [[String: Any]] else { throw LoadError.malformed("scopes") }
         var scopes: [FloatAPIScope] = []
-        for (index, raw) in (root["scopes"] as? [[String: Any]] ?? []).enumerated() {
+        for (index, raw) in rawScopes.enumerated() {
             guard let name = raw["name"] as? String, isValidScopeName(name) else { throw LoadError.malformed("scopes[\(index)].name") }
             scopes.append(FloatAPIScope(name: name, danger: raw["danger"] as? Bool ?? true,
                                         label: raw["label"] as? String ?? name, isPrivate: isPrivate))

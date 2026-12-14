@@ -172,45 +172,81 @@ enum FloatAltEngine {
     /// Drain continuously with bounded memory; never wait for EOF from a background child.
     static func statusOutput(command: String, timeout: TimeInterval = 10,
                              redact: (String) -> String = { $0 }) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", command]
         let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
         let reader = pipe.fileHandleForReading
-        var bytes = Data()
-        do { try process.run() } catch { return "Status command could not start." }
+        let writer = pipe.fileHandleForWriting
+        defer { try? reader.close() }
         let descriptor = reader.fileDescriptor
-        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
+        let spawned = spawnStatus(command, output: writer.fileDescriptor, reader: descriptor)
+        try? writer.close()
+        guard let pid = spawned else { return "Status command could not start." }
+        defer { while waitpid(pid, nil, 0) < 0 && errno == EINTR {} }
+
+        // Keep the leader waitable until cleanup so its PID and group ID cannot be reused.
+        func isRunning() -> Bool {
+            var info = siginfo_t()
+            var result: Int32
+            repeat { result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) }
+            while result < 0 && errno == EINTR
+            return result == 0 && info.si_pid == 0
+        }
+
+        var bytes = Data()
         let deadline = Date().addingTimeInterval(timeout)
         var timedOut = false
         while true {
+            let running = isRunning()
             var buffer = [UInt8](repeating: 0, count: 4096)
             let count = read(descriptor, &buffer, buffer.count)
             if count > 0 {
                 bytes.append(contentsOf: buffer.prefix(count))
                 bytes = Data(bytes.suffix(8192))
             }
-            if Date() >= deadline { timedOut = process.isRunning; break }
-            if !process.isRunning && count <= 0 { break }
+            if Date() >= deadline { timedOut = running && isRunning(); break }
+            if !running && count <= 0 { break }
             if count <= 0 { Thread.sleep(forTimeInterval: 0.01) }
         }
         if timedOut {
-            terminateTree(process.processIdentifier)
+            terminateTree(pid, isRootRunning: isRunning)
+            // Catch reparented descendants still in the command's group.
+            _ = killpg(pid, SIGKILL)
         }
-        try? reader.close()
-        try? pipe.fileHandleForWriting.close()
         let masked = redact(String(decoding: bytes, as: UTF8.self))
         let prefix = timedOut ? "Status command timed out.\n" : ""
         return prefix + boundedOutput(masked, maxBytes: 4096 - prefix.utf8.count, maxLines: timedOut ? 19 : 20)
     }
 
+    private static func spawnStatus(_ command: String, output: Int32, reader: Int32) -> pid_t? {
+        guard fcntl(reader, F_SETFL, O_NONBLOCK) == 0 else { return nil }
+        var actions: posix_spawn_file_actions_t?
+        var attributes: posix_spawnattr_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        guard posix_spawnattr_init(&attributes) == 0 else { return nil }
+        defer { posix_spawnattr_destroy(&attributes) }
+        guard posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO) == 0,
+              posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO) == 0,
+              posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO) == 0,
+              posix_spawnattr_setpgroup(&attributes, 0) == 0,
+              posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0 else {
+            return nil
+        }
+        let shell = "/bin/sh"
+        let argv = [shell, "-c", command]
+        let args = argv.map { strdup($0) }
+        let env = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") }
+        defer { (args + env).forEach { free($0) } }
+        guard !args.contains(nil), !env.contains(nil) else { return nil }
+        var pid: pid_t = 0
+        let result = posix_spawn(&pid, shell, &actions, &attributes, args + [nil], env + [nil])
+        return result == 0 && pid > 1 ? pid : nil
+    }
+
     /// Stop parents before enumerating so a waiting shell cannot launch its next command.
-    static func terminateTree(_ root: pid_t) {
+    static func terminateTree(_ root: pid_t, isRootRunning: () -> Bool) {
         var visited = Set<pid_t>()
         func stop(_ pid: pid_t) {
-            guard pid > 1, visited.insert(pid).inserted else { return }
+            guard pid > 1, visited.insert(pid).inserted, pid != root || isRootRunning() else { return }
             _ = kill(pid, SIGSTOP)
             // proc_listchildpids returns a PID count, not a byte count (see FloatProcessTable.children).
             let needed = proc_listchildpids(pid, nil, 0)
@@ -225,7 +261,7 @@ enum FloatAltEngine {
                     }
                 }
             }
-            _ = kill(pid, SIGKILL)
+            if pid != root || isRootRunning() { _ = kill(pid, SIGKILL) }
         }
         stop(root)
     }

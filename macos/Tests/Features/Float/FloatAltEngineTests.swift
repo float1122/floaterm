@@ -83,7 +83,7 @@ struct FloatAltEngineTests {
     @Test func commandPinRejectsChangesAndKeepsOneQuestionOpen() throws {
         let store = MemoryPins()
         var questions: [[String]] = []
-        var answer: ((Bool) -> Void)?
+        var answer: ((FloatListGuard.Confirmation) -> Void)?
         let pin = FloatAltEngine.makeCommandPin(store: store) { _, commands, reply in
             questions.append(commands)
             answer = reply
@@ -104,7 +104,7 @@ struct FloatAltEngineTests {
             #"{"attachArgv":["/bin/echo","{folder}"],"enabled":true,"jobArgv":["/bin/echo","{ticket}"],"name":"Free harness","statusCommand":"/bin/echo ready"}"#,
         ]])
         let approve = try #require(answer)
-        approve(true)
+        approve(.approved)
         try FloatAltEngine.requireConfirmation([configured], pin: pin)
         configured.summary = "New summary"
         configured.howTo = "New instructions"

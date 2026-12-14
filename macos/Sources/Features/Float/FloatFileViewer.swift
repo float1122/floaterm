@@ -51,9 +51,9 @@ enum FloatFilePath {
     /// nil for web links, missing paths and relative paths without a folder.
     static func locate(_ raw: String, cwd: String?, home: String, fileManager: FileManager = .default) -> URL? {
         var text = raw.trimmingCharacters(in: .whitespaces)
-        if text.hasPrefix("file://"), let url = URL(string: text) {
+        if text.range(of: "file://", options: [.anchored, .caseInsensitive]) != nil, let url = URL(string: text) {
             text = url.path
-        } else if let scheme = URL(string: text)?.scheme, scheme != "file" {
+        } else if let scheme = URL(string: text)?.scheme, scheme.lowercased() != "file" {
             return nil
         }
         text = stripLineSuffix(text)
@@ -144,31 +144,74 @@ enum FloatFileConflict {
     }
 }
 
-/// Writes the viewer's edits back to disk, atomically, keeping the file's mode, ACL and extended attributes
+/// Writes edits back atomically, keeping the file's access permissions, ACL and extended attributes
 /// (a plain `.atomic` write gave a 0600 .env the default 0644 and took +x off scripts).
 enum FloatFileSave {
     static func write(_ data: Data, to url: URL) throws {
+        let parent = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parent >= 0 else { throw posixError() }
+        defer { close(parent) }
+        let name = url.lastPathComponent
+        let source = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard source >= 0 || errno == ENOENT else { throw posixError() }
+        defer { if source >= 0 { close(source) } }
         var info = stat()
-        guard stat(url.path, &info) == 0 else {
-            // New file: nothing to keep.
-            try data.write(to: url, options: .atomic)
-            return
+        if source >= 0 {
+            guard fstat(source, &info) == 0 else { throw posixError() }
+            guard info.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
         }
-        let fm = FileManager.default
-        let temp = url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).float-save-\(UUID().uuidString)")
-        // Owner-only while it holds the new bytes; the original mode comes below.
-        guard fm.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
+
+        // Keep the staged name private even when other users can write to the parent.
+        let staging = ".float-save-\(UUID().uuidString)"
+        guard mkdirat(parent, staging, 0o700) == 0 else { throw posixError() }
+        defer { unlinkat(parent, staging, AT_REMOVEDIR) }
+        let directory = openat(parent, staging, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { throw posixError() }
+        defer { close(directory) }
+        var stagingInfo = stat()
+        guard fstat(directory, &stagingInfo) == 0 else { throw posixError() }
+        guard stagingInfo.st_uid == geteuid(), stagingInfo.st_mode & 0o077 == 0 else { throw POSIXError(.EACCES) }
+        // The parent may give newly created directories an inherited ACL.
+        guard let privateACL = acl_init(0) else { throw posixError() }
+        defer { acl_free(UnsafeMutableRawPointer(privateACL)) }
+        guard acl_set_fd_np(directory, privateACL, ACL_TYPE_EXTENDED) == 0 || errno == ENOTSUP,
+              fchmod(directory, 0o700) == 0 else { throw posixError() }
+
+        let temp = "edit"
+        let fd = openat(directory, temp, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        defer { unlinkat(directory, temp, 0) }
+        var needsClose = true
+        defer { if needsClose { close(fd) } }
+        try writeAll(data, to: fd)
+        if source >= 0 {
+            // ACL and xattrs only: COPYFILE_STAT would also copy the old modification time.
+            guard fcopyfile(source, fd, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) == 0,
+                  fchown(fd, uid_t.max, info.st_gid) == 0 || errno == EPERM,
+                  fchmod(fd, info.st_mode & 0o777) == 0 else { throw posixError() }
         }
-        // ACL and xattrs only: COPYFILE_STAT would also copy the old modification time.
-        guard copyfile(url.path, temp.path, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) == 0,
-              chmod(temp.path, info.st_mode & 0o7777) == 0,
-              rename(temp.path, url.path) == 0 else {
-            let code = errno
-            try? fm.removeItem(at: temp)
-            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        guard fsync(fd) == 0 else { throw posixError() }
+        needsClose = false
+        guard close(fd) == 0 else { throw posixError() }
+        let flags = source < 0 ? UInt32(RENAME_EXCL) : 0
+        guard renameatx_np(directory, temp, parent, name, flags) == 0 else { throw posixError() }
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let count = Darwin.write(fd, base + offset, bytes.count - offset)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { throw count == 0 ? POSIXError(.EIO) : posixError() }
+                offset += count
+            }
         }
+    }
+
+    private static func posixError() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 }
 

@@ -335,6 +335,7 @@ struct FloatShellSnapshot: Equatable {
     var foregroundGroup: Int32?
     /// nil when the child list could not be read.
     var hasChildren: Bool?
+    var controllingTTY: Int32? = nil
 }
 
 /// Reads the process table of the current user with sysctl (no `ps`).
@@ -421,19 +422,15 @@ enum FloatProcessTable {
 
     /// What pane_resume reads about a pane's shell. A nil field means "could not read" and refuses.
     static func shellSnapshot(pid: Int32) -> FloatShellSnapshot {
-        FloatShellSnapshot(
+        // Keep the start time and terminal fields tied to one kernel sample.
+        let proc = kinfo(pid: pid).flatMap { isZombie($0) ? nil : $0 }
+        return FloatShellSnapshot(
             execPath: arguments(of: pid)?.execPath,
-            startTime: startTime(of: pid),
-            processGroup: bsdInfo(of: pid).map { Int32(truncatingIfNeeded: $0.pbi_pgid) },
-            foregroundGroup: kinfo(pid: pid).map { $0.kp_eproc.e_tpgid },
-            hasChildren: hasChildProcesses(of: pid))
-    }
-
-    private static func bsdInfo(of pid: Int32) -> proc_bsdinfo? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return info
+            startTime: proc.map(startMicros),
+            processGroup: proc.map { $0.kp_eproc.e_pgid },
+            foregroundGroup: proc.map { $0.kp_eproc.e_tpgid },
+            hasChildren: hasChildProcesses(of: pid),
+            controllingTTY: proc.flatMap(controllingTTY))
     }
 
     /// Any child counts, including setuid ones (sudo, su) whose arguments this user cannot read.

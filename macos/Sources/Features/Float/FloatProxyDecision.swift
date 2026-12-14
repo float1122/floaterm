@@ -1917,15 +1917,16 @@ enum FloatProxyDecision {
         text += "\n질문: \(oneLine(r.question, max: maxQuestionShown))"
         let cites = r.cites.map { id in r.excerpts[id].map { "#\(id) 「\($0)」" } ?? "#\(id)" }
         text += "\n근거:" + (cites.isEmpty ? " 없음" : "\n" + cites.joined(separator: "\n"))
-        if r.mode == .auto && r.quiet {
+        let willAutoRun = r.mode == .auto && r.state == .pending
+        if willAutoRun && r.quiet {
             text += "\n" + quietWaitText
-        } else if r.mode == .auto {
+        } else if willAutoRun {
             text += "\n\(minutesLeft)분 뒤 실행 · 답장하면 그걸 따름"
         } else {
             text += "\n답이 올 때까지 실행 안 함 (\(holdText(r.holdReason)))"
         }
         if let context = r.context { text += "\n참고: " + oneLine(context, max: 300) }
-        text += "\n이 메시지에 답장: OK · 바꿔 · 또는 바꿀 내용"
+        text += r.state == .held ? "\n이 메시지에 답장: OK · 또는 바꿀 내용" : "\n이 메시지에 답장: OK · 바꿔 · 또는 바꿀 내용"
         return String(text.prefix(3500))
     }
 

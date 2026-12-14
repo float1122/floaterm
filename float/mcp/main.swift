@@ -524,20 +524,55 @@ let tools: [[String: Any]] = [
 ]
 // END GENERATED TOOLS
 
-/// Private builds: the overlay's MCP tools, read at launch from the app's Resources (float/build.sh copies
-/// float/api/tools.private.json there). They are never written into this tracked file. The app validates the same
-/// overlay when it loads its registry; here only well-formed new names are added.
+// Keep the standalone helper in step with FloatAPIRegistry and the public tools.json.
+private let overlayBaseScopes: Set<String> = [
+    "app:update", "chat", "exec", "messenger:admin", "messenger:read", "messenger:reply", "pane:input",
+    "pane:manage", "pane:wake", "peer", "read", "remote", "remote:wake", "todo:delete", "todo:write",
+]
+private let overlayBaseAPIOnlyTools: Set<String> = [
+    "messenger_draft_reply", "messenger_site_create", "messenger_site_update", "messenger_sites_list",
+    "messenger_thread_get", "messenger_thread_set_status", "messenger_threads_list", "messenger_visitor_delete",
+    "pane_wake", "remote_wake",
+]
+private let overlayAlwaysDangerous: Set<String> = [
+    "todo:delete", "pane:input", "pane:manage", "exec", "remote", "remote:wake", "peer", "app:update",
+    "messenger:admin", "accounts",
+]
+private let overlayNeverPrefixes = ["browser_", "note", "mem_", "_", "messenger_send"]
+private let overlayNeverWords = ["secret", "keychain", "login", "password", "credential", "memory", "owner", "token",
+                                 "auto_reply", "unmask"]
+private let overlayNeverNames: Set<String> = ["assistant_confirm", "alt_engine_info", "preset_save_session",
+                                              "list_define", "list_approve", "pane_prompt_ask_owner"]
+
+/// Private builds load the overlay from Resources. Validate it in full before publishing any MCP tools.
 func overlayTools(_ data: Data?, after base: [[String: Any]]) -> [[String: Any]] {
     guard let data, let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          let list = root["tools"] as? [[String: Any]] else { return [] }
-    var known = Set(base.compactMap { $0["name"] as? String })
-    return list.compactMap { raw in
-        guard raw["mcp"] as? Bool ?? true, let name = raw["name"] as? String, !name.isEmpty, name.count <= 64,
-              name.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "_") }), !name.hasPrefix("_"),
-              let description = raw["description"] as? String, let inputSchema = raw["inputSchema"] as? [String: Any],
-              known.insert(name).inserted else { return nil }
-        return ["name": name, "description": description, "inputSchema": inputSchema]
+          let list = root["tools"] as? [[String: Any]],
+          let extraScopes = (root["scopes"] ?? []) as? [[String: Any]] else { return [] }
+    var scopes = overlayBaseScopes.union(["pane", "never"])
+    for raw in extraScopes {
+        guard let name = raw["name"] as? String, !name.isEmpty, name.count <= 40,
+              name.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == ":" || $0 == "_") }),
+              scopes.insert(name).inserted else { return [] }
+        if overlayAlwaysDangerous.contains(name), raw["danger"] as? Bool == false { return [] }
     }
+    var known = overlayBaseAPIOnlyTools.union(base.compactMap { $0["name"] as? String })
+    var added: [[String: Any]] = []
+    for raw in list {
+        guard let name = raw["name"] as? String, !name.isEmpty, name.count <= 64,
+              name.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "_") }),
+              known.insert(name).inserted, let scope = raw["scope"] as? String, scopes.contains(scope),
+              let description = raw["description"] as? String, let inputSchema = raw["inputSchema"] as? [String: Any]
+        else { return [] }
+        if scope != "never", overlayNeverNames.contains(name)
+            || overlayNeverPrefixes.contains(where: { name.hasPrefix($0) })
+            || overlayNeverWords.contains(where: { name.contains($0) }) { return [] }
+        // API-only entries still need validation. Private socket requests are excluded by tools/call, too.
+        if (raw["mcp"] as? Bool ?? true), !name.hasPrefix("_") {
+            added.append(["name": name, "description": description, "inputSchema": inputSchema])
+        }
+    }
+    return added
 }
 
 let allTools = tools + overlayTools(

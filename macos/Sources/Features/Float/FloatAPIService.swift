@@ -733,11 +733,20 @@ final class FloatAPIService {
         } else {
             guard app.scopes.contains("read") else { return nil }
         }
-        guard let cleaned = scrubbed(sanitized(object), scrub: scrub) as? [String: Any] else { return nil }
+        func scrubEventText(_ text: String) -> String {
+            let scrubbed = scrub(text)
+            guard scrubbed.contains("@") else { return scrubbed }
+            return emailPattern.stringByReplacingMatches(
+                in: scrubbed, range: NSRange(scrubbed.startIndex..., in: scrubbed), withTemplate: "[email]")
+        }
+        guard let cleaned = scrubbed(sanitized(object), scrub: scrubEventText) as? [String: Any] else { return nil }
         let event = preserveAltJobID(from: object, in: cleaned)
         guard let encoded = try? JSONSerialization.data(withJSONObject: event, options: [.sortedKeys]) else { return nil }
-        return (scrub(type), String(decoding: encoded, as: UTF8.self))
+        return (scrubEventText(type), String(decoding: encoded, as: UTF8.self))
     }
+
+    private static let emailPattern = try! NSRegularExpression(
+        pattern: #"[\p{L}\p{M}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{M}\p{N}-]+(?:\.[\p{L}\p{M}\p{N}-]+)+"#)
 
     /// Keep the generated job ID readable so callers can match this event with a status request.
     private static func preserveAltJobID(from original: [String: Any], in cleaned: [String: Any]) -> [String: Any] {
@@ -750,11 +759,8 @@ final class FloatAPIService {
 
     /// Fields an app never gets from the event feed, at any depth: account emails and profile names go, a working
     /// folder keeps only its last component.
-    static let droppedEventKeys: Set<String> = ["email", "profileName"]
-
-    /// Any key naming an address goes too (pane_login_account_mismatch's profile_email and screen_email).
     static func isDroppedEventKey(_ key: String) -> Bool {
-        droppedEventKeys.contains(key) || key.lowercased().hasSuffix("email")
+        key == "profileName" || key.lowercased().contains("mail")
     }
 
     static func sanitized(_ value: Any) -> Any {

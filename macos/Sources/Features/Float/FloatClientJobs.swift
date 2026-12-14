@@ -764,8 +764,12 @@ final class FloatClientJobs: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         pruneFinishedLocked()
-        guard jobs.count < 256 else {
-            throw InputError.invalid("Job store full (256 jobs); restart the app to clear it")
+        // Live jobs only: kept finished results never count, but a stopped job whose process has not exited yet does.
+        let live = jobs.values.lazy.filter {
+            $0.result.state == .queued || $0.result.state == .running || $0.process?.isRunning == true
+        }.count
+        guard live < 256 else {
+            throw InputError.invalid("Too many queued or running jobs (256); retry later")
         }
         try prepare()
         if let logDirectory {

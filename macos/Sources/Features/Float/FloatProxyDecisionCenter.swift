@@ -155,12 +155,19 @@ final class FloatProxyDecisionCenter {
         cardStates(file: file, ids: [id])[id] ?? .unknown
     }
 
-    /// Phone-list state of several proxy cards with one settings read. Empty when the center does not handle `file`.
+    /// Phone-list states from one signed-record snapshot. Empty when the center does not handle `file`.
     func cardStates(file: URL, ids: [String]) -> [String: FloatMobileDecisions.ProxyCardState] {
-        guard file.standardizedFileURL == deps.file().standardizedFileURL else { return [:] }
+        guard !ids.isEmpty else { return [:] }
+        let snapshot: [P.Record]? = locked {
+            let activeFile = deps.file()
+            guard file.standardizedFileURL == activeFile.standardizedFileURL else { return nil }
+            return current(file: activeFile)
+        }
+        guard let snapshot else { return [:] }
+        let byID = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var out: [String: FloatMobileDecisions.ProxyCardState] = [:]
         for id in ids {
-            guard let r = record(id) else { out[id] = .answered("unverified"); continue }
+            guard let r = byID[id] else { out[id] = .answered("unverified"); continue }
             out[id] = r.state.isOpen ? .open
                 : .answered(P.resolutionLine(id: id, state: r.state, text: nil, by: "", now: r.createdAt)["option"] as? String
                             ?? r.state.rawValue)
@@ -169,8 +176,8 @@ final class FloatProxyDecisionCenter {
     }
 
     /// Rebuilds the records when the file changed name (settings) or on first use. Under `lock`.
-    private func current() -> [P.Record] {
-        let file = deps.file()
+    private func current(file: URL? = nil) -> [P.Record] {
+        let file = file ?? deps.file()
         if loadedFile != file {
             loadedFile = file
             records = Self.read(file, key: deps.macKey())
@@ -432,9 +439,9 @@ final class FloatProxyDecisionCenter {
 
     /// Main thread: after a restart or wake, restarts the silence windows; expires what is due; runs due auto cards
     /// only after reading their cites again; then types at most one waiting result notice.
-    /// Quiet hours pause auto cards (no run, no stale expiry) and ask again out loud when they end. A wall-clock
-    /// jump the uptime clock did not see means the Mac slept: handled as a wake before any timer runs, so a tick
-    /// that beats the wake notification never runs a card the owner may have answered meanwhile.
+    /// Quiet hours pause auto cards (no run, no stale expiry) and defer audible questions for hold cards.
+    /// A wall-clock jump the uptime clock did not see means the Mac slept: handled as a wake before any timer
+    /// runs, so a tick that beats the wake notification never runs a card the owner may have answered meanwhile.
     func tick() {
         detectSleep()
         let now = deps.now()
@@ -489,24 +496,31 @@ final class FloatProxyDecisionCenter {
         }
     }
 
-    /// Quiet hours ended: each paused card gets a fresh window and the question again, not silent. A card
-    /// posted during quiet hours that this run never paused (posted just before they ended, or read back
-    /// after a restart; its `quiet` mark is in the signed card line) is still owed that question.
+    /// Quiet hours ended: ask again out loud for paused auto cards and open cards posted silently.
+    /// Only pending auto cards get a fresh run window.
     private func resumeAfterQuiet(now: Date) {
         let settings = deps.settings()
         let ask: [P.Record] = locked {
             var ids = quietPaused
-            for r in current() where r.state == .pending && r.mode == .auto && r.quiet && !ids.contains(r.id) {
-                guard let last = lastToldRun(r, settings: settings), now.timeIntervalSince(last) < P.staleAutoExpiry else { continue }
-                ids.insert(r.id)
+            for r in current() where r.state.isOpen && r.quiet && !ids.contains(r.id) {
+                if r.mode == .hold || r.state == .held {
+                    ids.insert(r.id)
+                } else if let last = lastToldRun(r, settings: settings),
+                          now.timeIntervalSince(last) < P.staleAutoExpiry {
+                    ids.insert(r.id)
+                }
             }
             guard !ids.isEmpty else { return [] }
             quietPaused = []
             resumeIDs.subtract(ids)
             var out: [P.Record] = []
-            for i in records.indices where ids.contains(records[i].id) && records[i].state == .pending {
-                let window = TimeInterval(max(settings.timeoutMinutes, P.minutes(records[i]))) * 60
-                records[i].deadline = now.addingTimeInterval(window)
+            for i in records.indices where ids.contains(records[i].id) && records[i].state.isOpen {
+                if records[i].mode == .auto && records[i].state == .pending {
+                    let window = TimeInterval(max(settings.timeoutMinutes, P.minutes(records[i]))) * 60
+                    records[i].deadline = now.addingTimeInterval(window)
+                } else if !records[i].quiet || now.timeIntervalSince(records[i].createdAt) >= P.holdExpiry {
+                    continue
+                }
                 records[i].quiet = false
                 out.append(records[i])
             }

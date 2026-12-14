@@ -218,14 +218,16 @@ struct FloatMobileEnvironment {
 
 /// One live connection the server may need to cut (revoke, expiry, shutdown).
 final class FloatMobileConnection {
+    private enum State { case open, cut, closed }
+
     let fd: Int32
     let address: String
-    /// Guards `closed` and `device` only; never held across socket I/O.
+    /// Guards state and device, and serializes shutdown and close.
     private let lock = NSLock()
     /// Serializes writers so frames never interleave. `cut()` never takes it, so cutting a stuck phone does not wait.
     private let writeLock = NSLock()
-    private var closed = false
-    private(set) var device: String?
+    private var state: State = .open
+    private var device: String?
 
     init(fd: Int32, address: String) {
         self.fd = fd
@@ -236,6 +238,12 @@ final class FloatMobileConnection {
         lock.lock()
         self.device = device
         lock.unlock()
+    }
+
+    var deviceID: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return device
     }
 
     /// Writes all bytes (serialized with other writers); false when closed or not every byte went out in time.
@@ -253,15 +261,25 @@ final class FloatMobileConnection {
     /// The serving thread closes the descriptor.
     func cut() {
         lock.lock()
-        closed = true
-        lock.unlock()
-        shutdown(fd, SHUT_RDWR)
+        defer { lock.unlock() }
+        guard state == .open else { return }
+        state = .cut
+        _ = shutdown(fd, SHUT_RDWR)
+    }
+
+    /// Called by the serving thread once it is done with socket I/O.
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state != .closed else { return }
+        state = .closed
+        _ = Darwin.close(fd)
     }
 
     var isCut: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return closed
+        return state != .open
     }
 }
 
@@ -462,7 +480,7 @@ final class FloatMobileServer {
             let dead = sessions.values.filter { !$0.isAlive(now: now) || (deviceLocked($0.device)?.isExpired(now: now) ?? true) }
             for session in dead { sessions[session.id] = nil }
             let liveDevices = Set(file.devices.filter { !$0.isExpired(now: now) }.map(\.id))
-            return connections.values.filter { $0.device.map { !liveDevices.contains($0) } ?? false }
+            return connections.values.filter { $0.deviceID.map { !liveDevices.contains($0) } ?? false }
         }
         expiredSockets.forEach { $0.cut() }
         retryRevokeSave()
@@ -708,7 +726,7 @@ final class FloatMobileServer {
                 books[id] = nil
                 lastSeen[id] = nil
             }
-            return (removed, connections.values.filter { $0.device.map(ids.contains) ?? false }, unsaved)
+            return (removed, connections.values.filter { $0.deviceID.map(ids.contains) ?? false }, unsaved)
         }
         sockets.forEach { $0.cut() }
         for device in removed { env.record("mobile_revoked", ["by": "mobile:" + device.id8]) }
@@ -752,7 +770,7 @@ final class FloatMobileServer {
                         "expired": device.isExpired(now: now),
                         "daysLeft": max(0, Int(device.expiresAt.timeIntervalSince(now) / 86_400)),
                         "lastSeen": lastSeen[device.id].map { $0 as Any } ?? NSNull(),
-                        "connected": connections.values.contains { $0.device == device.id },
+                        "connected": connections.values.contains { $0.deviceID == device.id },
                     ]
                 },
                 "inviteOpen": invite.map { !$0.isExpired(now: now) } ?? false,
@@ -775,7 +793,7 @@ final class FloatMobileServer {
     func unregister(_ connection: FloatMobileConnection) {
         let hadDevice = locked { () -> Bool in
             connections[ObjectIdentifier(connection)] = nil
-            return connection.device != nil
+            return connection.deviceID != nil
         }
         if hadDevice { changed() }
     }
@@ -1904,7 +1922,7 @@ final class FloatMobileListener {
         server.register(connection)
         defer {
             server.unregister(connection)
-            close(client)
+            connection.close()
         }
         let request: FloatMobileRequest
         switch readRequest(client, deadline: Date().addingTimeInterval(readDeadline), server: server) {
