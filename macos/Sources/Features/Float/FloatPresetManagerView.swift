@@ -107,7 +107,8 @@ private struct FloatPresetEditor: View {
                 Text("Custom").tag(FloatClient.custom)
             }
             fieldBlock("명령") {
-                // Grows with its content (no inner scrolling) so every line shows.
+                // Grows with its content up to 8 lines; a longer command scrolls inside the field, and hidden
+                // characters (bidi, zero-width) are not made visible here.
                 TextField("", text: $draft.command, prompt: Text(isClaude ? "claude --resume 세션ID" : "실행 명령"), axis: .vertical)
                     .labelsHidden()
                     .lineLimit(1...8)
@@ -158,7 +159,8 @@ private struct FloatPresetEditor: View {
             }
         }
         .formStyle(.grouped)
-        // An owner edit in the editor (command shown in full) is trusted and signed (FloatPresetIntegrity).
+        // An owner edit in the editor is trusted and signed (FloatPresetIntegrity). The command field shows up to
+        // 8 lines before scrolling and does not reveal hidden characters.
         .onChange(of: draft) { store.update($0, trusted: true) }
     }
 

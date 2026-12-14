@@ -777,7 +777,10 @@ enum FloatTerm {
         _ = FloatLimitStore.shared
         FloatMenu.shared.install()
         // Unsigned presets.json entries: one owner question per launch (FloatPresetIntegrity).
-        DispatchQueue.main.async { FloatPresetStore.shared.askAdoptionIfNeeded() }
+        DispatchQueue.main.async {
+            FloatPresetStore.shared.askAdoptionIfNeeded()
+            FloatPresetStore.shared.notifyKeyMissingIfNeeded()
+        }
         FloatCloudMenu.shared.install()
         FloatUpgradeMenu.shared.install()
         FloatWelcomeWindowController.installAndShowIfFirstLaunch()

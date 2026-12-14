@@ -238,7 +238,100 @@ struct FloatPresetIntegrityTests {
         _ = try store.reload()
         store.askAdoptionIfNeeded(ask: asker.ask)
 
-        #expect(asker.requests == [.adoptPresets(["예시: \(evil().command)"])])
+        let sheet = FloatPresetStore.adoptionSheet([evil()])
+        #expect(asker.requests == [.adoptPresets(lines: sheet.lines, more: 0)])
+    }
+
+    @Test func sheetLineShowsEverythingAllowSigns() {
+        var preset = evil()
+        preset.client = .claude
+        let sheet = FloatPresetStore.adoptionSheet([preset])
+        #expect(sheet.shown == [preset])
+        #expect(sheet.more == 0)
+        #expect(sheet.canAllow)
+        let line = sheet.lines.first
+        for part in ["예시", preset.command, "/tmp/forged", "work", "claude"] {
+            #expect(line?.contains(part) == true, "\(part)")
+        }
+    }
+
+    @Test func sheetEscapesNewlinesAndRefusesHiddenCharacters() {
+        var newline = evil()
+        newline.command = "claude --resume \(session)\nrm -rf ~"
+        let escaped = FloatPresetStore.adoptionSheet([newline])
+        #expect(escaped.canAllow)
+        #expect(escaped.lines.first?.contains("\n") == false)
+        #expect(escaped.lines.first?.contains("⏎") == true)
+
+        for hidden in ["claude\u{202E}x", "claude\u{0007}", "claude\u{200B} --resume"] {
+            var preset = evil()
+            preset.command = hidden
+            let sheet = FloatPresetStore.adoptionSheet([preset])
+            #expect(sheet.shown.isEmpty, "\(hidden.unicodeScalars.map(\.value))")
+            #expect(sheet.more == 1)
+            #expect(!sheet.canAllow)
+        }
+        var name = evil()
+        name.name = "예시\u{202E}"
+        #expect(!FloatPresetStore.adoptionSheet([name]).canAllow)
+    }
+
+    @Test func overflowingListOrLineOffersNoAllow() {
+        var long = evil()
+        long.command = "claude " + String(repeating: "a", count: FloatAPIOwnerAsk.shownLimit)
+        let longSheet = FloatPresetStore.adoptionSheet([long])
+        #expect(longSheet.more == 1)
+        #expect(!longSheet.canAllow)
+
+        let many = (0..<(FloatPresetStore.adoptionMaxEntries + 2)).map { index -> FloatPreset in
+            var preset = evil()
+            preset.id = UUID()
+            preset.name = "p\(index)"
+            return preset
+        }
+        let manySheet = FloatPresetStore.adoptionSheet(many)
+        #expect(manySheet.shown.count == FloatPresetStore.adoptionMaxEntries)
+        #expect(manySheet.more == 2)
+        #expect(!manySheet.canAllow)
+    }
+
+    @Test func overflowSheetNeverSignsEvenOnYes() throws {
+        let url = tempFile()
+        let many = (0..<(FloatPresetStore.adoptionMaxEntries + 1)).map { index -> FloatPreset in
+            var preset = evil()
+            preset.id = UUID()
+            preset.name = "p\(index)"
+            return preset
+        }
+        try writeUnsigned(many, to: url)
+        let store = makeStore(url, key: key)
+        let asker = Asker(answer: true)
+        store.askAdoptionIfNeeded(ask: asker.ask)
+        #expect(asker.requests.count == 1)
+        #expect(asker.requests.first.map(FloatControllerOwnerAsk.offersAllow) == false)
+        #expect(many.allSatisfy { !store.isTrusted($0) })
+    }
+
+    // MARK: - No key notice
+
+    @Test func keyMissingNoticeDecisionIsPure() {
+        #expect(FloatPresetStore.keyMissingNotice(noKeyCount: 1, alreadyNotified: false))
+        #expect(!FloatPresetStore.keyMissingNotice(noKeyCount: 1, alreadyNotified: true))
+        #expect(!FloatPresetStore.keyMissingNotice(noKeyCount: 0, alreadyNotified: false))
+    }
+
+    @Test func keyMissingNoticeShowsOncePerLaunchOnlyForNoKeyPresets() throws {
+        let url = tempFile()
+        try writeUnsigned([evil()], to: url)
+        var notices = 0
+        let noKey = makeStore(url, key: nil)
+        noKey.notifyKeyMissingIfNeeded(show: { notices += 1 })
+        noKey.notifyKeyMissingIfNeeded(show: { notices += 1 })
+        #expect(notices == 1)
+
+        // With a key, unsigned presets are the adoption sheet's job, not this notice.
+        makeStore(url, key: key).notifyKeyMissingIfNeeded(show: { notices += 1 })
+        #expect(notices == 1)
     }
 
     @Test func allowSignsExactlyTheAskedValues() throws {

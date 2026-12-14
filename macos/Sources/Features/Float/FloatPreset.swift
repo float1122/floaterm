@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import OSLog
@@ -208,16 +209,95 @@ final class FloatPresetStore: ObservableObject {
     /// unverified. Deny or a closed sheet keeps the safe shape until the next launch asks again. Main thread.
     func askAdoptionIfNeeded(ask: (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void
                              = FloatControllerOwnerAsk.ask) {
-        guard let shown = Self.adoptionRequest(unverified: unverifiedPresets(), hasKey: key() != nil,
-                                               alreadyAsked: adoptionAsked) else { return }
+        guard let unverified = Self.adoptionRequest(unverified: unverifiedPresets(), hasKey: key() != nil,
+                                                    alreadyAsked: adoptionAsked) else { return }
         adoptionAsked = true
-        ask(.adoptPresets(shown.map { "\($0.name): \($0.command)" })) { [weak self] yes in
+        let sheet = Self.adoptionSheet(unverified)
+        ask(.adoptPresets(lines: sheet.lines, more: sheet.more)) { [weak self] yes in
             if !FloatTerm.isUnitTestHost {
-                FloatEvents.record("preset_adopt", paneID: "", fields: ["granted": yes, "count": shown.count])
+                FloatEvents.record("preset_adopt", paneID: "", fields: [
+                    "granted": yes && sheet.canAllow, "count": sheet.shown.count, "more": sheet.more,
+                ])
             }
-            guard yes, let self else { return }
-            self.adopt(exactly: shown)
+            // An overflowing sheet offers no Allow; a yes from it still signs nothing.
+            guard yes, sheet.canAllow, let self else { return }
+            self.adopt(exactly: sheet.shown)
         }
+    }
+
+    /// Most presets one adoption sheet lists; the rest are adopted one by one in the preset manager.
+    static let adoptionMaxEntries = 10
+
+    /// What the adoption sheet shows. `shown` are exactly the presets Allow would sign, one line each;
+    /// `more` counts the ones left out (over the entry limit, a field over FloatAPIOwnerAsk.shownLimit, hidden
+    /// characters, or the whole text over summaryLimit). Allow is offered only when nothing is left out.
+    struct AdoptionSheet: Equatable {
+        var shown: [FloatPreset]
+        var lines: [String]
+        var more: Int
+        var canAllow: Bool { more == 0 && !shown.isEmpty }
+    }
+
+    /// Pure: the sheet for `presets`. Every field Allow signs is shown (name, command, folder, login, client),
+    /// whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset with a field the owner
+    /// cannot read as is (FloatAPIOwnerAsk.hides) or longer than shownLimit is never listed.
+    static func adoptionSheet(_ presets: [FloatPreset]) -> AdoptionSheet {
+        var shown: [FloatPreset] = []
+        var lines: [String] = []
+        var total = 0
+        for preset in presets where shown.count < adoptionMaxEntries {
+            let fields = [preset.name, preset.command, preset.folder, preset.profileID ?? "", preset.client?.rawValue ?? ""]
+            guard !fields.contains(where: { $0.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0) })
+            else { continue }
+            let line = "이름: \(FloatAPIOwnerAsk.oneLine(preset.name))"
+                + " · 명령: \(preset.command.isEmpty ? "(셸만)" : FloatAPIOwnerAsk.oneLine(preset.command))"
+                + " · 폴더: \(preset.folder.isEmpty ? "(홈)" : FloatAPIOwnerAsk.oneLine(preset.folder))"
+                + " · 계정: \(preset.profileID.map(FloatAPIOwnerAsk.oneLine) ?? "(기본)")"
+                + " · 클라이언트: \(preset.client?.rawValue ?? "(기본)")"
+            guard total + line.utf16.count <= FloatAPIOwnerAsk.summaryLimit else { break }
+            total += line.utf16.count
+            shown.append(preset)
+            lines.append(line)
+        }
+        return AdoptionSheet(shown: shown, lines: lines, more: presets.count - shown.count)
+    }
+
+    // MARK: No-key notice
+
+    /// Set once the no-key notice was shown in this run.
+    private(set) var keyMissingNotified = false
+
+    /// Pure: show the no-key notice when some preset falls to the safe shape only for lack of a key,
+    /// at most once per launch.
+    static func keyMissingNotice(noKeyCount: Int, alreadyNotified: Bool) -> Bool {
+        noKeyCount > 0 && !alreadyNotified
+    }
+
+    /// Once per launch: a non-blocking notice (no Allow) and a `preset_key_missing` event when presets open in
+    /// the safe shape because the signing key could not be read. Main thread.
+    func notifyKeyMissingIfNeeded(show: () -> Void = FloatPresetStore.liveKeyMissingNotice) {
+        let count = presets.filter { !isTrusted($0) && reasons[$0] == "no_key" }.count
+        guard Self.keyMissingNotice(noKeyCount: count, alreadyNotified: keyMissingNotified) else { return }
+        keyMissingNotified = true
+        if !FloatTerm.isUnitTestHost {
+            FloatEvents.record("preset_key_missing", paneID: "", fields: ["count": count])
+        }
+        show()
+    }
+
+    static let keyMissingText = "서명 키를 못 읽어서 프리셋이 기본 모양으로 열려 / "
+        + "The signing key could not be read, so presets open in the basic shape"
+
+    /// An OK-only sheet on the main window; with no window only the event is left (never a blocking modal).
+    static func liveKeyMissingNotice() {
+        guard !FloatTerm.isUnitTestHost, let window = NSApp.mainWindow ?? NSApp.keyWindow else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = keyMissingText
+        alert.informativeText = "Keychain에서 컨트롤러 서명 키를 읽지 못했어. 프리셋은 `claude --resume <세션>` 모양으로만 열리고 폴더 자동 신뢰도 안 해. / "
+            + "Floaterm could not read its signing key from the Keychain; presets open only as `claude --resume <session>`."
+        alert.addButton(withTitle: "확인 / OK")
+        alert.beginSheetModal(for: window) { _ in }
     }
 
     /// Trusts the given values that are still in the list unchanged, and saves (signs) them.
