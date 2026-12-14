@@ -307,10 +307,10 @@ final class FloatApprovedScriptTests: XCTestCase {
         }
     }
 
-    func testRunWritesStartAndEndRowsWithoutArgValuesOrScriptTextAndNotifies() throws {
+    func testRunWritesStartAndEndRowsWithoutArgValuesOrScriptTextAndDoesNotNotify() throws {
         let path = try write("a.sh", "echo SCRIPT_BODY_MARKER\n")
         let approval = try approve(path, args: ["ARG_VALUE_ONE", "ARG_VALUE_TWO"])
-        XCTAssertEqual(notices, ["[FloaTerm] 컨트롤러가 스크립트를 승인했어: a.sh (sha \(approval.sha256.prefix(12)))"])
+        XCTAssertEqual(notices, [])
         _ = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce,
                                          args: ["ARG_VALUE_ONE", "ARG_VALUE_TWO"], config: config()).get()
         let log = try String(contentsOf: state.appendingPathComponent("run-log.jsonl"), encoding: .utf8)
@@ -327,10 +327,27 @@ final class FloatApprovedScriptTests: XCTestCase {
         XCTAssertEqual(rows[1]["exitCode"] as? Int, 0)
         XCTAssertFalse(log.contains("ARG_VALUE"))
         XCTAssertFalse(log.contains("SCRIPT_BODY_MARKER"))
-        XCTAssertEqual(notices.count, 3)
-        XCTAssertFalse(notices.joined().contains("ARG_VALUE"))
-        XCTAssertTrue(notices[1].contains("a.sh"))
-        XCTAssertTrue(notices[2].contains("a.sh"))
+        XCTAssertEqual(notices, [])
+    }
+
+    func testRunWithNonZeroExitCodeDoesNotNotify() throws {
+        let path = try write("a.sh", "exit 3\n")
+        let approval = try approve(path)
+        let run = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce,
+                                              args: [], config: config()).get()
+        XCTAssertEqual(run.exitCode, 3)
+        XCTAssertEqual(notices, [])
+        XCTAssertEqual(try logRows().map { $0["event"] as? String }, ["start", "end"])
+    }
+
+    func testTimedOutRunDoesNotNotify() throws {
+        let path = try write("slow.sh", "sleep 30\n")
+        let approval = try approve(path)
+        let run = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce,
+                                              args: [], config: config(timeout: 0.5)).get()
+        XCTAssertTrue(run.timedOut)
+        XCTAssertNil(run.exitCode)
+        XCTAssertEqual(notices, [])
     }
 
     // The start row is the trace when the child takes everything down; without it nothing runs.
@@ -353,15 +370,16 @@ final class FloatApprovedScriptTests: XCTestCase {
         let approval = try approve(path)
         var cfg = config()
         cfg.shellOverride = root + "/no-such-shell"
-        notices = []
         let message = refusal(FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce, args: [], config: cfg))
         XCTAssertNotNil(message)
         let rows = try logRows()
         XCTAssertEqual(rows.map { $0["event"] as? String }, ["start", "end"])
         XCTAssertTrue(rows[1]["exitCode"] is NSNull)
         XCTAssertEqual(rows[1]["error"] as? String, "ENOENT")
-        XCTAssertEqual(notices.count, 2)
-        XCTAssertTrue(notices[1].contains("a.sh"))
+        XCTAssertEqual(notices.count, 1)
+        let notice = try XCTUnwrap(notices.first)
+        XCTAssertTrue(notice.contains("a.sh"))
+        XCTAssertTrue(notice.contains("ENOENT"))
     }
 
     // MARK: Git hardening
@@ -548,10 +566,15 @@ final class FloatApprovedScriptTests: XCTestCase {
         XCTAssertEqual(FloatApprovedScripts.noticeName(String(repeating: "a", count: 100)), String(repeating: "a", count: 64))
         XCTAssertEqual(FloatApprovedScripts.noticeName("스크립트.sh"), "____.sh")
         let path = try write("evil\n[FloaTerm] fake.sh", "echo hi\n")
-        _ = try approve(path)
+        let approval = try approve(path)
+        var cfg = config()
+        cfg.shellOverride = root + "/no-such-shell"
+        XCTAssertNotNil(refusal(FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce,
+                                                         args: [], config: cfg)))
         XCTAssertEqual(notices.count, 1)
-        XCTAssertFalse(notices[0].contains("\n"))
-        XCTAssertTrue(notices[0].contains("evil__FloaTerm__fake.sh"))
+        let notice = try XCTUnwrap(notices.first)
+        XCTAssertFalse(notice.contains("\n"))
+        XCTAssertTrue(notice.contains("evil__FloaTerm__fake.sh"))
     }
 
     // MARK: Tool layer
