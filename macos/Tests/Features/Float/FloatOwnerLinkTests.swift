@@ -513,11 +513,48 @@ struct FloatOwnerLinkAssistantTests {
 }
 
 /// The link config is pinned: a changed file is unused until the owner allows it in the app.
+@MainActor
 struct FloatOwnerLinkPinTests {
     private final class MemoryStore: FloatListPinStore {
         var state: FloatListPinState?
+        private(set) var saves = 0
         func load() -> FloatListPinState? { state }
-        func save(_ state: FloatListPinState) { self.state = state }
+        func save(_ state: FloatListPinState) {
+            self.state = state
+            saves += 1
+        }
+    }
+
+    private final class DelayedOwnerPresence: FloatOwnerPresence {
+        private(set) var reasons: [String] = []
+        private var pending: [(FloatOwnerPresenceResult) -> Void] = []
+
+        func verify(reason: String, completion: @escaping (FloatOwnerPresenceResult) -> Void) {
+            reasons.append(reason)
+            pending.append(completion)
+        }
+
+        func finish(_ result: FloatOwnerPresenceResult) {
+            let callbacks = pending
+            pending = []
+            for callback in callbacks { callback(result) }
+        }
+    }
+
+    private let notSaved = "본인 확인이 안 돼서 저장하지 않았어 / Not saved: owner check failed or was cancelled"
+
+    private func saveTarget() -> (url: URL, store: MemoryStore, guardian: FloatListGuard) {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-\(UUID())/owner-link")
+        let store = MemoryStore()
+        let guardian = FloatListGuard(name: "owner-link", store: store,
+                                      readFile: { FloatWorkRoots.privateListText(url) },
+                                      entries: FloatOwnerLinkConfig.entries, confirm: { _, _, _ in })
+        return (url, store, guardian)
+    }
+
+    private func makeBot() -> FloatOwnerBot {
+        FloatOwnerBot(secrets: FloatOwnerBotRuntimeTests.MemorySecrets(),
+                      transport: FloatOwnerBotRuntimeTests.FakeTransport(), confirmOwner: { _, _ in })
     }
 
     @Test func aChangedConfigIsUnusedUntilAllowed() {
@@ -602,5 +639,160 @@ struct FloatOwnerLinkPinTests {
             #expect(!guardian.isPinned(config.text()))
             #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
         }
+    }
+
+    @Test(arguments: [FloatOwnerPresenceResult.failed, .cancelled])
+    func delayedRejectionDoesNotWriteOrPin(outcome: FloatOwnerPresenceResult) throws {
+        let (url, store, guardian) = saveTarget()
+        let config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        let presence = DelayedOwnerPresence()
+        var results: [String?] = []
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { results.append($0) }
+
+        #expect(presence.reasons.count == 1)
+        #expect(results.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(store.saves == 0)
+
+        presence.finish(outcome)
+
+        #expect(results == [notSaved])
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(store.state == nil)
+        #expect(store.saves == 0)
+        #expect(!guardian.isPinned(config.text()))
+    }
+
+    @Test func delayedFailurePreservesExistingFileAndPin() throws {
+        let (url, store, guardian) = saveTarget()
+        let original = FloatOwnerLinkConfigTests.external
+        try FloatOwnerLinkStore.write(original, to: url)
+        guardian.pin(original)
+        let originalPin = try #require(store.state)
+        let originalBytes = try Data(contentsOf: url)
+        var updated = try FloatOwnerLinkConfig.parse(original).get()
+        updated.send = "/opt/tools/updated-notify"
+        let presence = DelayedOwnerPresence()
+        var results: [String?] = []
+        FloatOwnerLinkStore.save(updated, to: url, guardian: guardian, presence: presence) { results.append($0) }
+
+        #expect(presence.reasons.count == 1)
+        #expect(results.isEmpty)
+        presence.finish(.failed)
+
+        #expect(results == [notSaved])
+        #expect(try Data(contentsOf: url) == originalBytes)
+        #expect(store.state == originalPin)
+        #expect(store.saves == 1)
+        #expect(guardian.isPinned(original))
+    }
+
+    @Test func presenceReasonNamesPathsWithoutSecrets() throws {
+        let (url, _, guardian) = saveTarget()
+        var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        config.send = NSHomeDirectory() + "/tools/notify"
+        config.sendArgs = ["--token", "dummy-send-token"]
+        config.jsonArgs = ["dummy-json-token"]
+        config.buttonArgs = ["dummy-button-token"]
+        config.removeKeyboardArgs = ["dummy-remove-token"]
+        config.ownerChatID = "987654321"
+        let presence = DelayedOwnerPresence()
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
+
+        let reason = try #require(presence.reasons.first)
+        #expect(reason.contains("~/tools/notify"))
+        #expect(reason.contains(config.inbox))
+        #expect(!reason.contains(NSHomeDirectory()))
+        #expect(!reason.contains("dummy-"))
+        #expect(!reason.contains("987654321"))
+        presence.finish(.cancelled)
+    }
+
+    @Test func presenceReasonShortensBothLongPathsToOneLine() throws {
+        let (url, _, guardian) = saveTarget()
+        var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        config.send = NSHomeDirectory() + String(repeating: "/long-send", count: 30) + "/notify"
+        config.inbox = String(repeating: "/long-inbox", count: 30) + "/inbox.jsonl"
+        let presence = DelayedOwnerPresence()
+        FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
+
+        let reason = try #require(presence.reasons.first)
+        #expect(reason.count <= 200)
+        #expect(reason.rangeOfCharacter(from: .newlines) == nil)
+        #expect(reason.contains("~/long-send"))
+        #expect(reason.contains("/notify"))
+        #expect(reason.contains("/long-inbox"))
+        #expect(reason.contains("/inbox.jsonl"))
+        presence.finish(.cancelled)
+    }
+
+    @Test func draftIgnoresSecondSaveWhilePresenceIsPending() throws {
+        let (url, store, guardian) = saveTarget()
+        let draft = FloatOwnerLinkDraft(url: url, guardian: guardian)
+        let bot = makeBot()
+        draft.mode = .external
+        draft.send = "/opt/tools/notify"
+        draft.inbox = "/var/tmp/owner-inbox.jsonl"
+        let approvedConfig = draft.config
+        let presence = DelayedOwnerPresence()
+
+        draft.save(bot: bot, presence: presence)
+        draft.send = "/opt/tools/second-notify"
+        draft.save(bot: bot, presence: presence)
+
+        #expect(presence.reasons.count == 1)
+        #expect(draft.saving)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(store.saves == 0)
+
+        presence.finish(.approved)
+
+        #expect(!draft.saving)
+        #expect(FloatWorkRoots.privateListText(url) == approvedConfig.text())
+        #expect(guardian.isPinned(approvedConfig.text()))
+        #expect(store.saves == 1)
+        #expect(draft.message == "저장했어요 / Saved")
+    }
+
+    @Test(arguments: [FloatOwnerPresenceResult.failed, .cancelled])
+    func draftClearsSavingAfterDelayedRejection(outcome: FloatOwnerPresenceResult) {
+        let (url, store, guardian) = saveTarget()
+        let draft = FloatOwnerLinkDraft(url: url, guardian: guardian)
+        let bot = makeBot()
+        let presence = DelayedOwnerPresence()
+
+        draft.save(bot: bot, presence: presence)
+        #expect(draft.saving)
+        presence.finish(outcome)
+
+        #expect(!draft.saving)
+        #expect(draft.message == notSaved)
+        #expect(store.saves == 0)
+    }
+
+    @Test func draftClearsSavingAfterParseAndWriteErrors() throws {
+        let (fileURL, store, guardian) = saveTarget()
+        let url = fileURL.appendingPathComponent("owner-link")
+        let draft = FloatOwnerLinkDraft(url: url, guardian: guardian)
+        let bot = makeBot()
+        let presence = DelayedOwnerPresence()
+
+        draft.send = "relative/tool"
+        draft.save(bot: bot, presence: presence)
+        #expect(!draft.saving)
+        #expect(draft.message == FloatOwnerLinkStore.describe(.relativePath("send")))
+        #expect(presence.reasons.isEmpty)
+
+        // A regular file where the config directory should be makes writing fail.
+        try FloatOwnerLinkStore.write("blocked", to: fileURL)
+        draft.send = "/opt/tools/notify"
+        draft.save(bot: bot, presence: presence)
+        #expect(draft.saving)
+        presence.finish(.approved)
+
+        #expect(!draft.saving)
+        #expect(draft.message?.contains("Could not write the file") == true)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(store.saves == 0)
     }
 }
