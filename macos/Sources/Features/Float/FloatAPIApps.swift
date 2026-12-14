@@ -276,7 +276,10 @@ final class FloatAPIAppStore {
         list[index].lastUsedAt = at
         // Expired rotation leftovers go at the same time.
         if let until = list[index].previous?.validUntil, until <= at { list[index].previous = nil }
-        _ = saveLocked(list)
+        // In memory first, then the file at the same generation: a request never writes the Keychain counter, so a
+        // failed write here can never leave the counter ahead of the file and lock every app out.
+        cache = list
+        _ = saveLocked(list, bumpGeneration: false)
     }
 
     // MARK: Pure helpers
@@ -421,13 +424,19 @@ final class FloatAPIAppStore {
         }
     }
 
-    private func saveLocked(_ list: [FloatAPIApp]) -> Bool {
+    /// `bumpGeneration` false (a use being recorded): the file is rewritten at the stored generation and the
+    /// Keychain is not written; only owner actions (create, revoke, rotate) move the counter.
+    private func saveLocked(_ list: [FloatAPIApp], bumpGeneration: Bool = true) -> Bool {
         guard let key = keyLocked() else { return false }
         let next: UInt64
         switch generationLocked() {
         case .failed: return false
-        case .missing: next = 1
-        case .value(let stored): next = stored &+ 1
+        case .missing:
+            // A version-1 file is upgraded by an owner save only.
+            guard bumpGeneration else { return false }
+            next = 1
+        case .value(let stored):
+            next = bumpGeneration ? stored &+ 1 : stored
         }
         // No per-entry MAC in version 2: the file MAC covers every entry.
         let sealed = list.map { app -> FloatAPIApp in
@@ -444,16 +453,22 @@ final class FloatAPIAppStore {
         // The counter first, then the file. A failed file write then leaves the Keychain one
         // ahead of the file, which trusts nothing (fail-closed); the other order left the file ahead and the
         // stored generation behind, so an older copy put back after a restart matched it again.
-        guard generationStore.write(next) else {
-            // Unknown whether the Keychain took it: read it again next time, trust nothing until then.
-            generation = nil
-            cache = []
-            return false
+        if bumpGeneration {
+            guard generationStore.write(next) else {
+                // Unknown whether the Keychain took it: read it again next time, trust nothing until then.
+                generation = nil
+                cache = []
+                return false
+            }
+            generation = .value(next)
         }
-        generation = .value(next)
         guard (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else {
-            // The file is now behind the stored generation: a reload trusts nothing, so neither does the cache.
-            cache = []
+            // Same generation: the file still holds the trusted list; the cache stays.
+            guard bumpGeneration else { return false }
+            // The file is now behind the counter, so a restart trusts nothing. This run keeps the list the owner
+            // asked for (a revoked app stays revoked) instead of none: one failed write no longer locks every app
+            // out, and the next owner save writes these entries back rather than a list of one.
+            cache = sealed
             return false
         }
         // The cache holds what a reload would give (dates at whole seconds, like the file).

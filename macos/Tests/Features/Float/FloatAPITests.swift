@@ -461,6 +461,37 @@ final class FloatAPIAppStoreTests: XCTestCase {
         XCTAssertTrue(h.store.apps.isEmpty)
     }
 
+    // Recording a use never bumps the stored generation, so a Keychain hiccup on a request cannot
+    // lock every app out; and a failed file write after an owner save keeps the apps that were trusted.
+    func testTouchKeepsTheGenerationAndAFailedSaveKeepsTheApps() throws {
+        let f = try FloatAPIFixture()
+        let (app, token) = try f.app(["read"])
+        let before = f.generation.value
+        f.clock = f.clock.addingTimeInterval(120)
+        f.store.touch(id: app.id)
+        XCTAssertEqual(f.generation.value, before, "touch must not bump the generation")
+        XCTAssertEqual(f.store.app(id: app.id)?.lastUsedAt, f.clock)
+        XCTAssertEqual(f.reopened().app(id: app.id)?.lastUsedAt, f.clock, "the use is still written to the file")
+        f.generation.failWrites = true
+        f.clock = f.clock.addingTimeInterval(120)
+        f.store.touch(id: app.id)
+        if case .ok = f.store.authenticate(token) {} else { XCTFail("a touch locked the app out") }
+
+        let g = try FloatAPIFixture()
+        let (kept, keptToken) = try g.app(["read"])
+        let generation = g.generation.value
+        let folder = g.store.file.deletingLastPathComponent()
+        XCTAssertEqual(chmod(folder.path, 0o500), 0)
+        XCTAssertEqual(g.store.rotate(id: kept.id).failureValue, .saveFailed)
+        XCTAssertEqual(chmod(folder.path, 0o700), 0)
+        if case .ok = g.store.authenticate(keptToken) {} else { XCTFail("a failed file write emptied the apps") }
+        XCTAssertEqual(g.generation.value, generation.map { $0 + 1 }, "the counter went first")
+        XCTAssertTrue(g.reopened().apps.isEmpty, "a restart still trusts the stale file with nothing")
+        // The next owner save keeps the existing entry instead of writing a list of one.
+        let (other, _) = try g.app(["read"], name: "Other")
+        XCTAssertEqual(Set(g.reopened().apps.map(\.id)), [kept.id, other.id])
+    }
+
     // M7: a version-1 file (MAC per entry) loads only until the first generation is stored, then upgrades.
     func testLegacyFileLoadsOnlyBeforeTheFirstGeneration() throws {
         let f = try FloatAPIFixture()
