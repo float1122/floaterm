@@ -791,6 +791,7 @@ enum FloatTerm {
         FloatUsageMonitor.shared.start()
         FloatStatusItem.shared.start()
         FloatNotifier.shared.start()
+        FloatApprovedScriptTools.recoverAtLaunch()  // approved-script runs with no end row → one owner notice each
         FloatControlServer.shared.start()
         FloatMainStallWatchdog.shared.start()
         FloatSessionTracker.shared.start()

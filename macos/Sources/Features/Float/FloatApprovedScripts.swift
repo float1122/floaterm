@@ -16,6 +16,10 @@ struct FloatApprovedScriptConfig {
     var gitPath: String = "/usr/bin/git"
     /// Tests only: the shell to start instead of /bin/sh or /bin/bash.
     var shellOverride: String?
+    /// Where the allow-listed variables are copied from (the app's environment; tests pass their own).
+    var sourceEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    /// Masks secrets FloaTerm filled (the secret registry); FloatRedact patterns are applied on top.
+    var scrub: (String) -> String = { $0 }
     var now: () -> Date = Date.init
     /// (dedupe key, one-line notice) after a run. No argument values, no script text.
     var notify: (String, String) -> Void = { _, _ in }
@@ -77,7 +81,7 @@ enum FloatApprovedScripts {
             let data = try readScript(path: path, allowedDirectory: config.allowedDirectory)
             guard hex(data) == sha256 else { throw refuse("파일 내용이 sha256 과 달라") }
             _ = try scriptText(data)
-            try checkCommitted(path: path, data: data, git: config.gitPath)
+            try checkCommitted(path: path, data: data, git: config.gitPath, source: config.sourceEnvironment)
 
             lock.lock()
             defer { lock.unlock() }
@@ -93,7 +97,7 @@ enum FloatApprovedScripts {
             }
             entries.append(Entry(path: path, sha256: sha256, args: args, at: now.timeIntervalSince1970, nonce: nonce))
             try saveEntries(entries, in: config.stateDirectory)
-            let name = (path as NSString).lastPathComponent
+            let name = noticeName((path as NSString).lastPathComponent)
             config.notify("approve|" + nonce, "[FloaTerm] 컨트롤러가 스크립트를 승인했어: \(name) (sha \(sha256.prefix(12)))")
             return .success(.init(sha256: sha256, nonce: nonce, expiresAt: now.addingTimeInterval(ttl)))
         } catch let error as FloatApprovedScriptError {
@@ -136,7 +140,7 @@ enum FloatApprovedScripts {
             guard hex(data) == sha256 else { throw refuse("스냅샷이 승인한 sha256 과 달라서 실행 안 했어") }
             let text = try scriptText(data)
             let shell = config.shellOverride ?? (matches(text, bashShebang) ? "/bin/bash" : "/bin/sh")
-            let name = (path as NSString).lastPathComponent
+            let name = noticeName((path as NSString).lastPathComponent)
             let row = LogRow(path: path, sha256: sha256, nonce: nonce, started: config.now(), argc: args.count)
 
             // The start row is written before the child exists: a run that takes everything down still leaves it.
@@ -148,7 +152,7 @@ enum FloatApprovedScripts {
             config.notify("start|" + nonce, "[FloaTerm] 컨트롤러가 승인한 스크립트를 실행 시작했어: \(name) (인자 \(args.count)개)")
 
             let child = FloatChildProcess.run(executable: shell, arguments: ["-c", text, path] + args,
-                                              environment: ProcessInfo.processInfo.environment,
+                                              environment: childEnvironment(config.sourceEnvironment),
                                               timeout: config.timeout, cap: config.outputCap)
             let result: FloatChildResult
             switch child {
@@ -169,9 +173,13 @@ enum FloatApprovedScripts {
             appendLog(config.stateDirectory, end)
             let outcome = result.timedOut ? "시간 초과로 중단" : "exit \(result.exitCode.map(String.init) ?? "?")"
             config.notify("end|" + nonce, "[FloaTerm] 컨트롤러가 승인한 스크립트를 실행했어: \(name) (\(outcome), 인자 \(args.count)개)")
+            // Same masking as other tool output (alt_engine_info): filled secrets, then key-shaped text.
+            // Applied after the cap, so the truncation flags describe the captured bytes.
+            let redact = { (bytes: Data) in
+                FloatMobileText.redact(String(decoding: bytes, as: UTF8.self), scrub: config.scrub).text
+            }
             return .success(.init(exitCode: result.exitCode, timedOut: result.timedOut,
-                                  stdout: String(decoding: result.stdout, as: UTF8.self),
-                                  stderr: String(decoding: result.stderr, as: UTF8.self),
+                                  stdout: redact(result.stdout), stderr: redact(result.stderr),
                                   stdoutTruncated: result.stdoutTruncated, stderrTruncated: result.stderrTruncated))
         } catch let error as FloatApprovedScriptError {
             return .failure(error)
@@ -267,7 +275,10 @@ enum FloatApprovedScripts {
 
     /// Inside a git work tree (a .git entry in some parent folder), the bytes must be HEAD's blob with nothing
     /// staged. Outside any repository there is nothing to check. Any git error refuses.
-    private static func checkCommitted(path: String, data: Data, git: String) throws {
+    private static func checkCommitted(path: String, data: Data, git: String, source: [String: String]) throws {
+        let runGit = { (directory: String, args: [String]) throws -> Data in
+            try Self.runGit(git, directory, args, source: source)
+        }
         var directory = (path as NSString).deletingLastPathComponent
         var inRepo = false
         while true {
@@ -278,7 +289,7 @@ enum FloatApprovedScripts {
         }
         guard inRepo else { return }
         let parent = (path as NSString).deletingLastPathComponent
-        let topData = try runGit(git, parent, ["rev-parse", "--show-toplevel"])
+        let topData = try runGit(parent, ["rev-parse", "--show-toplevel"])
         guard let topLine = String(data: topData, encoding: .utf8), topLine.hasSuffix("\n") else {
             throw refuse("git 저장소 위치를 못 읽었어")
         }
@@ -292,15 +303,90 @@ enum FloatApprovedScripts {
             throw refuse("git 저장소 최상위가 찾은 .git 폴더와 달라")
         }
         let relative = String(path.dropFirst(realTop.count + 1))
-        guard try runGit(git, realTop, ["cat-file", "blob", "HEAD:" + relative]) == data else {
+        guard try runGit(realTop, ["cat-file", "blob", "HEAD:" + relative]) == data else {
             throw refuse("스크립트가 HEAD 에 커밋된 내용과 달라 (커밋 먼저)")
         }
         // Plumbing only: no external diff, no pager. A staged change counts as uncommitted.
-        _ = try runGit(git, realTop, ["diff-index", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--", relative])
+        _ = try runGit(realTop, ["diff-index", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--", relative])
     }
 
-    private static func runGit(_ git: String, _ directory: String, _ args: [String]) throws -> Data {
-        var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
+    /// Variables copied from the source environment into every child (script and git); nothing else is inherited.
+    static let allowedEnvironmentKeys = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL"]
+    static let childPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+    /// A fresh environment: the allow-listed variables when present, and a fixed PATH.
+    static func childEnvironment(_ source: [String: String]) -> [String: String] {
+        var environment: [String: String] = [:]
+        for key in allowedEnvironmentKeys {
+            if let value = source[key] { environment[key] = value }
+        }
+        environment["PATH"] = childPath
+        return environment
+    }
+
+    /// A file name safe for a one-line notice: only [A-Za-z0-9._-] (anything else becomes `_`), at most 64 chars.
+    static func noticeName(_ name: String) -> String {
+        let safe = name.map { character -> Character in
+            guard character.isASCII, let scalar = character.unicodeScalars.first,
+                  CharacterSet.alphanumerics.contains(scalar) || character == "." || character == "_" || character == "-" else {
+                return "_"
+            }
+            return character
+        }
+        return String(String(safe).prefix(64))
+    }
+
+    /// Start rows with no end row (same nonce) mean a run that never finished recording: the app or the child's
+    /// process group went down mid-run. Each gets one notice and an end row {exitCode null, error NO_END}, so it is
+    /// reported once. Returns how many were found. Reads files: call it off the main thread.
+    @discardableResult
+    static func recoverOrphans(config: FloatApprovedScriptConfig) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = config.stateDirectory.appendingPathComponent("run-log.jsonl")
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return 0 }
+        var info = stat()
+        let ok = fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_uid == getuid()
+        let data = ok ? (try? readAll(fd, limit: 16 * 1024 * 1024)) : nil
+        close(fd)
+        guard let data else { return 0 }
+        var starts: [String: [String: Any]] = [:]
+        var order: [String] = []
+        var ended = Set<String>()
+        for line in data.split(separator: 0x0A) {
+            guard let row = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  let nonce = row["nonce"] as? String, matches(nonce, noncePattern) else { continue }
+            switch row["event"] as? String {
+            case "start":
+                if starts[nonce] == nil { order.append(nonce) }
+                starts[nonce] = row
+            case "end":
+                ended.insert(nonce)
+            default:
+                continue
+            }
+        }
+        var found = 0
+        for nonce in order where !ended.contains(nonce) {
+            guard let start = starts[nonce] else { continue }
+            var end = start
+            end["event"] = "end"
+            end["exitCode"] = NSNull()
+            end["timedOut"] = false
+            end["error"] = "NO_END"
+            // Only report what is recorded as handled, so a failed write is retried at the next launch.
+            guard appendLog(config.stateDirectory, end) else { continue }
+            let name = noticeName(((start["path"] as? String ?? "") as NSString).lastPathComponent)
+            let sha = (start["sha256"] as? String ?? "").prefix(12)
+            config.notify("orphan|" + nonce, "[FloaTerm] 끝 기록 없이 멈춘 승인 스크립트: \(name) (sha \(sha))")
+            found += 1
+        }
+        return found
+    }
+
+    private static func runGit(_ git: String, _ directory: String, _ args: [String], source: [String: String]) throws -> Data {
+        var environment = childEnvironment(source)
         environment["LC_ALL"] = "C"
         // Only the repository's own config: no system or global config (hooks such as fsmonitor live there too).
         environment["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -643,12 +729,26 @@ enum FloatApprovedScriptTools {
             allowedDirectory: allowedDirectory(),
             stateDirectory: FloatPaths.supportDirectory.appendingPathComponent("approved-scripts", isDirectory: true),
             timeout: timeout(),
+            // The registry is main-thread state; runs happen on a background queue.
+            scrub: { text in
+                Thread.isMainThread ? FloatSecretRegistry.shared.scrub(text)
+                    : DispatchQueue.main.sync { FloatSecretRegistry.shared.scrub(text) }
+            },
             notify: { nonce, message in
                 DispatchQueue.main.async {
                     FloatTelegramAlert.shared.send(kind: "approved_script_run", target: nonce, paneID: callerPaneID,
                                                    message: message)
                 }
             })
+    }
+
+    /// Once at app start: report runs whose end row never got written (the app quit or crashed mid-run).
+    /// Reads the run log, so it runs off the main thread.
+    static func recoverAtLaunch() {
+        let config = liveConfig(callerPaneID: "")
+        DispatchQueue.global(qos: .utility).async {
+            FloatApprovedScripts.recoverOrphans(config: config)
+        }
     }
 
     static func run(tool: String, args: [String: Any], config: @escaping () -> FloatApprovedScriptConfig,

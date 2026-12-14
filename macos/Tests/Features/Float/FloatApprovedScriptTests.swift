@@ -219,11 +219,12 @@ final class FloatApprovedScriptTests: XCTestCase {
     }
 
     func testArgsReachTheScriptAsPositionalParameters() throws {
-        let path = try write("a.sh", "printf '%s|' \"$0\" \"$@\"\n")
+        // $0 is compared inside the script: the temp path itself would be masked as a long opaque run.
+        let path = try write("a.sh", "[ \"$0\" = '\(allowed)/a.sh' ] && printf 'same|'\nprintf '%s|' \"$@\"\n")
         let approval = try approve(path, args: ["x y", "z"])
         let run = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce,
                                                args: ["x y", "z"], config: config()).get()
-        XCTAssertEqual(run.stdout, "\(path)|x y|z|")
+        XCTAssertEqual(run.stdout, "same|x y|z|")
     }
 
     func testBashShebangRunsUnderBash() throws {
@@ -416,6 +417,141 @@ final class FloatApprovedScriptTests: XCTestCase {
         try git(outer, "commit", "-q", "-m", "one")
         try FileManager.default.createDirectory(atPath: outer + "/inner/.git", withIntermediateDirectories: false)
         XCTAssertNotNil(refusal(FloatApprovedScripts.approve(path: path, sha256: try sha(path: path), args: [], config: config())))
+    }
+
+    // MARK: Environment allow-list
+
+    private let hostileEnvironment: [String: String] = [
+        "HOME": "/home-from-app", "USER": "u", "LANG": "C", "PATH": "/evil/bin",
+        "BASH_ENV": "/evil/bash_env", "DYLD_INSERT_LIBRARIES": "/evil/lib.dylib", "NODE_OPTIONS": "--require /evil",
+        "PYTHONPATH": "/evil/py", "DEVELOPER_DIR": "/evil/dev", "BASH_FUNC_x%%": "() { echo pwned; }",
+        "GIT_DIR": "/evil/git",
+    ]
+    private let droppedKeys = ["BASH_ENV", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PYTHONPATH", "DEVELOPER_DIR",
+                               "BASH_FUNC_x%%", "GIT_DIR"]
+
+    func testScriptGetsOnlyTheAllowListedEnvironment() throws {
+        let path = try write("a.sh", "#!/bin/bash\n/usr/bin/env\n")
+        let approval = try approve(path)
+        var cfg = config()
+        cfg.sourceEnvironment = hostileEnvironment
+        let run = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce, args: [], config: cfg).get()
+        let lines = Set(run.stdout.components(separatedBy: "\n"))
+        XCTAssertTrue(lines.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin"), run.stdout)
+        XCTAssertTrue(lines.contains("HOME=/home-from-app"))
+        XCTAssertTrue(lines.contains("USER=u"))
+        XCTAssertTrue(lines.contains("LANG=C"))
+        for key in droppedKeys {
+            XCTAssertFalse(run.stdout.contains(key + "="), key)
+        }
+        XCTAssertFalse(run.stdout.contains("pwned"))
+    }
+
+    func testGitGetsOnlyTheAllowListedEnvironmentPlusPinnedVars() throws {
+        let repo = allowed + "/repo"
+        try FileManager.default.createDirectory(atPath: repo + "/.git", withIntermediateDirectories: true)
+        let record = root + "/git-env"
+        let fake = try write("fake-git", "#!/bin/sh\n/usr/bin/env >> '\(record)'\nexit 1\n", in: root)
+        chmod(fake, 0o755)
+        let path = try write("job.sh", "echo hi\n", in: repo)
+        var cfg = config()
+        cfg.gitPath = fake
+        cfg.sourceEnvironment = hostileEnvironment
+        XCTAssertNotNil(refusal(FloatApprovedScripts.approve(path: path, sha256: try sha(path: path), args: [], config: cfg)))
+        let lines = Set(try String(contentsOfFile: record, encoding: .utf8).components(separatedBy: "\n"))
+        for expected in ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/home-from-app", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1",
+                         "GIT_CONFIG_GLOBAL=/dev/null", "GIT_NO_LAZY_FETCH=1"] {
+            XCTAssertTrue(lines.contains(expected), expected)
+        }
+        for key in droppedKeys {
+            XCTAssertFalse(lines.contains { $0.hasPrefix(key + "=") }, key)
+        }
+    }
+
+    // MARK: Orphan start rows
+
+    private func writeLog(_ rows: [[String: Any]]) throws {
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var data = Data()
+        for row in rows {
+            data.append(try JSONSerialization.data(withJSONObject: row))
+            data.append(0x0A)
+        }
+        try data.write(to: state.appendingPathComponent("run-log.jsonl"))
+    }
+
+    private func logRow(_ event: String, nonce: String, path: String) -> [String: Any] {
+        ["event": event, "path": path, "sha256": String(repeating: "ab", count: 32), "nonce": nonce,
+         "startedAt": "2027-01-01T00:00:00Z", "argc": 0]
+    }
+
+    func testOrphanStartRowGetsOneNoticeAndAnEndRowOnce() throws {
+        let orphan = String(repeating: "1", count: 32)
+        let done = String(repeating: "2", count: 32)
+        try writeLog([
+            logRow("start", nonce: orphan, path: allowed + "/lost.sh"),
+            logRow("start", nonce: done, path: allowed + "/ok.sh"),
+            logRow("end", nonce: done, path: allowed + "/ok.sh"),
+        ])
+        XCTAssertEqual(FloatApprovedScripts.recoverOrphans(config: config()), 1)
+        XCTAssertEqual(notices, ["[FloaTerm] 끝 기록 없이 멈춘 승인 스크립트: lost.sh (sha \(String(repeating: "ab", count: 6)))"])
+        let rows = try logRows()
+        XCTAssertEqual(rows.count, 4)
+        let last = try XCTUnwrap(rows.last)
+        XCTAssertEqual(last["event"] as? String, "end")
+        XCTAssertEqual(last["nonce"] as? String, orphan)
+        XCTAssertTrue(last["exitCode"] is NSNull)
+        XCTAssertEqual(last["error"] as? String, "NO_END")
+
+        XCTAssertEqual(FloatApprovedScripts.recoverOrphans(config: config()), 0)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(try logRows().count, 4)
+    }
+
+    func testCompletePairsAndMissingLogGiveNoNotice() throws {
+        XCTAssertEqual(FloatApprovedScripts.recoverOrphans(config: config()), 0)
+        let path = try write("a.sh", "echo hi\n")
+        let approval = try approve(path)
+        notices = []
+        _ = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce, args: [], config: config()).get()
+        notices = []
+        XCTAssertEqual(FloatApprovedScripts.recoverOrphans(config: config()), 0)
+        XCTAssertEqual(notices, [])
+    }
+
+    // MARK: Redaction
+
+    func testKeyShapedOutputIsMaskedAndFlagsStayCorrect() throws {
+        let key = "sk_live_" + String(repeating: "Q7xZ", count: 10)
+        let path = try write("a.sh", "echo token \(key)\necho API_KEY=\(key) >&2\n")
+        let approval = try approve(path)
+        let run = try FloatApprovedScripts.run(path: path, sha256: approval.sha256, nonce: approval.nonce, args: [], config: config()).get()
+        XCTAssertFalse(run.stdout.contains(key))
+        XCTAssertFalse(run.stderr.contains(key))
+        XCTAssertTrue(run.stdout.contains(FloatMobileText.mask))
+        XCTAssertTrue(run.stderr.contains(FloatMobileText.mask))
+        XCTAssertFalse(run.stdoutTruncated)
+        XCTAssertFalse(run.stderrTruncated)
+        // The scrub hook (filled secrets) is applied too.
+        var cfg = config()
+        cfg.scrub = { $0.replacingOccurrences(of: "plainvalue", with: "[MASKED]") }
+        let other = try write("b.sh", "echo plainvalue\n")
+        let second = try approve(other)
+        let scrubbed = try FloatApprovedScripts.run(path: other, sha256: second.sha256, nonce: second.nonce, args: [], config: cfg).get()
+        XCTAssertFalse(scrubbed.stdout.contains("plainvalue"))
+    }
+
+    // MARK: Notice name
+
+    func testNoticeNameKeepsOneSafeLine() throws {
+        XCTAssertEqual(FloatApprovedScripts.noticeName("evil\n[FloaTerm] fake.sh"), "evil__FloaTerm__fake.sh")
+        XCTAssertEqual(FloatApprovedScripts.noticeName(String(repeating: "a", count: 100)), String(repeating: "a", count: 64))
+        XCTAssertEqual(FloatApprovedScripts.noticeName("스크립트.sh"), "____.sh")
+        let path = try write("evil\n[FloaTerm] fake.sh", "echo hi\n")
+        _ = try approve(path)
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertFalse(notices[0].contains("\n"))
+        XCTAssertTrue(notices[0].contains("evil__FloaTerm__fake.sh"))
     }
 
     // MARK: Tool layer
