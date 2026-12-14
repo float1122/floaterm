@@ -1119,8 +1119,9 @@ enum FloatPromptAnswer {
         response == .alertSecondButtonReturn
     }
 
-    private static func confirmLinkAnswerInApp(paneID: String, choice: Int, label: String, done: @escaping (Bool) -> Void) {
-        guard !FloatTerm.isUnitTestHost else { return done(false) }
+    static func confirmLinkAnswerInApp(paneID: String, choice: Int, label: String,
+                                      modal: FloatSafeAlert.Modal? = nil, done: @escaping (Bool) -> Void) {
+        guard modal != nil || !FloatTerm.isUnitTestHost else { return done(false) }
         let alert = NSAlert()
         alert.messageText = "외부 연결로 답이 왔어요. 이 옵션을 누를까요? / Press the option answered over the external connection?"
         alert.informativeText = "\(choice). \(FloatRedact.redact(label))\n\n"
@@ -1132,12 +1133,11 @@ enum FloatPromptAnswer {
         let gated: (Bool) -> Void = { yes in
             FloatOwnerPresenceGate.confirm(yes, reason: "외부 연결로 온 답을 누르려면 본인 확인이 필요해", done: done)
         }
-        if let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
+        if modal == nil, let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
             alert.beginSheetModal(for: window) { gated(isLinkConfirmed($0)) }
             FloatSafeAlert.arm(alert)
         } else {
-            FloatSafeAlert.arm(alert)
-            gated(isLinkConfirmed(alert.runModal()))
+            (modal ?? .init()).runLater(alert) { gated(isLinkConfirmed($0)) }
         }
     }
 }

@@ -79,10 +79,10 @@ enum FloatAssistantTools {
     }
 
     /// The safe in-app confirmation for an external yes: Deny is the default (Return), Allow has no
-    /// key and waits a moment. No window or the unit-test host: denied.
-    private static func confirmLinkAnswerInApp(paneID: String, kind: FloatAssistant.Kind, summary: String,
-                                               done: @escaping (Bool) -> Void) {
-        guard !FloatTerm.isUnitTestHost else { return done(false) }
+    /// key and waits a moment. The unit-test host denies by default.
+    static func confirmLinkAnswerInApp(paneID: String, kind: FloatAssistant.Kind, summary: String,
+                                      modal: FloatSafeAlert.Modal? = nil, done: @escaping (Bool) -> Void) {
+        guard modal != nil || !FloatTerm.isUnitTestHost else { return done(false) }
         let alert = NSAlert()
         alert.messageText = "외부 연결로 허락이 왔어요. 여기서 한 번 더 확인해 주세요 / Confirm the external yes here"
         alert.informativeText = "\(kind.korean)(\(kind.rawValue))\n\(summary)\n\n"
@@ -96,12 +96,11 @@ enum FloatAssistantTools {
         let gated: (Bool) -> Void = { allowed in
             FloatOwnerPresenceGate.confirm(allowed, reason: "외부 연결로 온 허락을 쓰려면 본인 확인이 필요해", done: done)
         }
-        if let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
+        if modal == nil, let window = FloatControllerTools.surface(paneID)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow {
             alert.beginSheetModal(for: window) { gated(yes($0)) }
             FloatSafeAlert.arm(alert)
         } else {
-            FloatSafeAlert.arm(alert)
-            gated(yes(alert.runModal()))
+            (modal ?? .init()).runLater(alert) { gated(yes($0)) }
         }
     }
 

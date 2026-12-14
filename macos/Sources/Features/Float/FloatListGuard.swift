@@ -52,9 +52,11 @@ final class FloatListGuard {
     private var asking = false
     private var pinRevision = 0
     private var lastDeclineAt: Date?
+    private var lastUnverifiedAt: Date?
     /// After a "no", new content is not asked about for this long (it stays unused meanwhile), so a
     /// program rewriting the file cannot keep raising alerts.
     static let cooldownAfterDecline: TimeInterval = 10 * 60
+    static let cooldownAfterUnverified: TimeInterval = 120
 
     init(name: String, store: FloatListPinStore, readFile: @escaping () -> String?,
          entries: @escaping (String) -> [String], confirm: @escaping Confirm,
@@ -117,8 +119,10 @@ final class FloatListGuard {
             lock.unlock()
             return content
         case .ask(let fallback, let added, let hash):
-            let cooling = lastDeclineAt.map { now().timeIntervalSince($0) < Self.cooldownAfterDecline } ?? false
-            let first = !asking && !cooling
+            let time = now()
+            let declineCooling = lastDeclineAt.map { time.timeIntervalSince($0) < Self.cooldownAfterDecline } ?? false
+            let unverifiedCooling = lastUnverifiedAt.map { time.timeIntervalSince($0) < Self.cooldownAfterUnverified } ?? false
+            let first = !asking && !declineCooling && !unverifiedCooling
             if first { asking = true }
             let revision = pinRevision
             lock.unlock()
@@ -162,7 +166,10 @@ final class FloatListGuard {
 
     /// Call with `lock` held.
     private func record(_ answer: Confirmation, text: String, hash: String) {
-        guard answer != .unverified else { return }
+        if answer == .unverified {
+            lastUnverifiedAt = now()
+            return
+        }
         if answer == .declined { lastDeclineAt = now() }
         var next = state ?? FloatListPinState()
         if answer == .approved {
@@ -232,7 +239,8 @@ extension FloatListGuard {
     }
 
     /// The alert's answer as the owner's: a pane's child can press 「허용」 through Accessibility, so a yes counts
-    /// only after Touch ID or the Mac password (FloatOwnerPresenceGate). An unverified yes can be asked again.
+    /// only after Touch ID or the Mac password (FloatOwnerPresenceGate). An unverified yes can be asked again
+    /// after the cooldown.
     static func ownerAnswer(_ yes: Bool, name: String, presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
                             _ answer: @escaping (Confirmation) -> Void) {
         guard yes else { return answer(.declined) }

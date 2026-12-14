@@ -6,6 +6,7 @@ import SwiftUI
 /// confirmation here, and can ask the owner before every call.
 struct FloatAPIAppsSettingsView: View {
     @State private var apps: [FloatAPIApp] = []
+    @State private var pendingRevocations: [String] = []
     @State private var name = ""
     @State private var chosen: Set<String> = []
     @State private var askEveryCall: Set<String> = []
@@ -68,7 +69,7 @@ struct FloatAPIAppsSettingsView: View {
             assistantSection
 
             Section("연결된 앱") {
-                if apps.isEmpty {
+                if apps.isEmpty && pendingRevocations.isEmpty {
                     Text("아직 없어").foregroundStyle(.secondary)
                 }
                 ForEach(apps) { app in
@@ -91,6 +92,13 @@ struct FloatAPIAppsSettingsView: View {
                         }
                         Button("새 토큰") { rotate(app) }
                         Button("끊기", role: .destructive) { revoking = app }
+                    }
+                }
+                ForEach(pendingRevocations, id: \.self) { id in
+                    LabeledContent {
+                        Button("끊기 대기 · 다시 시도 / Revoke pending · Retry") { revoke(id: id) }
+                    } label: {
+                        Text(id).font(.body.monospaced())
                     }
                 }
             }
@@ -205,6 +213,7 @@ struct FloatAPIAppsSettingsView: View {
     private func reload() {
         FloatAPIIssueTool.removeExpired(store.apps)
         apps = store.apps.sorted { $0.createdAt < $1.createdAt }
+        pendingRevocations = store.pendingRevocationIDs
         refreshExternalStatus()
     }
 
@@ -398,11 +407,15 @@ struct FloatAPIAppsSettingsView: View {
     private func revoke(_ app: FloatAPIApp) {
         // The token file goes with the app (review L-1), even when the store keeps nothing else.
         FloatAPIIssueTool.removeIssued(id: app.id)
-        message = store.revoke(id: app.id) ? "\(app.name) 끊었어" : "끊지 못했어"
+        revoke(id: app.id, name: app.name)
         if shownToken?.name == app.name {
             shownToken = nil
             assistantPaste = nil
         }
+    }
+
+    private func revoke(id: String, name: String? = nil) {
+        message = store.revoke(id: id) ? "\(name ?? id) 끊었어" : "끊지 못했어"
         reload()
         FloatAPIServer.shared.refresh()
     }

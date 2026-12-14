@@ -154,7 +154,7 @@ final class FloatOwnerBot: ObservableObject {
     typealias Event = (_ type: String, _ fields: [String: Any]) -> Void
 
     static let shared = FloatOwnerBot(secrets: FloatKeychainOwnerBotSecrets(), transport: FloatURLSessionBotTransport(),
-                                      confirmOwner: FloatOwnerBot.confirmInApp, link: .shared)
+                                      confirmOwner: { FloatOwnerBot.confirmInApp($0, $1) }, link: .shared)
 
     private static let logger = Logger(subsystem: "do.float.term", category: "owner-bot")
     static let maxBackoff: TimeInterval = 60
@@ -583,7 +583,8 @@ final class FloatOwnerBot: ObservableObject {
 
     /// The in-app question that binds the owner: the sender's name and id, yes or no. It does not
     /// take focus from other apps, and its buttons wait a moment before they can be pressed.
-    static func confirmInApp(_ user: FloatTelegram.User, _ answer: @escaping (Bool) -> Void) {
+    static func confirmInApp(_ user: FloatTelegram.User, modal: FloatSafeAlert.Modal? = nil,
+                             _ answer: @escaping (Bool) -> Void) {
         let alert = NSAlert()
         alert.messageText = "이 계정이 맞아요? / Is this you?"
         let name = [user.firstName, user.lastName].compactMap { $0 }.joined(separator: " ")
@@ -597,12 +598,11 @@ final class FloatOwnerBot: ObservableObject {
         let gated: (Bool) -> Void = { yes in
             FloatOwnerPresenceGate.confirm(yes, reason: "오너 텔레그램 계정을 연결하려면 본인 확인이 필요해", done: answer)
         }
-        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+        if modal == nil, let window = NSApp.keyWindow ?? NSApp.mainWindow {
             alert.beginSheetModal(for: window) { gated(isConfirmed($0)) }
             FloatSafeAlert.arm(alert)
         } else {
-            FloatSafeAlert.arm(alert)
-            gated(isConfirmed(alert.runModal()))
+            (modal ?? .init()).runLater(alert) { gated(isConfirmed($0)) }
         }
     }
 }

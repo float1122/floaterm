@@ -533,15 +533,19 @@ enum FloatControllerOwnerAsk {
     }
 
     /// Injectable for tests; the app uses `liveAsk`. Main thread.
-    static var ask: (Request, @escaping (Bool) -> Void) -> Void = liveAsk
+    static var ask: (Request, @escaping (Bool) -> Void) -> Void = { liveAsk($0, done: $1) }
 
     static let buttons = [
         FloatSafeAlert.Button(title: "거절 / Deny", keyEquivalent: "\u{1b}"),
         FloatSafeAlert.Button(title: "허용 / Allow", keyEquivalent: ""),
     ]
 
-    static func liveAsk(_ request: Request, done: @escaping (Bool) -> Void) {
-        guard !FloatTerm.isUnitTestHost else { return done(false) }
+    // Controller asks without a parent window keep their turn through the presence check and completion.
+    private static var modalRequests: [() -> Void] = []
+    private static var showingModal = false
+
+    static func liveAsk(_ request: Request, modal: FloatSafeAlert.Modal? = nil, done: @escaping (Bool) -> Void) {
+        guard modal != nil || !FloatTerm.isUnitTestHost else { return done(false) }
         let alert = NSAlert()
         alert.alertStyle = .warning
         let (title, body, pane) = texts(request)
@@ -550,14 +554,33 @@ enum FloatControllerOwnerAsk {
         let canAllow = offersAllow(request)
         FloatSafeAlert.add(canAllow ? buttons : [FloatSafeAlert.Button(title: "확인 / OK", keyEquivalent: "\u{1b}")],
                            to: alert)
-        let finish: (NSApplication.ModalResponse) -> Void = { answer(request, response: $0, done: done) }
-        if let window = pane.flatMap({ FloatControllerTools.surface($0)?.window }) ?? NSApp.mainWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window, completionHandler: finish)
+        if modal == nil, let window = sheetWindow(pane: pane) {
+            alert.beginSheetModal(for: window) { answer(request, response: $0, done: done) }
             FloatSafeAlert.arm(alert)
         } else {
-            // Not on the caller's stack: launch and presets_reload call this from inside main-queue blocks.
-            FloatSafeAlert.runModalLater(alert, done: finish)
+            modalRequests.append {
+                (modal ?? .init()).runLater(alert) { response in
+                    answer(request, response: response) { allowed in
+                        done(allowed)
+                        showingModal = false
+                        showNextModal()
+                    }
+                }
+            }
+            showNextModal()
         }
+    }
+
+    private static func sheetWindow(pane: String?) -> NSWindow? {
+        let window = pane.flatMap { FloatControllerTools.surface($0)?.window } ?? NSApp.mainWindow ?? NSApp.keyWindow
+        // The active modal alert can itself become the key window.
+        return window === NSApp.modalWindow ? nil : window
+    }
+
+    private static func showNextModal() {
+        guard !showingModal, !modalRequests.isEmpty else { return }
+        showingModal = true
+        modalRequests.removeFirst()()
     }
 
     /// The sheet's answer as the owner's: only Allow (the second button) on a page that offers it counts as a

@@ -253,6 +253,15 @@ enum FloatOwnerQuestion {
 enum FloatSafeAlert {
     static let armDelay: TimeInterval = 1
 
+    struct Modal {
+        var schedule: (@escaping () -> Void) -> Void = { RunLoop.main.perform(inModes: [.common], block: $0) }
+        var run: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+
+        func runLater(_ alert: NSAlert, done: @escaping (NSApplication.ModalResponse) -> Void) {
+            FloatSafeAlert.runModalLater(alert, schedule: schedule, run: run, done: done)
+        }
+    }
+
     struct Button: Equatable {
         let title: String
         let keyEquivalent: String
@@ -286,8 +295,8 @@ enum FloatSafeAlert {
     /// main-queue block (launch, controller tools); a modal loop there keeps the main queue blocked until the
     /// owner answers, stalling every other main-queue job. `schedule` is injectable for tests.
     static func runModalLater(_ alert: NSAlert,
-                              schedule: (@escaping () -> Void) -> Void = { RunLoop.main.perform(inModes: [.common], block: $0) },
-                              run: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+                              schedule: (@escaping () -> Void) -> Void = Modal().schedule,
+                              run: @escaping (NSAlert) -> NSApplication.ModalResponse = Modal().run,
                               done: @escaping (NSApplication.ModalResponse) -> Void) {
         schedule {
             arm(alert)

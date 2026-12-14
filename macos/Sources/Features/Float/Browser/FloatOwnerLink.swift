@@ -356,7 +356,8 @@ enum FloatOwnerLinkStore {
         case .success(let parsed): savedConfig = parsed
         case .failure(let error): return done(describe(error))
         }
-        FloatOwnerPresenceGate.confirm(true, reason: saveReason(savedConfig), presence: presence) { approved in
+        let reason = saveReason(savedConfig, comparedTo: fileConfig(at: url)?.config)
+        FloatOwnerPresenceGate.confirm(true, reason: reason, presence: presence) { approved in
             guard approved else {
                 return done("본인 확인이 안 돼서 저장하지 않았어 / Not saved: owner check failed or was cancelled")
             }
@@ -370,22 +371,50 @@ enum FloatOwnerLinkStore {
         }
     }
 
-    private static func saveReason(_ config: FloatOwnerLinkConfig) -> String {
-        let sendLabel = "오너 봇 연결 설정 저장 · 보내기 "
+    private static func saveReason(_ config: FloatOwnerLinkConfig, comparedTo saved: FloatOwnerLinkConfig?) -> String {
+        let limit = 200
+        let title = "오너 봇 연결 설정 저장 · "
+        let details = "\(config.mode.rawValue) · 보내기 인수 \(config.sendArgs.count)개 · 바뀐 항목: "
+        let keys = saved.map { config.changedKeys(comparedTo: $0) } ?? []
+        var summary = title + details + (keys.isEmpty ? "없음" : keys.joined(separator: ", "))
+        if summary.count > limit {
+            // The full keys can exceed the limit on their own. Share dotted prefixes to retain every name.
+            let compact = details + compactChangedKeys(keys)
+            summary = title.count + compact.count <= limit ? title + compact : compact
+        }
+
+        let sendLabel = " · 보내기 "
         let inboxLabel = " · 받은 답 "
-        let pathLimit = (200 - sendLabel.count - inboxLabel.count) / 2
-        return sendLabel + displayedPath(config.send, limit: pathLimit)
-            + inboxLabel + displayedPath(config.inbox, limit: pathLimit)
+        let pathBudget = limit - summary.count - sendLabel.count - inboxLabel.count
+        guard pathBudget >= 4 else { return String(summary.prefix(limit)) }
+        let send = displayedPath(config.send)
+        let inbox = shortenedPath(displayedPath(config.inbox), limit: pathBudget - min(pathBudget / 2, send.count))
+        return summary + sendLabel + shortenedPath(send, limit: pathBudget - inbox.count) + inboxLabel + inbox
     }
 
-    private static func displayedPath(_ path: String, limit: Int) -> String {
+    private static func compactChangedKeys(_ keys: [String]) -> String {
+        let fieldPrefix = "field."
+        let webAppPrefix = "web_app_data."
+        var topLevel = keys.filter { !$0.hasPrefix(fieldPrefix) }
+        let fields = keys.filter { $0.hasPrefix(fieldPrefix) }.map { String($0.dropFirst(fieldPrefix.count)) }
+        var fieldNames = fields.filter { !$0.hasPrefix(webAppPrefix) }
+        let webAppFields = fields.filter { $0.hasPrefix(webAppPrefix) }.map { $0.dropFirst(webAppPrefix.count) }
+        if !webAppFields.isEmpty { fieldNames.append(webAppPrefix + "{\(webAppFields.joined(separator: ","))}") }
+        if !fieldNames.isEmpty { topLevel.append(fieldPrefix + "{\(fieldNames.joined(separator: ","))}") }
+        return topLevel.joined(separator: ",")
+    }
+
+    private static func displayedPath(_ path: String) -> String {
         guard !path.isEmpty else { return "없음" }
         let home = NSHomeDirectory()
         let abbreviated = path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
-        let line = abbreviated.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
-        guard line.count > limit else { return line }
+        return abbreviated.components(separatedBy: .controlCharacters.union(.newlines)).joined(separator: " ")
+    }
+
+    private static func shortenedPath(_ path: String, limit: Int) -> String {
+        guard path.count > limit else { return path }
         let prefixLength = (limit - 1) / 2
-        return "\(line.prefix(prefixLength))…\(line.suffix(limit - 1 - prefixLength))"
+        return "\(path.prefix(prefixLength))…\(path.suffix(limit - 1 - prefixLength))"
     }
 
     static func write(_ text: String, to url: URL) throws {

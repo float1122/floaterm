@@ -116,9 +116,10 @@ final class FloatAPIAppStore {
     private var generation: FloatAPIAppsGeneration.Read?
     private var cache: [FloatAPIApp]?
     // Recover the last trusted list if the Keychain confirms either side of an interrupted save.
-    private var pendingSave: (previous: FloatAPIAppsGeneration.Read, attempted: UInt64, apps: [FloatAPIApp])?
-    // Revocations without a confirmed new generation stay denied until an owner save seals them.
-    private var pendingRevocations = Set<String>()
+    private var pendingSave: (previous: FloatAPIAppsGeneration.Read, attempted: UInt64, apps: [FloatAPIApp], revoking: String?)?
+    private let revocationJournal: FloatAPIAppsRevocationJournal
+    // A nil set means the journal could not be read. No apps are trusted until it can be read.
+    private var pendingRevocations: Set<String>?
     private var observers: [() -> Void] = []
     private var reportedDrop = false
     private static let logger = Logger(subsystem: "do.float.term", category: "api")
@@ -134,6 +135,9 @@ final class FloatAPIAppStore {
         self.random = random
         self.macKeySource = macKey
         self.generationStore = generation
+        let journal = FloatAPIAppsRevocationJournal(folder: file.deletingLastPathComponent())
+        self.revocationJournal = journal
+        self.pendingRevocations = journal.read()
     }
 
     static func secureRandom(_ count: Int) -> Data {
@@ -154,6 +158,12 @@ final class FloatAPIAppStore {
         lock.lock()
         defer { lock.unlock() }
         return loadLocked() ?? []
+    }
+
+    var pendingRevocationIDs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingRevocations?.sorted() ?? []
     }
 
     func app(id: String) -> FloatAPIApp? { apps.first { $0.id == id } }
@@ -199,7 +209,7 @@ final class FloatAPIAppStore {
         guard var list = loadLocked() else { return .failure(.saveFailed) }
         guard list.count < Self.maxApps else { return .failure(.tooMany) }
         var id = Self.hex(random(4))
-        while pendingRevocations.contains(id) || list.contains(where: { $0.id == id }) { id = Self.hex(random(4)) }
+        while pendingRevocations?.contains(id) == true || list.contains(where: { $0.id == id }) { id = Self.hex(random(4)) }
         let secret = Self.makeSecret(random(32))
         let app = FloatAPIApp(id: id, name: name, scopes: wanted,
                               // Forced-ask scopes always ask (FloatAPIRegistry.forcedAsk); shown so in Settings.
@@ -219,13 +229,25 @@ final class FloatAPIAppStore {
     func revoke(id: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard var list = loadLocked(), pendingRevocations.contains(id) || list.contains(where: { $0.id == id }) else {
+        let wasPending = pendingRevocations?.contains(id) == true
+        guard var list = loadLocked(), var pending = pendingRevocations else { return false }
+        if wasPending, !pending.contains(id) { return true } // Recovery saved this revoke while loading.
+        guard pending.contains(id) || list.contains(where: { $0.id == id }) else {
             return false
         }
+        pending.insert(id)
+        pendingRevocations = pending
+        // Record intent before the counter write, whose failure can leave either generation in place.
+        if !revocationJournal.write(pending) {
+            Self.logger.error("The pending API app revocation could not be recorded")
+        }
         list.removeAll { $0.id == id }
-        guard saveLocked(list, revoking: id) else { return false }
-        notify()
-        return true
+        defer { notify() }
+        guard saveLocked(list, revoking: id) else {
+            cache?.removeAll { $0.id == id }
+            return false
+        }
+        return clearPendingRevokeLocked(id)
     }
 
     /// A new token for the app; the old one keeps working for `rotationGrace`.
@@ -274,7 +296,7 @@ final class FloatAPIAppStore {
         let at = now()
         lock.lock()
         defer { lock.unlock() }
-        guard var list = loadLocked(), pendingRevocations.isEmpty,
+        guard var list = loadLocked(), pendingRevocations?.isEmpty == true,
               let index = list.firstIndex(where: { $0.id == id }) else { return }
         if let last = list[index].lastUsedAt, at.timeIntervalSince(last) < Self.touchEvery { return }
         list[index].lastUsedAt = at
@@ -391,6 +413,8 @@ final class FloatAPIAppStore {
     }
 
     private func loadLocked() -> [FloatAPIApp]? {
+        if pendingRevocations == nil { pendingRevocations = revocationJournal.read() }
+        guard let pendingRevocations else { return nil }
         if let cache { return cache }
         if generation == .failed, generationLocked() == .failed { return nil }
         if let pending = pendingSave {
@@ -402,12 +426,13 @@ final class FloatAPIAppStore {
             cache = apps
             // The counter took the attempted value, so the file is behind it: write the trusted list (revocations
             // applied, nothing new) at that value. Until it is written, a restart trusts nothing (fail closed).
-            if generation == .value(pending.attempted), saveLocked(apps, bumpGeneration: false) {
-                pendingRevocations.removeAll()
+            if generation == .value(pending.attempted), saveLocked(apps, bumpGeneration: false),
+               let id = pending.revoking, clearPendingRevokeLocked(id) {
+                notify()
             }
             return cache
         }
-        var list: [FloatAPIApp] = []
+        var verified: [FloatAPIApp]?
         if let data = try? Data(contentsOf: file) {
             // Owner-only, whatever happened to the file in between.
             chmod(file.path, 0o600)
@@ -417,17 +442,32 @@ final class FloatAPIAppStore {
                 let key = keyLocked()
                 let read = generationLocked()
                 guard read != .failed else { return nil }
-                list = Self.trusted(body, key: key, generation: read)
-                if list.count != body.apps.count, !reportedDrop {
+                verified = Self.verifiedApps(body, key: key, generation: read)
+                let count = verified?.count ?? 0
+                if count != body.apps.count, !reportedDrop {
                     reportedDrop = true
                     // Counts only: never names, ids or hashes.
-                    Self.logger.error("api-apps.json: \(body.apps.count - list.count, privacy: .public) entries failed the integrity check and were ignored")
+                    Self.logger.error("api-apps.json: \(body.apps.count - count, privacy: .public) entries failed the integrity check and were ignored")
                 }
             }
         }
-        list.removeAll { pendingRevocations.contains($0.id) }
-        cache = list
-        return list
+        // After a restart, the counter may be ahead of the file. A retry must never seal an untrusted
+        // list as empty and overwrite the connected apps.
+        guard let list = verified ?? (pendingRevocations.isEmpty ? [] : nil) else { return nil }
+        let active = list.filter { !pendingRevocations.contains($0.id) }
+        cache = active
+        return active
+    }
+
+    private func clearPendingRevokeLocked(_ id: String) -> Bool {
+        guard var pending = pendingRevocations else { return false }
+        pending.remove(id)
+        guard revocationJournal.write(pending) else {
+            Self.logger.error("The saved API app revocation could not be cleared from the journal")
+            return false
+        }
+        pendingRevocations = pending
+        return true
     }
 
     /// Pure: the apps a file body may be trusted with. No key or an unreadable generation: none. Version 2:
@@ -435,15 +475,19 @@ final class FloatAPIAppStore {
     /// to restore a revoked app or an old secret has a lower one). Version 1: only while no generation was ever
     /// stored next to the key, entries whose own MAC matches.
     static func trusted(_ body: FileBody, key: SymmetricKey?, generation: FloatAPIAppsGeneration.Read) -> [FloatAPIApp] {
-        guard let key else { return [] }
+        verifiedApps(body, key: key, generation: generation) ?? []
+    }
+
+    private static func verifiedApps(_ body: FileBody, key: SymmetricKey?, generation: FloatAPIAppsGeneration.Read) -> [FloatAPIApp]? {
+        guard let key else { return nil }
         let apps = body.apps.filter { isHex8($0.id) }
         switch generation {
         case .failed:
-            return []
+            return nil
         case .missing:
-            return body.version == 1 ? apps.filter { verify($0, key: key) } : []
+            return body.version == 1 ? apps.filter { verify($0, key: key) } : nil
         case .value(let stored):
-            guard body.version >= 2, body.generation == stored, verify(body, key: key) else { return [] }
+            guard body.version >= 2, body.generation == stored, verify(body, key: key) else { return nil }
             return apps
         }
     }
@@ -481,20 +525,18 @@ final class FloatAPIAppStore {
         if bumpGeneration {
             guard generationStore.write(next) else {
                 // The write may have landed. Either result retains the last trusted apps.
-                if let cache { pendingSave = (previous, next, cache) }
-                if let revoking { pendingRevocations.insert(revoking) }
+                if let cache { pendingSave = (previous, next, cache, revoking) }
                 generation = .failed
                 cache = nil
                 return false
             }
             generation = .value(next)
-            pendingRevocations.removeAll()
         }
         guard (try? FloatPeerFiles.writePrivate(data, to: file)) != nil else {
             // Keep the previously trusted apps after a failed create or rotation. Revocations keep the reduced list.
             if bumpGeneration, let retained = revoking == nil ? cache : list {
                 cache = retained
-                pendingSave = (.value(next), next, retained)
+                pendingSave = (.value(next), next, retained, revoking)
             }
             return false
         }
@@ -553,6 +595,70 @@ final class FloatAPIAppStore {
     private func notify() {
         let blocks = observers
         DispatchQueue.main.async { blocks.forEach { $0() } }
+    }
+}
+
+/// Write-ahead ids only. Directory-relative operations keep reads and writes on the opened directory.
+private struct FloatAPIAppsRevocationJournal {
+    private static let name = "api-apps-pending-revocations.json"
+    private static let maxBytes = 64 * 1024
+    let folder: URL
+
+    private func openFolder() -> Int32 {
+        let path = folder.path
+        // Darwin exposes the system temporary directories through these aliases.
+        let absolute = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+        return open(absolute, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    }
+
+    private func hasNoExtendedACL(_ fd: Int32) -> Bool {
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+            return errno == ENOENT || errno == ENOTSUP
+        }
+        acl_free(UnsafeMutableRawPointer(acl))
+        return false
+    }
+
+    func read() -> Set<String>? {
+        let directory = openFolder()
+        guard directory >= 0 else { return errno == ENOENT ? [] : nil }
+        defer { close(directory) }
+        let fd = openat(directory, Self.name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return errno == ENOENT ? [] : nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              hasNoExtendedACL(directory),
+              fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0, info.st_nlink == 1, hasNoExtendedACL(fd),
+              info.st_size <= Self.maxBytes,
+              let data = try? handle.read(upToCount: Self.maxBytes + 1), data.count <= Self.maxBytes,
+              let ids = try? JSONDecoder().decode([String].self, from: data),
+              ids.allSatisfy(FloatAPIAppStore.isHex8) else { return nil }
+        return Set(ids)
+    }
+
+    func write(_ ids: Set<String>) -> Bool {
+        guard let data = try? JSONEncoder().encode(ids.sorted()), data.count <= Self.maxBytes else { return false }
+        let directory = openFolder()
+        guard directory >= 0 else { return false }
+        defer { close(directory) }
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o700 == 0o700,
+              hasNoExtendedACL(directory),
+              fchmod(directory, 0o700) == 0 else { return false }
+        let temp = ".\(Self.name).\(UUID().uuidString)"
+        let fd = openat(directory, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        // renameat replaces the name itself if it is a link.
+        guard fchmod(fd, 0o600) == 0, hasNoExtendedACL(fd), (try? handle.write(contentsOf: data)) != nil, fsync(fd) == 0,
+              renameat(directory, temp, directory, Self.name) == 0 else {
+            unlinkat(directory, temp, 0)
+            return false
+        }
+        return true
     }
 }
 

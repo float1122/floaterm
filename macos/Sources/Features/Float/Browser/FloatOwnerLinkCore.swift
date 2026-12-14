@@ -116,6 +116,21 @@ struct FloatOwnerLinkConfig: Equatable {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    func changedKeys(comparedTo saved: Self) -> [String] {
+        var keys: [String] = []
+        if mode != saved.mode { keys.append("mode") }
+        if send != saved.send { keys.append("send") }
+        if inbox != saved.inbox { keys.append("inbox") }
+        if ownerChatID != saved.ownerChatID { keys.append("owner_chat_id") }
+        keys += Self.arrayKeys.compactMap { key, path in
+            self[keyPath: path] == saved[keyPath: path] ? nil : key
+        }
+        keys += Self.fieldKeys.compactMap { key, path in
+            fields[keyPath: path] == saved.fields[keyPath: path] ? nil : key
+        }
+        return keys.sorted()
+    }
+
     /// Arguments for a question: the send args, the button args (when a button is given) with
     /// `{label}` and `{url}` filled in, then the JSON args. Each stays one argument (no shell).
     func sendArguments(button: (label: String, url: String)?) -> [String] {
