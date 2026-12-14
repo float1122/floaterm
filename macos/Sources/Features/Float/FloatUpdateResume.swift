@@ -520,14 +520,15 @@ enum FloatControllerOwnerAsk {
         case redesignate(pane: String, session: String?)
         case storeSession(pane: String, session: String)
         case adopt(pane: String?, session: String?)
-        /// presets.json entries whose MAC did not verify, one line each (FloatPresetStore.adoptionSheet);
-        /// `more` > 0: entries left out, and the sheet offers no Allow.
-        case adoptPresets(lines: [String], more: Int)
+        /// One page of presets.json entries whose MAC did not verify, one line each (FloatPresetStore.adoptionSheet).
+        /// `refused`: presets never put on a page (hidden characters or a too-long value), only counted.
+        case adoptPresets(lines: [String], refused: Int)
     }
 
-    /// Pure: whether the sheet for `request` offers Allow (an overflowing preset list does not).
+    /// Pure: whether the sheet for `request` offers Allow. A preset page does when it lists any preset
+    /// (Allow signs exactly those lines); a page with only refused presets is OK-only.
     static func offersAllow(_ request: Request) -> Bool {
-        if case .adoptPresets(_, let more) = request { return more == 0 }
+        if case .adoptPresets(let lines, _) = request { return !lines.isEmpty }
         return true
     }
 
@@ -585,18 +586,23 @@ enum FloatControllerOwnerAsk {
             return ("저장된 컨트롤러 지정을 이어받을까? / Keep the stored controller designation?",
                     "패널 \(short(pane)) · 세션 \(short(session))\n\n서명(스탬프) 없이 저장된 지정이야. 다른 프로그램이 썼을 수 있어. / "
                     + "This designation has no stamp and may have been written by another program.", nil)
-        case .adoptPresets(let lines, let more):
-            let overflow = more > 0
-                ? "\n\n\(more)개 더 / \(more) more — 한 번에 다 보여줄 수 없어서 여기서는 허용할 수 없어. 프리셋 관리에서 하나씩 열어 "
-                    + "명령을 확인하고 고치면(편집하면) 그 값이 서명돼. / Too many or unreadable to show in full here, so this sheet "
-                    + "cannot allow them. Open each one in the preset manager; editing it there signs the edited value."
+        case .adoptPresets(let lines, let refused):
+            let refusedLine = refused > 0
+                ? "숨은 문자·너무 긴 값이 든 프리셋 \(refused)개 — 이 창에서는 허용 안 됨 / "
+                    + "\(refused) preset(s) with hidden characters or too-long values — cannot be allowed here"
                 : ""
-            return (more > 0 ? "서명 없는 프리셋이 있어 / Some presets are unsigned"
-                             : "서명 없는 프리셋을 저장된 그대로 쓸까? / Run these unsigned presets as saved?",
-                    lines.map { "• " + $0 }.joined(separator: "\n") + overflow
-                    + "\n\npresets.json은 다른 프로그램도 쓸 수 있어. 거절하면 이 프리셋들은 `claude --resume <세션>` 모양으로만 열려. "
-                    + "모르는 명령이면 거절해. / presets.json can be written by other programs. Denied presets open only as "
-                    + "`claude --resume <session>`. Deny if you do not recognize a command.", nil)
+            guard !lines.isEmpty else {
+                return ("서명 없는 프리셋이 있어 / Some presets are unsigned",
+                        refusedLine + "\n\n이 프리셋들은 `claude --resume <세션>` 모양으로만 열려. / "
+                        + "These presets open only as `claude --resume <session>`.", nil)
+            }
+            return ("서명 없는 프리셋을 저장된 그대로 쓸까? / Run these unsigned presets as saved?",
+                    lines.map { "• " + $0 }.joined(separator: "\n") + (refusedLine.isEmpty ? "" : "\n\n" + refusedLine)
+                    + "\n\npresets.json은 다른 프로그램도 쓸 수 있어. 허용하면 위에 보이는 프리셋만 서명되고, 남은 게 있으면 이어서 물어봐. "
+                    + "거절하면 이번 실행에서는 더 묻지 않고 `claude --resume <세션>` 모양으로만 열려. 모르는 명령이면 거절해. / "
+                    + "presets.json can be written by other programs. Allow signs only the presets listed above and asks about "
+                    + "the rest next. Deny stops asking for this launch; they open only as `claude --resume <session>`. "
+                    + "Deny if you do not recognize a command.", nil)
         }
     }
 }

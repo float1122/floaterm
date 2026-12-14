@@ -779,7 +779,7 @@ enum FloatTerm {
         // Unsigned presets.json entries: one owner question per launch (FloatPresetIntegrity).
         DispatchQueue.main.async {
             FloatPresetStore.shared.askAdoptionIfNeeded()
-            FloatPresetStore.shared.notifyKeyMissingIfNeeded()
+            FloatPresetStore.shared.notifyKeyMissingWhenAWindowExists()
         }
         FloatCloudMenu.shared.install()
         FloatUpgradeMenu.shared.install()

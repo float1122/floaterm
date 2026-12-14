@@ -415,7 +415,7 @@ enum FloatPaneOpenTools {
             let count = try FloatPresetStore.shared.reload()
             // Asks only if this launch has not asked yet.
             FloatPresetStore.shared.askAdoptionIfNeeded()
-            FloatPresetStore.shared.notifyKeyMissingIfNeeded()
+            FloatPresetStore.shared.notifyKeyMissingWhenAWindowExists()
             FloatEvents.record("controller_presets_reload", paneID: callerPaneID, fields: ["count": count])
             return FloatControllerTools.json(["status": "reloaded", "count": count])
         } catch {

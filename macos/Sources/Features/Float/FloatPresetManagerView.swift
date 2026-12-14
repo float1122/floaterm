@@ -140,6 +140,12 @@ private struct FloatPresetEditor: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if FloatPresetStore.hasHiddenCharacters(draft) {
+                Label("숨은 문자가 있어서 서명 안 됨 — 기본 모양으로 열려 / Hidden characters: not signed, opens in the basic shape",
+                      systemImage: "exclamationmark.shield")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if !folderExists {
                 Label("폴더가 없어서 홈에서 열려", systemImage: "exclamationmark.triangle")
                     .font(.caption)

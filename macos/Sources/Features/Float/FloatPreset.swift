@@ -204,68 +204,105 @@ final class FloatPresetStore: ObservableObject {
         presets.filter { !isTrusted($0) && ["unsigned", "bad_mac"].contains(reasons[$0] ?? "") }
     }
 
-    /// Asks the owner once (in-app sheet, default Deny, Allow needs Touch ID) whether the unverified presets
-    /// may run as saved. Allow trusts and signs exactly the values shown; a value changed meanwhile stays
-    /// unverified. Deny or a closed sheet keeps the safe shape until the next launch asks again. Main thread.
-    func askAdoptionIfNeeded(ask: (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void
+    /// Asks the owner (in-app sheet, default Deny, Allow needs Touch ID) whether the unverified presets may run
+    /// as saved, one page at a time. Allow trusts and signs exactly the page shown (a value changed meanwhile
+    /// stays unverified) and asks the next page right away. Deny or a closed sheet stops asking for this launch;
+    /// the next launch asks again. Presets with hidden characters or a too-long value are never on a page. Main thread.
+    func askAdoptionIfNeeded(ask: @escaping (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void
                              = FloatControllerOwnerAsk.ask) {
         guard let unverified = Self.adoptionRequest(unverified: unverifiedPresets(), hasKey: key() != nil,
                                                     alreadyAsked: adoptionAsked) else { return }
         adoptionAsked = true
-        let sheet = Self.adoptionSheet(unverified)
-        ask(.adoptPresets(lines: sheet.lines, more: sheet.more)) { [weak self] yes in
+        askPage(Self.adoptionSheet(unverified), ask: ask)
+    }
+
+    private func askPage(_ sheet: AdoptionSheet,
+                         ask: @escaping (FloatControllerOwnerAsk.Request, @escaping (Bool) -> Void) -> Void) {
+        ask(.adoptPresets(lines: sheet.lines, refused: sheet.refused)) { [weak self] yes in
             if !FloatTerm.isUnitTestHost {
                 FloatEvents.record("preset_adopt", paneID: "", fields: [
                     "granted": yes && sheet.canAllow, "count": sheet.shown.count, "more": sheet.more,
+                    "refused": sheet.refused,
                 ])
             }
-            // An overflowing sheet offers no Allow; a yes from it still signs nothing.
+            // A sheet with nothing on its page offers no Allow; a yes from it still signs nothing.
             guard yes, sheet.canAllow, let self else { return }
-            self.adopt(exactly: sheet.shown)
+            guard self.adopt(exactly: sheet.shown) > 0 else { return }
+            // The next page: what is still unverified (hidden-character ones stay off every page).
+            let next = Self.adoptionSheet(self.unverifiedPresets())
+            if next.canAllow { self.askPage(next, ask: ask) }
         }
     }
 
-    /// Most presets one adoption sheet lists; the rest are adopted one by one in the preset manager.
+    /// Most presets one adoption page lists; the rest come on the next page after an Allow.
     static let adoptionMaxEntries = 10
 
-    /// What the adoption sheet shows. `shown` are exactly the presets Allow would sign, one line each;
-    /// `more` counts the ones left out (over the entry limit, a field over FloatAPIOwnerAsk.shownLimit, hidden
-    /// characters, or the whole text over summaryLimit). Allow is offered only when nothing is left out.
+    /// One adoption page. `shown` are exactly the presets Allow would sign, one line each. `more` counts
+    /// presets left for a later page (entry cap or summaryLimit); `refused` counts presets never put on a page
+    /// (hidden characters or a value over shownLimit in UTF-16 units). Allow is offered when the page lists any.
     struct AdoptionSheet: Equatable {
         var shown: [FloatPreset]
         var lines: [String]
         var more: Int
-        var canAllow: Bool { more == 0 && !shown.isEmpty }
+        var refused: Int
+        var canAllow: Bool { !shown.isEmpty }
     }
 
-    /// Pure: the sheet for `presets`. Every field Allow signs is shown (name, command, folder, login, client),
-    /// whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset with a field the owner
-    /// cannot read as is (FloatAPIOwnerAsk.hides) or longer than shownLimit is never listed.
+    /// Pure: whether any field Allow would sign carries characters the owner cannot read as is.
+    static func hasHiddenCharacters(_ preset: FloatPreset) -> Bool {
+        signedFields(preset).contains(where: FloatAPIOwnerAsk.hides)
+    }
+
+    private static func signedFields(_ preset: FloatPreset) -> [String] {
+        [preset.name, preset.command, preset.folder, preset.profileID ?? "", preset.client?.rawValue ?? ""]
+    }
+
+    /// Pure: the first page for `presets`. Every field Allow signs is shown (name, command, folder, login,
+    /// client), whole and on one line (newline ⏎, tab ⇥ via FloatAPIOwnerAsk.oneLine). A preset with a field
+    /// the owner cannot read as is (FloatAPIOwnerAsk.hides) or longer than shownLimit is never listed.
     static func adoptionSheet(_ presets: [FloatPreset]) -> AdoptionSheet {
         var shown: [FloatPreset] = []
         var lines: [String] = []
         var total = 0
-        for preset in presets where shown.count < adoptionMaxEntries {
-            let fields = [preset.name, preset.command, preset.folder, preset.profileID ?? "", preset.client?.rawValue ?? ""]
-            guard !fields.contains(where: { $0.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0) })
-            else { continue }
+        var refused = 0
+        var full = false
+        for preset in presets {
+            guard !signedFields(preset).contains(where: {
+                $0.utf16.count > FloatAPIOwnerAsk.shownLimit || FloatAPIOwnerAsk.hides($0)
+            }) else {
+                refused += 1
+                continue
+            }
+            if full || shown.count >= adoptionMaxEntries { full = true; continue }
             let line = "이름: \(FloatAPIOwnerAsk.oneLine(preset.name))"
                 + " · 명령: \(preset.command.isEmpty ? "(셸만)" : FloatAPIOwnerAsk.oneLine(preset.command))"
                 + " · 폴더: \(preset.folder.isEmpty ? "(홈)" : FloatAPIOwnerAsk.oneLine(preset.folder))"
                 + " · 계정: \(preset.profileID.map(FloatAPIOwnerAsk.oneLine) ?? "(기본)")"
                 + " · 클라이언트: \(preset.client?.rawValue ?? "(기본)")"
-            guard total + line.utf16.count <= FloatAPIOwnerAsk.summaryLimit else { break }
+            guard total + line.utf16.count <= FloatAPIOwnerAsk.summaryLimit else { full = true; continue }
             total += line.utf16.count
             shown.append(preset)
             lines.append(line)
         }
-        return AdoptionSheet(shown: shown, lines: lines, more: presets.count - shown.count)
+        return AdoptionSheet(shown: shown, lines: lines, more: presets.count - shown.count - refused, refused: refused)
     }
 
     // MARK: No-key notice
 
-    /// Set once the no-key notice was shown in this run.
+    /// Set once the no-key notice was actually shown in this run.
     private(set) var keyMissingNotified = false
+    /// Set once the `preset_key_missing` event was recorded in this run.
+    private(set) var keyMissingRecorded = false
+    /// One-shot wait for the first main window when the notice had no window to show on.
+    private var keyMissingObserver: NSObjectProtocol?
+
+    enum KeyMissingResult: Equatable {
+        /// Nothing to tell (a key, no no-key preset, or already shown).
+        case nothing
+        case shown
+        /// Needed but there was no window to show it on: try again later.
+        case pending
+    }
 
     /// Pure: show the no-key notice when some preset falls to the safe shape only for lack of a key,
     /// at most once per launch.
@@ -273,24 +310,45 @@ final class FloatPresetStore: ObservableObject {
         noKeyCount > 0 && !alreadyNotified
     }
 
-    /// Once per launch: a non-blocking notice (no Allow) and a `preset_key_missing` event when presets open in
-    /// the safe shape because the signing key could not be read. Main thread.
-    func notifyKeyMissingIfNeeded(show: () -> Void = FloatPresetStore.liveKeyMissingNotice) {
+    /// Once per launch: a non-blocking notice (no Allow) when presets open in the safe shape because the signing
+    /// key could not be read, plus one `preset_key_missing` event. `show` returns false when there was no window
+    /// to show on; the flag then stays down so a later call shows it. Main thread.
+    @discardableResult
+    func notifyKeyMissingIfNeeded(show: () -> Bool = FloatPresetStore.liveKeyMissingNotice) -> KeyMissingResult {
         let count = presets.filter { !isTrusted($0) && reasons[$0] == "no_key" }.count
-        guard Self.keyMissingNotice(noKeyCount: count, alreadyNotified: keyMissingNotified) else { return }
-        keyMissingNotified = true
-        if !FloatTerm.isUnitTestHost {
-            FloatEvents.record("preset_key_missing", paneID: "", fields: ["count": count])
+        guard Self.keyMissingNotice(noKeyCount: count, alreadyNotified: keyMissingNotified) else { return .nothing }
+        if !keyMissingRecorded {
+            keyMissingRecorded = true
+            if !FloatTerm.isUnitTestHost {
+                FloatEvents.record("preset_key_missing", paneID: "", fields: ["count": count])
+            }
         }
-        show()
+        guard show() else { return .pending }
+        keyMissingNotified = true
+        return .shown
+    }
+
+    /// App glue: the notice now, or once the first window becomes main (one observer, removed when it fires).
+    func notifyKeyMissingWhenAWindowExists() {
+        guard notifyKeyMissingIfNeeded() == .pending, keyMissingObserver == nil else { return }
+        keyMissingObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if let observer = self.keyMissingObserver { NotificationCenter.default.removeObserver(observer) }
+            self.keyMissingObserver = nil
+            self.notifyKeyMissingWhenAWindowExists()
+        }
     }
 
     static let keyMissingText = "서명 키를 못 읽어서 프리셋이 기본 모양으로 열려 / "
         + "The signing key could not be read, so presets open in the basic shape"
 
-    /// An OK-only sheet on the main window; with no window only the event is left (never a blocking modal).
-    static func liveKeyMissingNotice() {
-        guard !FloatTerm.isUnitTestHost, let window = NSApp.mainWindow ?? NSApp.keyWindow else { return }
+    /// An OK-only sheet on the main window; false (not shown) with no window — never a blocking modal.
+    /// The unit-test host shows nothing and reports it shown, so it never waits for a window.
+    static func liveKeyMissingNotice() -> Bool {
+        guard !FloatTerm.isUnitTestHost else { return true }
+        guard let window = NSApp.mainWindow ?? NSApp.keyWindow else { return false }
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = keyMissingText
@@ -298,16 +356,19 @@ final class FloatPresetStore: ObservableObject {
             + "Floaterm could not read its signing key from the Keychain; presets open only as `claude --resume <session>`."
         alert.addButton(withTitle: "확인 / OK")
         alert.beginSheetModal(for: window) { _ in }
+        return true
     }
 
-    /// Trusts the given values that are still in the list unchanged, and saves (signs) them.
-    private func adopt(exactly values: [FloatPreset]) {
+    /// Trusts the given values that are still in the list unchanged, and saves (signs) them. Returns how many.
+    @discardableResult
+    private func adopt(exactly values: [FloatPreset]) -> Int {
         let current = Set(presets)
-        let still = values.filter { current.contains($0) }
-        guard !still.isEmpty else { return }
+        let still = values.filter { current.contains($0) && !Self.hasHiddenCharacters($0) }
+        guard !still.isEmpty else { return 0 }
         trusted.formUnion(still)
         for value in still { reasons[value] = nil }
         commit(presets)
+        return still.count
     }
 
     /// False when the file could not be saved (the in-memory list still has the preset).
@@ -323,8 +384,13 @@ final class FloatPresetStore: ObservableObject {
     /// so an unverified preset never becomes signed through them.
     func update(_ preset: FloatPreset, trusted explicit: Bool? = nil) {
         let previous = presets.first { $0.id == preset.id }
-        if explicit ?? previous.map(isTrusted) ?? false {
+        // An owner edit is not trusted while any field has characters the editor does not reveal
+        // (bidi, zero-width, controls): the preset stays in the safe shape and unsigned.
+        let ownerEditHidden = explicit == true && Self.hasHiddenCharacters(preset)
+        if !ownerEditHidden, explicit ?? previous.map(isTrusted) ?? false {
             trusted.insert(preset)
+        } else if ownerEditHidden {
+            reasons[preset] = "unsigned"
         } else if let previous {
             reasons[preset] = reasons[previous]
         }

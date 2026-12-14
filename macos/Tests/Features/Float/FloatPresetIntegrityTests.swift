@@ -239,7 +239,7 @@ struct FloatPresetIntegrityTests {
         store.askAdoptionIfNeeded(ask: asker.ask)
 
         let sheet = FloatPresetStore.adoptionSheet([evil()])
-        #expect(asker.requests == [.adoptPresets(lines: sheet.lines, more: 0)])
+        #expect(asker.requests == [.adoptPresets(lines: sheet.lines, refused: 0)])
     }
 
     @Test func sheetLineShowsEverythingAllowSigns() {
@@ -248,6 +248,7 @@ struct FloatPresetIntegrityTests {
         let sheet = FloatPresetStore.adoptionSheet([preset])
         #expect(sheet.shown == [preset])
         #expect(sheet.more == 0)
+        #expect(sheet.refused == 0)
         #expect(sheet.canAllow)
         let line = sheet.lines.first
         for part in ["예시", preset.command, "/tmp/forged", "work", "claude"] {
@@ -268,7 +269,8 @@ struct FloatPresetIntegrityTests {
             preset.command = hidden
             let sheet = FloatPresetStore.adoptionSheet([preset])
             #expect(sheet.shown.isEmpty, "\(hidden.unicodeScalars.map(\.value))")
-            #expect(sheet.more == 1)
+            #expect(sheet.refused == 1)
+            #expect(sheet.more == 0)
             #expect(!sheet.canAllow)
         }
         var name = evil()
@@ -276,11 +278,11 @@ struct FloatPresetIntegrityTests {
         #expect(!FloatPresetStore.adoptionSheet([name]).canAllow)
     }
 
-    @Test func overflowingListOrLineOffersNoAllow() {
+    @Test func tooLongValueIsRefusedButTheCapOnlyPages() {
         var long = evil()
         long.command = "claude " + String(repeating: "a", count: FloatAPIOwnerAsk.shownLimit)
         let longSheet = FloatPresetStore.adoptionSheet([long])
-        #expect(longSheet.more == 1)
+        #expect(longSheet.refused == 1)
         #expect(!longSheet.canAllow)
 
         let many = (0..<(FloatPresetStore.adoptionMaxEntries + 2)).map { index -> FloatPreset in
@@ -292,24 +294,120 @@ struct FloatPresetIntegrityTests {
         let manySheet = FloatPresetStore.adoptionSheet(many)
         #expect(manySheet.shown.count == FloatPresetStore.adoptionMaxEntries)
         #expect(manySheet.more == 2)
-        #expect(!manySheet.canAllow)
+        #expect(manySheet.refused == 0)
+        #expect(manySheet.canAllow)
     }
 
-    @Test func overflowSheetNeverSignsEvenOnYes() throws {
+    /// A plain unsigned preset with a neutral fixture name.
+    private func plain(_ index: Int, command: String? = nil) -> FloatPreset {
+        FloatPreset(name: "p\(index)", command: command ?? "claude --resume \(session)", folder: "/tmp/p\(index)",
+                    profileID: "work")
+    }
+
+    @Test func twentyTwoUnsignedArePagedTenTenTwoAndAllSignedOnYes() throws {
         let url = tempFile()
-        let many = (0..<(FloatPresetStore.adoptionMaxEntries + 1)).map { index -> FloatPreset in
-            var preset = evil()
-            preset.id = UUID()
-            preset.name = "p\(index)"
-            return preset
-        }
-        try writeUnsigned(many, to: url)
+        let all = (0..<22).map { plain($0) }
+        try writeUnsigned(all, to: url)
         let store = makeStore(url, key: key)
         let asker = Asker(answer: true)
+
         store.askAdoptionIfNeeded(ask: asker.ask)
+
+        let pages = asker.requests.map { request -> Int in
+            guard case .adoptPresets(let lines, _) = request else { return -1 }
+            return lines.count
+        }
+        #expect(pages == [10, 10, 2])
+        #expect(asker.requests.allSatisfy(FloatControllerOwnerAsk.offersAllow))
+        #expect(all.allSatisfy { store.isTrusted($0) })
+        let relaunched = makeStore(url, key: key)
+        #expect(all.allSatisfy { relaunched.isTrusted($0) })
+    }
+
+    @Test func denyStopsPagingForThisLaunch() throws {
+        let url = tempFile()
+        let all = (0..<22).map { plain($0) }
+        try writeUnsigned(all, to: url)
+        let store = makeStore(url, key: key)
+        let asker = Asker(answer: false)
+
+        store.askAdoptionIfNeeded(ask: asker.ask)
+        store.askAdoptionIfNeeded(ask: asker.ask)
+
         #expect(asker.requests.count == 1)
+        #expect(all.allSatisfy { !store.isTrusted($0) })
+    }
+
+    @Test func hiddenOneIsLeftOutAndTheReadableRestCanBeAllowed() throws {
+        let url = tempFile()
+        let readable = (0..<3).map { plain($0) }
+        let hidden = plain(9, command: "claude\u{202E} --resume \(session)")
+        try writeUnsigned(readable + [hidden], to: url)
+        let store = makeStore(url, key: key)
+        let asker = Asker(answer: true)
+
+        store.askAdoptionIfNeeded(ask: asker.ask)
+
+        #expect(asker.requests.count == 1)
+        guard case .adoptPresets(let lines, let refused) = asker.requests.first else {
+            Issue.record("expected an adoption sheet")
+            return
+        }
+        #expect(lines.count == 3)
+        #expect(refused == 1)
+        #expect(asker.requests.first.map(FloatControllerOwnerAsk.offersAllow) == true)
+        #expect(readable.allSatisfy { store.isTrusted($0) })
+        #expect(!store.isTrusted(hidden))
+        #expect(!makeStore(url, key: key).isTrusted(hidden))
+    }
+
+    @Test func onlyHiddenPresetsOfferNoAllowAndAYesSignsNothing() throws {
+        let url = tempFile()
+        let hidden = [plain(0, command: "claude\u{202E} x"), plain(1, command: "claude\u{200B}")]
+        try writeUnsigned(hidden, to: url)
+        let store = makeStore(url, key: key)
+        let asker = Asker(answer: true)
+
+        store.askAdoptionIfNeeded(ask: asker.ask)
+
+        #expect(asker.requests == [.adoptPresets(lines: [], refused: 2)])
         #expect(asker.requests.first.map(FloatControllerOwnerAsk.offersAllow) == false)
-        #expect(many.allSatisfy { !store.isTrusted($0) })
+        #expect(hidden.allSatisfy { !store.isTrusted($0) })
+    }
+
+    @Test func combiningMarkFloodCountsInUTF16AndIsRefused() {
+        let flood = plain(0, command: "claude --resume \(session) a" + String(repeating: "\u{0336}", count: FloatAPIOwnerAsk.shownLimit))
+        #expect(flood.command.count <= FloatAPIOwnerAsk.shownLimit)
+        let sheet = FloatPresetStore.adoptionSheet([flood])
+        #expect(sheet.shown.isEmpty)
+        #expect(sheet.refused == 1)
+    }
+
+    // MARK: - Owner edit with hidden characters
+
+    @Test func ownerEditNeverSignsAPresetWithHiddenCharacters() throws {
+        let url = tempFile()
+        let hidden = plain(0, command: "claude\u{202E} --resume \(session)")
+        try writeUnsigned([hidden], to: url)
+        let store = makeStore(url, key: key)
+
+        var renamed = hidden
+        renamed.name = "p0-renamed"
+        store.update(renamed, trusted: true)
+
+        #expect(!store.isTrusted(renamed))
+        #expect(FloatPresetStore.hasHiddenCharacters(renamed))
+        let written = try String(contentsOf: url, encoding: .utf8)
+        #expect(!written.contains("\"mac\""))
+        #expect(!makeStore(url, key: key).isTrusted(renamed))
+        let checked = store.launchable(renamed)
+        #expect(checked.preset != renamed)
+        #expect(!checked.trustFolder)
+
+        var readable = renamed
+        readable.command = "claude --resume \(session)"
+        store.update(readable, trusted: true)
+        #expect(store.isTrusted(readable))
     }
 
     // MARK: - No key notice
@@ -325,13 +423,28 @@ struct FloatPresetIntegrityTests {
         try writeUnsigned([evil()], to: url)
         var notices = 0
         let noKey = makeStore(url, key: nil)
-        noKey.notifyKeyMissingIfNeeded(show: { notices += 1 })
-        noKey.notifyKeyMissingIfNeeded(show: { notices += 1 })
+        noKey.notifyKeyMissingIfNeeded(show: { notices += 1; return true })
+        noKey.notifyKeyMissingIfNeeded(show: { notices += 1; return true })
         #expect(notices == 1)
 
         // With a key, unsigned presets are the adoption sheet's job, not this notice.
-        makeStore(url, key: key).notifyKeyMissingIfNeeded(show: { notices += 1 })
+        makeStore(url, key: key).notifyKeyMissingIfNeeded(show: { notices += 1; return true })
         #expect(notices == 1)
+    }
+
+    @Test func keyMissingNoticeWaitsForAWindowAndRecordsOnce() throws {
+        let url = tempFile()
+        try writeUnsigned([plain(0)], to: url)
+        let store = makeStore(url, key: nil)
+
+        // No window yet: not shown, so the flag stays down and the next call tries again.
+        #expect(store.notifyKeyMissingIfNeeded(show: { false }) == .pending)
+        #expect(!store.keyMissingNotified)
+        #expect(store.keyMissingRecorded)
+
+        #expect(store.notifyKeyMissingIfNeeded(show: { true }) == .shown)
+        #expect(store.keyMissingNotified)
+        #expect(store.notifyKeyMissingIfNeeded(show: { true }) == .nothing)
     }
 
     @Test func allowSignsExactlyTheAskedValues() throws {
