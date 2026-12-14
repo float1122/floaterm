@@ -550,17 +550,22 @@ enum FloatControllerOwnerAsk {
         let canAllow = offersAllow(request)
         FloatSafeAlert.add(canAllow ? buttons : [FloatSafeAlert.Button(title: "확인 / OK", keyEquivalent: "\u{1b}")],
                            to: alert)
-        let gated: (Bool) -> Void = { yes in
-            FloatOwnerPresenceGate.confirm(yes, reason: gateReason(request), done: done)
-        }
-        let allowed: (NSApplication.ModalResponse) -> Bool = { canAllow && $0 == .alertSecondButtonReturn }
+        let finish: (NSApplication.ModalResponse) -> Void = { answer(request, response: $0, done: done) }
         if let window = pane.flatMap({ FloatControllerTools.surface($0)?.window }) ?? NSApp.mainWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { gated(allowed($0)) }
+            alert.beginSheetModal(for: window, completionHandler: finish)
             FloatSafeAlert.arm(alert)
         } else {
-            FloatSafeAlert.arm(alert)
-            gated(allowed(alert.runModal()))
+            // Not on the caller's stack: launch and presets_reload call this from inside main-queue blocks.
+            FloatSafeAlert.runModalLater(alert, done: finish)
         }
+    }
+
+    /// The sheet's answer as the owner's: only Allow (the second button) on a page that offers it counts as a
+    /// yes, and a yes still needs Touch ID or the Mac password. Deny, OK, Escape or a closed alert is a no.
+    static func answer(_ request: Request, response: NSApplication.ModalResponse,
+                       presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared, done: @escaping (Bool) -> Void) {
+        let yes = offersAllow(request) && response == .alertSecondButtonReturn
+        FloatOwnerPresenceGate.confirm(yes, reason: gateReason(request), presence: presence, done: done)
     }
 
     private static func gateReason(_ request: Request) -> String {

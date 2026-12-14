@@ -270,11 +270,28 @@ enum FloatSafeAlert {
         }
     }
 
-    /// Disables the alert's buttons until `armDelay` has passed.
+    /// Disables the alert's buttons until `armDelay` has passed. A run-loop timer in the common modes, not a
+    /// main-queue block: when runModal runs inside a main-queue block, that queue is busy until the alert
+    /// closes, so a queued re-enable never ran and both buttons stayed gray for good.
     static func arm(_ alert: NSAlert) {
-        for button in alert.buttons { button.isEnabled = false }
-        DispatchQueue.main.asyncAfter(deadline: .now() + armDelay) {
-            for button in alert.buttons { button.isEnabled = true }
+        let buttons = alert.buttons
+        for button in buttons { button.isEnabled = false }
+        let timer = Timer(timeInterval: armDelay, repeats: false) { _ in
+            for button in buttons { button.isEnabled = true }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// Runs `alert` modally from a run-loop callout instead of the caller's stack. Callers are often inside a
+    /// main-queue block (launch, controller tools); a modal loop there keeps the main queue blocked until the
+    /// owner answers, stalling every other main-queue job. `schedule` is injectable for tests.
+    static func runModalLater(_ alert: NSAlert,
+                              schedule: (@escaping () -> Void) -> Void = { RunLoop.main.perform(inModes: [.common], block: $0) },
+                              run: @escaping (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+                              done: @escaping (NSApplication.ModalResponse) -> Void) {
+        schedule {
+            arm(alert)
+            done(run(alert))
         }
     }
 }
