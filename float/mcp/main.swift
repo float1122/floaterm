@@ -108,6 +108,20 @@ let tools: [[String: Any]] = [
      "inputSchema": schema([
         "items": ["type": "array", "items": ["type": "object", "properties": ["fp": ["type": "string", "description": "64-character lowercase hexadecimal fingerprint from presets_unsigned"], "id": ["type": "string", "description": "Preset ID from presets_unsigned", "format": "uuid"]], "required": ["id", "fp"]], "maxItems": 50, "minItems": 1],
      ], required: ["items"])],
+    ["name": "approve_script", "description": "[controller only] Approve one reviewed shell script for a single run by this controller (then call run_approved_script yourself; do not hand the command to the 오너). The script must be an absolute, normalised path with no symlink, inside the allowed scripts folder (setting approvedScriptsDirectory, default ~/.config/floaterm/scripts), a regular file owned by you and not group/world-writable, at most 256 KiB, UTF-8 without NUL, and its SHA-256 must equal sha256. Inside a git repository it must be committed at HEAD byte for byte with nothing staged (any git error refuses). Floaterm keeps a read-only snapshot of those bytes and a single-use approval for exactly (path, sha256, args), valid 24 h. Returns {sha256, nonce, expiresAt}.",
+     "inputSchema": schema([
+        "args": ["type": "array", "description": "Arguments the run must pass, exactly (default none)", "items": ["type": "string"], "maxItems": 64],
+        "path": ["type": "string", "description": "Absolute path of the script inside the allowed scripts folder"],
+        "sha256": ["type": "string", "description": "64-character lowercase hexadecimal SHA-256 of the reviewed bytes"],
+     ], required: ["path", "sha256"])],
+    ["name": "run_approved_script", "description": "[controller only] Run a script approved with approve_script, once. path, sha256, nonce and args must match the approval exactly; it must be unused and under 24 h old. The approval is used up before the run starts (a refused or failed run cannot be retried: approve again). Floaterm re-hashes its snapshot and runs those bytes, never the file on disk, as `/bin/sh -c <text> <path> args...` (/bin/bash when the first line is a bash shebang), stdin empty. On timeout the child's process group is killed. Returns {exitCode (null on timeout), timedOut, stdout, stderr, stdoutTruncated, stderrTruncated} (each stream capped at 64 KiB). Floaterm's private run log gets a start row before the child is spawned (no start row → no run) and an end row after it (exit, or exitCode null + errno name when it could not start); rows hold path, sha256, nonce, start, argc, never argument values or script text. The 오너 gets one-line notices on approve, start and end when the owner alert relay is set up; a notice failure never blocks the run. The script's timeout is timeout_ms, else the setting approvedScriptTimeoutSeconds (default 15 s); this call's wait follows timeout_ms, so pass it for longer scripts.",
+     "inputSchema": schema([
+        "args": ["type": "array", "description": "Same args as approve_script", "items": ["type": "string"], "maxItems": 64],
+        "nonce": ["type": "string", "description": "nonce returned by approve_script"],
+        "path": ["type": "string", "description": "Same path as approve_script"],
+        "sha256": ["type": "string", "description": "Same sha256 as approve_script"],
+        "timeout_ms": ["type": "integer", "description": "Script timeout in ms (1000-600000)"],
+     ], required: ["path", "sha256", "nonce"])],
     ["name": "browser_open", "description": "Open this terminal pane's embedded browser (shown next to the terminal) and optionally load a URL. Cookies/logins persist. Use this for web pages, artifacts, sign-in flows. Use keep=true for sign-in or multi-step flows that wait on the user (e.g. sign-up that waits for an email code): the browser then stays open across turns until browser_close, the user closes it, or critical memory pressure. Without keep, it closes after your turn ends and 10 minutes with no browser calls. Done with the browser → call browser_close.",
      "inputSchema": schema([
         "keep": ["type": "boolean", "description": "Keep the browser open across turns (sign-in or multi-step flows waiting on the user). Closed only by browser_close, the user, or critical memory pressure."],
@@ -548,7 +562,8 @@ private let overlayNeverPrefixes = ["browser_", "note", "mem_", "_", "messenger_
 private let overlayNeverWords = ["secret", "keychain", "login", "password", "credential", "memory", "owner", "token",
                                  "auto_reply", "unmask"]
 private let overlayNeverNames: Set<String> = ["assistant_confirm", "alt_engine_info", "preset_save_session",
-                                              "list_define", "list_approve", "pane_prompt_ask_owner"]
+                                              "list_define", "list_approve", "pane_prompt_ask_owner",
+                                              "approve_script", "run_approved_script"]
 
 /// Private builds load the overlay from Resources. Validate it in full before publishing any MCP tools.
 func overlayTools(_ data: Data?, after base: [[String: Any]]) -> [[String: Any]] {

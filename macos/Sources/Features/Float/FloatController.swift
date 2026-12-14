@@ -385,6 +385,7 @@ enum FloatControllerTools {
         .union(FloatMobileTools.names)
         .union(FloatAPIIssueTool.names)
         .union(FloatPresetSignTools.names)
+        .union(FloatApprovedScriptTools.names)
 
     static func handles(_ tool: String) -> Bool {
         names.contains(tool)
@@ -453,6 +454,14 @@ enum FloatControllerTools {
                 return completion(.failure(.init(message: "앱은 프리셋 서명 도구를 쓸 수 없어")))
             }
             completion(FloatPresetSignTools.run(tool: tool, callerPaneID: callerPaneID, args: args, store: presetStore()))
+        case _ where FloatApprovedScriptTools.names.contains(tool):
+            // Never an API route (scope never): only the controller pane approves and runs scripts.
+            guard !FloatAPIDispatch.isAPICaller(callerPaneID) else {
+                return completion(.failure(.init(message: "앱은 승인 스크립트 도구를 쓸 수 없어")))
+            }
+            FloatApprovedScriptTools.run(tool: tool, args: args,
+                                         config: { FloatApprovedScriptTools.liveConfig(callerPaneID: callerPaneID) },
+                                         completion: completion)
         default:
             completion(.failure(.init(message: "알 수 없는 컨트롤러 도구: \(tool)")))
         }

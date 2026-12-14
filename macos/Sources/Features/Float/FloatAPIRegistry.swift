@@ -71,7 +71,8 @@ struct FloatAPIRegistry {
                              "auto_reply", "unmask"]
     /// Tools that run owner-configured commands, approve installs or act for the owner.
     static let neverNames: Set<String> = ["assistant_confirm", "alt_engine_info", "preset_save_session",
-                                          "list_define", "list_approve", "pane_prompt_ask_owner"]
+                                          "list_define", "list_approve", "pane_prompt_ask_owner",
+                                          "approve_script", "run_approved_script"]
 
     /// True for a name the API must never expose, under any scope (fails closed for new tools that match).
     static func isNeverName(_ name: String) -> Bool {
