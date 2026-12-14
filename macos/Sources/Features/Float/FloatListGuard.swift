@@ -215,9 +215,19 @@ extension FloatListGuard {
             alert.addButton(withTitle: "거부")
             alert.addButton(withTitle: "허용")
             let yes = alert.runModal() == .alertSecondButtonReturn
-            logger.notice("trust list \(name, privacy: .public) change \(yes ? "allowed" : "declined", privacy: .public)")
-            answer(yes)
+            ownerAnswer(yes, name: name) { allowed in
+                logger.notice("trust list \(name, privacy: .public) change \(allowed ? "allowed" : "declined", privacy: .public)")
+                answer(allowed)
+            }
         }
+    }
+
+    /// The alert's answer as the owner's: a pane's child can press 「허용」 through Accessibility, so a yes counts
+    /// only after Touch ID or the Mac password (FloatOwnerPresenceGate). A no, a failure or a cancel is a no.
+    static func ownerAnswer(_ yes: Bool, name: String, presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
+                            _ answer: @escaping (Bool) -> Void) {
+        FloatOwnerPresenceGate.confirm(yes, reason: "신뢰 목록(\(name)) 변경을 허용하려면 본인 확인이 필요해",
+                                       presence: presence, done: answer)
     }
 }
 

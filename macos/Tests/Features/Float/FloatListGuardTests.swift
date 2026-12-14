@@ -39,6 +39,25 @@ struct FloatListGuardTests {
         }
     }
 
+    /// The in-app trust question is a plain alert a pane's child can press through Accessibility:
+    /// its 「허용」 counts only after the owner-presence check (Touch ID or Mac password) approves.
+    @Test func anAllowCountsOnlyAfterOwnerPresence() {
+        var answers: [Bool] = []
+        let failed = FakeOwnerPresence(.failed)
+        FloatListGuard.ownerAnswer(true, name: "owner-link", presence: failed) { answers.append($0) }
+        let cancelled = FakeOwnerPresence(.cancelled)
+        FloatListGuard.ownerAnswer(true, name: "owner-link", presence: cancelled) { answers.append($0) }
+        let approved = FakeOwnerPresence(.approved)
+        FloatListGuard.ownerAnswer(true, name: "owner-link", presence: approved) { answers.append($0) }
+        let unused = FakeOwnerPresence(.approved)
+        FloatListGuard.ownerAnswer(false, name: "owner-link", presence: unused) { answers.append($0) }
+        #expect(answers == [false, false, true, false])
+        #expect(failed.calls == 1)
+        #expect(approved.calls == 1)
+        #expect(unused.calls == 0)
+        #expect(approved.reasons.first?.contains("owner-link") == true)
+    }
+
     @Test func noFileMeansNothingAndNoQuestion() {
         let h = Harness()
         let guardian = h.makeGuard()
