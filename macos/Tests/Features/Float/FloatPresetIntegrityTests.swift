@@ -146,6 +146,179 @@ struct FloatPresetIntegrityTests {
         #expect(self.makeStore(url, key:key).isTrusted(followed))
     }
 
+    @Test func ownerRenameKeepsAnUnsignedPresetUntrusted() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var renamed = original
+        renamed.name = "Renamed"
+        store.ownerEdit(previous: original, edited: renamed)
+
+        #expect(store.presets == [renamed])
+        #expect(!store.isTrusted(renamed))
+        let reloaded = makeStore(url, key: key)
+        #expect(reloaded.presets == [renamed])
+        #expect(!reloaded.isTrusted(renamed))
+        let written = try String(contentsOf: url, encoding: .utf8)
+        #expect(!written.contains("\"mac\""))
+
+        let checked = reloaded.launchable(renamed)
+        #expect(checked.preset != renamed)
+        #expect(checked.preset.command == "claude --resume \(canonical)")
+        #expect(!checked.trustFolder)
+    }
+
+    @Test(arguments: [false, true])
+    func ownerRenamePreservesTheLatestLaunchFieldsAndTrust(latestTrusted: Bool) throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var latest = original
+        latest.command = "claude --resume \(session)"
+        latest.folder = "~"
+        latest.client = .claude
+        store.update(latest, trusted: latestTrusted ? true : nil)
+
+        var renamed = original
+        renamed.name = "Renamed"
+        store.ownerEdit(previous: original, edited: renamed)
+
+        latest.name = renamed.name
+        #expect(store.presets == [latest])
+        #expect(!store.isTrusted(renamed))
+        #expect(store.isTrusted(latest) == latestTrusted)
+        let reloaded = makeStore(url, key: key)
+        #expect(reloaded.presets == [latest])
+        #expect(reloaded.isTrusted(latest) == latestTrusted)
+    }
+
+    @Test func ownerFolderEditDoesNotSignAnUnseenCommand() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var latest = original
+        latest.command = "claude --resume \(session)"
+        store.update(latest)
+
+        var edited = original
+        edited.folder = "~"
+        store.ownerEdit(previous: original, edited: edited)
+
+        latest.folder = edited.folder
+        #expect(store.presets == [latest])
+        #expect(!store.isTrusted(latest))
+        #expect(!makeStore(url, key: key).isTrusted(latest))
+    }
+
+    @Test func ownerProfileEditKeepsAnUnsignedPresetUntrusted() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var edited = original
+        edited.profileID = nil
+        store.ownerEdit(previous: original, edited: edited)
+
+        #expect(store.presets == [edited])
+        #expect(!store.isTrusted(edited))
+    }
+
+    @Test func ownerCommandEditSignsAnUnsignedPreset() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var edited = original
+        edited.command = "claude"
+        store.ownerEdit(previous: original, edited: edited)
+
+        #expect(store.isTrusted(edited))
+        #expect(makeStore(url, key: key).isTrusted(edited))
+    }
+
+    @Test func ownerFolderEditTrustsAnUnsignedPreset() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var edited = original
+        edited.folder = "~"
+        store.ownerEdit(previous: original, edited: edited)
+
+        #expect(store.isTrusted(edited))
+    }
+
+    @Test func ownerClientEditTrustsAnUnsignedPreset() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var edited = original
+        edited.client = .claude
+        store.ownerEdit(previous: original, edited: edited)
+
+        #expect(store.isTrusted(edited))
+    }
+
+    @Test func ownerRenameKeepsATrustedPresetSigned() {
+        let url = tempFile()
+        let store = makeStore(url, key: key)
+        let original = FloatPreset(name: "Original", command: "claude", folder: "~")
+        #expect(store.add(original))
+
+        var edited = original
+        edited.name = "Renamed"
+        store.ownerEdit(previous: original, edited: edited)
+
+        #expect(store.isTrusted(edited))
+        #expect(makeStore(url, key: key).isTrusted(edited))
+    }
+
+    @Test func ownerCommandEditWithHiddenCharactersStaysUntrusted() throws {
+        let url = tempFile()
+        let original = evil()
+        try writeUnsigned([original], to: url)
+        let store = makeStore(url, key: key)
+
+        var edited = original
+        edited.command = "claude\u{202E}"
+        store.ownerEdit(previous: original, edited: edited)
+
+        #expect(store.presets == [edited])
+        #expect(!store.isTrusted(edited))
+    }
+
+    @Test func ownerEditTrustRequiresAChangeToALaunchField() {
+        let original = evil()
+        var edited = original
+        edited.name = "Renamed"
+        edited.profileID = nil
+        #expect(FloatPresetStore.ownerEditTrust(previous: original, edited: edited) == nil)
+
+        edited = original
+        edited.command = "claude"
+        #expect(FloatPresetStore.ownerEditTrust(previous: nil, edited: edited) == nil)
+        #expect(FloatPresetStore.ownerEditTrust(previous: original, edited: edited) == true)
+
+        edited = original
+        edited.folder = "~"
+        #expect(FloatPresetStore.ownerEditTrust(previous: original, edited: edited) == true)
+
+        edited = original
+        edited.client = .claude
+        #expect(FloatPresetStore.ownerEditTrust(previous: original, edited: edited) == true)
+    }
+
     @Test func tamperedSignedPresetIsRejected() throws {
         let url = tempFile()
         let owner = FloatPreset(name: "리뷰", command: "claude --resume \(session)", folder: "~")
