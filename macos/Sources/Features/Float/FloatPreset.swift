@@ -158,7 +158,7 @@ final class FloatPresetStore: ObservableObject {
         return next.count
     }
 
-    /// Trusts exactly the presets whose MAC verifies with the current key.
+    /// Trusts exactly the presets whose MAC verifies with the current key and that carry no hidden characters.
     private func adopt(_ loaded: [(preset: FloatPreset, mac: String?)]) {
         guard !loaded.isEmpty else { return }
         let key = key()
@@ -166,6 +166,8 @@ final class FloatPresetStore: ObservableObject {
             let verdict = FloatPresetIntegrity.verdict(entry.preset, mac: entry.mac, key: key)
             if let reason = verdict.reason {
                 reasons[entry.preset] = reason
+            } else if Self.hasHiddenCharacters(entry.preset) {
+                reasons[entry.preset] = "unsigned"
             } else {
                 trusted.insert(entry.preset)
             }

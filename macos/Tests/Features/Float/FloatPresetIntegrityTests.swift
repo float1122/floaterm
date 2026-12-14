@@ -428,6 +428,24 @@ struct FloatPresetIntegrityTests {
 
     // MARK: - Owner edit with hidden characters
 
+    @Test func signedPresetWithHiddenCharactersIsNotTrustedOnLoadOrReload() throws {
+        let url = tempFile()
+        let hidden = plain(0, command: "claude\u{202E} --resume \(session)")
+        let mac = FloatPresetIntegrity.mac(hidden, key: key)
+        #expect(FloatPresetIntegrity.verdict(hidden, mac: mac, key: key) == .verified)
+        var object = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(hidden)) as? [String: Any])
+        object["mac"] = mac
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [object]).write(to: url)
+
+        let store = makeStore(url, key: key)
+        #expect(!store.isTrusted(hidden))
+        #expect(!store.launchable(hidden).trustFolder)
+        _ = try store.reload()
+        #expect(!store.isTrusted(hidden))
+        #expect(!store.launchable(hidden).trustFolder)
+    }
+
     @Test func automaticUpdateBringingHiddenCharactersDropsTrust() throws {
         let url = tempFile()
         let store = makeStore(url, key: key)
