@@ -120,8 +120,10 @@ export class MessengerError extends Error {
   readonly kind: ErrorKind;
   /** Seconds to wait before retrying (429 answers, §12). */
   readonly retryAfter: number | undefined;
+  /** True when the code came from a protocol error body, not guessed from the HTTP status (a proxy page). */
+  readonly fromRelay: boolean;
 
-  constructor(code: MessengerErrorCode, message: string, status = 0, retryAfter?: number, rawCode?: string) {
+  constructor(code: MessengerErrorCode, message: string, status = 0, retryAfter?: number, rawCode?: string, fromRelay = false) {
     super(message);
     this.name = "MessengerError";
     this.code = code;
@@ -129,6 +131,7 @@ export class MessengerError extends Error {
     this.status = status;
     this.kind = KIND[code];
     this.retryAfter = retryAfter;
+    this.fromRelay = fromRelay;
   }
 
   /** True for errors where trying the same request later can succeed. */
@@ -183,5 +186,5 @@ export function errorFromResponse(status: number, body: unknown, retryAfterHeade
   if (rawCode === "") code = codeForStatus(status);
   else if (isProtocolCode(rawCode)) code = rawCode;
   else code = "unknown";
-  return new MessengerError(code, message, status, retryAfter, rawCode === "" ? code : rawCode);
+  return new MessengerError(code, message, status, retryAfter, rawCode === "" ? code : rawCode, rawCode !== "");
 }

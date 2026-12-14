@@ -433,8 +433,14 @@ def run_request(repo: Path, rid: str, req: dict) -> dict:
         res["error"] = _clip(f"{type(e).__name__}: {e}")
         return res
     profile = tempfile.mkdtemp(prefix="flh-qa-")
-    proc = subprocess.Popen(_chrome_args(profile), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        proc = subprocess.Popen(_chrome_args(profile), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:  # Chrome missing or not executable: report it, never leak the snapshot
+        shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(snap, ignore_errors=True)
+        res["error"] = _clip(f"cannot start chrome: {type(e).__name__}: {e}")
+        return res
     cdp = None
     try:
         port, path = _wait_port(profile, proc)
@@ -602,9 +608,15 @@ def serve_once(repo: Path) -> list[dict]:
         if err is None:
             try:
                 req = parse_request(raw, repo)
-            except (ValueError, UnicodeDecodeError) as e:
-                err = f"rejected: {e}"
-        res = run_request(repo, rid, req) if err is None else {"id": rid, "ok": False, "error": _clip(err)}
+            except (ValueError, UnicodeDecodeError, RecursionError) as e:
+                err = f"rejected: {type(e).__name__}" if isinstance(e, RecursionError) else f"rejected: {e}"
+        if err is None:
+            try:
+                res = run_request(repo, rid, req)
+            except Exception as e:  # one bad request must not drop the rest of the (already unlinked) batch
+                res = {"id": rid, "ok": False, "error": _clip(f"{type(e).__name__}: {e}")}
+        else:
+            res = {"id": rid, "ok": False, "error": _clip(err)}
         _log(f"{Path(os.path.realpath(repo)).name} {rid} ok={res['ok']} blocked={len(res.get('blocked', []))} "
              f"err={res.get('error')}")
         try:

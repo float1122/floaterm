@@ -24,7 +24,7 @@ import {
   consumeLinkNonce,
   deleteSiteRow,
   disableHub,
-  getSite,
+  getSiteFromDb,
   hubByToken,
   insertHub,
   insertSite,
@@ -246,7 +246,7 @@ async function siteRoutes(env: Env, req: Request, url: URL, path: string, hub: H
       const settings = parseSettings(parseBody(req, bytes), site.settings);
       await updateSiteSettings(env.DB, site.site_id, settings);
       await audit(env.DB, { actor: "hub", action: "site.update", hub_id: hub.hub_id, site_id: site.site_id });
-      return json({ site: hubSite((await getSite(env.DB, site.site_id, true)) as SiteRecord) });
+      return json({ site: hubSite((await getSiteFromDb(env.DB, site.site_id)) ?? site) });
     }
     if (m === "DELETE") {
       await stub.purgeAll();

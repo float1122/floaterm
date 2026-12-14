@@ -42,6 +42,8 @@ export class PanelApp {
   private isOpen = false;
   private unreadCount = 0;
   private resumed = false;
+  /** Stored thread that failed to load for a temporary reason; reused on send instead of forking a new thread. */
+  private pendingThreadId: string | null = null;
   private busy = false;
   private seq = 0;
 
@@ -136,13 +138,18 @@ export class PanelApp {
     try {
       const [thread, messages] = await Promise.all([this.messenger.getThread(id), this.messenger.history(id)]);
       this.thread = thread;
+      this.pendingThreadId = null;
       this.rows = messages.map((m) => this.rowFrom(m));
       this.renderAll();
       this.subscribe(id, messages[messages.length - 1]?.id ?? null);
     } catch (err) {
       if (isMessengerError(err, "not_found") || isMessengerError(err, "unauthorized")) {
         this.thread = null; // expired or deleted: start fresh
-      } else this.showError(err);
+        this.pendingThreadId = null;
+      } else {
+        this.pendingThreadId = id;
+        this.showError(err);
+      }
     } finally {
       this.setBusy(false);
       this.renderNotify();
@@ -243,6 +250,15 @@ export class PanelApp {
     if (!this.messenger || row.clientMsgId === null) return;
     row.delivery = "sending";
     this.renderAll();
+    if (!this.thread && this.pendingThreadId) {
+      // the stored conversation failed to load earlier: try it again rather than starting a second thread
+      await this.loadThread(this.pendingThreadId);
+      if (!this.thread && this.pendingThreadId) {
+        row.delivery = "failed";
+        this.renderAll();
+        return;
+      }
+    }
     try {
       if (!this.thread) {
         this.setBusy(true);
@@ -263,8 +279,11 @@ export class PanelApp {
         this.settle(row, r.message);
       }
     } catch (err) {
-      if (isMessengerError(err, "not_found") && this.thread) {
-        // the thread expired: start a new one with this message
+      if (
+        this.thread &&
+        (isMessengerError(err, "not_found") || isMessengerError(err, "unauthorized") || isMessengerError(err, "no_thread_token"))
+      ) {
+        // the thread expired or its token was revoked: start a new one with this message
         this.thread = null;
         this.sub?.close();
         return this.deliver(row);
