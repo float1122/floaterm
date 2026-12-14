@@ -14,15 +14,22 @@ struct FloatOwnerBotSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Picker("연결 방식 / Connection", selection: $link.mode) {
-                    Text("내장 봇 / Built-in bot").tag(FloatOwnerLinkMode.builtin)
-                    Text("외부 연결 / External").tag(FloatOwnerLinkMode.external)
+                Picker("연결 방식 / Connection", selection: linkMode) {
+                    Text("내장 봇 / Built-in bot").tag(FloatOwnerLinkMode.builtin as FloatOwnerLinkMode?)
+                    Text("외부 연결 / External").tag(FloatOwnerLinkMode.external as FloatOwnerLinkMode?)
+                    if let invalid = link.invalidMode {
+                        Text(invalid.isEmpty ? "빈 값 / Empty" : invalid).tag(nil as FloatOwnerLinkMode?)
+                    }
                 }
                 .pickerStyle(.segmented)
                 Text(link.status)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                if link.mode == .external || link.savedMode != link.mode {
+                    .foregroundStyle(link.refusals.isEmpty ? Color.secondary : Color.red)
+                if link.canSaveResolvedPaths {
+                    Button("해석된 경로로 다시 저장 / Save with resolved path") { link.saveWithResolvedPaths(bot: bot) }
+                        .disabled(link.saving)
+                }
+                if link.mode == .external || link.savedMode != link.mode || !link.refusals.isEmpty {
                     HStack {
                         if let message = link.message {
                             Text(message)
@@ -38,9 +45,10 @@ struct FloatOwnerBotSettingsView: View {
                 Text("연결 방식 / Connection")
             }
 
-            if link.mode == .external {
+            if link.mode == .external || !link.refusals.isEmpty {
                 FloatOwnerLinkSections(draft: link)
-            } else {
+            }
+            if link.mode == .builtin && link.invalidMode == nil {
                 builtinSections
             }
 
@@ -60,6 +68,12 @@ struct FloatOwnerBotSettingsView: View {
             }
             token = FloatOwnerBotText.tokenDraft(token, after: state)
         }
+    }
+
+    private var linkMode: Binding<FloatOwnerLinkMode?> {
+        Binding(get: { link.invalidMode == nil ? link.mode : nil }, set: { mode in
+            if let mode { link.selectMode(mode) }
+        })
     }
 
     @ViewBuilder

@@ -330,17 +330,100 @@ final class FloatOwnerLink {
 enum FloatOwnerLinkStore {
     static var url: URL { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(FloatOwnerLinkConfig.file) }
 
+    private static let logger = Logger(subsystem: "do.float.term", category: "owner-link")
+    private static let liveReporter = RefusalReporter(send: sendBuiltInNotice)
+    private static let noticeTransport = FloatURLSessionBotTransport()
+
+    final class RefusalReporter {
+        private struct Refusal: Hashable {
+            let key: String
+            let code: String
+            let fileHash: String?
+        }
+
+        private let lock = NSLock()
+        // Deduplicate by file hash and diagnostic for the life of the app process.
+        private var reported: Set<Refusal> = []
+        private let send: (String) -> Void
+
+        init(send: @escaping (String) -> Void) { self.send = send }
+
+        func report(_ errors: [FloatOwnerLinkConfig.ParseError], text: String?) {
+            guard !errors.isEmpty else { return }
+            let hash = text.map(FloatListGuard.hash)
+            for error in errors {
+                let (key, code) = error.diagnostic
+                lock.lock()
+                let first = reported.insert(Refusal(key: key, code: code, fileHash: hash)).inserted
+                lock.unlock()
+                guard first else { continue }
+                logger.error("\(key, privacy: .public) \(code, privacy: .public)")
+                send("\(key) \(code)")
+            }
+        }
+    }
+
+    /// The built-in Telegram client has its own Keychain credentials and no external-link routing.
+    private static func sendBuiltInNotice(_ text: String) {
+        guard !FloatTerm.isUnitTestHost else { return }
+        let secrets = FloatKeychainOwnerBotSecrets()
+        guard let token = secrets.token(), let chat = secrets.ownerChatID() else { return }
+        let client = FloatTelegramBotClient(token: token, transport: noticeTransport)
+        client.sendMessage(chatID: chat, text: text) { _ in }
+    }
+
     /// The pinned config when it is a valid external one, else nil. A changed file stays unused
     /// (and the owner is asked once in the app) until allowed.
     static func activeConfig(_ guardian: FloatListGuard) -> FloatOwnerLinkConfig? {
-        guard case .success(let config) = FloatOwnerLinkConfig.parse(guardian.current()), config.mode == .external else { return nil }
-        return config
+        let text = guardian.current()
+        let file = FloatOwnerLinkConfig.inspect(text)
+        liveReporter.report(file.refusals, text: text)
+        guard file.refusals.isEmpty, file.config.mode == .external else { return nil }
+        return file.config
     }
 
-    /// The file as written (pinned or not), for the settings form.
-    static func fileConfig(at url: URL = url) -> (text: String, config: FloatOwnerLinkConfig?)? {
-        guard let text = FloatWorkRoots.privateListText(url) else { return nil }
-        return (text, try? FloatOwnerLinkConfig.parse(text).get())
+    struct FileConfig {
+        let text: String?
+        let inspection: FloatOwnerLinkConfig.Inspection
+    }
+
+    /// Only valid owner-link text can reach the approval decision. Missing files retain their usual semantics.
+    static func readForApproval(_ url: URL, reporter: RefusalReporter? = nil) -> FloatListGuard.FileRead {
+        guard let file = fileConfig(at: url) else { return .missing }
+        guard let text = file.text, file.inspection.refusals.isEmpty else {
+            (reporter ?? liveReporter).report(file.inspection.refusals, text: file.text)
+            return .refused
+        }
+        return .text(text)
+    }
+
+    /// Read the private regular file by descriptor so the inspected bytes include any UTF-8 BOM.
+    private static func readFile(_ url: URL) -> FloatListGuard.FileRead {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return errno == ENOENT ? .missing : .refused }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(), (info.st_mode & 0o022) == 0 else { return .refused }
+        do {
+            let bytes = try handle.readToEnd() ?? Data()
+            let text = String(decoding: bytes, as: UTF8.self)
+            // A replacement character introduced by decoding will not round-trip to the input.
+            guard text.utf8.elementsEqual(bytes) else { return .refused }
+            return .text(text)
+        } catch {
+            return .refused
+        }
+    }
+
+    /// Read the file's values for the settings form, regardless of its pin.
+    static func fileConfig(at url: URL = url) -> FileConfig? {
+        switch readFile(url) {
+        case .missing: return nil
+        case .refused: return FileConfig(text: nil, inspection: .init(refusals: [.unreadable]))
+        case .text(let text): return FileConfig(text: text, inspection: FloatOwnerLinkConfig.inspect(text))
+        }
     }
 
     /// Writes `config` as a private file (0600) and pins it. Saving pins without the in-app trust question, and a
@@ -351,17 +434,15 @@ enum FloatOwnerLinkStore {
     static func save(_ config: FloatOwnerLinkConfig, to url: URL = url, guardian: FloatListGuard,
                      presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared,
                      done: @escaping (String?) -> Void) {
-        // Check raw values before the line-based format can consume a path's control characters.
-        for (key, path) in [("send", config.send), ("inbox", config.inbox)] where !path.isEmpty {
-            if let error = FloatOwnerLinkConfig.pathError(path, key: key) { return done(describe(error)) }
-        }
+        if let error = config.inputError() { return done(describe(error)) }
         let text = config.text()
         let savedConfig: FloatOwnerLinkConfig
         switch FloatOwnerLinkConfig.parse(text) {
         case .success(let parsed): savedConfig = parsed
         case .failure(let error): return done(describe(error))
         }
-        guard let reason = saveReason(savedConfig, comparedTo: fileConfig(at: url)?.config) else {
+        let previous = fileConfig(at: url).flatMap { $0.text == nil ? nil : $0.inspection.config }
+        guard let reason = saveReason(savedConfig, comparedTo: previous) else {
             return done("경로가 너무 길어서 확인 창에 다 못 보여줘, 저장하지 않았어 / "
                 + "Not saved: path too long to show for owner check")
         }
@@ -448,11 +529,31 @@ enum FloatOwnerLinkStore {
         switch error {
         case .unknownKey(let key): "모르는 설정 \(key) / Unknown key \(key)"
         case .badValue(let key): "\(key) 값이 이상해 / Bad value for \(key)"
+        case .invalidCharacter(let key): "\(key)에 허용되지 않는 문자가 있어 / Disallowed character in \(key)"
         case .relativePath(let key): "\(key) 는 절대 경로여야 해 / \(key) must be an absolute path"
         case .invalidPath(let key):
             "\(key)에 인쇄 가능한 ASCII 문자로 된 실제 절대 경로를 입력해 / "
                 + "Invalid \(key) path: use a canonical absolute path with printable ASCII"
+        case .pathMismatch(let key, let resolved):
+            "\(key) 경로가 실제 경로와 달라 / \(key) resolves to \(visiblePath(resolved))"
+        case .pathUnavailable(let key) where key == "send":
+            "실행 파일이 아직 없어요 / The send executable does not exist yet"
+        case .pathUnavailable(let key):
+            "\(key) 경로가 없거나 접근할 수 없어 / \(key) path is missing or inaccessible"
+        case .sendNotRegular: "send는 일반 파일이어야 해 / send must be a regular file"
+        case .sendNotExecutable: "send에 실행 권한이 필요해 / send must be executable"
         case .missing(let key): "\(key) 가 필요해 / \(key) is required"
+        case .unreadable: "파일을 읽을 수 없어 / The settings file is unreadable"
         }
+    }
+
+    private static func visiblePath(_ path: String) -> String {
+        path.unicodeScalars.map { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                "\\u{\(String(scalar.value, radix: 16))}"
+            default: String(scalar)
+            }
+        }.joined()
     }
 }

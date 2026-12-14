@@ -38,9 +38,15 @@ final class FloatListGuard {
 
     typealias Confirm = (_ name: String, _ added: [String], _ answer: @escaping (Confirmation) -> Void) -> Void
 
+    enum FileRead {
+        case missing
+        case refused
+        case text(String)
+    }
+
     let name: String
     private let store: FloatListPinStore
-    private let readFile: () -> String?
+    private let readFile: () -> FileRead
     private let entries: (String) -> [String]
     private let confirm: Confirm
     private let exact: Bool
@@ -58,13 +64,21 @@ final class FloatListGuard {
     static let cooldownAfterDecline: TimeInterval = 10 * 60
     static let cooldownAfterUnverified: TimeInterval = 120
 
-    init(name: String, store: FloatListPinStore, readFile: @escaping () -> String?,
+    convenience init(name: String, store: FloatListPinStore, readFile: @escaping () -> String?,
+                     entries: @escaping (String) -> [String], confirm: @escaping Confirm,
+                     exact: Bool = false,
+                     now: @escaping () -> Date = Date.init) {
+        self.init(name: name, store: store, read: { readFile().map(FileRead.text) ?? .missing },
+                  entries: entries, confirm: confirm, exact: exact, now: now)
+    }
+
+    init(name: String, store: FloatListPinStore, read: @escaping () -> FileRead,
          entries: @escaping (String) -> [String], confirm: @escaping Confirm,
          exact: Bool = false,
          now: @escaping () -> Date = Date.init) {
         self.name = name
         self.store = store
-        self.readFile = readFile
+        self.readFile = read
         self.entries = entries
         self.confirm = confirm
         self.exact = exact
@@ -79,7 +93,8 @@ final class FloatListGuard {
     static func decide(text: String?, state: FloatListPinState, exact: Bool = false,
                        entries: (String) -> [String]) -> Decision {
         let confirmed = state.confirmedText ?? ""
-        guard let text, !entries(text).isEmpty else {
+        let listed = text.map(entries) ?? []
+        guard let text, !listed.isEmpty else {
             // Nothing listed is always safe; forget a confirmed list that is gone.
             let cleared = FloatListPinState(confirmedHash: nil, confirmedText: nil, declinedHashes: state.declinedHashes)
             return .use(text ?? "", newState: state.confirmedHash == nil ? nil : cleared)
@@ -89,7 +104,7 @@ final class FloatListGuard {
         if state.declinedHashes.contains(digest) { return .use(confirmed, newState: nil) }
         if exact { return .ask(fallback: confirmed, added: entries(text), hash: digest) }
         let known = Set(entries(confirmed))
-        let added = entries(text).filter { !known.contains($0) }
+        let added = listed.filter { !known.contains($0) }
         guard !added.isEmpty else {
             // Only removals (or comments): less trust, accepted as is.
             var next = state
@@ -102,7 +117,15 @@ final class FloatListGuard {
 
     /// The list content to use now. May raise one confirmation for new content (not waited for).
     func current() -> String {
-        current(text: readFile())
+        switch readFile() {
+        case .missing:
+            return current(text: nil)
+        case .refused:
+            // A refusal leaves the pin untouched and does not ask for approval.
+            return ""
+        case .text(let raw):
+            return current(text: raw)
+        }
     }
 
     /// Evaluates the same snapshot the caller will use, without re-reading its file.
@@ -195,9 +218,14 @@ extension FloatListGuard {
                                                   entries: FloatWorkRoots.roots(fromList:))
 
     /// `~/.config/floaterm/owner-link`: the owner bot's external connection (FloatOwnerLink).
-    static let ownerLink = FloatListGuard.forFile(
-        FloatOwnerLinkConfig.file, name: "owner-link", entries: FloatOwnerLinkConfig.entries,
-        title: "오너 봇 외부 연결 설정이 바뀌었어요. 허용할까요? / The owner bot connection changed. Allow it?")
+    static let ownerLink = FloatListGuard(
+        name: "owner-link", store: FloatKeychainListPinStore(name: "owner-link"),
+        read: { FloatOwnerLinkStore.readForApproval(FloatOwnerLinkStore.url) }, entries: FloatOwnerLinkConfig.entries,
+        confirm: { name, added, answer in
+            askOwnerInApp(name, added,
+                          title: "오너 봇 외부 연결 설정이 바뀌었어요. 허용할까요? / The owner bot connection changed. Allow it?",
+                          answer)
+        })
 
     static let workRootsTitle = "새 신뢰 경로가 추가됐어요. 허용할까요?"
 

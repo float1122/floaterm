@@ -46,9 +46,39 @@ struct FloatOwnerLinkConfig: Equatable {
     enum ParseError: Error, Equatable {
         case unknownKey(String)
         case badValue(String)
+        case invalidCharacter(String)
         case relativePath(String)
         case invalidPath(String)
+        case pathMismatch(String, resolved: String)
+        case pathUnavailable(String)
+        case sendNotRegular
+        case sendNotExecutable
         case missing(String)
+        case unreadable
+
+        var diagnostic: (key: String, code: String) {
+            switch self {
+            case .unknownKey: ("unknown", "unknown_key")
+            case .badValue(let key): (key, "bad_value")
+            case .invalidCharacter(let key): (key, "invalid_character")
+            case .relativePath(let key): (key, "relative_path")
+            case .invalidPath(let key): (key, "invalid_path")
+            case .pathMismatch(let key, _): (key, "realpath_mismatch")
+            case .pathUnavailable(let key): (key, "path_unavailable")
+            case .sendNotRegular: ("send", "not_regular")
+            case .sendNotExecutable: ("send", "not_executable")
+            case .missing(let key): (key, "missing")
+            case .unreadable: ("file", "unreadable")
+            }
+        }
+    }
+
+    /// Values for the settings form, including values that cannot be used as a live configuration.
+    struct Inspection {
+        var config = FloatOwnerLinkConfig()
+        var invalidMode: String?
+        var invalidArrays: [String: String] = [:]
+        var refusals: [ParseError] = []
     }
 
     private static let fieldKeys: [(String, WritableKeyPath<FloatOwnerLinkFields, String>)] = [
@@ -63,49 +93,114 @@ struct FloatOwnerLinkConfig: Equatable {
     ]
 
     static func parse(_ text: String) -> Result<FloatOwnerLinkConfig, ParseError> {
-        var config = FloatOwnerLinkConfig()
-        var seen: Set<String> = []
-        for raw in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
-            let parts = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
-            guard parts.count == 2 else { return .failure(.badValue(key)) }
-            // Keep non-ASCII whitespace and controls in path values for validation.
-            let padding: CharacterSet = key == "send" || key == "inbox" ? CharacterSet(charactersIn: " ") : .whitespaces
-            let value = parts[1].trimmingCharacters(in: padding)
-            guard seen.insert(key).inserted else { return .failure(.badValue(key)) }
-            if let error = config.apply(key: key, value: value) { return .failure(error) }
-        }
-        guard config.mode == .external else { return .success(config) }
-        if config.send.isEmpty { return .failure(.missing("send")) }
-        if config.inbox.isEmpty { return .failure(.missing("inbox")) }
-        return .success(config)
+        let file = inspect(text)
+        if let error = file.refusals.first { return .failure(error) }
+        return .success(file.config)
     }
 
-    private mutating func apply(key: String, value: String) -> ParseError? {
+    static func inspect(_ text: String) -> Inspection {
+        var file = Inspection()
+        var seen: Set<String> = []
+        for raw in lines(text) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            let parts = raw.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let spelling = parts.first.map(String.init) ?? ""
+            // A leading UTF-8 BOM is refused, but the draft can still recover the first setting.
+            let keySpelling = spelling.unicodeScalars.first == "\u{FEFF}"
+                ? String(spelling.unicodeScalars.dropFirst()) : spelling
+            let key = keySpelling.trimmingCharacters(in: .whitespaces).lowercased()
+            let known = isKnownKey(key)
+            let invalid = hasRefusedCharacter(raw)
+            if invalid { file.refusals.append(.invalidCharacter(known && !line.hasPrefix("#") ? key : "file")) }
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            guard known else {
+                if !invalid { file.refusals.append(.unknownKey(key)) }
+                continue
+            }
+            guard parts.count == 2, seen.insert(key).inserted else {
+                if !invalid { file.refusals.append(.badValue(key)) }
+                continue
+            }
+            // Keep controls in refused values so Settings can show and edit them.
+            let padding: CharacterSet = key == "send" || key == "inbox" ? CharacterSet(charactersIn: " ")
+                : invalid ? CharacterSet(charactersIn: " \t") : .whitespaces
+            let value = parts[1].trimmingCharacters(in: padding)
+            if let error = apply(key: key, value: value, to: &file), !invalid { file.refusals.append(error) }
+        }
+        if file.config.mode == .external {
+            for key in ["send", "inbox"] where !seen.contains(key) { file.refusals.append(.missing(key)) }
+        }
+        return file
+    }
+
+    private static func isKnownKey(_ key: String) -> Bool {
+        ["mode", "send", "inbox", "owner_chat_id"].contains(key)
+            || arrayKeys.contains { $0.0 == key } || fieldKeys.contains { $0.0 == key }
+    }
+
+    private static func apply(key: String, value: String, to file: inout Inspection) -> ParseError? {
         switch key {
         case "mode":
-            guard let mode = FloatOwnerLinkMode(rawValue: value.lowercased()) else { return .badValue(key) }
-            self.mode = mode
+            guard let mode = FloatOwnerLinkMode(rawValue: value.lowercased()) else {
+                file.invalidMode = value
+                return .badValue(key)
+            }
+            file.config.mode = mode
         case "send", "inbox":
-            if let error = Self.pathError(value, key: key) { return error }
-            if key == "send" { send = value } else { inbox = value }
+            if key == "send" { file.config.send = value } else { file.config.inbox = value }
+            return pathError(value, key: key)
         case "owner_chat_id":
-            guard Self.isChatID(value) else { return .badValue(key) }
-            ownerChatID = value
+            file.config.ownerChatID = value
+            if !isChatID(value) { return .badValue(key) }
         default:
-            if let (_, path) = Self.arrayKeys.first(where: { $0.0 == key }) {
-                guard let array = Self.stringArray(value) else { return .badValue(key) }
-                self[keyPath: path] = array
-            } else if let (_, path) = Self.fieldKeys.first(where: { $0.0 == key }) {
-                guard Self.isFieldName(value) else { return .badValue(key) }
-                fields[keyPath: path] = value
-            } else {
-                return .unknownKey(key)
+            if let (_, path) = arrayKeys.first(where: { $0.0 == key }) {
+                guard let array = stringArray(value) else {
+                    file.invalidArrays[key] = value
+                    return .badValue(key)
+                }
+                file.config[keyPath: path] = array
+                if array.contains(where: hasRefusedCharacter) { return .invalidCharacter(key) }
+            } else if let (_, path) = fieldKeys.first(where: { $0.0 == key }) {
+                file.config.fields[keyPath: path] = value
+                if !isFieldName(value) { return .badValue(key) }
             }
         }
         return nil
+    }
+
+    /// Validate values before serializing can escape or split them.
+    func inputError() -> ParseError? {
+        let paths = [("send", send), ("inbox", inbox)]
+        let scalars = paths + [("owner_chat_id", ownerChatID ?? "")]
+            + Self.fieldKeys.map { key, path in (key, fields[keyPath: path]) }
+        for (key, value) in scalars {
+            if Self.hasRefusedCharacter(value) { return .invalidCharacter(key) }
+            // Scalar settings must fit on one line; only arrays can escape a line break.
+            if value.unicodeScalars.contains("\n") {
+                return key == "send" || key == "inbox" ? .invalidPath(key) : .badValue(key)
+            }
+        }
+        for (key, path) in Self.arrayKeys where self[keyPath: path].contains(where: Self.hasRefusedCharacter) {
+            return .invalidCharacter(key)
+        }
+        for (key, path) in paths where !path.isEmpty {
+            if let error = Self.pathError(path, key: key) { return error }
+        }
+        return nil
+    }
+
+    func resolvingPaths() -> Self? {
+        var resolved = self
+        for (key, path) in [("send", \Self.send), ("inbox", \Self.inbox)] where !self[keyPath: path].isEmpty {
+            switch Self.pathError(self[keyPath: path], key: key) {
+            case nil: break
+            case .pathMismatch(_, let target): resolved[keyPath: path] = target
+            default: return nil
+            }
+        }
+        guard resolved != self, resolved.inputError() == nil,
+              case .success = Self.parse(resolved.text()) else { return nil }
+        return resolved
     }
 
     /// The file text for this config (Settings ▸ 오너 봇 저장).
@@ -149,15 +244,37 @@ struct FloatOwnerLinkConfig: Equatable {
     /// Arguments that remove a question's button keyboard once it is answered.
     var removeKeyboardArguments: [String] { sendArgs + removeKeyboardArgs + jsonArgs }
 
-    /// FloatListGuard entries: every setting line plus a fingerprint of all of them, so any change
-    /// (a removed owner filter too) needs the owner's yes. An empty file means the built-in bot.
+    /// FloatListGuard entries: the displayed settings and a fingerprint of the original file bytes.
     static func entries(_ text: String) -> [String] {
-        let lines = text.split(whereSeparator: \.isNewline)
+        let fingerprint = FloatListGuard.hash(text).prefix(12)
+        guard case .success = parse(text) else { return ["(owner-link refused · \(fingerprint))"] }
+        let settings = lines(text)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-        guard !lines.isEmpty else { return [] }
-        let print = String(FloatListGuard.hash(lines.joined(separator: "\n")).prefix(12))
-        return lines + ["(설정 지문 / fingerprint \(print))"]
+        guard !settings.isEmpty else { return [] }
+        return settings + ["(설정 지문 / fingerprint \(fingerprint))"]
+    }
+
+    /// Split only on LF, consuming a preceding CR only when it is part of CRLF.
+    static func lines(_ text: String) -> [String] {
+        let parts = text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+        return parts.dropLast().map { String($0.last == "\r" ? $0.dropLast() : $0) }
+            + parts.suffix(1).map(String.init)
+    }
+
+    private static func hasRefusedCharacter(_ value: String) -> Bool {
+        var scalars = value.unicodeScalars.makeIterator()
+        while let scalar = scalars.next() {
+            switch scalar.properties.generalCategory {
+            case .control:
+                if scalar == "\n" || scalar == "\t" { continue }
+                if scalar == "\r", scalars.next() == "\n" { continue }
+                return true
+            case .format, .lineSeparator, .paragraphSeparator: return true
+            default: break
+            }
+        }
+        return false
     }
 
     // MARK: Values
@@ -172,27 +289,31 @@ struct FloatOwnerLinkConfig: Equatable {
         guard path.hasPrefix("/") else { return .relativePath(key) }
         guard isAbsolutePath(path),
               path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
-                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              isCanonicalPath(path, checkParentIfMissing: key == "inbox") else { return .invalidPath(key) }
-        return nil
+                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return .invalidPath(key) }
+        var info = stat()
+        if let resolved = resolvedPath(path) {
+            if key == "send" {
+                guard stat(resolved, &info) == 0 else { return .pathUnavailable(key) }
+                guard (info.st_mode & S_IFMT) == S_IFREG else { return .sendNotRegular }
+                guard access(resolved, X_OK) == 0 else { return .sendNotExecutable }
+            }
+            return resolved.utf8.elementsEqual(path.utf8) ? nil : .pathMismatch(key, resolved: resolved)
+        }
+
+        // A missing inbox is allowed under an existing canonical parent. A dangling link
+        // still has a directory entry and is refused.
+        guard key == "inbox", errno == ENOENT,
+              lstat(path, &info) == -1, errno == ENOENT else { return .pathUnavailable(key) }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard let resolved = resolvedPath(parent) else { return .pathUnavailable(key) }
+        let target = (resolved as NSString).appendingPathComponent((path as NSString).lastPathComponent)
+        return resolved.utf8.elementsEqual(parent.utf8) ? nil : .pathMismatch(key, resolved: target)
     }
 
-    private static func isCanonicalPath(_ path: String, checkParentIfMissing: Bool) -> Bool {
-        if let resolved = realpath(path, nil) {
-            defer { free(resolved) }
-            return strcmp(resolved, path) == 0
-        }
-        guard errno == ENOENT else { return false }
-
-        // A dangling symlink still exists as a directory entry.
-        var info = stat()
-        guard lstat(path, &info) == -1, errno == ENOENT else { return false }
-        guard checkParentIfMissing else { return true }
-
-        let parent = (path as NSString).deletingLastPathComponent
-        guard let resolved = realpath(parent, nil) else { return false }
+    private static func resolvedPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }
-        return strcmp(resolved, parent) == 0
+        return String(validatingUTF8: resolved)
     }
 
     static func isChatID(_ value: String) -> Bool {
@@ -202,7 +323,7 @@ struct FloatOwnerLinkConfig: Equatable {
 
     private static func isFieldName(_ value: String) -> Bool {
         !value.isEmpty && value.count <= 64
-            && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }
+            && value.allSatisfy { $0.isLetter || $0.isNumber || "_-.".contains($0) }
     }
 
     private static func stringArray(_ value: String) -> [String]? {
@@ -210,7 +331,7 @@ struct FloatOwnerLinkConfig: Equatable {
               let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any], array.count <= maxArgs else { return nil }
         let strings = array.compactMap { $0 as? String }
         guard strings.count == array.count,
-              strings.allSatisfy({ $0.count <= maxArgLength && !$0.contains("\0") }) else { return nil }
+              strings.allSatisfy({ $0.count <= maxArgLength }) else { return nil }
         return strings
     }
 

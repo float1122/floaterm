@@ -3,22 +3,27 @@ import SwiftUI
 /// The editable form of `~/.config/floaterm/owner-link` (Settings ▸ 오너 봇). Arguments are one per
 /// line; each line becomes one argument, never split by a shell.
 final class FloatOwnerLinkDraft: ObservableObject {
-    @Published var mode: FloatOwnerLinkMode = .builtin
-    @Published var send = ""
-    @Published var sendArgs = ""
-    @Published var inbox = ""
-    @Published var ownerChatID = ""
-    @Published var jsonArgs = ""
-    @Published var buttonArgs = ""
-    @Published var removeKeyboardArgs = ""
-    @Published var fields = FloatOwnerLinkFields()
+    @Published var mode: FloatOwnerLinkMode = .builtin { didSet { updateResolvedPaths() } }
+    @Published var send = "" { didSet { updateResolvedPaths() } }
+    @Published var sendArgs = "" { didSet { updateResolvedPaths() } }
+    @Published var inbox = "" { didSet { updateResolvedPaths() } }
+    @Published var ownerChatID = "" { didSet { updateResolvedPaths() } }
+    @Published var jsonArgs = "" { didSet { updateResolvedPaths() } }
+    @Published var buttonArgs = "" { didSet { updateResolvedPaths() } }
+    @Published var removeKeyboardArgs = "" { didSet { updateResolvedPaths() } }
+    @Published var fields = FloatOwnerLinkFields() { didSet { updateResolvedPaths() } }
     @Published var message: String?
     @Published var savedMode: FloatOwnerLinkMode = .builtin
     @Published var status = ""
     @Published private(set) var saving = false
+    @Published private(set) var refusals: [FloatOwnerLinkConfig.ParseError] = []
+    @Published private(set) var invalidMode: String?
+    @Published private(set) var canSaveResolvedPaths = false
 
     private let url: URL
     private let guardian: FloatListGuard
+    private var loaded = FloatOwnerLinkConfig.Inspection()
+    private var loading = false
 
     init(url: URL = FloatOwnerLinkStore.url, guardian: FloatListGuard = .ownerLink) {
         self.url = url
@@ -27,37 +32,91 @@ final class FloatOwnerLinkDraft: ObservableObject {
     }
 
     func load() {
+        loading = true
+        defer {
+            loading = false
+            updateResolvedPaths()
+        }
         let file = FloatOwnerLinkStore.fileConfig(at: url)
-        let config = file?.config ?? FloatOwnerLinkConfig()
+        loaded = file?.inspection ?? .init()
+        let config = loaded.config
         mode = config.mode
         savedMode = config.mode
         send = config.send
-        sendArgs = Self.lines(config.sendArgs)
+        sendArgs = loaded.invalidArrays["send_args"] ?? Self.lines(config.sendArgs)
         inbox = config.inbox
         ownerChatID = config.ownerChatID ?? ""
-        jsonArgs = Self.lines(config.jsonArgs)
-        buttonArgs = Self.lines(config.buttonArgs)
-        removeKeyboardArgs = Self.lines(config.removeKeyboardArgs)
+        jsonArgs = loaded.invalidArrays["json_args"] ?? Self.lines(config.jsonArgs)
+        buttonArgs = loaded.invalidArrays["button_args"] ?? Self.lines(config.buttonArgs)
+        removeKeyboardArgs = loaded.invalidArrays["remove_keyboard_args"] ?? Self.lines(config.removeKeyboardArgs)
         fields = config.fields
+        refusals = loaded.refusals
+        invalidMode = loaded.invalidMode
         status = Self.status(file: file, guardian: guardian)
     }
 
     var config: FloatOwnerLinkConfig {
         var config = FloatOwnerLinkConfig()
         config.mode = mode
-        config.send = send.trimmingCharacters(in: .whitespaces)
-        config.sendArgs = Self.args(sendArgs)
-        config.inbox = inbox.trimmingCharacters(in: .whitespaces)
-        let chat = ownerChatID.trimmingCharacters(in: .whitespaces)
+        let spaces = CharacterSet(charactersIn: " ")
+        config.send = send.trimmingCharacters(in: spaces)
+        config.sendArgs = Self.args(sendArgs, asLoaded: loaded.config.sendArgs)
+        config.inbox = inbox.trimmingCharacters(in: spaces)
+        let chat = ownerChatID.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
         config.ownerChatID = chat.isEmpty ? nil : chat
-        config.jsonArgs = Self.args(jsonArgs)
-        config.buttonArgs = Self.args(buttonArgs)
-        config.removeKeyboardArgs = Self.args(removeKeyboardArgs)
+        config.jsonArgs = Self.args(jsonArgs, asLoaded: loaded.config.jsonArgs)
+        config.buttonArgs = Self.args(buttonArgs, asLoaded: loaded.config.buttonArgs)
+        config.removeKeyboardArgs = Self.args(removeKeyboardArgs, asLoaded: loaded.config.removeKeyboardArgs)
         config.fields = fields
         return config
     }
 
+    func selectMode(_ mode: FloatOwnerLinkMode) {
+        self.mode = mode
+        invalidMode = nil
+    }
+
+    private var resolvedConfig: FloatOwnerLinkConfig? {
+        guard !refusals.isEmpty, refusals.allSatisfy({
+            if case .pathMismatch = $0 { return true }
+            return false
+        }) else { return nil }
+        return config.resolvingPaths()
+    }
+
+    private func updateResolvedPaths() {
+        guard !loading else { return }
+        let available = resolvedConfig != nil
+        if canSaveResolvedPaths != available { canSaveResolvedPaths = available }
+    }
+
+    func saveWithResolvedPaths(bot: FloatOwnerBot, presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared) {
+        guard !saving, canSaveResolvedPaths else { return }
+        // A link can change after the last form edit. Resolve again before the owner check.
+        guard let resolvedConfig else {
+            canSaveResolvedPaths = false
+            return
+        }
+        save(resolvedConfig, bot: bot, presence: presence)
+    }
+
     func save(bot: FloatOwnerBot, presence: FloatOwnerPresence = FloatOwnerPresenceGate.shared) {
+        guard !saving else { return }
+        if invalidMode != nil {
+            return showUneditedError(for: "mode")
+        }
+        for (key, text) in [("send_args", sendArgs), ("json_args", jsonArgs), ("button_args", buttonArgs),
+                            ("remove_keyboard_args", removeKeyboardArgs)] where loaded.invalidArrays[key] == text {
+            return showUneditedError(for: key)
+        }
+        save(config, bot: bot, presence: presence)
+    }
+
+    private func showUneditedError(for key: String) {
+        message = FloatOwnerLinkStore.describe(refusals.first { $0.diagnostic.key == key } ?? .badValue(key))
+    }
+
+    private func save(_ config: FloatOwnerLinkConfig, bot: FloatOwnerBot, presence: FloatOwnerPresence) {
         guard !saving else { return }
         saving = true
         FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { [self] error in
@@ -74,17 +133,20 @@ final class FloatOwnerLinkDraft: ObservableObject {
 
     static func lines(_ args: [String]) -> String { args.joined(separator: "\n") }
 
-    static func args(_ text: String) -> [String] {
-        text.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    static func args(_ text: String, asLoaded: [String] = []) -> [String] {
+        // Keep escaped line breaks and empty arguments in an unchanged editor field.
+        if text.utf8.elementsEqual(lines(asLoaded).utf8) { return asLoaded }
+        let padding = CharacterSet(charactersIn: " \t")
+        return FloatOwnerLinkConfig.lines(text).filter { !$0.trimmingCharacters(in: padding).isEmpty }
     }
 
-    private static func status(file: (text: String, config: FloatOwnerLinkConfig?)?, guardian: FloatListGuard) -> String {
+    private static func status(file: FloatOwnerLinkStore.FileConfig?, guardian: FloatListGuard) -> String {
         guard let file else { return "외부 연결 설정 없음 — 내장 봇을 써요 / No external connection: the built-in bot is used" }
-        guard let config = file.config else {
-            return "설정 파일을 읽을 수 없어요. 다시 저장해 주세요 / The settings file is invalid; save again"
+        guard file.inspection.refusals.isEmpty else {
+            return file.inspection.refusals.map(FloatOwnerLinkStore.describe).joined(separator: "\n")
         }
-        guard config.mode == .external else { return "내장 봇을 써요 / Using the built-in bot" }
-        return guardian.isPinned(file.text)
+        guard let text = file.text, file.inspection.config.mode == .external else { return "내장 봇을 써요 / Using the built-in bot" }
+        return guardian.isPinned(text)
             ? "외부 연결 사용 중 — 질문이 앱 창과 보내기 명령으로 함께 가요 / External connection in use: questions go to the app and your send command"
             : "파일이 앱 밖에서 바뀌었어요. 허용하거나 여기서 다시 저장하기 전에는 쓰지 않아요 / Changed outside the app: unused until allowed or saved here"
     }
