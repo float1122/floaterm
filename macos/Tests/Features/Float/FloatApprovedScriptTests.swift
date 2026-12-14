@@ -380,6 +380,14 @@ final class FloatApprovedScriptTests: XCTestCase {
         XCTAssertTrue(seen.contains("GIT_CONFIG_NOSYSTEM=1\n"))
         XCTAssertTrue(seen.contains("GIT_CONFIG_GLOBAL=/dev/null\n"))
         XCTAssertTrue(seen.contains("ARG:core.fsmonitor=false\n"))
+        // A partial clone must never fetch a missing blob through a remote helper.
+        XCTAssertTrue(seen.contains("GIT_NO_LAZY_FETCH=1\n"))
+        XCTAssertTrue(seen.contains("ARG:-c\nARG:protocol.allow=never\n"))
+        // Both -c options come before the subcommand.
+        let order = seen.components(separatedBy: "\n").filter { $0.hasPrefix("ARG:") }
+        let subcommand = try XCTUnwrap(order.firstIndex(of: "ARG:rev-parse"))
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: "ARG:protocol.allow=never")), subcommand)
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: "ARG:core.fsmonitor=false")), subcommand)
     }
 
     func testRepoFsmonitorHookNeverRuns() throws {

@@ -305,7 +305,9 @@ enum FloatApprovedScripts {
         // Only the repository's own config: no system or global config (hooks such as fsmonitor live there too).
         environment["GIT_CONFIG_NOSYSTEM"] = "1"
         environment["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        let argv = ["-C", directory, "-c", "core.fsmonitor=false", "--no-pager"] + args
+        // A partial clone must never fetch a missing blob (through a remote helper) during the check.
+        environment["GIT_NO_LAZY_FETCH"] = "1"
+        let argv = ["-C", directory, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "--no-pager"] + args
         let result = FloatChildProcess.run(executable: git, arguments: argv, environment: environment,
                                            timeout: gitTimeout, cap: maxScriptBytes + 1)
         guard case .success(let output) = result, output.exitCode == 0, !output.timedOut, !output.stdoutTruncated else {
