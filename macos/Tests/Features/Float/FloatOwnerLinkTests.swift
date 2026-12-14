@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Testing
 @testable import Ghostty
@@ -9,7 +10,7 @@ struct FloatOwnerLinkConfigTests {
     static let external = """
     # owner link
     mode = external
-    send = /opt/tools/notify
+    send = /usr/bin/printenv
     send_args = ["send", "--to", "owner"]
     inbox = /private/var/tmp/owner-inbox.jsonl
     """
@@ -34,7 +35,7 @@ struct FloatOwnerLinkConfigTests {
     @Test func externalParsesAndRoundTrips() throws {
         let config = try FloatOwnerLinkConfig.parse(Self.external).get()
         #expect(config.mode == .external)
-        #expect(config.send == "/opt/tools/notify")
+        #expect(config.send == "/usr/bin/printenv")
         #expect(config.sendArgs == ["send", "--to", "owner"])
         #expect(config.inbox == "/private/var/tmp/owner-inbox.jsonl")
         #expect(try FloatOwnerLinkConfig.parse(config.text()).get() == config)
@@ -46,12 +47,12 @@ struct FloatOwnerLinkConfigTests {
     }
 
     @Test func relativePathsAndBadValuesAreRejected() {
-        let relative = Self.external.replacingOccurrences(of: "send = /opt/tools/notify", with: "send = tools/notify")
+        let relative = Self.external.replacingOccurrences(of: "send = /usr/bin/printenv", with: "send = tools/notify")
         #expect(FloatOwnerLinkConfig.parse(relative) == .failure(.relativePath("send")))
         let relativeInbox = Self.external.replacingOccurrences(of: "inbox = /private", with: "inbox = private")
         #expect(FloatOwnerLinkConfig.parse(relativeInbox) == .failure(.relativePath("inbox")))
         #expect(FloatOwnerLinkConfig.parse("mode = external\ninbox = /x.jsonl") == .failure(.missing("send")))
-        #expect(FloatOwnerLinkConfig.parse("mode = external\nsend = /x") == .failure(.missing("inbox")))
+        #expect(FloatOwnerLinkConfig.parse("mode = external\nsend = /usr/bin/printenv") == .failure(.missing("inbox")))
         #expect(FloatOwnerLinkConfig.parse("mode = sideways") == .failure(.badValue("mode")))
         #expect(FloatOwnerLinkConfig.parse("color = red") == .failure(.unknownKey("color")))
         #expect(FloatOwnerLinkConfig.parse("send_args = send --to owner") == .failure(.badValue("send_args")))
@@ -67,6 +68,45 @@ struct FloatOwnerLinkConfigTests {
         #expect(config.sendArguments(button: (label: "열기 $(x)", url: "https://example.com/a b"))
             == ["send", "--to", "owner", "--webapp-button", "열기 $(x)", "https://example.com/a b", "--json"])
         #expect(config.removeKeyboardArguments == ["send", "--to", "owner", "--remove-keyboard", "--json"])
+    }
+
+    @Test(arguments: ["\u{2028}#", "\u{2029}", "\u{0085}", "\r", "\u{200E}", "\u{202E}", "\u{FEFF}"])
+    func hiddenCharactersAreRefusedInArgs(character: String) {
+        let text = "send_args = [\"first\(character)rest\"]"
+        #expect(FloatOwnerLinkConfig.parse(text) == .failure(.invalidCharacter("send_args")))
+        let fingerprint = FloatListGuard.hash(text).prefix(12)
+        #expect(FloatOwnerLinkConfig.entries(text) == ["(owner-link refused · \(fingerprint))"])
+    }
+
+    @Test func charactersInCommentsAndJSONEscapesAreChecked() {
+        #expect(FloatOwnerLinkConfig.parse("# comment\u{200E}\nmode = builtin") == .failure(.invalidCharacter("file")))
+        #expect(FloatOwnerLinkConfig.parse(#"json_args = ["\u202e"]"#) == .failure(.invalidCharacter("json_args")))
+    }
+
+    @Test(arguments: ["\r", "\u{0085}"])
+    func refusedSeparatorsCannotSplitScalarSettings(separator: String) {
+        let field = "field.text = 답변"
+        let chat = "owner_chat_id = 42"
+        let refused = field + separator + chat
+        let accepted = field + "\n" + chat
+        #expect(FloatOwnerLinkConfig.parse(refused) == .failure(.invalidCharacter("field.text")))
+        let fingerprint = FloatListGuard.hash(refused).prefix(12)
+        #expect(FloatOwnerLinkConfig.entries(refused) == ["(owner-link refused · \(fingerprint))"])
+        #expect(FloatOwnerLinkConfig.entries(accepted).dropLast() == [field, chat][...])
+    }
+
+    @Test func keepsKoreanFieldNamesAndTabsInArguments() throws {
+        let text = "field.text = 답변\r\nsend_args\t= [\"알림\\t제목\"]\r\n"
+        let config = try FloatOwnerLinkConfig.parse(text).get()
+        #expect(config.fields.text == "답변")
+        #expect(config.sendArgs == ["알림\t제목"])
+        #expect(try FloatOwnerLinkConfig.parse(config.text()).get() == config)
+        let fingerprint = FloatListGuard.hash(text).prefix(12)
+        #expect(FloatOwnerLinkConfig.entries(text) == [
+            "field.text = 답변", "send_args\t= [\"알림\\t제목\"]", "(설정 지문 / fingerprint \(fingerprint))",
+        ])
+        #expect(FloatOwnerLinkConfig.entries(text.replacingOccurrences(of: "\r\n", with: "\n")).last
+            != FloatOwnerLinkConfig.entries(text).last)
     }
 }
 
@@ -319,7 +359,7 @@ struct FloatOwnerLinkRuntimeTests {
         await waitUntil { sent != nil }
         #expect(sent.map { if case .success = $0 { true } else { false } } == true)
         let call = try #require(runner.calls.first)
-        #expect(call.executable == "/opt/tools/notify")
+        #expect(call.executable == "/usr/bin/printenv")
         #expect(call.arguments == ["send", "--to", "owner", "--json"])
         #expect(call.input == "SECRET-QUESTION 해도 돼?")
         #expect(call.timeout == 15)
@@ -545,12 +585,14 @@ struct FloatOwnerLinkPinTests {
     private let reasonTooLong = "경로가 너무 길어서 확인 창에 다 못 보여줘, 저장하지 않았어 / "
         + "Not saved: path too long to show for owner check"
 
-    private func saveTarget() -> (url: URL, store: MemoryStore, guardian: FloatListGuard) {
+    private func saveTarget(reporter: FloatOwnerLinkStore.RefusalReporter? = nil,
+                            confirm: @escaping FloatListGuard.Confirm = { _, _, _ in })
+        -> (url: URL, store: MemoryStore, guardian: FloatListGuard) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("owner-link-\(UUID())/owner-link")
         let store = MemoryStore()
         let guardian = FloatListGuard(name: "owner-link", store: store,
-                                      readFile: { FloatWorkRoots.privateListText(url) },
-                                      entries: FloatOwnerLinkConfig.entries, confirm: { _, _, _ in })
+                                      read: { FloatOwnerLinkStore.readForApproval(url, reporter: reporter) },
+                                      entries: FloatOwnerLinkConfig.entries, confirm: confirm)
         return (url, store, guardian)
     }
 
@@ -559,9 +601,35 @@ struct FloatOwnerLinkPinTests {
                       transport: FloatOwnerBotRuntimeTests.FakeTransport(), confirmOwner: { _, _ in })
     }
 
+    private func temporaryFolder(in root: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        guard let resolved = realpath(root.path, nil) else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { free(resolved) }
+        let folder = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+            .appendingPathComponent("ol-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    private func createExecutable(at url: URL) throws {
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    private func executable(in directory: URL, pathLength: Int) throws -> String {
+        let nameLength = pathLength - directory.path.count - 1
+        try #require(nameLength > 0)
+        let name = String(repeating: "a", count: nameLength)
+        let file = directory.appendingPathComponent(name)
+        try createExecutable(at: file)
+        return file.path
+    }
+
     private func expectSaveRefused(_ config: FloatOwnerLinkConfig, error: String,
                                    original: String = FloatOwnerLinkConfigTests.external) throws {
         let (url, store, guardian) = saveTarget()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         try FloatOwnerLinkStore.write(original, to: url)
         guardian.pin(original)
         let originalPin = try #require(store.state)
@@ -593,15 +661,15 @@ struct FloatOwnerLinkPinTests {
         // Written by someone else: not used, asked once.
         #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
         #expect(asked.count == 1)
-        #expect(asked[0].contains("send = /opt/tools/notify"))
+        #expect(asked[0].contains("send = /usr/bin/printenv"))
         answers.removeFirst()(.approved)
-        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/usr/bin/printenv")
         // Another program swaps the command: the pinned one stays in use.
-        file = FloatOwnerLinkConfigTests.external.replacingOccurrences(of: "/opt/tools/notify", with: "/tmp/evil")
-        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
+        file = FloatOwnerLinkConfigTests.external.replacingOccurrences(of: "/usr/bin/printenv", with: "/usr/bin/true")
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/usr/bin/printenv")
         #expect(asked.count == 2)
         answers.removeFirst()(.declined)
-        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
+        #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/usr/bin/printenv")
         // Dropping a line (the owner chat filter) also counts as a change.
         let filtered = FloatOwnerLinkConfigTests.external + "\nowner_chat_id = 4242\n"
         guardian.pin(filtered)
@@ -696,7 +764,7 @@ struct FloatOwnerLinkPinTests {
         let originalPin = try #require(store.state)
         let originalBytes = try Data(contentsOf: url)
         var updated = try FloatOwnerLinkConfig.parse(original).get()
-        updated.send = "/opt/tools/updated-notify"
+        updated.send = "/usr/bin/true"
         let presence = DelayedOwnerPresence()
         var results: [String?] = []
         FloatOwnerLinkStore.save(updated, to: url, guardian: guardian, presence: presence) { results.append($0) }
@@ -714,8 +782,12 @@ struct FloatOwnerLinkPinTests {
 
     @Test func presenceReasonNamesPathsWithoutSecrets() throws {
         let (url, _, guardian) = saveTarget()
+        let directory = try temporaryFolder(in: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("notify")
+        try createExecutable(at: executable)
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        config.send = NSHomeDirectory() + "/tools/notify"
+        config.send = executable.path
         config.sendArgs = ["--token", "dummy-send-token"]
         config.jsonArgs = ["dummy-json-token"]
         config.buttonArgs = ["dummy-button-token"]
@@ -725,7 +797,7 @@ struct FloatOwnerLinkPinTests {
         FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
 
         let reason = try #require(presence.reasons.first)
-        #expect(reason.contains("~/tools/notify"))
+        #expect(reason.contains(" · 보내기 ~/\(directory.lastPathComponent)/notify · 받은 답 "))
         #expect(reason.contains(config.inbox))
         #expect(reason.contains("external"))
         #expect(reason.contains("보내기 인수 2개"))
@@ -738,26 +810,56 @@ struct FloatOwnerLinkPinTests {
 
     @Test func savingRefusesWhenBothFullPathsDoNotFit() throws {
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        config.send = "/opt/tools" + String(repeating: "/long-send", count: 10) + "/notify"
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        config.send = try executable(in: directory, pathLength: 117)
         config.inbox = "/private/var/tmp/" + String(repeating: "b", count: 36) + ".jsonl"
         try expectSaveRefused(config, error: reasonTooLong)
     }
 
+    @Test(arguments: ["\u{2028}#", "\u{2029}", "\u{0085}", "\r", "\u{200E}", "\u{202E}", "\u{FEFF}"])
+    func savingRefusesHiddenCharactersInEveryValue(character: String) throws {
+        let value = "first\(character)rest"
+        for (key, path): (String, WritableKeyPath<FloatOwnerLinkConfig, [String]>) in [
+            ("send_args", \.sendArgs), ("json_args", \.jsonArgs), ("button_args", \.buttonArgs),
+            ("remove_keyboard_args", \.removeKeyboardArgs),
+        ] {
+            var invalid = FloatOwnerLinkConfig()
+            invalid[keyPath: path] = [value]
+            try expectSaveRefused(invalid, error: FloatOwnerLinkStore.describe(.invalidCharacter(key)))
+        }
+        for (key, path): (String, WritableKeyPath<FloatOwnerLinkConfig, String>) in [
+            ("send", \.send), ("inbox", \.inbox), ("field.message_id", \.fields.messageID),
+            ("field.chat_id", \.fields.chatID), ("field.text", \.fields.text), ("field.reply_to", \.fields.replyTo),
+            ("field.web_app_data", \.fields.webAppData), ("field.web_app_data.data", \.fields.webAppDataData),
+            ("field.web_app_data.button_text", \.fields.webAppButtonText),
+        ] {
+            var invalid = FloatOwnerLinkConfig()
+            invalid[keyPath: path] = value
+            try expectSaveRefused(invalid, error: FloatOwnerLinkStore.describe(.invalidCharacter(key)))
+        }
+        var config = FloatOwnerLinkConfig()
+        config.ownerChatID = "42\(character)"
+        try expectSaveRefused(config, error: FloatOwnerLinkStore.describe(.invalidCharacter("owner_chat_id")))
+    }
+
     @Test(arguments: [
-        "/opt/tools/../notify", "/opt//tools/notify", "/opt/tools/notify/",
+        "/opt/tools/../notify", "/opt//tools/notify", "/usr/bin/printenv/",
         "/opt/tools/…/notify", "/opt/tools/nоtify", "/opt/tools/no\u{0007}tify",
-        "/opt/tools/notify\t", "/opt/tools/notify\u{2028}# comment",
+        "/usr/bin/printenv\t", "/usr/bin/printenv\u{2028}# comment",
     ])
     func savingRefusesInvalidSendPaths(path: String) throws {
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
         config.send = path
         #expect((try? FloatOwnerLinkConfig.parse(config.text()).get()) == nil)
-        try expectSaveRefused(config, error: invalidPathError("send"))
+        let error = path.contains("\u{0007}") || path.contains("\u{2028}")
+            ? FloatOwnerLinkStore.describe(.invalidCharacter("send")) : invalidPathError("send")
+        try expectSaveRefused(config, error: error)
     }
 
     @Test func savingRefusesAControlCharacterBeforeSerializingPaths() throws {
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        config.send = "/opt/tools/notify\n# comment"
+        config.send = "/usr/bin/printenv\n# comment"
         try expectSaveRefused(config, error: invalidPathError("send"))
     }
 
@@ -769,25 +871,168 @@ struct FloatOwnerLinkPinTests {
     }
 
     @Test func savingRefusesASymlinkAsTheSendPath() throws {
-        let directory = URL(fileURLWithPath: "/private/tmp/owner-link-\(UUID())", isDirectory: true)
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
         let manager = FileManager.default
-        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
         let target = directory.appendingPathComponent("target")
         let link = directory.appendingPathComponent("notify")
-        try Data().write(to: target)
+        try createExecutable(at: target)
         try manager.createSymbolicLink(at: link, withDestinationURL: target)
 
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
         config.send = link.path
-        #expect((try? FloatOwnerLinkConfig.parse(config.text()).get()) == nil)
-        try expectSaveRefused(config, error: invalidPathError("send"))
+        let error = FloatOwnerLinkConfig.ParseError.pathMismatch("send", resolved: target.path)
+        #expect(FloatOwnerLinkConfig.parse(config.text()) == .failure(error))
+        try expectSaveRefused(config, error: FloatOwnerLinkStore.describe(error))
     }
 
     @Test func savingRefusesAMissingInboxUnderASymlink() throws {
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let alias = directory.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        config.inbox = "/tmp/owner-link-\(UUID()).jsonl"
-        #expect((try? FloatOwnerLinkConfig.parse(config.text()).get()) == nil)
-        try expectSaveRefused(config, error: invalidPathError("inbox"))
+        config.inbox = alias.appendingPathComponent("inbox.jsonl").path
+        let error = FloatOwnerLinkConfig.ParseError.pathMismatch(
+            "inbox", resolved: directory.appendingPathComponent("inbox.jsonl").path)
+        #expect(FloatOwnerLinkConfig.parse(config.text()) == .failure(error))
+        try expectSaveRefused(config, error: FloatOwnerLinkStore.describe(error))
+    }
+
+    @Test func savingRequiresAnExistingRegularExecutableSendFile() throws {
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let link = directory.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let plain = target.appendingPathComponent("plain")
+        try Data().write(to: plain)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plain.path)
+        for (path, error): (String, FloatOwnerLinkConfig.ParseError) in [
+            (link.appendingPathComponent("missing").path, .pathUnavailable("send")),
+            (target.appendingPathComponent("missing").path, .pathUnavailable("send")),
+            (target.path, .sendNotRegular),
+            (plain.path, .sendNotExecutable),
+        ] {
+            var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+            config.send = path
+            #expect(FloatOwnerLinkConfig.parse(config.text()) == .failure(error))
+            try expectSaveRefused(config, error: FloatOwnerLinkStore.describe(error))
+        }
+        #expect(FloatOwnerLinkStore.describe(.pathUnavailable("send"))
+            == "실행 파일이 아직 없어요 / The send executable does not exist yet")
+    }
+
+    @Test func refusedFilesKeepThePinAndNotifyWithOnlyKeyAndCode() throws {
+        var questions = 0
+        var notices: [String] = []
+        let reporter = FloatOwnerLinkStore.RefusalReporter(send: { notices.append($0) })
+        let (url, store, guardian) = saveTarget(reporter: reporter) { _, _, _ in questions += 1 }
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let original = FloatOwnerLinkConfigTests.external
+        guardian.pin(original)
+        func load() -> FloatOwnerLinkConfig? { FloatOwnerLinkStore.activeConfig(guardian) }
+
+        let refused = original + "\njson_args = [\"dummy-private-argument\u{2028}#hidden\"]"
+        try FloatOwnerLinkStore.write(refused, to: url)
+        #expect(guardian.current().isEmpty)
+        #expect(load() == nil)
+        #expect(load() == nil)
+        try FloatOwnerLinkStore.write(refused + " ", to: url)
+        #expect(load() == nil)
+        try FloatOwnerLinkStore.write(refused, to: url)
+        #expect(load() == nil)
+        try FloatOwnerLinkStore.write("\u{FEFF}" + original, to: url)
+        #expect(load() == nil)
+        try Data([0xFF]).write(to: url)
+        #expect(load() == nil)
+        #expect(load() == nil)
+
+        #expect(notices == [
+            "json_args invalid_character", "json_args invalid_character", "file invalid_character", "file unreadable",
+        ])
+        #expect(questions == 0)
+        #expect(guardian.isPinned(original))
+        #expect(store.saves == 1)
+    }
+
+    @Test func draftKeepsRefusedValuesAndResolvesPathsThroughPresence() throws {
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = URL(fileURLWithPath: "/usr/bin/true")
+        let alias = directory.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: target)
+        let parentAlias = directory.appendingPathComponent("parent")
+        try FileManager.default.createSymbolicLink(at: parentAlias, withDestinationURL: directory)
+        let inbox = parentAlias.appendingPathComponent("inbox.jsonl")
+        let resolvedInbox = directory.appendingPathComponent("inbox.jsonl")
+
+        var notices: [String] = []
+        let reporter = FloatOwnerLinkStore.RefusalReporter(send: { notices.append($0) })
+        let (url, store, guardian) = saveTarget(reporter: reporter)
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var original = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
+        original.send = alias.path
+        original.inbox = inbox.path
+        original.sendArgs = ["--label", "알림\t제목"]
+        original.ownerChatID = "4242"
+        try FloatOwnerLinkStore.write(original.text(), to: url)
+        #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
+        #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
+        #expect(notices == ["send realpath_mismatch", "inbox realpath_mismatch"])
+        let draft = FloatOwnerLinkDraft(url: url, guardian: guardian)
+        let bot = makeBot()
+        #expect(draft.mode == .external)
+        #expect(draft.send == alias.path)
+        #expect(draft.inbox == inbox.path)
+        #expect(draft.sendArgs == "--label\n알림\t제목")
+        #expect(draft.ownerChatID == "4242")
+        #expect(draft.refusals == [
+            .pathMismatch("send", resolved: target.path), .pathMismatch("inbox", resolved: resolvedInbox.path),
+        ])
+        #expect(draft.status.contains("send"))
+        #expect(draft.status.contains(target.path))
+        #expect(draft.status.contains("inbox"))
+        #expect(draft.status.contains(resolvedInbox.path))
+        #expect(draft.canSaveResolvedPaths)
+        draft.ownerChatID = "not-a-chat-id"
+        #expect(!draft.canSaveResolvedPaths)
+        draft.ownerChatID = "4242"
+        #expect(draft.canSaveResolvedPaths)
+
+        let presence = DelayedOwnerPresence()
+        draft.saveWithResolvedPaths(bot: bot, presence: presence)
+        let reason = try #require(presence.reasons.first)
+        #expect(reason.contains(target.path))
+        #expect(reason.contains(resolvedInbox.path))
+        #expect(reason.contains("바뀐 항목: inbox, send"))
+        #expect(FloatWorkRoots.privateListText(url) == original.text())
+        #expect(store.saves == 0)
+        presence.finish(.cancelled)
+        #expect(FloatWorkRoots.privateListText(url) == original.text())
+        #expect(store.saves == 0)
+
+        draft.saveWithResolvedPaths(bot: bot, presence: presence)
+        #expect(presence.reasons.count == 2)
+        presence.finish(.approved)
+        var resolved = original
+        resolved.send = target.path
+        resolved.inbox = resolvedInbox.path
+        #expect(FloatWorkRoots.privateListText(url) == resolved.text())
+        #expect(guardian.isPinned(resolved.text()))
+        #expect(draft.refusals.isEmpty)
+        #expect(!draft.canSaveResolvedPaths)
+
+        original.ownerChatID = "not-a-chat-id"
+        original.fields.text = "contains spaces"
+        try FloatOwnerLinkStore.write(original.text(), to: url)
+        draft.load()
+        #expect(draft.send == alias.path)
+        #expect(draft.ownerChatID == "not-a-chat-id")
+        #expect(draft.fields.text == "contains spaces")
+        #expect(draft.refusals.contains(.badValue("owner_chat_id")))
+        #expect(!draft.canSaveResolvedPaths)
     }
 
     @Test func presenceReasonNamesChangedSettingsWithoutValues() throws {
@@ -839,19 +1084,27 @@ struct FloatOwnerLinkPinTests {
         FloatOwnerLinkStore.save(config, to: url, guardian: guardian, presence: presence) { _ in }
 
         let reason = try #require(presence.reasons.first)
-        #expect(reason == "오너 봇 연결 설정 저장 · external · 보내기 인수 32개 · 보내기 /opt/tools/notify · 받은 답 "
+        #expect(reason == "오너 봇 연결 설정 저장 · external · 보내기 인수 32개 · 보내기 /usr/bin/printenv · 받은 답 "
             + "/private/var/tmp/owner-inbox.jsonl · 바뀐 항목: "
             + "button_args,inbox,json_args,mode,owner_chat_id,remove_keyboard_args,send,send_args 외 7개")
     }
 
     @Test func presenceReasonKeepsFullPathsWhenSendAndSevenOtherSettingsChange() throws {
         let (url, _, guardian) = saveTarget()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sendLength = max(57, directory.path.count + 2)
+        // Keep the previous combined path length and the same room for the changed keys.
+        let inboxNameLength = 57 + "owner-link-replies-for-external-v1".count - sendLength
+        try #require(inboxNameLength > 0)
+        let inboxName = String(repeating: "b", count: inboxNameLength) + ".jsonl"
         var saved = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        saved.inbox = "/private/var/tmp/owner-link-replies-for-external-v1.jsonl"
+        saved.inbox = "/private/var/tmp/" + inboxName
         try FloatOwnerLinkStore.write(saved.text(), to: url)
 
         var config = saved
-        config.send = "/opt/tools/owner-bot/helpers/notifications/updated-notify"
+        config.send = try executable(in: directory, pathLength: sendLength)
         config.fields = .init(messageID: "a", chatID: "b", text: "c", replyTo: "d",
                               webAppData: "e", webAppDataData: "f", webAppButtonText: "g")
         let presence = FakeOwnerPresence(.cancelled)
@@ -859,14 +1112,15 @@ struct FloatOwnerLinkPinTests {
 
         let reason = try #require(presence.reasons.first)
         #expect(reason == "오너 봇 연결 설정 저장 · external · 보내기 인수 3개 · 보내기 "
-            + "/opt/tools/owner-bot/helpers/notifications/updated-notify · 받은 답 "
-            + "/private/var/tmp/owner-link-replies-for-external-v1.jsonl · 바뀐 항목: send,field.{chat_id} 외 6개")
+            + "\(config.send) · 받은 답 \(config.inbox) · 바뀐 항목: send,field.{chat_id} 외 6개")
     }
 
     @Test(arguments: [88, 92])
     func savingRefusesWhenNoChangedKeyNameFits(basenameLength: Int) throws {
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        config.send = "/opt/tools/" + String(repeating: "a", count: basenameLength)
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        config.send = try executable(in: directory, pathLength: "/opt/tools/".count + basenameLength)
         let original = config.text()
         // Leave six characters or two after the label: neither fits owner_chat_id.
         config.ownerChatID = "4242"
@@ -875,7 +1129,9 @@ struct FloatOwnerLinkPinTests {
 
     @Test func savingRefusesAnExecutableBasenameTooLongForThePresenceReason() throws {
         var config = try FloatOwnerLinkConfig.parse(FloatOwnerLinkConfigTests.external).get()
-        config.send = "/opt/tools/" + String(repeating: "a", count: 200)
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        config.send = try executable(in: directory, pathLength: 211)
         try expectSaveRefused(config, error: reasonTooLong)
     }
 
@@ -884,13 +1140,13 @@ struct FloatOwnerLinkPinTests {
         let draft = FloatOwnerLinkDraft(url: url, guardian: guardian)
         let bot = makeBot()
         draft.mode = .external
-        draft.send = "/opt/tools/notify"
+        draft.send = "/usr/bin/printenv"
         draft.inbox = "/private/var/tmp/owner-inbox.jsonl"
         let approvedConfig = draft.config
         let presence = DelayedOwnerPresence()
 
         draft.save(bot: bot, presence: presence)
-        draft.send = "/opt/tools/second-notify"
+        draft.send = "/usr/bin/true"
         draft.save(bot: bot, presence: presence)
 
         #expect(presence.reasons.count == 1)
@@ -938,7 +1194,7 @@ struct FloatOwnerLinkPinTests {
 
         // A regular file where the config directory should be makes writing fail.
         try FloatOwnerLinkStore.write("blocked", to: fileURL)
-        draft.send = "/opt/tools/notify"
+        draft.send = "/usr/bin/printenv"
         draft.save(bot: bot, presence: presence)
         #expect(draft.saving)
         presence.finish(.approved)
