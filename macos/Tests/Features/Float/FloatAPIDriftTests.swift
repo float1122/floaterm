@@ -105,6 +105,65 @@ final class FloatAPIDriftTests: XCTestCase {
         XCTAssertEqual(String(main[lineStart..<lineEnd]), FloatAPIRegistry.swiftTable(registry.mcpTools), "run float/api/generate.sh")
     }
 
+    func testMcpOverlayValidationTablesMatchAppRegistry() throws {
+        let root = try sourceRoot()
+        let source = try String(contentsOf: root.appendingPathComponent("float/mcp/main.swift"), encoding: .utf8)
+        let registry = try base
+
+        func entries(_ name: String) throws -> Set<String> {
+            let declaration = try XCTUnwrap(source.range(of: "private let \(name)"))
+            let fields = source[declaration.upperBound...].prefix { $0 != "]" }.split(separator: "\"")
+            return Set(fields.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? nil : String($0.element) })
+        }
+
+        XCTAssertEqual(try entries("overlayBaseScopes"), Set(registry.scopes.map(\.name)))
+        XCTAssertEqual(try entries("overlayBaseAPIOnlyTools"), Set(registry.tools.filter { !$0.mcp }.map(\.name)))
+        XCTAssertEqual(try entries("overlayAlwaysDangerous"), FloatAPIRegistry.alwaysDangerous)
+        XCTAssertEqual(try entries("overlayNeverPrefixes"), Set(FloatAPIRegistry.neverPrefixes))
+        XCTAssertEqual(try entries("overlayNeverWords"), Set(FloatAPIRegistry.neverWords))
+        XCTAssertEqual(try entries("overlayNeverNames"), FloatAPIRegistry.neverNames)
+    }
+
+    func testMcpOverlayPublishesToolsOnlyWhenEveryRowIsValid() throws {
+        let root = try sourceRoot()
+        let source = try String(contentsOf: root.appendingPathComponent("float/mcp/main.swift"), encoding: .utf8)
+        let server = try XCTUnwrap(source.range(of: "\nlet allTools ="))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let script = folder.appendingPathComponent("Overlay.swift")
+        // Execute the helper's definitions without starting the MCP server.
+        try (String(source[..<server.lowerBound]) + #"""
+
+        func entry(_ name: String, _ scope: String, mcp: Bool = true) -> [String: Any] {
+            ["name": name, "scope": scope, "mcp": mcp, "description": "Test", "inputSchema": schema()]
+        }
+        func published(_ list: [[String: Any]], scopes: [[String: String]] = [["name": "sample:read"]]) throws -> [String] {
+            let data = try JSONSerialization.data(withJSONObject: ["scopes": scopes, "tools": list])
+            return overlayTools(data, after: tools).compactMap { $0["name"] as? String }
+        }
+        let valid = entry("sample_status", "sample:read")
+        let names = try published([valid, entry("sample_api", "read", mcp: false), entry("browser_sample", "never")])
+        precondition(names == ["sample_status", "browser_sample"], "Valid overlay tools should be published")
+        for invalid in [entry("sample_wrong_scope", "missing"), entry("browser_sample", "pane"),
+                        entry("sample_token", "read", mcp: false), entry("pane_wake", "pane:wake"), valid] {
+            let names = try published([valid, invalid])
+            precondition(names.isEmpty, "An invalid tool should reject the whole overlay: \(invalid)")
+        }
+        let duplicateScope = try published([entry("sample_status", "read")], scopes: [["name": "read"]])
+        precondition(duplicateScope.isEmpty, "A duplicate scope should reject the whole overlay")
+        """#).write(to: script, atomically: true, encoding: .utf8)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/swift")
+        process.arguments = ["-module-cache-path", folder.path, script.path]
+        let errors = Pipe()
+        process.standardError = errors
+        try process.run()
+        let diagnostics = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, String(decoding: diagnostics, as: UTF8.self))
+    }
+
     func testPublishedOpenAPIMatchesToolsJSON() throws {
         let root = try sourceRoot()
         let published = try Data(contentsOf: root.appendingPathComponent("docs/floaterm/api/openapi.json"))
@@ -176,6 +235,45 @@ final class FloatAPIOverlayTests: XCTestCase {
         }
         XCTAssertThrowsError(try FloatAPIRegistry.load(base: embedded, overlay: try overlay([tool("browser_peek", "read")]))) {
             XCTAssertEqual($0 as? FloatAPIRegistry.LoadError, .neverExposed("browser_peek"))
+        }
+    }
+
+    func testOverlayRejectsInvalidEntriesEvenWhenTheyAreAPIOnly() throws {
+        let embedded = Data(FloatAPIToolsData.json.utf8)
+        let valid = tool("x_status", "read")
+        let invalid: [[String: Any]] = [
+            tool("pane_wake", "pane:wake"),
+            tool("x_status", "read"),
+            tool("x_unknown_scope", "unknown"),
+            tool("browser_peek", "pane"),
+            tool("x_token_peek", "read"),
+            tool("Invalid", "read"),
+            ["name": "x_incomplete", "description": "d", "scope": "read"],
+        ]
+        for spec in invalid {
+            let hidden = spec.merging(["mcp": false]) { _, new in new }
+            XCTAssertThrowsError(try FloatAPIRegistry.load(base: embedded, overlay: try overlay([valid, hidden])),
+                                 "\(spec)")
+        }
+        let invalidScopes: [[String: Any]] = [["name": "pane"], ["name": "never"], ["name": "Invalid"],
+                                              ["name": "accounts", "danger": false]]
+        for scope in invalidScopes {
+            XCTAssertThrowsError(try FloatAPIRegistry.load(base: embedded, overlay: try overlay([valid], scopes: [scope])),
+                                 "\(scope)")
+        }
+    }
+
+    func testOverlayRejectsMalformedScopeRows() throws {
+        let embedded = Data(FloatAPIToolsData.json.utf8)
+        let tools = [tool("x_status", "read")]
+        let omitted = try JSONSerialization.data(withJSONObject: ["tools": tools])
+        XCTAssertNotNil(try FloatAPIRegistry.load(base: embedded, overlay: omitted).tool(named: "x_status"))
+        let malformed: [Any] = [NSNull(), ["name": "x:private"], [["name": "x:private"], "invalid"]]
+        for scopes in malformed {
+            let overlay = try JSONSerialization.data(withJSONObject: ["scopes": scopes, "tools": tools])
+            XCTAssertThrowsError(try FloatAPIRegistry.load(base: embedded, overlay: overlay)) {
+                XCTAssertEqual($0 as? FloatAPIRegistry.LoadError, .malformed("scopes"))
+            }
         }
     }
 

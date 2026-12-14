@@ -406,6 +406,63 @@ final class FloatClientJobsTests: XCTestCase {
         XCTAssertNil(jobs.status(ids[0]), "the oldest finished result is pruned")
     }
 
+    func testFullQueueAsksTheCallerToRetryLater() throws {
+        // Start at zero and signal instead: libdispatch aborts if a semaphore is freed below its initial value.
+        let release = DispatchSemaphore(value: 0)
+        release.signal()
+        let jobs = FloatClientJobs(concurrency: 1, home: FloatExecJobFixture.home,
+                                   loginPath: FloatExecJobFixture.loginPath, executable: { nil },
+                                   gitDirectory: { release.wait(); return nil })
+        let finished = try jobs.start(client: "codex", cwd: cwd, prompt: "task").id
+        XCTAssertEqual(try wait(jobs, finished).state, .failed)
+        var ids: [String] = []
+        defer {
+            for id in ids { jobs.cancel(id) }
+            release.signal()
+        }
+        for _ in 0..<256 {
+            ids.append(try jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+        }
+        XCTAssertThrowsError(try jobs.start(client: "codex", cwd: cwd, prompt: "task")) { error in
+            XCTAssertEqual(error.localizedDescription, "Too many queued or running jobs (256); retry later")
+        }
+        XCTAssertEqual(jobs.status(finished)?.state, .failed)
+        let queued = try XCTUnwrap(ids.last)
+        XCTAssertEqual(jobs.cancel(queued)?.state, .cancelled)
+        ids.append(try jobs.start(client: "codex", cwd: cwd, prompt: "retry").id)
+    }
+
+    /// Kept finished results do not lower the cap: 256 live jobs are accepted next to 64 kept results.
+    func testKeptFinishedResultsDoNotCountTowardTheLiveJobCap() throws {
+        let release = DispatchSemaphore(value: 0)
+        for _ in 0..<FloatClientJobs.finishedKeep { release.signal() }
+        let jobs = FloatClientJobs(concurrency: 1, home: FloatExecJobFixture.home,
+                                   loginPath: FloatExecJobFixture.loginPath, executable: { nil },
+                                   gitDirectory: { release.wait(); return nil })
+        var finished: [String] = []
+        for _ in 0..<FloatClientJobs.finishedKeep {
+            let id = try jobs.start(client: "codex", cwd: cwd, prompt: "task").id
+            XCTAssertEqual(try wait(jobs, id).state, .failed)
+            finished.append(id)
+        }
+        var ids: [String] = []
+        defer {
+            for id in ids { jobs.cancel(id) }
+            release.signal()
+        }
+        for _ in 0..<256 {
+            ids.append(try jobs.start(client: "codex", cwd: cwd, prompt: "task").id)
+        }
+        XCTAssertEqual(ids.count, 256)
+        XCTAssertTrue(finished.allSatisfy { jobs.status($0)?.state == .failed }, "kept results stay readable")
+        XCTAssertThrowsError(try jobs.start(client: "codex", cwd: cwd, prompt: "task")) { error in
+            XCTAssertEqual(error.localizedDescription, "Too many queued or running jobs (256); retry later")
+        }
+        // Once one live job ends, a new one is accepted even though finished results are still kept.
+        XCTAssertEqual(jobs.cancel(try XCTUnwrap(ids.last))?.state, .cancelled)
+        ids.append(try jobs.start(client: "codex", cwd: cwd, prompt: "retry").id)
+    }
+
     /// MED-2: a queued job whose folder is swapped for a link to a protected folder never starts.
     func testQueuedCodeJobIsCheckedAgainBeforeItStarts() throws {
         let fm = FileManager.default

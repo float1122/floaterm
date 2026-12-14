@@ -4,6 +4,40 @@ import XCTest
 
 /// Cutting a phone whose socket stopped reading must not wait for the stuck write (the main thread cuts).
 final class FloatMobileConnectionCutTests: XCTestCase {
+    func testCutAfterCloseLeavesAReusedDescriptorAlone() throws {
+        var original: [Int32] = [-1, -1]
+        let originalResult = socketpair(AF_UNIX, SOCK_STREAM, 0, &original)
+        XCTAssertEqual(originalResult, 0)
+        guard originalResult == 0 else { return }
+        defer { close(original[0]); close(original[1]) }
+        var pair: [Int32] = [-1, -1]
+        let result = socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
+        XCTAssertEqual(result, 0)
+        guard result == 0 else { return }
+        defer { close(pair[0]); close(pair[1]) }
+        let fd = fcntl(original[0], F_DUPFD, 64)
+        XCTAssertGreaterThanOrEqual(fd, 64)
+        guard fd >= 64 else { return }
+        let connection = FloatMobileConnection(fd: fd, address: "100.64.0.9")
+        XCTAssertNil(connection.deviceID)
+        connection.attach(device: "test-device")
+        XCTAssertEqual(connection.deviceID, "test-device")
+        connection.close()
+
+        let reused = fcntl(pair[0], F_DUPFD, fd)
+        defer { if reused >= 0 { close(reused) } }
+        try XCTSkipUnless(reused == fd, "Another thread acquired the descriptor")
+        var on: Int32 = 1
+        XCTAssertEqual(setsockopt(pair[1], SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)), 0)
+        connection.cut()
+        XCTAssertTrue(connection.isCut)
+        var byte: UInt8 = 42
+        XCTAssertEqual(send(pair[1], &byte, 1, MSG_DONTWAIT), 1)
+        byte = 0
+        XCTAssertEqual(recv(reused, &byte, 1, MSG_DONTWAIT), 1)
+        XCTAssertEqual(byte, 42)
+    }
+
     func testCutDoesNotWaitForAStuckWriteAndTheWriteStops() throws {
         var pair: [Int32] = [0, 0]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)

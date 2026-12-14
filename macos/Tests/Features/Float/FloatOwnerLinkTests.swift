@@ -523,7 +523,7 @@ struct FloatOwnerLinkPinTests {
     @Test func aChangedConfigIsUnusedUntilAllowed() {
         var file: String? = FloatOwnerLinkConfigTests.external
         var asked: [[String]] = []
-        var answers: [(Bool) -> Void] = []
+        var answers: [(FloatListGuard.Confirmation) -> Void] = []
         let store = MemoryStore()
         let guardian = FloatListGuard(name: "owner-link", store: store, readFile: { file },
                                       entries: FloatOwnerLinkConfig.entries,
@@ -532,13 +532,13 @@ struct FloatOwnerLinkPinTests {
         #expect(FloatOwnerLinkStore.activeConfig(guardian) == nil)
         #expect(asked.count == 1)
         #expect(asked[0].contains("send = /opt/tools/notify"))
-        answers.removeFirst()(true)
+        answers.removeFirst()(.approved)
         #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
         // Another program swaps the command: the pinned one stays in use.
         file = FloatOwnerLinkConfigTests.external.replacingOccurrences(of: "/opt/tools/notify", with: "/tmp/evil")
         #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
         #expect(asked.count == 2)
-        answers.removeFirst()(false)
+        answers.removeFirst()(.declined)
         #expect(FloatOwnerLinkStore.activeConfig(guardian)?.send == "/opt/tools/notify")
         // Dropping a line (the owner chat filter) also counts as a change.
         let filtered = FloatOwnerLinkConfigTests.external + "\nowner_chat_id = 4242\n"

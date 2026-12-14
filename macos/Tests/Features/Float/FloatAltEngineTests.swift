@@ -267,6 +267,18 @@ struct FloatAltEngineTests {
         #expect(Date().timeIntervalSince(start) < 3)
     }
 
+    @Test func statusTimeoutKillsReparentedDescendant() throws {
+        let output = FloatAltEngine.statusOutput(
+            command: "(/bin/sleep 30 & echo $!); /bin/sleep 30", timeout: 1)
+        #expect(output.contains("timed out"))
+        let pid = try #require(output.split(whereSeparator: \.isNewline).last.flatMap { Int32($0) })
+        #expect(pid > 1)
+        guard pid > 1 else { return }
+        defer { if Self.alive(pid) { kill(pid, SIGKILL) } }
+        for _ in 0..<100 where Self.alive(pid) { Thread.sleep(forTimeInterval: 0.02) }
+        #expect(!Self.alive(pid))
+    }
+
     @Test func altEnginePreNoticeSanitized() {
         let text = FloatPreNotice.text(.altEngine, at: Date(), name: "Free\n\"harness\"\\\u{001B}", why: "10")
         #expect(text.contains("Tokens low (10% left"))
@@ -290,10 +302,28 @@ struct FloatAltEngineTests {
         }
         #expect(children.count == 4)
         defer { for pid in children { kill(pid, SIGKILL) } }
-        FloatAltEngine.terminateTree(shell.processIdentifier)
+        FloatAltEngine.terminateTree(shell.processIdentifier) { shell.isRunning }
         shell.waitUntilExit()
         for _ in 0..<100 where children.contains(where: { Self.alive($0) }) { Thread.sleep(forTimeInterval: 0.02) }
         #expect(children.filter { Self.alive($0) }.isEmpty)
+    }
+
+    @Test func terminateTreeRechecksTheRootBeforeKillingIt() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer {
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            child.waitUntilExit()
+        }
+        var checks = 0
+        FloatAltEngine.terminateTree(child.processIdentifier) {
+            checks += 1
+            return checks == 1
+        }
+        #expect(checks == 2)
+        #expect(Self.alive(child.processIdentifier))
     }
 
     /// Running and not a zombie (a killed orphan waits for launchd to reap it).

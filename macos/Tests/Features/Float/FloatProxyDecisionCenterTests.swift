@@ -54,6 +54,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
     var tagTerms: [String] = []
     /// Set when the center read its settings file or sent an event off the main thread.
     var touchedOffMain = false
+    var fileReads = 0
 
     static let notice = "결과 도착 — owner_decide_status로 확인"
 
@@ -80,6 +81,7 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         FloatProxyDecisionCenter(deps: .init(
             file: { [unowned self] in
                 if !Thread.isMainThread { self.touchedOffMain = true }
+                self.fileReads += 1
                 return self.file
             },
             settings: { [unowned self] in self.settings },
@@ -829,6 +831,64 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertEqual(c.record("pd-1")?.state, .autoExecuted)
     }
 
+    func testAQuietHoldCardIsAskedAgainOutLoudOnceWithoutARunWindow() throws {
+        let minute = clockMinute()
+        settings.quietStart = minute
+        settings.quietEnd = (minute + 7 * 60) % 1440
+        let c = center()
+        _ = try decide(c, ["category": "money"])
+        XCTAssertEqual(c.record("pd-1")?.mode, .hold)
+        XCTAssertNil(c.record("pd-1")?.deadline)
+        let first = try XCTUnwrap(channel.asks.first)
+        XCTAssertTrue(first.silent)
+        c.tick()
+        XCTAssertEqual(channel.asks.count, 1)
+
+        clock = clock.addingTimeInterval(7 * 3600 + 60)
+        c.tick()
+        XCTAssertEqual(channel.asks.count, 2)
+        guard channel.asks.count == 2 else { return }
+        XCTAssertFalse(channel.asks[1].silent)
+        XCTAssertTrue(channel.asks[1].text.contains("답이 올 때까지 실행 안 함"))
+        XCTAssertEqual(channel.cancelled, [first.id])
+        XCTAssertEqual(c.record("pd-1")?.quiet, false)
+        XCTAssertNil(c.record("pd-1")?.deadline)
+
+        clock = clock.addingTimeInterval(300)
+        c.tick()
+        XCTAssertEqual(channel.asks.count, 2)
+        XCTAssertEqual(c.record("pd-1")?.state, .pending)
+    }
+
+    func testAQuietAutoCardHeldByTheOwnerIsAskedAgainWithoutAnAutoRun() throws {
+        let minute = clockMinute()
+        settings.quietStart = (minute + 1439) % 1440
+        settings.quietEnd = (minute + 1) % 1440
+        let c = center()
+        _ = try decide(c)
+        XCTAssertEqual(c.record("pd-1")?.mode, .auto)
+        channel.reply(0, "바꿔")
+        let held = try XCTUnwrap(c.record("pd-1"))
+        XCTAssertEqual(held.state, .held)
+        XCTAssertEqual(channel.asks.count, 2)
+        XCTAssertTrue(channel.asks.last?.silent == true)
+
+        clock = clock.addingTimeInterval(120)
+        c.tick()
+        XCTAssertEqual(channel.asks.count, 3)
+        XCTAssertTrue(channel.asks.last?.silent == false)
+        XCTAssertTrue(channel.asks.last?.text.contains("답이 올 때까지 실행 안 함") == true)
+        XCTAssertFalse(channel.asks.last?.text.contains("OK · 바꿔") == true)
+        XCTAssertEqual(c.record("pd-1")?.deadline, held.deadline)
+        XCTAssertEqual(c.record("pd-1")?.quiet, false)
+
+        clock = clock.addingTimeInterval(300)
+        c.tick()
+        XCTAssertEqual(c.record("pd-1")?.state, .held)
+        XCTAssertEqual(channel.asks.count, 3)
+        XCTAssertFalse(eventTypes().contains("decision_auto_executed"))
+    }
+
     func testAQuietCardStaysPausedAcrossARestartAndIsAskedAgainOutLoud() throws {
         let minute = clockMinute()
         settings.quietStart = minute
@@ -915,6 +975,19 @@ final class FloatProxyDecisionCenterTests: XCTestCase {
         XCTAssertNotNil(cards.first { $0.id == "pd-x" }?.answer, "a card the center does not know is not shown as open")
         channel.reply(0, "OK")
         XCTAssertEqual(FloatMobileDecisions.cards(file: file).first { $0.id == "pd-1" }?.answer, "ok")
+    }
+
+    func testCardStatesReadsTheActiveFileOnceForMultipleIDs() throws {
+        let c = center()
+        _ = try decide(c)
+        channel.reply(0, "OK")
+        _ = try decide(c, ["topic": "layout", "question": "Which layout?", "category": "design"])
+        let restarted = center()
+        fileReads = 0
+
+        XCTAssertEqual(restarted.cardStates(file: file, ids: ["pd-1", "pd-2", "pd-x", "pd-2"]),
+                       ["pd-1": .answered("ok"), "pd-2": .open, "pd-x": .answered("unverified")])
+        XCTAssertEqual(fileReads, 1)
     }
 
     func testAResultNoticeNotTypedWithinItsTimeIsDropped() throws {

@@ -134,13 +134,17 @@ final class FloatAPIFixture {
 /// An in-memory api-apps generation counter.
 final class MemoryGeneration {
     var value: UInt64?
+    var failReads = false
     var failWrites = false
+    var advanceOnWriteFailure = false
     var store: FloatAPIAppsGeneration {
-        FloatAPIAppsGeneration(read: { [unowned self] in value.map { .value($0) } ?? .missing },
+        FloatAPIAppsGeneration(read: { [unowned self] in
+                                   if failReads { return .failed }
+                                   return value.map { .value($0) } ?? .missing
+                               },
                                write: { [unowned self] in
-                                   guard !failWrites else { return false }
-                                   value = $0
-                                   return true
+                                   if !failWrites || advanceOnWriteFailure { value = $0 }
+                                   return !failWrites
                                })
     }
 }
@@ -453,17 +457,9 @@ final class FloatAPIAppStoreTests: XCTestCase {
         _ = try g.store.rotate(id: kept.id).get()
         try snapshot.write(to: g.store.file)
         XCTAssertTrue(g.reopened().apps.isEmpty, "the pre-rotation file is older than the stored generation")
-        // A save that cannot record its generation keeps nothing trusted.
-        let h = try FloatAPIFixture()
-        _ = try h.app(["read"])
-        h.generation.failWrites = true
-        XCTAssertEqual(h.store.create(name: "x", scopes: ["read"], registry: h.registry, confirmedDangerous: false).failureValue, .saveFailed)
-        XCTAssertTrue(h.store.apps.isEmpty)
     }
 
-    // Recording a use never bumps the stored generation, so a Keychain hiccup on a request cannot
-    // lock every app out; and a failed file write after an owner save keeps the apps that were trusted.
-    func testTouchKeepsTheGenerationAndAFailedSaveKeepsTheApps() throws {
+    func testTouchKeepsTheGeneration() throws {
         let f = try FloatAPIFixture()
         let (app, token) = try f.app(["read"])
         let before = f.generation.value
@@ -476,7 +472,9 @@ final class FloatAPIAppStoreTests: XCTestCase {
         f.clock = f.clock.addingTimeInterval(120)
         f.store.touch(id: app.id)
         if case .ok = f.store.authenticate(token) {} else { XCTFail("a touch locked the app out") }
+    }
 
+    func testFailedRotationKeepsTheCurrentSecret() throws {
         let g = try FloatAPIFixture()
         let (kept, keptToken) = try g.app(["read"])
         let generation = g.generation.value
@@ -484,12 +482,33 @@ final class FloatAPIAppStoreTests: XCTestCase {
         XCTAssertEqual(chmod(folder.path, 0o500), 0)
         XCTAssertEqual(g.store.rotate(id: kept.id).failureValue, .saveFailed)
         XCTAssertEqual(chmod(folder.path, 0o700), 0)
-        if case .ok = g.store.authenticate(keptToken) {} else { XCTFail("a failed file write emptied the apps") }
+        g.clock = g.clock.addingTimeInterval(FloatAPIAppStore.rotationGrace + 1)
+        XCTAssertEqual(g.store.app(id: kept.id)?.secret, kept.secret)
+        XCTAssertNil(g.store.app(id: kept.id)?.previous)
+        if case .ok = g.store.authenticate(keptToken) {} else { XCTFail("the current token stopped working") }
         XCTAssertEqual(g.generation.value, generation.map { $0 + 1 }, "the counter went first")
         XCTAssertTrue(g.reopened().apps.isEmpty, "a restart still trusts the stale file with nothing")
+        g.store.touch(id: kept.id)
+        XCTAssertEqual(g.reopened().app(id: kept.id)?.secret, kept.secret)
         // The next owner save keeps the existing entry instead of writing a list of one.
         let (other, _) = try g.app(["read"], name: "Other")
         XCTAssertEqual(Set(g.reopened().apps.map(\.id)), [kept.id, other.id])
+    }
+
+    func testFailedCreationDoesNotAddAnApp() throws {
+        let f = try FloatAPIFixture()
+        let (kept, _) = try f.app(["read"])
+        let folder = f.store.file.deletingLastPathComponent()
+        XCTAssertEqual(chmod(folder.path, 0o500), 0)
+        let failed = f.store.create(name: "Failed", scopes: ["read"], registry: f.registry, confirmedDangerous: false)
+        XCTAssertEqual(chmod(folder.path, 0o700), 0)
+        XCTAssertEqual(failed.failureValue, .saveFailed)
+        XCTAssertEqual(f.store.apps.map(\.id), [kept.id])
+        f.store.touch(id: kept.id)
+        XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id])
+
+        let (created, _) = try f.app(["read"], name: "Created")
+        XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id, created.id])
     }
 
     // M7: a version-1 file (MAC per entry) loads only until the first generation is stored, then upgrades.
@@ -1643,6 +1662,27 @@ final class FloatAPIEventStreamTests: XCTestCase {
         XCTAssertNil(nested["email"])
     }
 
+    func testEventsMaskEmailInFreeTextAndDropMailKeys() throws {
+        let line = #"""
+        {"type":"todo_updated","note":"Contact (alice@example.test) or bob@example.test.","EmailAddress":"x",
+         "detail":"payload prefix:alice@example.test:suffix",
+         "nested":{"item":["주소 user+tag@example.test",1,{"alternateMAILBOX":"y","id":"safe"}]}}
+        """#
+        let event = try XCTUnwrap(FloatAPIService.streamEvent(line: line, app: app(["read"]), scrub: {
+            $0.replacingOccurrences(of: "prefix:alice@example.test:suffix", with: FloatRedact.mask)
+        }))
+        let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(event.json.utf8)) as? [String: Any])
+        XCTAssertEqual(object["note"] as? String, "Contact ([email]) or [email].")
+        XCTAssertEqual(object["detail"] as? String, "payload \(FloatRedact.mask)")
+        XCTAssertNil(object["EmailAddress"])
+        let nested = try XCTUnwrap(object["nested"] as? [String: Any])
+        let items = try XCTUnwrap(nested["item"] as? [Any])
+        XCTAssertEqual(items.first as? String, "주소 [email]")
+        let fields = try XCTUnwrap(items.last as? [String: Any])
+        XCTAssertNil(fields["alternateMAILBOX"])
+        XCTAssertEqual(fields["id"] as? String, "safe")
+    }
+
     // M1: events_since over the API goes through the same filter as the stream.
     func testEventsSincePageIsFilteredLikeTheStream() throws {
         let page = FloatEventLog.Page(lines: [#"{"type":"todo_added","id":"t1","cwd":"/x/y"}"#,
@@ -2232,22 +2272,22 @@ extension FloatAPIServiceTests {
 }
 
 extension FloatAPIAppStoreTests {
-    // The counter is raised before the file is written. When the file write then fails, nothing is
-    // trusted, and the older file (still on disk, or put back after a restart) is refused.
+    // A failed file write keeps the revocation in memory. After relaunch the stale file is refused.
     func testOlderFileAfterAFailedSaveIsRefused() throws {
         let f = try FloatAPIFixture()
         let (app, token) = try f.app(["read", "exec"])
+        let (kept, _) = try f.app(["read"], name: "Kept")
         let before = try Data(contentsOf: f.store.file)
-        XCTAssertEqual(f.generation.value, 1)
+        XCTAssertEqual(f.generation.value, 2)
         let folder = f.store.file.deletingLastPathComponent()
         // The file write fails: the folder takes no new entries.
         XCTAssertEqual(chmod(folder.path, 0o500), 0)
         let revoked = f.store.revoke(id: app.id)
         XCTAssertEqual(chmod(folder.path, 0o700), 0)
         XCTAssertFalse(revoked, "the file was not written")
-        XCTAssertEqual(f.generation.value, 2, "the counter went first")
+        XCTAssertEqual(f.generation.value, 3, "the counter went first")
         XCTAssertEqual(try Data(contentsOf: f.store.file), before, "the old file is still there")
-        XCTAssertTrue(f.store.apps.isEmpty, "nothing trusted in this run")
+        XCTAssertEqual(f.store.apps.map(\.id), [kept.id])
         if case .ok = f.store.authenticate(token) { XCTFail("token accepted after a failed save") }
         // A restart with the older file in place (or put back) trusts nothing either.
         try before.write(to: f.store.file)
@@ -2256,16 +2296,118 @@ extension FloatAPIAppStoreTests {
         if case .ok = relaunched.authenticate(token) { XCTFail("older file brought the token back") }
     }
 
-    // A counter that cannot be written leaves the file alone and trusts nothing in this run.
-    func testCounterFailureLeavesTheFileUntouched() throws {
+    func testCounterFailureLeavesTheFileUntouchedUntilItCanBeReadAgain() throws {
         let f = try FloatAPIFixture()
-        let (app, _) = try f.app(["read"])
+        let (app, token) = try f.app(["read"])
         let before = try Data(contentsOf: f.store.file)
         f.generation.failWrites = true
+        f.generation.failReads = true
+        XCTAssertEqual(f.store.rotate(id: app.id).failureValue, .saveFailed)
+        let failed = f.store.create(name: "Failed", scopes: ["read"], registry: f.registry, confirmedDangerous: false)
+        XCTAssertEqual(failed.failureValue, .saveFailed)
+        XCTAssertEqual(f.store.rotate(id: app.id).failureValue, .saveFailed)
         XCTAssertFalse(f.store.revoke(id: app.id))
+        XCTAssertEqual(f.store.authenticate(token), .unknown(id8: app.id))
+        XCTAssertTrue(f.store.apps.isEmpty)
+        f.store.touch(id: app.id)
         XCTAssertEqual(try Data(contentsOf: f.store.file), before)
         XCTAssertEqual(f.generation.value, 1)
-        XCTAssertTrue(f.store.apps.isEmpty)
+
+        f.generation.failReads = false
+        f.generation.failWrites = false
+        let (other, _) = try f.app(["read"], name: "Other")
+        XCTAssertEqual(f.reopened().apps.map(\.id), [app.id, other.id])
+    }
+
+    func testCounterWriteThatLandsBeforeReportingFailureKeepsTheApps() throws {
+        let f = try FloatAPIFixture()
+        let (first, firstToken) = try f.app(["read"], name: "First")
+        let (second, secondToken) = try f.app(["read"], name: "Second")
+        let before = try Data(contentsOf: f.store.file)
+        f.generation.advanceOnWriteFailure = true
+        f.generation.failWrites = true
+        f.generation.failReads = true
+        XCTAssertEqual(f.store.rotate(id: first.id).failureValue, .saveFailed)
+        XCTAssertEqual(f.generation.value, 3)
+        XCTAssertEqual(f.store.authenticate(firstToken), .unknown(id8: first.id))
+        XCTAssertEqual(f.store.create(name: "Failed", scopes: ["read"], registry: f.registry,
+                                     confirmedDangerous: false).failureValue, .saveFailed)
+        XCTAssertEqual(try Data(contentsOf: f.store.file), before)
+
+        f.generation.failReads = false
+        f.generation.failWrites = false
+        // Once the counter reads again, the trusted list is written at its new value: a restart keeps it.
+        XCTAssertEqual(f.store.apps.map(\.id), [first.id, second.id])
+        XCTAssertEqual(f.reopened().apps.map(\.id), [first.id, second.id])
+        let (third, _) = try f.app(["read"], name: "Third")
+        let reopened = f.reopened()
+        XCTAssertEqual(reopened.apps.map(\.id), [first.id, second.id, third.id])
+        XCTAssertEqual(reopened.app(id: first.id)?.secret, first.secret)
+        guard case .ok = reopened.authenticate(firstToken), case .ok = reopened.authenticate(secondToken) else {
+            return XCTFail("The existing tokens should remain valid")
+        }
+    }
+
+    // The Keychain reports a failed write but the value landed: the other apps survive and the revoke holds.
+    func testRevocationWhoseCounterWriteLandsStaysRevokedAndKeepsTheOthers() throws {
+        let f = try FloatAPIFixture()
+        let (removed, token) = try f.app(["read"])
+        let (kept, keptToken) = try f.app(["read"], name: "Kept")
+        f.generation.advanceOnWriteFailure = true
+        f.generation.failWrites = true
+        f.generation.failReads = true
+        XCTAssertFalse(f.store.revoke(id: removed.id))
+        XCTAssertEqual(f.generation.value, 3)
+        XCTAssertEqual(f.store.authenticate(keptToken), .unknown(id8: kept.id), "nothing trusted while unreadable")
+        XCTAssertEqual(f.store.create(name: "Failed", scopes: ["read"], registry: f.registry,
+                                     confirmedDangerous: false).failureValue, .saveFailed)
+
+        f.generation.failReads = false
+        f.generation.failWrites = false
+        XCTAssertEqual(f.store.apps.map(\.id), [kept.id])
+        XCTAssertEqual(f.store.authenticate(token), .unknown(id8: removed.id))
+        if case .ok = f.store.authenticate(keptToken) {} else { XCTFail("the kept app was lost") }
+        XCTAssertEqual(f.generation.value, 3, "recovery does not move the counter")
+        let relaunched = f.reopened()
+        XCTAssertEqual(relaunched.apps.map(\.id), [kept.id])
+        if case .ok = relaunched.authenticate(token) { XCTFail("the revoked app came back after a restart") }
+        if case .ok = relaunched.authenticate(keptToken) {} else { XCTFail("the kept app was lost after a restart") }
+        let (other, _) = try f.app(["read"], name: "Other")
+        XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id, other.id])
+    }
+
+    func testRevocationStaysDeniedWhenTheCounterWriteFailsButReadsSucceed() throws {
+        let f = try FloatAPIFixture()
+        let (removed, token) = try f.app(["read"])
+        let (kept, _) = try f.app(["read"], name: "Kept")
+        let before = try Data(contentsOf: f.store.file)
+        f.generation.failWrites = true
+        XCTAssertFalse(f.store.revoke(id: removed.id))
+        XCTAssertEqual(f.store.authenticate(token), .unknown(id8: removed.id))
+        XCTAssertEqual(f.store.apps.map(\.id), [kept.id])
+        f.store.touch(id: kept.id)
+        XCTAssertEqual(try Data(contentsOf: f.store.file), before)
+
+        f.generation.failWrites = false
+        XCTAssertTrue(f.store.revoke(id: removed.id))
+        XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id])
+    }
+
+    func testCounterRecoveryKeepsTheAppsAfterAFailedFileWrite() throws {
+        let f = try FloatAPIFixture()
+        let (removed, _) = try f.app(["read"])
+        let (kept, _) = try f.app(["read"], name: "Kept")
+        let folder = f.store.file.deletingLastPathComponent()
+        XCTAssertEqual(chmod(folder.path, 0o500), 0)
+        let revoked = f.store.revoke(id: removed.id)
+        XCTAssertEqual(chmod(folder.path, 0o700), 0)
+        XCTAssertFalse(revoked)
+
+        f.generation.failWrites = true
+        XCTAssertEqual(f.store.rotate(id: kept.id).failureValue, .saveFailed)
+        f.generation.failWrites = false
+        let (other, _) = try f.app(["read"], name: "Other")
+        XCTAssertEqual(f.reopened().apps.map(\.id), [kept.id, other.id])
     }
 }
 

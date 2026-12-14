@@ -3334,23 +3334,42 @@ struct FloatNudgeStateTests {
                                                  terminalForeground: snapshot.foregroundGroup) != nil)
     }
 
+    @Test func foregroundSnapshotMustMatchClaudeAndThePaneTerminal() {
+        var snapshot = FloatShellSnapshot(startTime: 10, processGroup: 4242, foregroundGroup: 4242, controllingTTY: 7)
+        #expect(FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: 10, paneTTY: 7) == nil)
+        #expect(FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: 11, paneTTY: 7)
+                == "Claude가 터미널 앞에 있는지 못 읽어서 안 보냈어")
+        #expect(FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: 10, paneTTY: 8) != nil)
+        #expect(FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: 10, paneTTY: nil) != nil)
+        snapshot.controllingTTY = nil
+        #expect(FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: 10, paneTTY: 7) == nil)
+        snapshot.startTime = nil
+        #expect(FloatNudgeGate.foregroundRefusal(snapshot: snapshot, claudeStart: 10, paneTTY: 7) != nil)
+    }
+
     @Test(.needsSourceTree) func messagesSkipBackgroundShellsButEveryNudgeChecksTheForeground() throws {
         // The four message paths ignore background shells; every other nudge still waits for them.
-        let dir = "macos/Sources/Features/Float/"
-        let messages = ["FloatController.swift", "FloatSchedule.swift", "FloatTodoDelivery.swift", "FloatMobileCommands.swift"]
+        let dir = try FloatTestSource.url("macos/Sources/Features/Float")
+        let scan = try #require(FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil))
+        let messages = ["FloatController.swift": 1, "FloatSchedule.swift": 1,
+                        "FloatTodoDelivery.swift": 1, "FloatMobileCommands.swift": 1]
         let others = ["FloatUpdateResume.swift", "FloatCloudLoginRelaunch.swift", "FloatDreamTrigger.swift",
                       "FloatProxyDecisionCenter.swift", "FloatPreNotice.swift", "FloatCloudConnect.swift"]
-        for name in messages {
-            let source = try String(contentsOf: FloatTestSource.url(dir + name), encoding: .utf8)
-            #expect(source.contains("ignoreBackgroundShells: true)"), "\(name) sends a message")
+        var counts: [String: Int] = [:]
+        var nudgeCallers: Set<String> = []
+        for case let file as URL in scan where file.pathExtension == "swift" {
+            let name = String(file.path.dropFirst(dir.path.count + 1))
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let count = source.components(separatedBy: "ignoreBackgroundShells: true").count - 1
+            if count > 0 { counts[name] = count }
+            if source.contains("liveNudgeRefusal(paneID:") { nudgeCallers.insert(name) }
         }
+        #expect(counts == messages)
         for name in others {
-            let source = try String(contentsOf: FloatTestSource.url(dir + name), encoding: .utf8)
-            #expect(source.contains("liveNudgeRefusal(paneID:"), "\(name) still nudges")
-            #expect(!source.contains("ignoreBackgroundShells: true"), "\(name) waits for background shells")
+            #expect(nudgeCallers.contains(name), "\(name) still nudges")
         }
-        let controller = try String(contentsOf: FloatTestSource.url(dir + "FloatController.swift"), encoding: .utf8)
-        #expect(controller.contains("FloatNudgeGate.foregroundRefusal(claudeGroup:"), "the live gate checks the foreground")
+        let controller = try String(contentsOf: dir.appendingPathComponent("FloatController.swift"), encoding: .utf8)
+        #expect(controller.contains("FloatNudgeGate.foregroundRefusal(snapshot:"), "the live gate checks the foreground")
     }
 
     @Test func stateOlderThanTheLiveProcessIsStale() {
@@ -5547,6 +5566,16 @@ private extension Result {
         #expect(FloatFilePath.resolve("a.md", cwd: nil, home: "/nowhere") == nil)
     }
 
+    @Test func fileURLSchemeIsCaseInsensitive() throws {
+        let dir = try scratchDirectory()
+        let doc = try write("text", named: "My Notes.txt", in: dir)
+        let canonical = doc.resolvingSymlinksInPath().standardizedFileURL
+        for scheme in ["file", "FILE", "FiLe"] {
+            let link = scheme + String(doc.absoluteString.dropFirst("file".count))
+            #expect(FloatFilePath.locate(link, cwd: nil, home: "/nowhere") == canonical)
+        }
+    }
+
     @Test func routeOpensOnlyViewableExistingFiles() throws {
         let dir = try scratchDirectory()
         _ = try write("text", named: "a.txt", in: dir)
@@ -5556,7 +5585,7 @@ private extension Result {
         #expect(FloatFileRoute.viewableFile("none.md", cwd: dir.path, home: "/nowhere") == nil)
     }
 
-    // Saving an edit keeps the file's mode and extended attributes (a 0600 .env stays 0600, a script keeps +x).
+    // Saving an edit keeps access permissions and extended attributes.
     @Test func saveKeepsModeAndExtendedAttributes() throws {
         let dir = try scratchDirectory()
         let file = try write("A=1\n", named: ".env", in: dir)
@@ -5564,7 +5593,10 @@ private extension Result {
         let tag = Array("kept".utf8)
         #expect(setxattr(file.path, "do.float.test", tag, tag.count, 0, 0) == 0)
         let script = try write("#!/bin/sh\n", named: "run.sh", in: dir)
-        #expect(chmod(script.path, 0o750) == 0)
+        #expect(chmod(script.path, 0o7750) == 0)
+        var original = stat()
+        #expect(stat(script.path, &original) == 0)
+        #expect(original.st_mode & 0o7000 != 0)
 
         try FloatFileSave.write(Data("A=2\n".utf8), to: file)
         try FloatFileSave.write(Data("#!/bin/sh\necho\n".utf8), to: script)
@@ -5576,10 +5608,24 @@ private extension Result {
         let length = getxattr(file.path, "do.float.test", &buffer, buffer.count, 0, 0)
         #expect(length == tag.count)
         #expect(Array(buffer.prefix(max(length, 0))) == tag)
-        let scriptMode = try FileManager.default.attributesOfItem(atPath: script.path)[.posixPermissions] as? NSNumber
-        #expect(scriptMode?.intValue == 0o750)
+        var saved = stat()
+        #expect(stat(script.path, &saved) == 0)
+        #expect(saved.st_mode & 0o7777 == 0o750)
+        #expect(saved.st_gid == original.st_gid)
         // No temporary file is left next to it.
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == [".env", "run.sh"])
+    }
+
+    @Test func saveRecreatesAMissingFileWithPrivatePermissions() throws {
+        let dir = try scratchDirectory()
+        let file = dir.appendingPathComponent("missing.txt")
+        let data = Data("restored\n".utf8)
+        try FloatFileSave.write(data, to: file)
+        #expect(try Data(contentsOf: file) == data)
+        var info = stat()
+        #expect(stat(file.path, &info) == 0)
+        #expect(info.st_mode & 0o777 == 0o600)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["missing.txt"])
     }
 
     @Test func conflictIsDetectedWhenTheDiskCopyChanged() {

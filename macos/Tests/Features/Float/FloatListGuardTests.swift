@@ -20,7 +20,7 @@ struct FloatListGuardTests {
         var file: String?
         let store = MemoryStore()
         var asked: [[String]] = []
-        var pending: [(Bool) -> Void] = []
+        var pending: [(FloatListGuard.Confirmation) -> Void] = []
         var now = Date(timeIntervalSince1970: 1_000_000)
 
         func makeGuard() -> FloatListGuard {
@@ -35,14 +35,14 @@ struct FloatListGuardTests {
 
         func answer(_ yes: Bool) {
             let next = pending.removeFirst()
-            next(yes)
+            next(yes ? .approved : .declined)
         }
     }
 
     /// The in-app trust question is a plain alert a pane's child can press through Accessibility:
     /// its 「허용」 counts only after the owner-presence check (Touch ID or Mac password) approves.
     @Test func anAllowCountsOnlyAfterOwnerPresence() {
-        var answers: [Bool] = []
+        var answers: [FloatListGuard.Confirmation] = []
         let failed = FakeOwnerPresence(.failed)
         FloatListGuard.ownerAnswer(true, name: "owner-link", presence: failed) { answers.append($0) }
         let cancelled = FakeOwnerPresence(.cancelled)
@@ -51,8 +51,9 @@ struct FloatListGuardTests {
         FloatListGuard.ownerAnswer(true, name: "owner-link", presence: approved) { answers.append($0) }
         let unused = FakeOwnerPresence(.approved)
         FloatListGuard.ownerAnswer(false, name: "owner-link", presence: unused) { answers.append($0) }
-        #expect(answers == [false, false, true, false])
+        #expect(answers == [.unverified, .unverified, .approved, .declined])
         #expect(failed.calls == 1)
+        #expect(cancelled.calls == 1)
         #expect(approved.calls == 1)
         #expect(unused.calls == 0)
         #expect(approved.reasons.first?.contains("owner-link") == true)
@@ -99,6 +100,29 @@ struct FloatListGuardTests {
         #expect(guardian.current() == "")
         #expect(h.asked.count == 2)
         #expect(h.asked.last == ["/Volumes/X/Dev", "/Volumes/Y/Work"])
+    }
+
+    @Test func unverifiedApprovalKeepsThePinnedContentAndCanBeAskedAgain() throws {
+        let h = Harness()
+        let guardian = h.makeGuard()
+        let pinned = "/Volumes/X/Dev\n"
+        guardian.pin(pinned)
+        h.file = pinned + "/Volumes/Y/Work\n"
+
+        for result in [FloatOwnerPresenceResult.failed, .cancelled] {
+            #expect(guardian.current() == pinned)
+            try #require(h.pending.count == 1)
+            FloatListGuard.ownerAnswer(true, name: guardian.name, presence: FakeOwnerPresence(result),
+                                       h.pending.removeFirst())
+            #expect(h.store.saves == 1)
+            #expect(h.store.state?.declinedHashes.isEmpty == true)
+        }
+
+        #expect(guardian.current() == pinned)
+        #expect(h.asked == Array(repeating: ["/Volumes/Y/Work"], count: 3))
+        try #require(h.pending.count == 1)
+        h.answer(true)
+        #expect(guardian.current() == h.file)
     }
 
     @Test func onlyOneQuestionPerListIsOpenAtATime() {
