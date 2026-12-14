@@ -158,7 +158,8 @@ private struct FloatPresetEditor: View {
             }
         }
         .formStyle(.grouped)
-        .onChange(of: draft) { store.update($0) }
+        // An owner edit in the editor (command shown in full) is trusted and signed (FloatPresetIntegrity).
+        .onChange(of: draft) { store.update($0, trusted: true) }
     }
 
     private var isClaude: Bool { !FloatClientAdapters.isNonClaude(draft.client) }

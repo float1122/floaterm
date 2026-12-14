@@ -354,7 +354,7 @@ final class FloatMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     @objc private func runPreset(_ sender: NSMenuItem) {
         guard let action = sender.representedObject as? Action else { return }
-        FloatPresetLauncher.launch(action.preset, target: action.target, at: action.pane)
+        FloatPresetLauncher.launch(action.preset, target: action.target, at: action.pane, source: "menu")
     }
 
     @objc private func openSettings(_ sender: NSMenuItem) {

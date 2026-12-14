@@ -10,8 +10,10 @@ enum FloatSessionRestorePlanner {
         let sessionID: String
         let launch: FloatLaunch
         let folder: String?
-        /// False for a layout leaf whose saved launch did not verify: its folder is not auto-trusted.
+        /// False for a layout leaf or preset whose saved launch did not verify: its folder is not auto-trusted.
         var trustFolder: Bool = true
+        /// True for a preset whose MAC did not verify (FloatPresetIntegrity): `launch` is the safe shape.
+        var unverifiedPreset: Bool = false
     }
 
     enum Outcome: Equatable {
@@ -22,8 +24,9 @@ enum FloatSessionRestorePlanner {
 
     /// One outcome per distinct session. Layout leaves come first: they carry the login the session last ran on.
     static func plan(layouts: [FloatLayoutSnapshot.Leaf], presets: [FloatPreset],
+                     presetVerified: (FloatPreset) -> Bool,
                      running: Set<String>, profileExists: (String?) -> Bool) -> [Outcome] {
-        candidates(layouts: layouts, presets: presets).map { candidate in
+        candidates(layouts: layouts, presets: presets, presetVerified: presetVerified).map { candidate in
             let sessionID = candidate.sessionID
             if let reason = FloatClientAdapters.readinessRefusal(for: candidate.launch.client) {
                 return .refused(sessionID: sessionID, reason: reason)
@@ -38,7 +41,10 @@ enum FloatSessionRestorePlanner {
 
     /// Distinct sessions from the layouts, then the presets. Non-Claude commands are left out.
     /// Layout leaves come checked (FloatLayoutIntegrity.checkedLeaves): only a verified one keeps its MAC.
-    static func candidates(layouts: [FloatLayoutSnapshot.Leaf], presets: [FloatPreset]) -> [Candidate] {
+    /// A preset for which `presetVerified` is false reopens only as FloatPresetIntegrity.safePreset
+    /// (`claude --resume <id>`), without folder auto-trust.
+    static func candidates(layouts: [FloatLayoutSnapshot.Leaf], presets: [FloatPreset],
+                           presetVerified: (FloatPreset) -> Bool) -> [Candidate] {
         var seen = Set<String>()
         var result: [Candidate] = []
         for leaf in layouts {
@@ -47,19 +53,25 @@ enum FloatSessionRestorePlanner {
             result.append(Candidate(sessionID: sessionID, launch: launch, folder: leaf.cwd,
                                     trustFolder: leaf.launchMAC != nil))
         }
-        for preset in presets {
-            guard let sessionID = FloatLayoutRules.resumeSessionID(in: preset.command),
+        for saved in presets {
+            guard let sessionID = FloatLayoutRules.resumeSessionID(in: saved.command),
                   seen.insert(sessionID).inserted else { continue }
+            let verified = presetVerified(saved)
+            let preset = verified ? saved : FloatPresetIntegrity.safePreset(saved)
             let launch = FloatLaunch(presetName: preset.name, command: preset.command,
                                      profileID: preset.profileID, homeProfileID: preset.profileID)
             if FloatClientAdapters.readinessRefusal(for: preset.client) != nil {
                 var gatedLaunch = launch
                 gatedLaunch.client = preset.client
-                result.append(Candidate(sessionID: sessionID, launch: gatedLaunch, folder: preset.resolvedFolder))
+                result.append(Candidate(sessionID: sessionID, launch: gatedLaunch, folder: preset.resolvedFolder,
+                                        trustFolder: verified, unverifiedPreset: !verified))
                 // The planner emits the existing failed row with this reason before opening anything.
                 continue
             }
-            result.append(Candidate(sessionID: sessionID, launch: launch, folder: preset.resolvedFolder))
+            // An unverified preset that is not a Claude command has no safe shape to reopen.
+            guard verified || !preset.command.isEmpty else { continue }
+            result.append(Candidate(sessionID: sessionID, launch: launch, folder: preset.resolvedFolder,
+                                    trustFolder: verified, unverifiedPreset: !verified))
         }
         return result
     }
@@ -73,8 +85,9 @@ enum FloatSessionsRestoreTool {
         }
         let store = FloatProfileStore.shared
         let running = Set(FloatUsageMonitor.shared.byPane.values.compactMap { FloatPaneResume.sessionID($0.sessionID) })
+        let presets = FloatPresetStore.shared
         let outcomes = FloatSessionRestorePlanner.plan(
-            layouts: savedLeaves(), presets: FloatPresetStore.shared.presets, running: running,
+            layouts: savedLeaves(), presets: presets.presets, presetVerified: presets.isTrusted, running: running,
             profileExists: { id in id == nil || store.exactProfile(id: id!) != nil })
 
         var rows: [[String: Any]] = []
@@ -92,6 +105,13 @@ enum FloatSessionsRestoreTool {
                 guard let pane = open(candidate, ghostty: ghostty) else {
                     rows.append(row(candidate.sessionID, "failed", reason: "패널을 만들지 못했어"))
                     continue
+                }
+                if candidate.unverifiedPreset {
+                    let saved = FloatPreset(name: candidate.launch.presetName, command: candidate.launch.command,
+                                            folder: candidate.folder ?? "", profileID: candidate.launch.profileID)
+                    let reason = FloatLayoutIntegrity.currentKey() == nil ? "no_key" : "unverified"
+                    FloatPresetIntegrity.record(saved, reason: reason, source: "sessions_restore_all",
+                                                paneID: pane.id.uuidString)
                 }
                 var opened = row(candidate.sessionID, "opened", reason: nil)
                 opened["paneID"] = pane.id.uuidString

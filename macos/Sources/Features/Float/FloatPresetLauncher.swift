@@ -24,7 +24,8 @@ enum FloatPresetLauncher {
                               tokenStore: FloatClaudeTokenStore = .shared,
                               profileStore: FloatProfileStore = .shared,
                               autoMemoryOff: Bool = FloatAutoMemory.isOff(),
-                              hasLogin: @escaping (FloatProfile) -> Bool = { FloatClaudeLoginCache.shared.hasLogin($0) })
+                              hasLogin: @escaping (FloatProfile) -> Bool = { FloatClaudeLoginCache.shared.hasLogin($0) },
+                              trustFolder shouldTrustFolder: Bool = true)
         -> (config: Ghostty.SurfaceConfiguration, tokenInjected: Bool) {
         var config = Ghostty.SurfaceConfiguration()
         config.workingDirectory = preset.resolvedFolder
@@ -40,7 +41,9 @@ enum FloatPresetLauncher {
         config.initialInput = adapter.initialInput(command: preset.command, profile: profile, designated: profileStore.designated,
                                            tokenFile: tokenFile, autoMemoryOff: autoMemoryOff)
         adapter.applyProfile(preset.profileID, store: profileStore, to: &config)
-        trustFolder(command: preset.command, folder: config.workingDirectory, profile: profile)
+        if shouldTrustFolder {
+            trustFolder(command: preset.command, folder: config.workingDirectory, profile: profile)
+        }
         return (config, typesToken(command: preset.command, tokenFile: tokenFile))
     }
 
@@ -173,11 +176,16 @@ enum FloatPresetLauncher {
     /// - Parameter pane: split next to this pane instead of the focused one.
     /// - Parameter transient: run the quoted command in the surface without recording it for restoration.
     /// - Returns: the surface the preset started in, or nil when none could be created.
+    /// A preset from presets.json whose MAC did not verify runs only in the safe shape, without folder
+    /// auto-trust (FloatPresetStore.launchable); `source` names the caller in its event.
     @discardableResult
-    static func launch(_ preset: FloatPreset, target: Target, at pane: Ghostty.SurfaceView? = nil,
-                       transient: Bool = false) -> Ghostty.SurfaceView? {
+    static func launch(_ requested: FloatPreset, target: Target, at pane: Ghostty.SurfaceView? = nil,
+                       transient: Bool = false, source: String = "preset_launch") -> Ghostty.SurfaceView? {
+        let checked = FloatPresetStore.shared.launchable(requested)
+        let preset = checked.preset
         guard FloatClientAdapters.launch(for: preset.client) != nil else { return nil }
         guard let appDelegate = NSApp.delegate as? AppDelegate else { return nil }
+        if let reason = checked.reason { FloatPresetIntegrity.record(requested, reason: reason, source: source) }
         let ghostty = appDelegate.ghostty
         let config: Ghostty.SurfaceConfiguration
         let tokenInjected: Bool
@@ -194,7 +202,7 @@ enum FloatPresetLauncher {
             config = surface
             tokenInjected = false
         } else {
-            (config, tokenInjected) = configuration(for: preset)
+            (config, tokenInjected) = configuration(for: preset, trustFolder: checked.trustFolder)
         }
         let launch = FloatLaunch(
             presetName: preset.name,

@@ -72,7 +72,7 @@ final class FloatClientAutomationGateTests: XCTestCase {
         let saved = FloatPreset(name: "fixture", command: fixture.command, folder: "/tmp/fixture", client: client)
         var profileReads = 0
         let result = FloatSessionRestorePlanner.plan(layouts: preset ? [] : [leaf], presets: preset ? [saved] : [],
-            running: [], profileExists: { _ in profileReads += 1; return true })
+            presetVerified: { _ in true }, running: [], profileExists: { _ in profileReads += 1; return true })
         if FloatClientAdapters.isNonClaude(client) {
             XCTAssertEqual(result, [.refused(sessionID: sessionID, reason: "readiness_unavailable")])
             XCTAssertEqual(profileReads, 0)

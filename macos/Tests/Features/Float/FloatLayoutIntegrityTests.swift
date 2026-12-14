@@ -169,7 +169,7 @@ struct FloatLayoutIntegrityTests {
     @Test func sessionsRestoreAllPlansFromCheckedLeavesOnly() {
         let forged = leaf(command: "claude --settings /tmp/evil.json --resume \(session)")
         let leaves = FloatLayoutIntegrity.checkedLeaves([forged], key: key).leaves
-        let candidates = FloatSessionRestorePlanner.candidates(layouts: leaves, presets: [])
+        let candidates = FloatSessionRestorePlanner.candidates(layouts: leaves, presets: [], presetVerified: { _ in false })
         #expect(candidates.first?.launch.command == "claude --resume \(canonical)")
     }
 }

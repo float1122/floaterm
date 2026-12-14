@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import OSLog
 
@@ -81,16 +82,58 @@ final class FloatPresetStore: ObservableObject {
 
     let fileURL: URL
 
-    init(fileURL: URL) {
+    /// The signing key (FloatPresetIntegrity); never creates one.
+    private let key: () -> SymmetricKey?
+
+    /// Exact preset values that may run as saved: verified from the file, or saved by the app in this run.
+    /// Keyed by the whole value, so any field changed outside the app's save path drops the trust.
+    private var trusted: Set<FloatPreset> = []
+
+    /// Why an untrusted preset from the file did not verify (unsigned / bad_mac / no_key), by value.
+    private var reasons: [FloatPreset: String] = [:]
+
+    init(fileURL: URL, key: @escaping () -> SymmetricKey? = { FloatLayoutIntegrity.currentKey() }) {
         self.fileURL = fileURL
-        self.presets = Self.load(from: fileURL)
+        self.key = key
+        let loaded = Self.loadSigned(from: fileURL)
+        self.presets = loaded.map { $0.preset }
+        adopt(loaded)
+    }
+
+    /// One preset as stored in presets.json: the preset's own fields plus an optional `mac`
+    /// (absent in files written before presets were signed).
+    private struct Stored: Codable {
+        var preset: FloatPreset
+        var mac: String?
+
+        private enum CodingKeys: String, CodingKey { case mac }
+
+        init(preset: FloatPreset, mac: String?) {
+            self.preset = preset
+            self.mac = mac
+        }
+
+        init(from decoder: Decoder) throws {
+            preset = try FloatPreset(from: decoder)
+            mac = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .mac)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try preset.encode(to: encoder)
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encodeIfPresent(mac, forKey: .mac)
+        }
     }
 
     static func load(from url: URL) -> [FloatPreset] {
+        loadSigned(from: url).map { $0.preset }
+    }
+
+    private static func loadSigned(from url: URL) -> [(preset: FloatPreset, mac: String?)] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         do {
             let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode([FloatPreset].self, from: data)
+            return try JSONDecoder().decode([Stored].self, from: data).map { ($0.preset, $0.mac) }
         } catch {
             logger.error("presets file unreadable, backing up: \(error.localizedDescription, privacy: .public)")
             let backup = url.appendingPathExtension("bak")
@@ -105,18 +148,62 @@ final class FloatPresetStore: ObservableObject {
     @discardableResult
     func reload() throws -> Int {
         let data = try Data(contentsOf: fileURL)
-        let next = try JSONDecoder().decode([FloatPreset].self, from: data)
-        presets = next
+        let next: [(preset: FloatPreset, mac: String?)] =
+            try JSONDecoder().decode([Stored].self, from: data).map { ($0.preset, $0.mac) }
+        presets = next.map { $0.preset }
+        trusted = []
+        reasons = [:]
+        adopt(next)
         return next.count
     }
 
-    /// False when the file could not be saved (the in-memory list still has the preset).
-    @discardableResult
-    func add(_ preset: FloatPreset) -> Bool {
-        commit(presets + [preset])
+    /// Trusts exactly the presets whose MAC verifies with the current key.
+    private func adopt(_ loaded: [(preset: FloatPreset, mac: String?)]) {
+        guard !loaded.isEmpty else { return }
+        let key = key()
+        for entry in loaded {
+            let verdict = FloatPresetIntegrity.verdict(entry.preset, mac: entry.mac, key: key)
+            if let reason = verdict.reason {
+                reasons[entry.preset] = reason
+            } else {
+                trusted.insert(entry.preset)
+            }
+        }
     }
 
-    func update(_ preset: FloatPreset) {
+    /// Whether `preset` may run exactly as saved.
+    func isTrusted(_ preset: FloatPreset) -> Bool {
+        trusted.contains(preset)
+    }
+
+    /// What launching `preset` may run. A preset that is not in the store was built by the app at the call
+    /// site (pane_open, onboarding, assistant pane) and runs as built. A stored preset runs as saved only
+    /// when trusted; otherwise in FloatPresetIntegrity.safePreset's shape, without folder auto-trust, with
+    /// the reason for the `preset_unverified` event.
+    func launchable(_ preset: FloatPreset) -> (preset: FloatPreset, trustFolder: Bool, reason: String?) {
+        guard presets.contains(where: { $0.id == preset.id }), !isTrusted(preset) else { return (preset, true, nil) }
+        let reason = reasons[preset] ?? (key() == nil ? "no_key" : "unsigned")
+        return (FloatPresetIntegrity.safePreset(preset), false, reason)
+    }
+
+    /// False when the file could not be saved (the in-memory list still has the preset).
+    /// Every caller builds the preset in the app (UI, controller tools, onboarding), so it is trusted and signed.
+    @discardableResult
+    func add(_ preset: FloatPreset) -> Bool {
+        trusted.insert(preset)
+        return commit(presets + [preset])
+    }
+
+    /// `trusted`: true for an owner edit in the preset editor or a preset the app rebuilt from a live pane;
+    /// nil (automatic updates such as session follow or login sync) keeps the trust of the value it replaces,
+    /// so an unverified preset never becomes signed through them.
+    func update(_ preset: FloatPreset, trusted explicit: Bool? = nil) {
+        let previous = presets.first { $0.id == preset.id }
+        if explicit ?? previous.map(isTrusted) ?? false {
+            trusted.insert(preset)
+        } else if let previous {
+            reasons[preset] = reasons[previous]
+        }
         commit(presets.map { $0.id == preset.id ? preset : $0 })
     }
 
@@ -133,13 +220,20 @@ final class FloatPresetStore: ObservableObject {
     @discardableResult
     private func commit(_ next: [FloatPreset]) -> Bool {
         presets = next
+        trusted.formIntersection(next)
+        reasons = reasons.filter { next.contains($0.key) }
+        // Only trusted values get a MAC; an unverified preset is written back unsigned.
+        let key = key()
+        let stored = next.map { preset in
+            Stored(preset: preset, mac: isTrusted(preset) ? key.map { FloatPresetIntegrity.mac(preset, key: $0) } : nil)
+        }
         do {
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(next).write(to: fileURL, options: .atomic)
+            try encoder.encode(stored).write(to: fileURL, options: .atomic)
             return true
         } catch {
             Self.logger.error("failed to save presets: \(error.localizedDescription, privacy: .public)")

@@ -6867,7 +6867,7 @@ struct FloatSessionsRestorePlanTests {
         let leaf = restoreLeaf("A", cwd: "/work/a", command: "claude --resume \(restoreSessionA)", profileID: "work")
         let preset = FloatPreset(name: "앱B", command: "claude --resume \(restoreSessionA)", folder: "/preset", profileID: "default")
 
-        let candidates = FloatSessionRestorePlanner.candidates(layouts: [leaf], presets: [preset])
+        let candidates = FloatSessionRestorePlanner.candidates(layouts: [leaf], presets: [preset], presetVerified: { _ in true })
 
         #expect(candidates.count == 1)
         #expect(candidates.first?.launch.profileID == "work")
@@ -6877,7 +6877,7 @@ struct FloatSessionsRestorePlanTests {
     @Test func runningSessionIsSkippedAndNothingElseIsOpened() {
         let preset = FloatPreset(name: "앱A", command: "claude --resume \(restoreSessionA)", folder: "/a", profileID: "default")
 
-        let outcomes = FloatSessionRestorePlanner.plan(layouts: [], presets: [preset],
+        let outcomes = FloatSessionRestorePlanner.plan(layouts: [], presets: [preset], presetVerified: { _ in true },
                                                        running: [restoreSessionA], profileExists: { _ in true })
 
         #expect(outcomes == [.skipRunning(sessionID: restoreSessionA)])
@@ -6886,7 +6886,7 @@ struct FloatSessionsRestorePlanTests {
     @Test func unknownProfileIsRefusedWithReason() {
         let preset = FloatPreset(name: "광고", command: "claude --resume \(restoreSessionB)", folder: "/a", profileID: "gone")
 
-        let outcomes = FloatSessionRestorePlanner.plan(layouts: [], presets: [preset],
+        let outcomes = FloatSessionRestorePlanner.plan(layouts: [], presets: [preset], presetVerified: { _ in true },
                                                        running: [], profileExists: { $0 != "gone" })
 
         guard case .refused(let sessionID, let reason) = outcomes.first else {
@@ -6900,7 +6900,7 @@ struct FloatSessionsRestorePlanTests {
     @Test func presetOnlySessionOpensOnItsPresetLoginAndFolder() {
         let preset = FloatPreset(name: "리뷰", command: "claude --resume \(restoreSessionB)", folder: "/Users/x/repo", profileID: "p2")
 
-        let outcomes = FloatSessionRestorePlanner.plan(layouts: [], presets: [preset],
+        let outcomes = FloatSessionRestorePlanner.plan(layouts: [], presets: [preset], presetVerified: { _ in true },
                                                        running: [], profileExists: { _ in true })
 
         guard case .open(let candidate) = outcomes.first else {
@@ -6916,7 +6916,7 @@ struct FloatSessionsRestorePlanTests {
         let shell = restoreLeaf("A", cwd: "/a")
         let dev = FloatPreset(name: "dev", command: "npm run dev", folder: "/a", profileID: nil)
 
-        #expect(FloatSessionRestorePlanner.candidates(layouts: [shell], presets: [dev]).isEmpty)
+        #expect(FloatSessionRestorePlanner.candidates(layouts: [shell], presets: [dev], presetVerified: { _ in true }).isEmpty)
     }
 }
 
