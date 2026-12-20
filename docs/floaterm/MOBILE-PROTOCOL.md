@@ -302,7 +302,9 @@ Plaintext messages (JSON, field `t` = type):
 | `{"t":"sub","topic":"panes","tail":N}` | `{"t":"panes","panes":[…]}` at once, then every 5 s while subscribed | S2 |
 | `{"t":"sub","topic":"chat","cursor":"…"}` | `{"t":"chat","cursor":"…","message":{…}}` (message object of §10.8) | S3 |
 | `{"t":"sub","topic":"asks"}` | `{"t":"asks","asks":[…],"decisions":[…]}` (the full open lists of §10.9 and §10.10) at once, then again whenever either changes | S3 |
-| `{"t":"unsub","topic":"events\|pane\|panes\|chat\|asks"}` | — | S2 (S3 for chat, asks) |
+| `{"t":"sub","topic":"alerts","cursor":"…"}` | `{"t":"alert","cursor":"…","alert":{…}}` (alert row of §10.18) | Alerts |
+| `{"t":"sub","topic":"hub","cursor":"…"}` | `{"t":"hub","cursor":"<inode>:<offset>","message":{…}}` (sessions row of §10.17a) | Rooms |
+| `{"t":"unsub","topic":"events\|pane\|panes\|chat\|asks\|alerts\|hub"}` | — | S2 (S3 for chat, asks) |
 | — | `{"t":"settings_changed","revision":12}` | S6 |
 | — | `{"t":"todos_changed"}` | S8 |
 | — | `{"t":"error","code":"…","message":"…"}` | S1 |
@@ -416,6 +418,11 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `POST /v1/chat/messages` | write | S3 |
 | `POST /v1/chat/ack` | chat | S3 |
 | `POST /v1/chat/files` | write | S10 |
+| `GET /v1/hub?before=<ts>&limit=N` | read | hub (old phones): `{"messages":[{ts,from,to,text,via}],"more":bool}`, newest first, every `via`, masked again (redact + the §10.17 internal-address set), text ≤ 4000, names ≤ 80, `limit` 1–100 (default 50), rows sharing the last shown `ts` stay on the same page (it may go over `limit`), body ≤ 200 KiB (oldest cut → `more`), bad `before` → 400. Same strict reader as §10.17a: unsafe hub file → `500 {"error":{"code":"hub_file_unsafe"}}`, unsafe `.1` only → adds `"code":"hub_file_unsafe"` |
+| `POST /v1/hub/reply` | write | hub: `{"to":[names],"text","clientID"}`, 1–3 distinct names seen in the hub in the last 24 h, chat text rules, secret-like → 400 `secret_like`, clientID repeat within 7 days not delivered again → `{"delivered":[…],"failed":[…]}`, all failed → 503 |
+| `GET /v1/alerts?cursor=<c>&limit=N`, `POST /v1/alerts/ack` | read / chat | Alerts (§10.18) |
+| `GET /v1/rooms` | read | Rooms: the room list summary (§10.17) |
+| `GET /v1/rooms/sessions?cursor=<c>\|before=<c>&limit=N` | read | Rooms: the 세션끼리 room (§10.17a); POST, PUT, DELETE → 404 |
 | `GET /v1/asks`, `POST /v1/asks/{id}/answer` | read / write | S3 |
 | `GET /v1/decisions`, `POST /v1/decisions/{id}/answer` | read / write | S3 |
 | `GET /v1/avatar` | read | S3 |
@@ -1071,7 +1078,8 @@ The Mac sends pushes straight to APNs. Levels:
 | `urgent` | `interruption-level: time-sensitive` (needs the Time Sensitive entitlement) | Owner-action requests, decision cards, crashed panes |
 
 The payload is only `{"aps":{"alert":{"body":"1 new message"},"interruption-level":"active",
-"sound":"default"},"kind":"chat|ask|decision|pane","id":"…","level":"normal|urgent"}`.
+"sound":"default"},"kind":"chat|ask|decision|pane|alert","id":"…","level":"normal|urgent"}`.
+An `alert` (§10.18) is urgent when critical, otherwise passive.
 Normal uses `active`, urgent uses `time-sensitive`; finished-work information uses `passive` with no sound.
 Text stays "1 new message" unless that device opted into previews. Preview text is redacted before cutting
 to 120 characters; ask cards always use the fixed text because a title may contain a one-time code.
@@ -1102,9 +1110,106 @@ On the phone, Settings ▸ 알림 requests permission only after pairing, once t
 flow. Existing permission is restored after connecting. Tokens register with the bio key only when the
 token, target Mac, APNs environment or phone-local 알림 미리보기 toggle changes; only a successful
 registration digest is persisted locally. Failed registrations can be retried from Settings.
-Tapping chat/ask/decision opens 대화 and the matching item; pane notifications open 화면으로 보기.
+Tapping chat/ask/decision opens 대화 and the matching item; pane notifications open 화면으로 보기; alert
+notifications open the 알림 tab.
 The project includes APNs and Time Sensitive entitlements, with no background mode.
 If an urgent item stays unanswered, further behavior is local Mac configuration, outside this protocol.
+
+### 10.17 Rooms
+
+The phone's 「대화」 tab lists rooms: 컨트롤러 (the §10.8 chat), 알림 (§10.18) and 세션끼리 (the message hub, read
+only). The group room comes later.
+
+**`GET /v1/rooms`** (read, no query):
+
+```json
+{"rooms":[{"id":"sessions","title":"세션끼리","lastTs":"2027-01-15T08:00:30.000Z","preview":"…","lastID":"0f3a9c2b7d1e4a65"},
+          {"id":"controller","title":"컨트롤러","lastTs":"2027-01-15T08:00:20.000Z","preview":"…","lastID":"<chat id>"},
+          {"id":"alerts","title":"알림","lastTs":null,"preview":null,"lastID":null}]}
+```
+
+- One row per room: `controller` (last chat message), `alerts` (last alert row; its title is the preview) and
+  `sessions` (newest hub line whose `via` is `pane`, `peer` or `remote`; `chat` lines belong to 컨트롤러). A room
+  with nothing in it yet has `lastTs`, `preview` and `lastID` null, and is sorted last.
+- Sorted by `lastTs`, newest first; equal times keep the order controller, group, alerts, sessions.
+- `preview` is masked (the secret registry, FloatRedact, then the internal-address set below) and cut to 80
+  characters, line breaks as spaces.
+- `lastID` is the room's own id: the chat message id, the alert id, or the hub row id (16 hex characters of
+  sha256 over `inode|ts|from|to|offset`, §10.17a). Never a file offset, inode or path.
+- The alerts room is always listed: on a Mac without the alerts store its `lastTs`, `preview` and `lastID` are
+  null (never another room's values or a default text). Only the group room is left out while it does not exist.
+- Reading the list records no event. An old Mac answers `404`: the phone builds the list itself from chat and
+  alerts.
+
+**Internal-address set** (`FloatMobileText.redactInternal`, shared with the alerts store): IPv4 addresses (exactly
+four parts, each 0–255), IPv6 addresses (two or more colons, hex only, with `::`, a hex letter or all eight
+groups), email addresses, host names ending `.ts.net`, `.local`, `.lan`, `.internal` or `.home.arpa`,
+`localhost:<port>` and `127.0.0.1:<port>` URLs, and home paths (`/Users/<name>/` becomes `~/`). Bytes that are not
+valid UTF-8 become U+FFFD first.
+
+### 10.17a 세션끼리 room
+
+The message hub (`messages.jsonl` and `.1`), read only. One reader (FloatHubReader) serves this route, the `hub`
+WebSocket topic, `GET /v1/hub` and the room list.
+
+**Files.** Each file is opened without following a link (O_NOFOLLOW) and fstat'ed: it must be a regular file,
+owned by the Mac user, mode 0600. A missing file reads as empty. An unsafe current file → `500
+{"error":{"code":"hub_file_unsafe"}}` with no rows; an unsafe `.1` alone → the current file's rows plus
+`"code":"hub_file_unsafe"`. `code` is always that fixed string, never a path or a uid. Rotation renames the
+current file to `.1` (same inode).
+
+**`GET /v1/rooms/sessions?cursor=<c>|before=<c>&limit=N`** (read):
+
+```json
+{"messages":[{"id":"0f3a9c2b7d1e4a65","ts":"2027-01-15T08:00:30.000Z","from":"worker","to":"control-room",
+              "text":"…","via":"pane"}],
+ "more":false,"cursor":"<inode>:<offset>","before":"<inode>:<offset>"}
+```
+
+- Only rows whose `via` is `pane`, `peer` or `remote`; `chat` and `group` lines are never returned.
+- `from`, `to` and `text` are masked again on read (the secret registry, FloatRedact, the §10.17 internal-address
+  set). `text` ≤ 2000 characters (a cut row has `"truncated":true`), names ≤ 80.
+- Messages are oldest first. `limit` 1–100 (default 50); the encoded answer is at most 200 KiB.
+- No query: the newest `limit` rows. `before=<c>`: the rows just before that position (older pages; the oldest
+  rows are cut by the size cap, `more` says older rows remain). `cursor=<c>`: the rows after that position (newest
+  are cut by the size cap and come next time, `more` true).
+- `cursor` in the answer is where to continue forward (the hub's end when nothing is left, so bad and hidden
+  lines are passed over); `before` is the oldest row shown, for the next older page. A cursor is opaque to the
+  phone: `<inode>:<offset>` of one hub file. A cursor from before a rotation still works (its inode is now `.1`); a
+  cursor naming a file no longer held starts from the oldest row held (`cursor`) or is past every row (`before`).
+- A negative, non-decimal or malformed cursor, an offset past its file's size, or both `cursor` and `before` →
+  `400`. POST, PUT and DELETE → `404`.
+- A truncated line or bad JSON is skipped; the position still moves past it.
+- `id` = first 16 hex characters of sha256(`inode|ts|from|to|offset`). A row keeps its id through rotation; the
+  same line in the two files gets two ids.
+- Reading records no event.
+
+**WebSocket topic `hub`**: `{"t":"sub","topic":"hub","cursor":"…"}`; without a cursor it starts at the hub's end.
+Once a second the Mac fstat's the current file and reads only when its inode or size changed (or the last read
+left rows over); at most 50 rows per check, oldest first, each `{"t":"hub","cursor":"…","message":{…}}` with the
+cursor just after that row. An unsafe file sends nothing until it changes; a malformed cursor answers `bad_request`.
+
+**Incoming peer messages.** A peer message gets one hub line only after both peer checks pass (FloatPeerGuard,
+then check 1); a refused one is never written. It is written through the hub log's own append, `from` =
+`peer:<our local alias for that peer>` (never a name the peer sent), `to` = the controller, `via` = `peer`, title
+and body masked as for a sent line.
+
+### 10.18 Alerts (알림)
+
+Automated owner alerts live in their own store (`alerts.jsonl`, never the chat). They are posted only through the
+local API (`alert_post`, scope `alerts:write`); the phone reads and acks them.
+
+- **`GET /v1/alerts?cursor=<c>&limit=N`** (read): `{"alerts":[{id,ts,kind,severity,title,body,count[,dedupKey]
+  [,source]}],"cursor":"<c>"}`, oldest first, rows written after the decimal byte `cursor` (from the start without
+  one), `limit` 1–200 (default 200), about 200 KiB at most. A repeat inside the dedup window comes again with its new
+  `count`. `kind` is one of `resource`, `server`, `deadman`, `codex`, `engine`, `app`; `severity` one of `info`,
+  `warn`, `critical`. A malformed cursor or limit → `400`; a Mac without the store → `503 unavailable`.
+- **`POST /v1/alerts/ack {"upTo":"<id>"}`** (chat): the phone has shown everything up to that id; only moves
+  forward. An unknown id → `404`.
+- **WebSocket topic `alerts`**: `{"t":"sub","topic":"alerts","cursor":"…"}`; without a cursor it starts at the end
+  of the store. Checked once a second, at most 50 rows per check: `{"t":"alert","cursor":"…","alert":{…}}`.
+- Titles, bodies and sources are masked when stored: FloatRedact, then the internal-address set of §10.17
+  (`[REDACTED]` is the stored mask). Events never carry alert text.
 
 ## 11. Events the Mac records
 
