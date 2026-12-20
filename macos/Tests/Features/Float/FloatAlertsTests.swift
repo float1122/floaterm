@@ -94,13 +94,13 @@ struct FloatAlertStoreTests {
         let clock = MobileClock()
         let store = FloatAlerts(directory: F.temp(), now: { clock.now })
         let row = try #require(F.row(F.post(store, kind: "server", severity: "critical", title: "Example API down",
-                                            body: "health check failed", dedupKey: "example-api", source: "owner-alert")))
+                                            body: "health check failed", dedupKey: "example-api", source: "example-watch")))
         #expect(row.kind == "server")
         #expect(row.severity == "critical")
         #expect(row.title == "Example API down")
         #expect(row.body == "health check failed")
         #expect(row.dedupKey == "example-api")
-        #expect(row.source == "owner-alert")
+        #expect(row.source == "example-watch")
         #expect(row.count == 1)
         #expect(row.ts == FloatMobileProtocol.timestamp(clock.now))
         // The id also has to pass the push id rule (1...64 of [A-Za-z0-9_-]).
@@ -313,7 +313,7 @@ final class FloatAlertIngestTests {
         let clock = MobileClock()
         let store = FloatAlerts(directory: F.temp(), now: { clock.now })
         let fixture = try fixture(store: store)
-        let (_, token) = try fixture.app(["alerts:write"], name: "owner-alert")
+        let (_, token) = try fixture.app(["alerts:write"], name: "example-watch")
         func call() throws -> [String: Any] {
             let reply = try #require(fixture.reply(FloatAPIFixture.request("POST", "/v1/tools/alert_post", token: token, json: Self.args)))
             #expect(reply.status == 200)
@@ -333,7 +333,7 @@ final class FloatAlertIngestTests {
         #expect(second["id"] as? String == id)
         #expect(store.rows().count == 1)
         #expect(store.rows().first?.count == 2)
-        #expect(store.rows().first?.source == "owner-alert")
+        #expect(store.rows().first?.source == "example-watch")
     }
 
     @Test func badArgumentsAreAToolRefusal() throws {
