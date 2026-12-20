@@ -32,6 +32,24 @@ final class AppModel: ObservableObject {
     @Published var messages: [RemoteChatMessage] = []
     @Published var asks: [RemoteAsk] = []
     @Published var decisions: [RemoteDecision] = []
+    /// 「알림」 tab rows, oldest first. Kept apart from `messages`.
+    @Published var alerts: [RemoteAlert] = []
+    /// The last alert the owner marked read on this phone (「모두 읽음」).
+    @Published var alertsReadUpTo: String? {
+        didSet { if !fakeData { UserDefaults.standard.set(alertsReadUpTo, forKey: "AlertsReadUpTo") } }
+    }
+    var alertsCursor = ""
+    @Published var alertsProblem: String?
+    /// The Mac answered `GET /v1/alerts` with 404 (older Mac): the room list shows only 컨트롤러.
+    @Published var alertsUnsupported = false
+    /// The rooms pushed in the 「대화」 tab; a chat push opens 컨트롤러 here.
+    @Published var roomPath: [RoomID] = []
+    /// 「세션끼리」: hub rows, newest first. Read only; replies go through `sendHubReply`.
+    @Published var hubMessages: [RemoteHubMessage] = []
+    @Published var hubMore = false
+    /// Nil until the first read; false when the Mac has no GET /v1/hub (an older Mac): the segment is hidden.
+    @Published var hubAvailable: Bool?
+    @Published var hubProblem: String?
     @Published var avatar: RemoteAvatar?
     @Published var avatars: [RemoteAvatar] = []
     /// The controller role's practice stage and newest records (read only).
@@ -96,6 +114,7 @@ final class AppModel: ObservableObject {
         #endif
         links = fakeData ? OwnerLinkStore(memory: FakeData.links) : OwnerLinkStore()
         if let mode = arguments.string(forKey: "ChatMode").flatMap(ChatMode.init) { chatMode = mode }
+        roomPath = RoomID.launchPath(screen: arguments.string(forKey: "Screen"))
         if fakeData {
             mac = FakeData.mac
             panes = FakeData.panes
@@ -134,6 +153,7 @@ final class AppModel: ObservableObject {
         } else {
             mac = PairedMac.load()
             locked = mac != nil
+            alertsReadUpTo = UserDefaults.standard.string(forKey: "AlertsReadUpTo")
         }
         self.client = client
     }
@@ -307,6 +327,8 @@ final class AppModel: ObservableObject {
                     self.subscribe()
                     Task { await self.loadDashboard() }
                     Task { await self.loadTodos() }
+                    Task { await self.loadAlerts() }
+                    Task { await self.loadHub() }
                     Task { await self.restoreNotifications(); await self.registerPushIfNeeded() }
                     await self.loadChat()
                 } catch {
@@ -342,12 +364,17 @@ final class AppModel: ObservableObject {
         forgetStored()
         mac = nil
         panes = []
+        hubMessages = []
+        hubMore = false
+        hubAvailable = nil
+        hubProblem = nil
         collectorsDisabled = nil
         dashboardCards = []
         dashboardProblem = nil
         todos = []
         todosProblem = nil
         notificationRoute = nil
+        alertsUnsupported = false
         pushBook = RemotePushBook()
         UserDefaults.standard.removeObject(forKey: "PushRegistrationDigest")
         settings = nil
@@ -362,6 +389,7 @@ final class AppModel: ObservableObject {
             todos = []
             todosProblem = nil
             notificationRoute = nil
+            alertsUnsupported = false
             pushBook = RemotePushBook()
             settings = nil
             settingsProblem = nil
@@ -419,6 +447,10 @@ final class AppModel: ObservableObject {
         case "chat":
             if let object = message["message"] as? [String: Any], let item = RemoteChatMessage(object) {
                 received(item, cursor: message["cursor"] as? String)
+            }
+        case "alert":
+            if let object = message["alert"] as? [String: Any], let item = RemoteAlert(object) {
+                receivedAlert(item, cursor: message["cursor"] as? String)
             }
         case "asks":
             asks = (message["asks"] as? [[String: Any]] ?? []).compactMap(RemoteAsk.init)

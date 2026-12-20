@@ -25,9 +25,14 @@ struct RemotePushBook {
 }
 
 struct RemoteNotificationRoute: Equatable {
-    enum Destination: String { case chat, ask, decision, screens }
+    enum Destination: String { case chat, ask, decision, screens, alerts }
     let destination: Destination
     let id: String
+
+    init(destination: Destination, id: String) {
+        self.destination = destination
+        self.id = id
+    }
 
     init?(_ payload: [AnyHashable: Any]) {
         guard let kind = payload["kind"] as? String, let id = payload["id"] as? String,
@@ -38,6 +43,7 @@ struct RemoteNotificationRoute: Equatable {
         case "ask": destination = .ask
         case "decision": destination = .decision
         case "pane": destination = .screens
+        case "alert": destination = .alerts
         default: return nil
         }
         self.id = id

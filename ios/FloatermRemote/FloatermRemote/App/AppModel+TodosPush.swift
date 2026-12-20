@@ -110,8 +110,14 @@ extension AppModel {
 
     func routeNotification(_ route: RemoteNotificationRoute) {
         guard mac != nil else { return }
+        // An alert push opens the 알림 tab; the chat's scroll-to-card route is not used for it.
+        if route.destination == .alerts {
+            selectedTab = AppTab.alerts.rawValue
+            return
+        }
         notificationRoute = route
-        selectedTab = 0
+        // 「대화하기」 and the cards open the 컨트롤러 room directly, past the room list.
+        openControllerRoom()
         chatMode = route.destination == .screens ? .screens : .talk
         if route.destination == .screens { open(pane: route.id) }
     }

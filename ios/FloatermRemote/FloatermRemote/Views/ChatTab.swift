@@ -2,35 +2,56 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-/// 대화 tab: the first screen. Top switch 「대화하기 | 화면으로 보기」.
+/// The 컨트롤러 room, pushed from the 「대화」 tab's room list, which owns the navigation stack.
+/// Top switch 「대화하기 | 화면으로 보기」.
 struct ChatTab: View {
     @EnvironmentObject private var model: AppModel
     /// Kept here so switching to 「화면으로 보기」 and back does not lose what was typed.
     @State private var draft = ""
     @State private var replyTo: RemoteChatMessage?
+    /// Who 대화하기 shows: the controller chat or the sessions talking to each other.
+    @State private var talkTarget: TalkTarget = .controller
+
+    enum TalkTarget: Hashable { case controller, sessions }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("보기", selection: $model.chatMode) {
-                    Text("대화하기").tag(AppModel.ChatMode.talk)
-                    Text("화면으로 보기").tag(AppModel.ChatMode.screens)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.top, 8)
-                // A fixed gap under the switch, the same for both lists, so a scrolled card never touches it.
-                .padding(.bottom, 12)
-
-                LinkBanner()
-
-                switch model.chatMode {
-                case .talk: ConversationView(draft: $draft, replyTo: $replyTo)
-                case .screens: ScreensView()
-                }
+        VStack(spacing: 0) {
+            Picker("보기", selection: $model.chatMode) {
+                Text("대화하기").tag(AppModel.ChatMode.talk)
+                Text("화면으로 보기").tag(AppModel.ChatMode.screens)
             }
-            .navigationTitle(model.mac?.name ?? "Floaterm")
-            .navigationBarTitleDisplayMode(.inline)
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.top, 8)
+            // A fixed gap under the switch, the same for both lists, so a scrolled card never touches it.
+            .padding(.bottom, 12)
+
+            LinkBanner()
+
+            switch model.chatMode {
+            case .talk:
+                // 「컨트롤러 | 세션끼리」; hidden when the Mac has no hub (an older Mac answers 404).
+                if model.showsHubSegment {
+                    Picker("대화 상대", selection: $talkTarget) {
+                        Text("컨트롤러").tag(TalkTarget.controller)
+                        Text("세션끼리").tag(TalkTarget.sessions)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    .padding(.bottom, 12)
+                }
+                if talkTarget == .sessions, model.showsHubSegment {
+                    HubView()
+                } else {
+                    ConversationView(draft: $draft, replyTo: $replyTo)
+                }
+            case .screens: ScreensView()
+            }
+        }
+        .navigationTitle(model.mac?.name ?? "Floaterm")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: model.notificationRoute) { _, route in
+            if let route, route.destination != .screens { talkTarget = .controller }
         }
     }
 }
@@ -205,7 +226,7 @@ struct ConversationView: View {
         case .chat: present = model.messages.contains { $0.id == route.id }
         case .ask: present = model.asks.contains { $0.id == route.id }
         case .decision: present = model.decisions.contains { $0.id == route.id }
-        case .screens: present = false
+        case .screens, .alerts: present = false
         }
         guard present else { return false }
         proxy.scrollTo(route.id, anchor: .top)

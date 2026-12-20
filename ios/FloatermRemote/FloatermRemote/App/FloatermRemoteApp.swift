@@ -24,6 +24,33 @@ struct FloatermRemoteApp: App {
     }
 }
 
+/// The bottom menu. Raw values are the `selectedTab` numbers (「설정 열기」 and `-Screen` use them), so a new tab
+/// gets a new number and its place comes from `order`. 3 is kept free.
+enum AppTab: Int, CaseIterable {
+    case chat = 0, dashboard = 1, settings = 2, alerts = 4
+
+    /// 「알림」 right after the chat.
+    static let order: [AppTab] = [.chat, .alerts, .dashboard, .settings]
+
+    var title: String {
+        switch self {
+        case .chat: "대화"
+        case .alerts: "알림"
+        case .dashboard: "대시보드"
+        case .settings: "설정"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .chat: "bubble.left.and.bubble.right"
+        case .alerts: "bell"
+        case .dashboard: "chart.bar"
+        case .settings: "gearshape"
+        }
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     /// `-Screen profile` opens on 설정 and `-Screen dashboard` on 대시보드, for screenshots.
@@ -34,16 +61,23 @@ struct RootView: View {
             LockView()
         } else {
             TabView(selection: $model.selectedTab) {
-                ChatTab()
-                    .tabItem { Label("대화", systemImage: "bubble.left.and.bubble.right") }
-                    .tag(0)
-                DashboardTab()
-                    .tabItem { Label("대시보드", systemImage: "chart.bar") }
-                    .tag(1)
-                SettingsTab()
-                    .tabItem { Label("설정", systemImage: "gearshape") }
-                    .tag(2)
+                ForEach(AppTab.order, id: \.self) { tab in
+                    content(tab)
+                        .tabItem { Label(tab.title, systemImage: tab.icon) }
+                        .badge(tab == .alerts ? model.unreadAlerts : 0)
+                        .tag(tab.rawValue)
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func content(_ tab: AppTab) -> some View {
+        switch tab {
+        case .chat: RoomListView()
+        case .alerts: AlertsTab()
+        case .dashboard: DashboardTab()
+        case .settings: SettingsTab()
         }
     }
 }
