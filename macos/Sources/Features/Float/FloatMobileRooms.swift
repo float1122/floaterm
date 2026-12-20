@@ -94,3 +94,63 @@ extension FloatMobileText {
         return out
     }
 }
+
+extension FloatMobileServer {
+    static let roomPreviewLength = 80
+    /// Tie order for rooms with the same last time (the group room is reserved for later).
+    static let roomOrder = ["controller", "group", "alerts", "sessions"]
+    static let roomTitles = ["controller": "컨트롤러", "group": "단체방", "alerts": "알림", "sessions": "세션끼리"]
+
+    private struct RoomLast {
+        let ts: String
+        let date: Date?
+        let preview: String
+        let id: String
+    }
+
+    /// `GET /v1/rooms` (read): one summary per room, `lastTs` newest first, ties in `roomOrder`, a room with
+    /// nothing yet last. Previews are masked (redact + redactInternal) and cut to 80 characters. No event line.
+    /// 503 when the hub file rotated during both reads of one snapshot.
+    func roomsAnswer() -> (status: Int, body: [String: Any]) {
+        let scrub = env.scrub
+        func preview(_ raw: String) -> String {
+            let flat = raw.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+            let masked = FloatMobileText.redactInternal(FloatMobileText.redact(flat, scrub: scrub).text)
+            return String(masked.prefix(Self.roomPreviewLength))
+        }
+        var rooms: [(id: String, last: RoomLast?)] = []
+        let chatLast = env.chat?.page(cursor: nil, limit: 1).messages.last.flatMap { message -> RoomLast? in
+            guard let id = message["id"] as? String, let ts = message["ts"] as? String else { return nil }
+            return RoomLast(ts: ts, date: FloatMobileChat.date(ts), preview: preview(message["text"] as? String ?? ""), id: id)
+        }
+        rooms.append(("controller", chatLast))
+        let alertLast = env.alerts?.rows().last.map { RoomLast(ts: $0.ts, date: $0.date, preview: preview($0.title), id: $0.id) }
+        rooms.append(("alerts", alertLast))
+        let hubRows: [FloatHubReader.Row]
+        switch FloatHubReader.rows(env.hub, owner: env.hubOwner, didRead: env.hubReads) {
+        case .success(let rows): hubRows = rows
+        // Rotated during each of two reads: an empty sessions room would be wrong, so the phone asks again.
+        case .failure(.rotationInProgress): return (503, FloatMobileError.unavailable.body)
+        // An unsafe current file shows the sessions room as empty (GET /v1/rooms/sessions reports the code).
+        case .failure: hubRows = []
+        }
+        let hubLast = hubRows.last { FloatHubReader.sessionsVia.contains($0.via) }
+            .map { row in
+                let from = FloatHubReader.maskedName(row.from, scrub: scrub)
+                let to = FloatHubReader.maskedName(row.to, scrub: scrub)
+                return RoomLast(ts: row.ts, date: row.date, preview: preview(row.text), id: row.id(maskedFrom: from, maskedTo: to))
+            }
+        rooms.append(("sessions", hubLast))
+        func rank(_ id: String) -> Int { Self.roomOrder.firstIndex(of: id) ?? Self.roomOrder.count }
+        let sorted = rooms.sorted { a, b in
+            let left = a.last?.date ?? .distantPast, right = b.last?.date ?? .distantPast
+            if left != right { return left > right }
+            return rank(a.id) < rank(b.id)
+        }
+        let list: [[String: Any]] = sorted.map { room in
+            ["id": room.id, "title": Self.roomTitles[room.id] ?? room.id,
+             "lastTs": room.last?.ts ?? NSNull(), "preview": room.last?.preview ?? NSNull(), "lastID": room.last?.id ?? NSNull()]
+        }
+        return (200, ["rooms": list])
+    }
+}

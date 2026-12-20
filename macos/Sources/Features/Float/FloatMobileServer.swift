@@ -1142,6 +1142,10 @@ final class FloatMobileServer {
         // Inter-session messages (masked again on read); an owner reply reaches sessions: only with the biometric key.
         case ("GET", 1, "hub"): return ("hub", .read, true)
         case ("POST", 2, "hub") where rest[1] == "reply": return ("hub_reply", .write, true)
+        // Rooms: the room list summary.
+        case ("GET", 1, "rooms"): return ("rooms", .read, true)
+        // The sessions room, read only (other methods are unknown routes: 404).
+        case ("GET", 2, "rooms") where rest[1] == "sessions": return ("rooms_sessions", .read, true)
         case ("GET", 1, "asks"), ("GET", 1, "decisions"): return (rest[0], .read, true)
         case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
             return (rest[0] + "_answer", .write, true)
@@ -1275,6 +1279,12 @@ final class FloatMobileServer {
             return sealed(answer.status, answer.body)
         case "hub_reply":
             let answer = hubReplyAnswer(payload: payload, device: deviceID)
+            return sealed(answer.status, answer.body)
+        case "rooms":
+            let answer = roomsAnswer()
+            return sealed(answer.status, answer.body)
+        case "rooms_sessions":
+            let answer = roomsSessionsAnswer(query: request.query)
             return sealed(answer.status, answer.body)
         case "asks":
             return sealed(200, ["asks": env.asks.list(now: now)])

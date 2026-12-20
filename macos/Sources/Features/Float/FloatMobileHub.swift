@@ -503,6 +503,28 @@ extension FloatMobileServer {
         return Self.hubReply(FloatHubReader.page(env.hub, .hub(before: before, limit: limit), scrub: env.scrub, owner: env.hubOwner))
     }
 
+    /// `GET /v1/rooms/sessions?cursor=<c>|before=<c>&limit=N` (read): the sessions room through the same reader.
+    func roomsSessionsAnswer(query: [String: String]) -> (status: Int, body: [String: Any]) {
+        let bad = (400, FloatMobileError.badRequest.body)
+        guard let limitValue = Self.decimal(query["limit"], maxDigits: 3) else { return bad }
+        let limit = limitValue.map { Int($0) } ?? FloatHubReader.defaultPage
+        guard (1...FloatHubReader.maxPage).contains(limit) else { return bad }
+        let request: FloatHubReader.Request
+        switch (query["cursor"], query["before"]) {
+        case (nil, nil):
+            request = .latest(limit: limit)
+        case (let text?, nil):
+            guard let position = FloatHubReader.Position(text: text) else { return bad }
+            request = .after(position, limit: limit)
+        case (nil, let text?):
+            guard let position = FloatHubReader.Position(text: text) else { return bad }
+            request = .before(position, limit: limit)
+        default:
+            return bad
+        }
+        return Self.hubReply(FloatHubReader.page(env.hub, request, scrub: env.scrub, owner: env.hubOwner, didRead: env.hubReads))
+    }
+
     private static func hubReply(_ result: Result<[String: Any], FloatHubReader.Failure>) -> (status: Int, body: [String: Any]) {
         switch result {
         case .success(let body): return (200, body)
