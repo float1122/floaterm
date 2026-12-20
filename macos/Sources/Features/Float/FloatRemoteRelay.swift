@@ -112,21 +112,26 @@ enum FloatRemoteRelay {
     /// written is read next time. Every string goes through `scrub`. nil when the output is not that shape.
     static func parseReplies(_ output: String, host: String, skip: Int, limit: Int,
                              scrub: (String) -> String) -> ReplyBatch? {
-        var lines = Self.lines(output)
-            .map { $0.hasSuffix("\r") ? String($0.dropLast()) : String($0) }
-        guard let first = lines.first, let total = Int(first.trimmingCharacters(in: .whitespaces)), total >= 0 else {
-            return nil
+        guard let batch = replyLines(output, skip: skip, limit: limit) else { return nil }
+        let items = batch.lines.enumerated().map { offset, line in
+            item(line, host: host, number: batch.next - batch.lines.count + offset + 1, scrub: scrub)
         }
+        return ReplyBatch(items: items, next: batch.next, rotated: batch.rotated)
+    }
+
+    /// The complete raw lines of `repliesArguments` output (no parsing, no scrub), the next cursor and whether the
+    /// outbox rotated. The phone's host chat reads the same window as remote_replies.
+    static func replyLines(_ output: String, skip: Int, limit: Int) -> (lines: [String], next: Int, rotated: Bool)? {
+        let lines = Self.lines(output)
+        guard let first = lines.first, let total = Int(first.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (0...maxCursor).contains(total) else { return nil }
         let skip = min(max(skip, 0), maxCursor)
-        guard total <= maxCursor else { return nil }
-        if total < skip { return ReplyBatch(items: [], next: 0, rotated: true) }
-        lines.removeFirst()
-        if lines.last == "" { lines.removeLast() }
-        let take = min(total - skip, min(max(limit, 1), maxReplyLimit), lines.count)
-        let items = lines.prefix(take).enumerated().map { offset, line in
-            item(line, host: host, number: skip + offset + 1, scrub: scrub)
-        }
-        return ReplyBatch(items: items, next: skip + take, rotated: false)
+        if total < skip { return ([], 0, true) }
+        var body = lines.dropFirst()
+        if body.last == "" { body = body.dropLast() }
+        let take = min(total - skip, min(max(limit, 1), maxReplyLimit), body.count)
+        let complete = body.prefix(take).map { $0.hasSuffix("\r") ? String($0.dropLast()) : String($0) }
+        return (complete, skip + take, false)
     }
 
     private static func item(_ line: String, host: String, number: Int, scrub: (String) -> String) -> [String: Any] {

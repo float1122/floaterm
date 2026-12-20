@@ -23,6 +23,15 @@ struct FloatRemoteHost: Equatable {
     let relayDir: String
     /// The remote Chrome DevTools port `remote_cdp` forwards to (on the remote's loopback).
     let cdpPort: Int
+    /// False when hosts.json turns the mailbox off (`"relayDir": null` or `""`): remote_replies and the phone's
+    /// hub reply skip that host. A missing key keeps the default relayDir.
+    var hasRelay: Bool = true
+    var controllerRole: String? = nil
+
+    var chatRole: String? {
+        guard hasRelay, let controllerRole else { return nil }
+        return roles.first { $0.caseInsensitiveCompare(controllerRole) == .orderedSame }
+    }
 }
 
 /// The parsed file: usable hosts, plus what was dropped or looks risky.
@@ -110,8 +119,10 @@ enum FloatRemoteHosts {
                     }
                 }
                 let host = parsed.host
+                let controllerRole = host.controllerRole.flatMap { roles.contains($0) ? $0 : nil }
                 config.hosts.append(FloatRemoteHost(name: host.name, ssh: host.ssh, os: host.os, capabilities: host.capabilities,
-                                                    roles: roles, relayDir: host.relayDir, cdpPort: host.cdpPort))
+                                                    roles: roles, relayDir: host.relayDir, cdpPort: host.cdpPort,
+                                                    hasRelay: host.hasRelay, controllerRole: controllerRole))
             }
         }
         return config
@@ -134,7 +145,10 @@ enum FloatRemoteHosts {
         guard let rawOS = object["os"] as? String, let os = FloatRemoteHost.OS(rawValue: rawOS.lowercased()) else {
             return .failure("\(label): os 는 macos, windows, linux 중 하나야")
         }
-        let relayDir = object["relayDir"] as? String ?? defaultRelayDir
+        // null or "" = no mailbox on that host; the default path stays only as an unused placeholder.
+        let rawRelay = object["relayDir"]
+        let hasRelay = !(rawRelay is NSNull || (rawRelay as? String)?.isEmpty == true)
+        let relayDir = hasRelay ? (rawRelay as? String ?? defaultRelayDir) : defaultRelayDir
         guard isValidRelayDir(relayDir) else {
             return .failure("\(label): relayDir 은 ~/... 나 /... 경로이고 글자·숫자·. _ - / 만 돼 (.. 안 됨)")
         }
@@ -162,8 +176,16 @@ enum FloatRemoteHosts {
                 warnings.append("\(label): 역할 이름이 이상해서 뺐어 (글자·숫자·. _ - 40자)")
             }
         }
+        var controllerRole: String?
+        if let raw = object["controllerRole"], !(raw is NSNull) {
+            if let role = raw as? String, let canonical = roles.first(where: { $0.caseInsensitiveCompare(role) == .orderedSame }) {
+                controllerRole = canonical
+            } else {
+                warnings.append("\(label): controllerRole 은 이 호스트의 roles 중 하나여야 해")
+            }
+        }
         return .success((FloatRemoteHost(name: name, ssh: ssh, os: os, capabilities: capabilities, roles: roles,
-                                         relayDir: relayDir, cdpPort: cdpPort), warnings))
+                                         relayDir: relayDir, cdpPort: cdpPort, hasRelay: hasRelay, controllerRole: controllerRole), warnings))
     }
 
     // MARK: Validation (pure)
@@ -173,7 +195,7 @@ enum FloatRemoteHosts {
     }
 
     static func isValidName(_ name: String) -> Bool {
-        matches(name, #"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$"#)
+        matches(name, #"\A[A-Za-z0-9][A-Za-z0-9._-]{0,39}\z"#)
     }
 
     /// Roles travel in JSON and in the remote relay's grep pattern: a strict charset, 40 at most.

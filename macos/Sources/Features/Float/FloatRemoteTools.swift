@@ -68,9 +68,10 @@ enum FloatRemoteTools {
                 "os": host.os.rawValue,
                 "capabilities": host.capabilities.map(\.rawValue),
                 "roles": host.roles,
-                "relayDir": host.relayDir,
+                "relayDir": host.hasRelay ? host.relayDir as Any : NSNull(),
                 "cdpPort": host.cdpPort,
             ]
+            if let role = host.controllerRole { row["controllerRole"] = role }
             if check { row["alive"] = FloatRemoteHosts.isAlive(host, runner: runner) }
             return row
         }
@@ -195,23 +196,33 @@ enum FloatRemoteTools {
             return refuse("todoID 는 todo_list 의 id 야")
         }
         let filled = secrets.filter { !$0.isEmpty }
-        // Key-shaped values (the same detector as note_set, memcore notes.secret_rule) and filled values
-        // in any encoding: only the kind of value is named, never the value or where it sits.
-        if let rule = FloatSecretDetector.rule(msg, secrets: filled) {
-            return refuse("msg 에 비밀값(\(FloatSecretDetector.label(rule)))이 들어 있어서 보내지 않았어")
-        }
-        if !filled.isEmpty, FloatSecretSource.scrub(msg, secrets: filled) != msg {
-            return refuse("msg 에 비밀값이 들어 있어서 보내지 않았어")
-        }
-        let line = FloatRemoteRelay.inboxLine(to: canonical, from: from, msg: msg, todoID: todoID, now: now,
-                                              asciiOnly: host.os == .windows)
-        let result = runner.run(FloatRemoteHosts.sshExecutable, FloatRemoteRelay.sendArguments(host), stdin: line, timeout: 20)
+        let scrub: (String) -> String = { filled.isEmpty ? $0 : FloatSecretSource.scrub($0, secrets: filled) }
+        if let message = secretRefusal(msg, secrets: filled) { return refuse(message) }
+        let (result, bytes) = deliver(msg, to: canonical, on: host, from: from, todoID: todoID, now: now, runner: runner)
         guard result.status == 0 else {
             return refuse("\(host.name) 에 전달하지 못했어 (ssh 상태 \(result.status)\(stderrHint(result.stderr)))")
         }
-        hub.record(from: hubFrom, to: canonical, text: msg, via: .remote,
-                   scrub: { filled.isEmpty ? $0 : FloatSecretSource.scrub($0, secrets: filled) })
-        return .success(json(["ok": true, "host": host.name, "role": canonical, "bytes": line.count]))
+        hub.record(from: hubFrom, to: canonical, text: msg, via: .remote, scrub: scrub)
+        return .success(json(["ok": true, "host": host.name, "role": canonical, "bytes": bytes]))
+    }
+
+    /// Key-shaped values (the same detector as note_set, memcore notes.secret_rule) and filled values in any
+    /// encoding: only the kind of value is named, never the value or where it sits. nil = nothing found.
+    static func secretRefusal(_ text: String, secrets: [String]) -> String? {
+        if let rule = FloatSecretDetector.rule(text, secrets: secrets) {
+            return "msg 에 비밀값(\(FloatSecretDetector.label(rule)))이 들어 있어서 보내지 않았어"
+        }
+        return secrets.isEmpty || FloatSecretSource.scrub(text, secrets: secrets) == text
+            ? nil : "msg 에 비밀값이 들어 있어서 보내지 않았어"
+    }
+
+    /// Sends the same validated inbox line for controller tools and the phone's host chat.
+    static func deliver(_ text: String, to role: String, on host: FloatRemoteHost, from: String, todoID: String? = nil,
+                        now: Date, runner: FloatRemoteRunning, timeout: TimeInterval = 20) -> (FloatRemoteRunResult, Int) {
+        let line = FloatRemoteRelay.inboxLine(to: role, from: from, msg: text, todoID: todoID, now: now,
+                                              asciiOnly: host.os == .windows)
+        let result = runner.run(FloatRemoteHosts.sshExecutable, FloatRemoteRelay.sendArguments(host), stdin: line, timeout: timeout)
+        return (result, line.count)
     }
 
     // MARK: remote_replies
@@ -232,7 +243,10 @@ enum FloatRemoteTools {
         let only = (args["host"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let limit = min(max((args["limit"] as? NSNumber)?.intValue ?? FloatRemoteRelay.defaultReplyLimit, 1),
                         FloatRemoteRelay.maxReplyLimit)
-        let hosts = config.hosts.filter { only == nil || $0.name.caseInsensitiveCompare(only!) == .orderedSame }
+        // A host whose mailbox is off (no relayDir) has no outbox: skipped, not tried and not reported.
+        let hosts = config.hosts.filter {
+            $0.hasRelay && (only == nil || $0.name.caseInsensitiveCompare(only!) == .orderedSame)
+        }
         return hosts.map { host in
             let skip = cursor[host.name] ?? 0
             let first = read(host, skip: skip, limit: limit, runner: runner)
@@ -252,7 +266,7 @@ enum FloatRemoteTools {
         }
     }
 
-    private static func read(_ host: FloatRemoteHost, skip: Int, limit: Int, runner: FloatRemoteRunning) -> Result<String, FloatBrowserControl.ControlError> {
+    static func read(_ host: FloatRemoteHost, skip: Int, limit: Int, runner: FloatRemoteRunning) -> Result<String, FloatBrowserControl.ControlError> {
         let result = runner.run(FloatRemoteHosts.sshExecutable, FloatRemoteRelay.repliesArguments(host, skip: skip, limit: limit),
                                 stdin: nil, timeout: 20)
         guard result.status == 0 else {
@@ -309,7 +323,9 @@ enum FloatRemoteTools {
     /// Handles a done line ("완료: <role>·…·todo <id8>") from a role on this host for a matching open to-do.
     private static func closeTodo(_ item: [String: Any], host: FloatRemoteHost, scrub: (String) -> String, store: FloatTodoStore,
                                   live: [FloatLiveSession], now: Date, recorder: FloatTodoTools.Recorder) -> CloseTodoOutcome? {
-        guard item["invalid"] == nil, let msg = item["msg"] as? String,
+        // Replies to the phone's host chat are conversation, never to-do closures.
+        guard item["invalid"] == nil, item["to"] as? String != FloatMobileHostChat.sender,
+              let msg = item["msg"] as? String,
               let mark = FloatRemoteRelay.doneMark(in: msg),
               host.roles.contains(where: { $0.caseInsensitiveCompare(mark.role) == .orderedSame }) else { return nil }
         let from = item["from"] as? String ?? ""

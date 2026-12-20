@@ -593,8 +593,8 @@ extension FloatMobileServer {
             let ok: Bool
             if let paneID = panes.first(where: { $0["role"] as? String == name })?["paneID"] as? String {
                 ok = deliverHubLocal(paneID: paneID, header: header, text: text)
-            } else if config.host(forRole: name) != nil {
-                ok = deliverHubRemote(role: name, header: header, text: text, config: config, now: now)
+            } else if let host = config.host(forRole: name) {
+                ok = host.hasRelay && deliverHubRemote(role: name, header: header, text: text, config: config, now: now)
             } else {
                 ok = false
             }

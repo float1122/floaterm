@@ -34,6 +34,8 @@ final class FloatMobilePush {
         var preview: String? = nil
         var passive = false
         var fromPhone = false
+        /// A remote computer's host chat (`GET /v1/hosts`); only on `chat` pushes.
+        var host: String? = nil
     }
     struct Response {
         let status: Int
@@ -192,7 +194,9 @@ final class FloatMobilePush {
         if registration.preview, let preview = item.preview {
             aps["alert"] = ["body": String(FloatMobileText.redact(preview, scrub: scrub).text.prefix(120))]
         }
-        return ["aps": aps, "kind": item.kind, "id": item.id, "level": item.level.rawValue]
+        var payload: [String: Any] = ["aps": aps, "kind": item.kind, "id": item.id, "level": item.level.rawValue]
+        if item.kind == "chat", let host = item.host, FloatRemoteHosts.isValidName(host) { payload["host"] = host }
+        return payload
     }
 
     private static func b64(_ data: Data) -> String {
@@ -259,7 +263,7 @@ final class FloatMobilePush {
         guard !targets.isEmpty else { completion?(false); return }
         let tally = Tally(targets.count, completion: completion)
         for (device, registration) in targets {
-            let key = device + ":" + item.kind
+            let key = device + ":" + item.kind + (item.host.map { ":" + $0 } ?? "")
             let stamp = now()
             lock.lock()
             let due = stamp.timeIntervalSince(lastSent[key] ?? .distantPast) >= 10

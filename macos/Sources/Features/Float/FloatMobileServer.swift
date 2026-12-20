@@ -132,6 +132,13 @@ struct FloatMobileEnvironment {
     var dashboardTodos: () -> [[String: Any]] = { [] }
     var dashboardHosts: () -> [[String: Any]] = { [] }
     var dashboardPeerCount: () -> Int = { 0 }
+    /// hosts.json for GET /v1/hosts; nil = no other computers. Tests point it at a temp file.
+    var hostsFile: URL? = nil
+    var hostChatDirectory: URL? = nil
+    /// The last cached liveness of a host (never probes); nil = not checked yet.
+    var hostOnline: (FloatRemoteHost) -> Bool? = { _ in nil }
+    /// Starts one background liveness probe and calls `done` when it ends. Tests record the call.
+    var probeHosts: (_ hosts: [FloatRemoteHost], _ done: @escaping () -> Void) -> Void = { _, done in done() }
     /// Composed by each build. Unit tests default to no providers and never open user settings.
     var settingsGroups: () -> [FloatMobileSettingsGroup] = { [] }
     var settingsOnMain = false
@@ -148,6 +155,15 @@ struct FloatMobileEnvironment {
     /// hosts.json and the ssh runner for a hub reply to a remote role; tests inject a parsed config and a fake runner.
     var remoteHosts: () -> FloatRemoteHostsConfig = { .init() }
     var remoteRunner: FloatRemoteRunning = FloatMobileNoRemoteRunner()
+    var remoteSecrets: () -> [String] = { [] }
+    /// office.json and agent-map.json for the phone's office page; tests point it at a temp folder.
+    var officeDirectory: URL = FloatMobileOffice.defaultDirectory
+    /// The resource watcher's status.json, attached to the office answer as `resources`; nil = none.
+    var officeResourceStatus: URL? = nil
+    /// The `decision` CLI's log (read only), the CLI's path and how it runs (argv → exit status, no shell).
+    var officeDecisionLog: URL = FloatMobileOffice.defaultDecisionLog
+    var officeDecisionCLI: String = FloatMobileOffice.defaultDecisionCLI
+    var officeDecisionRunner: FloatMobileOffice.DecisionResolver.Runner = { FloatMobileOffice.runCLI($0) }
     var push: FloatMobilePush? = nil
     /// False in unit tests: no socket is opened.
     var listens = true
@@ -185,6 +201,7 @@ struct FloatMobileEnvironment {
         env.asks = .shared
         env.avatars = FloatAvatarStore()
         env.practice = .shared
+        env.officeResourceStatus = FloatOfficeResources.defaultStatusFile
         env.dashboardAccounts = { FloatListBuiltIns.live("accounts") ?? [] }
         env.dashboardTodos = { FloatListBuiltIns.live("todos") ?? [] }
         env.dashboardHosts = {
@@ -196,6 +213,10 @@ struct FloatMobileEnvironment {
             let read = { FloatPeerService.shared.pins.peers.count }
             return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
         }
+        env.hostsFile = FloatRemoteHosts.defaultFile
+        env.hostChatDirectory = FloatPaths.supportDirectory.appendingPathComponent("chat-hosts", isDirectory: true)
+        env.hostOnline = { FloatRemoteHosts.observedAlive($0) }
+        env.probeHosts = { FloatMobileHosts.liveProbe($0, $1) }
         env.sendText = { FloatMobileLiveCommands.sendText(paneID: $0, text: $1) }
         env.answerPrompt = { FloatMobileLiveCommands.answerPrompt(paneID: $0, hash: $1, choice: $2) }
         env.resume = { FloatMobileLiveCommands.resume(paneID: $0) }
@@ -217,6 +238,10 @@ struct FloatMobileEnvironment {
         env.alerts = .shared
         env.remoteHosts = { FloatRemoteHosts.load() }
         env.remoteRunner = FloatProcessRunner()
+        env.remoteSecrets = {
+            let read = { FloatSecretRegistry.shared.secrets }
+            return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+        }
         let mobileDirectory = env.devicesFile.deletingLastPathComponent()
         env.push = FloatMobilePush(file: mobileDirectory.appendingPathComponent("mobile-push-devices.json"),
                                    config: { FloatMobilePush.loadConfig(mobileDirectory.appendingPathComponent("mobile-push.json")) },
@@ -423,17 +448,27 @@ final class FloatMobileServer {
     private var listenerBinding: (address: String, port: UInt16)?
     private var timer: Timer?
     private var pushTimer: Timer?
+    private var hostChatTimer: Timer?
+    private let hostChatWorker = DispatchQueue(label: "floaterm.mobile.host-chat", qos: .utility)
+    private let hostChatPollGate = DispatchSemaphore(value: 1)
+    private let hostChat: FloatMobileHostChat
     /// clientIDs of sends that went through (a retry never types twice).
     let sentBook = FloatMobileSentBook()
     /// clientIDs of hub replies that went through, for 7 days (a retry never delivers twice).
     let hubReplies = FloatMobileHubReplyBook()
+    /// Office page acts per device (every attempt counts).
+    let officeLimiter = FloatMobileOffice.RateLimiter()
     let dashboard = FloatMobileDashboard()
+    /// GET /v1/hosts liveness: one background probe at a time, at most every 2 minutes.
+    let hostsProbe = FloatMobileHosts.Probe()
     let settings: FloatMobileSettings
     let push: FloatMobilePush
     private let pushMonitor = FloatMobilePushMonitor()
 
     init(environment: FloatMobileEnvironment) {
         env = environment
+        hostChat = FloatMobileHostChat(directory: environment.hostChatDirectory ??
+            environment.devicesFile.deletingLastPathComponent().appendingPathComponent("chat-hosts", isDirectory: true))
         push = environment.push ?? FloatMobilePush(file: environment.devicesFile.deletingLastPathComponent().appendingPathComponent("mobile-push-devices.json"),
                                                    now: environment.now, scrub: environment.scrub, record: environment.record)
         let loaded = FloatMobileDeviceFile.loadChecked(environment.devicesFile)
@@ -470,6 +505,14 @@ final class FloatMobileServer {
         tickNow()
         pushTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.pollPush() }
         timer = Timer.scheduledTimer(withTimeInterval: Self.tick, repeats: true) { [weak self] _ in self?.tickNow() }
+        hostChatTimer = Timer.scheduledTimer(withTimeInterval: FloatMobileHostChat.interval, repeats: true) { [weak self] _ in
+            guard let self, self.hasLiveDevice(now: self.env.now()), self.hostChatPollGate.wait(timeout: .now()) == .success else { return }
+            self.hostChatWorker.async { [weak self] in
+                guard let self else { return }
+                defer { self.hostChatPollGate.signal() }
+                self.pollHostChats()
+            }
+        }
     }
 
     func stop() {
@@ -477,6 +520,8 @@ final class FloatMobileServer {
         timer = nil
         pushTimer?.invalidate()
         pushTimer = nil
+        hostChatTimer?.invalidate()
+        hostChatTimer = nil
         let (old, open) = locked { () -> (FloatMobileListener?, [FloatMobileConnection]) in
             let old = listener
             listener = nil
@@ -512,6 +557,19 @@ final class FloatMobileServer {
             guard let self else { return [] }
             return self.locked { Set(self.file.devices.filter { !$0.isExpired(now: self.env.now()) }.map(\.id)) }
         }
+    }
+
+    /// Reads each chat-enabled host's outbox once (polling worker). Nothing is read without a live paired phone.
+    func pollHostChats() {
+        guard hasLiveDevice(now: env.now()) else { return }
+        hostChat.poll(hosts: FloatMobileHosts.remoteHosts(file: env.hostsFile), env: env, devices: {
+            self.locked { Set(self.file.devices.filter { !$0.isExpired(now: self.env.now()) }.map(\.id)) }
+        }, push: push)
+    }
+
+    /// Whether a paired device that has not expired is trusted now.
+    func hasLiveDevice(now: Date) -> Bool {
+        locked { file.devices.contains { !$0.isExpired(now: now) } }
     }
 
     /// Listens while a device is paired or an invite is open, on the tailnet address only.
@@ -1150,13 +1208,19 @@ final class FloatMobileServer {
         case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
             return (rest[0] + "_answer", .write, true)
         case ("GET", 1, "avatar"): return ("avatar", .read, true)
+        case ("GET", 2, "mini") where rest[1] == "accounts": return ("mini_accounts", .read, true)
         case ("GET", 1, "practice"): return ("practice", .read, true)
         case ("GET", 1, "dashboard"), ("GET", 2, "dashboard"): return ("dashboard", .read, true)
         case ("GET", 1, "settings"): return ("settings", .read, true)
         case ("PATCH", 1, "settings"): return ("settings_patch", .write, true)
+        case ("GET", 1, "hosts"): return ("hosts", .read, true)
+        case ("GET", 3, "hosts") where rest[2] == "chat": return ("host_chat", .read, true)
+        case ("POST", 3, "hosts") where rest[2] == "messages": return ("host_messages", .write, true)
         case ("GET", 1, "devices"): return ("devices", .read, true)
         case ("DELETE", 2, "devices"): return ("device_delete", .write, true)
         case ("POST", 2, "push") where rest[1] == "register": return ("push_register", .write, true)
+        case ("GET", 1, "office"): return ("office", .read, true)
+        case ("POST", 2, "office") where rest[1] == "act": return ("office_act", .write, true)
         default: return nil
         }
     }
@@ -1228,14 +1292,20 @@ final class FloatMobileServer {
         }
         // 9: body.
         var payload: [String: Any] = [:]
+        // The office act checks its own opened bytes (size cap, exact shape) and answers `invalid` itself.
+        var openedBody = Data()
         if !request.body.isEmpty {
-            guard let opened = FloatMobileProtocol.open(request.body, key: session.keys.c2m, direction: .c2m, channel: .http,
-                                                        session: sessionID, seq: seq),
-                  let object = (try? JSONSerialization.jsonObject(with: opened)) as? [String: Any] else {
-                if route.grade == .write { env.record("mobile_denied", ["route": route.name, "reason": "bad_seal"]) }
-                return sealed(400, FloatMobileError.badSeal.body)
+            let opened = FloatMobileProtocol.open(request.body, key: session.keys.c2m, direction: .c2m, channel: .http,
+                                                  session: sessionID, seq: seq)
+            if route.name == "office_act", let opened {
+                openedBody = opened
+            } else {
+                guard let opened, let object = (try? JSONSerialization.jsonObject(with: opened)) as? [String: Any] else {
+                    if route.grade == .write { env.record("mobile_denied", ["route": route.name, "reason": "bad_seal"]) }
+                    return sealed(400, FloatMobileError.badSeal.body)
+                }
+                payload = object
             }
-            payload = object
         }
         guard route.implemented else {
             if route.grade == .write { env.record("mobile_denied", ["route": route.name, "reason": "not_implemented"]) }
@@ -1294,6 +1364,9 @@ final class FloatMobileServer {
         case "avatar":
             let answer = avatarAnswer(query: request.query)
             return sealed(answer.status, answer.body)
+        case "mini_accounts":
+            let answer = FloatMobileMini.answer(route.name, target: request.target, env: env)
+            return sealed(answer.status, answer.body)
         case "dashboard":
             let key = request.path.split(separator: "/").dropFirst(2).first.map(String.init)
             let answer = dashboard.answer(key: key, environment: env)
@@ -1310,6 +1383,16 @@ final class FloatMobileServer {
             } else if answer.status >= 400 {
                 env.record("mobile_denied", ["route": "todo_add", "reason": "bad_request"])
             }
+            return sealed(answer.status, answer.body)
+        case "hosts":
+            return sealed(200, hostsAnswer(now: now))
+        case "host_chat", "host_messages":
+            let name = request.path.split(separator: "/", omittingEmptySubsequences: false)[3]
+            guard FloatRemoteHosts.isValidName(String(name)),
+                  let host = FloatMobileHosts.remoteHosts(file: env.hostsFile).first(where: { $0.name == name }),
+                  let role = host.chatRole else { return sealed(404, FloatMobileError.notFound.body) }
+            let answer = route.name == "host_chat" ? hostChat.history(host, scrub: env.scrub) :
+                hostChat.send(payload, host: host, role: role, env: env)
             return sealed(answer.status, answer.body)
         case "devices":
             // Copy under the lock; registry redaction can dispatch to the main thread.
@@ -1349,9 +1432,33 @@ final class FloatMobileServer {
         case "practice":
             let answer = practiceAnswer(query: request.query)
             return sealed(answer.status, answer.body)
+        case "office":
+            switch FloatMobileOffice.officeBytes(directory: env.officeDirectory) {
+            case .success(let bytes):
+                let resources = FloatOfficeResources.read(env.officeResourceStatus, now: now)
+                let response = sealRaw(200, FloatOfficeResources.attach(resources, to: bytes), session: session, seq: seq)
+                if response.status == 500 { env.record("mobile_office_failed", ["code": FloatMobileError.internalError.rawValue]) }
+                return .response(response)
+            case .failure(let error):
+                env.record("mobile_office_failed", ["code": error.rawValue])
+                return sealed(error == .tooLarge ? 413 : 500, ["error": ["code": error.rawValue]])
+            }
+        case "office_act":
+            let answer = officeActAnswer(openedBody, device: deviceID, now: now)
+            return sealed(answer.status, answer.body)
         default:
             return sealed(501, FloatMobileError.notImplemented.body)
         }
+    }
+
+    /// `GET /v1/hosts`: answers from the cache right away; a stale cache starts one background probe. No event.
+    func hostsAnswer(now: Date) -> [String: Any] {
+        let hosts = FloatMobileHosts.remoteHosts(file: env.hostsFile)
+        if !hosts.isEmpty, hostsProbe.begin(now: now) {
+            let probe = hostsProbe
+            env.probeHosts(hosts) { probe.end() }
+        }
+        return ["hosts": FloatMobileHosts.rows(selfName: env.macName(), hosts: hosts, online: env.hostOnline)]
     }
 
     /// Leave room for the sealed envelope below the phone's 256 KiB transport cap.
@@ -1661,6 +1768,11 @@ final class FloatMobileServer {
 
     private func seal(_ status: Int, _ object: [String: Any], session: FloatMobileSession, seq: UInt64) -> FloatMobileResponse {
         let plain = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
+        return sealRaw(status, plain, session: session, seq: seq)
+    }
+
+    /// Seals bytes as they are (office.json goes out unchanged, never re-serialized).
+    private func sealRaw(_ status: Int, _ plain: Data, session: FloatMobileSession, seq: UInt64) -> FloatMobileResponse {
         guard let body = FloatMobileProtocol.seal(plain, key: session.keys.m2c, direction: .m2c, channel: .http,
                                                   session: session.id, seq: seq) else { return .error(.internalError) }
         return FloatMobileResponse(status: status, headers: [("Content-Type", "application/octet-stream"), ("X-FT-Seq", String(seq))],

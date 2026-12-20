@@ -107,6 +107,90 @@ final class FloatMobileTodos {
         }
     }
 
+    enum PaneAddResult: Equatable {
+        case created
+        /// No live session in that pane.
+        case notFound
+        /// The shared to-do rules refused the text.
+        case invalid
+        case failed
+    }
+
+    /// The office page's `todo` act: the same `FloatTodoTools.add` path as `post`, held by the pane's session.
+    func add(title: String, forPane paneID: String, device: String, now: Date) -> PaneAddResult {
+        access {
+            let sessions = live()
+            let matches = sessions.filter { $0.paneID == paneID }
+            guard matches.count == 1 else { return .notFound }
+            return addHeld(["title": title, "note": "", "source": "app", "assigneeSessionID": matches[0].sessionID],
+                           sessions: sessions, device: device, now: now)
+        }
+    }
+
+    /// A note the owner sent to a session that is not live, held as a to-do for `assignee` (the controller, the
+    /// owner, an outside assistant or a live session) through the same `FloatTodoTools.add` path as
+    /// `add(title:forPane:)`. nil = controller.
+    func hold(title: String, detail: String, for assignee: FloatTodoAssignee?, device: String, now: Date) -> PaneAddResult {
+        let target: String
+        switch assignee {
+        case .controller?, nil: target = FloatTodoSessions.controllerKeyword
+        case .owner?: target = FloatTodoAssignee.owner.stored
+        case .agent(let id)?: target = FloatTodoAssignee.agentPrefix + id
+        case .session(let id)?: target = id
+        }
+        return access {
+            addHeld(["title": title, "detail": detail, "note": "", "source": "app", "assigneeSessionID": target],
+                    sessions: live(), device: device, now: now)
+        }
+    }
+
+    /// Runs inside `access`.
+    private func addHeld(_ args: [String: Any], sessions: [FloatLiveSession], device: String, now: Date) -> PaneAddResult {
+        let key = device + ":" + UUID().uuidString.lowercased()
+        var validated = false
+        switch FloatTodoTools.add(args, store: store, live: sessions, now: now, mobileClientID: key, recorder: recorder, receipt: {
+            validated = true
+            return try? JSONSerialization.data(withJSONObject: self.row($0, sessions: sessions))
+        }) {
+        case .failure: return validated ? .failed : .invalid
+        case .success: return .created
+        }
+    }
+
+    enum BlockedLookup: Equatable {
+        /// An open to-do with exactly this id and status blocked; its assignee as stored.
+        case found(FloatTodoAssignee?)
+        case notFound
+    }
+
+    /// An open (not archived, not deleted) to-do with exactly `id` and status blocked, not the owner's own.
+    /// Read only: nothing about the to-do changes.
+    func blocked(id: String) -> BlockedLookup {
+        guard FloatMobileOffice.isValidTodoID(id) else { return .notFound }
+        return access {
+            guard let todo = store.todos.first(where: { $0.id == id }), todo.status == .blocked,
+                  todo.assignee != .owner else { return .notFound }
+            return .found(todo.assignee)
+        }
+    }
+
+    /// The one live pane holding `assignee` now: its session or the controller pane. nil when none or more than one
+    /// answers (never guess), and for the owner and outside assistants.
+    func livePane(for assignee: FloatTodoAssignee?, controllerPaneID: String? = FloatController.paneID) -> String? {
+        access {
+            let sessions = live()
+            let matches: [FloatLiveSession]
+            switch assignee {
+            case .session(let id)?: matches = sessions.filter { $0.sessionID == id }
+            case .controller?, nil:
+                guard let controllerPaneID else { return nil }
+                matches = sessions.filter { $0.paneID.caseInsensitiveCompare(controllerPaneID) == .orderedSame }
+            case .owner?, .agent?: return nil
+            }
+            return matches.count == 1 ? matches[0].paneID : nil
+        }
+    }
+
     func fingerprint() -> String {
         access {
             let data = (try? JSONEncoder().encode(store.todos + store.archived)) ?? Data()
