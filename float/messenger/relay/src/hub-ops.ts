@@ -1,7 +1,7 @@
 // Hub operations shared by the REST routes and the hub WebSocket (PROTOCOL.md §10.4, §11.2).
 import type { Env } from "./env";
 import { ApiError, unwrap } from "./errors";
-import { getSite, type SiteRecord } from "./registry";
+import { getSiteFromDb, type SiteRecord } from "./registry";
 import { parseApprovalId, parseMessageText } from "./text";
 import { THREAD_STATUSES, type ThreadStatus } from "./types";
 
@@ -9,7 +9,8 @@ const THREAD_ID = /^t_[0-9A-Z]{26}$/;
 
 /** The site must belong to this hub; any other site is reported as not found. */
 export async function ownedSite(env: Env, hubId: string, siteId: string): Promise<SiteRecord> {
-  const site = await getSite(env.DB, siteId, true);
+  // Signed hub request: read D1 directly so the anonymous unknown-id budget can't hide an owned site.
+  const site = await getSiteFromDb(env.DB, siteId);
   if (!site || site.hub_id !== hubId) throw new ApiError("not_found", "site not found");
   return site;
 }

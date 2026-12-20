@@ -22,7 +22,7 @@ import { type IdentityKey, verifyIdentityToken, type VerifiedIdentity } from "./
 import { createNotifier } from "./notifier";
 import { DAY, MINUTE, RateLimiter } from "./ratelimit";
 import { audit, getSite, getSiteFromDb, type SiteRecord, updateSiteDek } from "./registry";
-import { mailboxKey } from "./text";
+import { mailboxKey, normalizeText } from "./text";
 import {
   type Author,
   type DeletedBy,
@@ -515,7 +515,15 @@ export class SiteDO extends DurableObject<Env> {
       return;
     }
     const siteId = this.siteId();
-    const site = siteId ? await getSite(this.env.DB, siteId) : null;
+    let site: SiteRecord | null = null;
+    if (siteId) {
+      try {
+        site = await getSite(this.env.DB, siteId);
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        site = await getSiteFromDb(this.env.DB, siteId); // budget refused: this object's own site, read D1
+      }
+    }
     if (!site) {
       ws.close(4404, "gone");
       return;
@@ -952,9 +960,11 @@ export class SiteDO extends DurableObject<Env> {
       const key = await this.bind(site);
       let column: "sub_hash" | "visitor_hash";
       let hash: string;
-      if (selector.startsWith("sub:") && selector.length > 4) {
+      const sub = selector.startsWith("sub:") ? normalizeText(selector.slice(4)) : "";
+      if (sub.length > 0 && [...sub].length <= 128) {
+        // the same §5 normalization identity tokens get before their sub is hashed (jwt.ts)
         column = "sub_hash";
-        hash = await this.hashOf("sub", selector.slice(4));
+        hash = await this.hashOf("sub", sub);
       } else if (/^visitor:[A-Za-z0-9_-]{22,64}$/.test(selector)) {
         column = "visitor_hash";
         hash = await this.hashOf("v", selector.slice(8));
@@ -1021,12 +1031,22 @@ export class SiteDO extends DurableObject<Env> {
     if (this.deleted()) return;
     const due = Number(this.sql.exec<{ v: string }>("SELECT v FROM meta WHERE k = 'retention_due'").toArray()[0]?.v ?? 0);
     if (due > now) {
-      // Woken only for the auth timeout; the daily pass isn't due yet.
-      await this.ctx.storage.setAlarm(nextAuth !== null ? Math.min(nextAuth, due) : due);
+      // The daily pass isn't due yet. Woken for the auth timeout, or for a hub enqueue that failed
+      // (flushOutbox's retry alarm): flush the outbox now instead of waiting up to a day.
+      let next = nextAuth !== null ? Math.min(nextAuth, due) : due;
+      if (this.sql.exec("SELECT 1 FROM outbox LIMIT 1").toArray().length > 0) {
+        const siteId = this.siteId();
+        const site = siteId ? await getSiteFromDb(this.env.DB, siteId) : null;
+        if (site) {
+          await this.flushOutbox(site, await this.bind(site));
+          if (this.sql.exec("SELECT 1 FROM outbox LIMIT 1").toArray().length > 0) next = Math.min(next, now + OUTBOX_RETRY_MS);
+        }
+      }
+      await this.ctx.storage.setAlarm(next);
       return;
     }
     const siteId = this.siteId();
-    // Read D1 directly: getSite() can return null when the per-isolate miss budget refuses the lookup,
+    // Read D1 directly: getSite() can refuse (rate_limited) when the per-isolate miss budget is spent,
     // and that must never be taken as "site deleted" here.
     const site = siteId ? await getSiteFromDb(this.env.DB, siteId) : null;
     if (!site) {

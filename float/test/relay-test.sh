@@ -26,7 +26,9 @@ check "reply to defaults to controller" json_ok "$FLOATERM_RELAY_DIR/outbox.json
 printf '한글 메시지\n' | "$RELAY" reply builder -
 check "reply reads stdin" json_ok "$FLOATERM_RELAY_DIR/outbox.jsonl" msg "한글 메시지"
 check "outbox has two lines" test "$(wc -l < "$FLOATERM_RELAY_DIR/outbox.jsonl" | tr -d ' ')" = 2
-check "relay dir is private" test "$(stat -f %Lp "$FLOATERM_RELAY_DIR" 2>/dev/null || stat -c %a "$FLOATERM_RELAY_DIR")" = 700
+# GNU stat -f means "file system" and prints to stdout before failing: try the GNU form first, then BSD.
+mode=$(stat -c %a "$FLOATERM_RELAY_DIR" 2>/dev/null) || mode=$(stat -f %Lp "$FLOATERM_RELAY_DIR")
+check "relay dir is private" test "$mode" = 700
 
 check "bad role refused" sh -c '! "$1" reply "bad role" hi' _ "$RELAY"
 check "option-looking role refused" sh -c '! "$1" reply -x hi' _ "$RELAY"
@@ -45,8 +47,11 @@ job=$!
 sleep 1
 printf '%s\n' '{"from":"controller","msg":"live one","to":"builder","ts":"t5"}' >> "$FLOATERM_RELAY_DIR/inbox.jsonl"
 sleep 2
-# The follow job runs in its own process group (set -m): stop it and its tail/grep together.
+# The follow job runs in its own process group (set -m): stop it and its tail/grep together. Without a tty
+# set -m is ignored, so also stop the job's own children (tail/grep) by parent pid, or wait never returns.
 kill -TERM -- "-$job" 2>/dev/null
+pkill -TERM -P "$job" 2>/dev/null
+kill -TERM "$job" 2>/dev/null
 wait "$job" 2>/dev/null
 set +m
 check "follow prints only its own role" test "$(grep -c . "$TMP/out")" = 3

@@ -523,7 +523,9 @@ describe("L9 unknown site ids are budgeted", () => {
     } as unknown as D1Database;
     MISS_BUDGET.max = 2;
     resetMissBudget();
-    for (const id of ["unknown0001", "unknown0002", "unknown0003", "unknown0004"]) expect(await getSite(db, id)).toBeNull();
+    for (const id of ["unknown0001", "unknown0002"]) expect(await getSite(db, id)).toBeNull();
+    // once spent, lookups are refused as retryable (never "unknown site") and cost no D1 query
+    for (const id of ["unknown0003", "unknown0004"]) await expect(getSite(db, id)).rejects.toMatchObject({ code: "rate_limited" });
     expect(queries).toBe(2);
   });
 });
@@ -553,8 +555,8 @@ describe("MED-1 retention alarm trusts only D1 for site deletion", () => {
     MISS_BUDGET.max = 0;
     resetMissBudget();
     invalidateSite(site.siteId);
-    // Precondition: the budgeted lookup now answers null for a live site.
-    expect(await getSite(env.DB, site.siteId, true)).toBeNull();
+    // Precondition: the budgeted lookup now refuses the live site.
+    await expect(getSite(env.DB, site.siteId, true)).rejects.toMatchObject({ code: "rate_limited" });
     invalidateSite(site.siteId);
     expect(await runDurableObjectAlarm(siteStub(site))).toBe(true);
     expect(await storeState(site)).toEqual({ threads: 1, siteId: site.siteId });

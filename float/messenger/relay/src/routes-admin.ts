@@ -2,7 +2,7 @@
 import type { Env } from "./env";
 import { ApiError, unwrap } from "./errors";
 import { assertNoBrowserOrigin, bearer, intParam, json, noContent, readJson } from "./http";
-import { audit, getSite, rotateSiteIdentityKey, rotateSiteSecret, siteBySecret, type SiteRecord } from "./registry";
+import { audit, getSiteFromDb, rotateSiteIdentityKey, rotateSiteSecret, siteBySecret, type SiteRecord } from "./registry";
 import { parseThreadId, siteStub } from "./hub-ops";
 import { type Keyring, keyring, randomId, randomToken, sha256Hex, wrapSecret } from "./crypto";
 
@@ -22,7 +22,7 @@ export async function rotateSecret(env: Env, site: SiteRecord, actor: "site" | "
   const now = Date.now();
   const until = immediate ? now : now + SECRET_GRACE_MS;
   // Compare-and-set against the row as it is now, not a cached copy (§9.4).
-  const current = (await getSite(env.DB, site.site_id, true)) ?? site;
+  const current = (await getSiteFromDb(env.DB, site.site_id)) ?? site;
   await rotateSiteSecret(
     env.DB,
     current,
@@ -49,7 +49,7 @@ export async function rotateIdentityKey(env: Env, site: SiteRecord, actor: "site
   const next = await newIdentityKey(await keyring(env), site.site_id);
   const now = Date.now();
   const until = immediate ? now : now + SECRET_GRACE_MS;
-  const current = (await getSite(env.DB, site.site_id, true)) ?? site;
+  const current = (await getSiteFromDb(env.DB, site.site_id)) ?? site;
   await rotateSiteIdentityKey(env.DB, current, next, until, immediate, now);
   await audit(env.DB, { actor, action: "site.rotate_identity_key", hub_id: site.hub_id, site_id: site.site_id, meta: { immediate } });
   return {
