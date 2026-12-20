@@ -213,22 +213,51 @@ final class FloatMobilePush {
         return value
     }
 
-    func enqueue(_ item: Item, devices: Set<String>) {
-        guard !item.fromPhone, ["chat", "ask", "decision", "pane"].contains(item.kind), !devices.isEmpty else { return }
-        queue.async { self.deliver(item, devices: devices) }
+    static let kinds: Set<String> = ["chat", "ask", "decision", "pane", "alert"]
+
+    /// `completion` (optional) hears once whether the push reached at least one device: APNs accepted it, or the
+    /// device already got one of this kind within the 10-second coalescing window.
+    func enqueue(_ item: Item, devices: Set<String>, completion: ((Bool) -> Void)? = nil) {
+        guard !item.fromPhone, Self.kinds.contains(item.kind), !devices.isEmpty else { completion?(false); return }
+        queue.async { self.deliver(item, devices: devices, completion: completion) }
+    }
+
+    /// Calls `completion` once, after every target answered: true when any of them was ok.
+    private final class Tally {
+        private let lock = NSLock()
+        private var left: Int
+        private var ok = false
+        private let completion: ((Bool) -> Void)?
+
+        init(_ count: Int, completion: ((Bool) -> Void)?) {
+            left = count
+            self.completion = completion
+        }
+
+        func done(_ success: Bool) {
+            lock.lock()
+            ok = ok || success
+            left -= 1
+            let finished = left == 0
+            let result = ok
+            lock.unlock()
+            if finished { completion?(result) }
+        }
     }
 
     /// Internal for injected-transport tests; production always calls it on the utility queue.
-    func deliver(_ item: Item, devices: Set<String>) {
-        guard !item.fromPhone, ["chat", "ask", "decision", "pane"].contains(item.kind),
+    func deliver(_ item: Item, devices: Set<String>, completion: ((Bool) -> Void)? = nil) {
+        guard !item.fromPhone, Self.kinds.contains(item.kind),
               (1...64).contains(item.id.count), item.id.utf8.allSatisfy({
                   (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
-              }) else { return }
-        guard let config = config() else { disabled("config_missing_or_unsafe"); return }
-        guard let jwt = try? jwt(config) else { disabled("key_missing_or_unsafe"); return }
+              }) else { completion?(false); return }
+        guard let config = config() else { disabled("config_missing_or_unsafe"); completion?(false); return }
+        guard let jwt = try? jwt(config) else { disabled("key_missing_or_unsafe"); completion?(false); return }
         lock.lock()
         let targets = registrations.filter { devices.contains($0.key) }
         lock.unlock()
+        guard !targets.isEmpty else { completion?(false); return }
+        let tally = Tally(targets.count, completion: completion)
         for (device, registration) in targets {
             let key = device + ":" + item.kind
             let stamp = now()
@@ -236,10 +265,11 @@ final class FloatMobilePush {
             let due = stamp.timeIntervalSince(lastSent[key] ?? .distantPast) >= 10
             if due { lastSent[key] = stamp }
             lock.unlock()
-            guard due else { continue }
+            guard due else { tally.done(true); continue }
             let host = registration.env == "sandbox" ? "api.sandbox.push.apple.com" : "api.push.apple.com"
             guard let url = URL(string: "https://\(host)/3/device/\(registration.token)"),
-                  let body = try? JSONSerialization.data(withJSONObject: Self.payload(item, registration: registration, scrub: scrub)) else { continue }
+                  let body = try? JSONSerialization.data(withJSONObject: Self.payload(item, registration: registration, scrub: scrub))
+            else { tally.done(false); continue }
             var request = URLRequest(url: url, timeoutInterval: 10)
             request.httpMethod = "POST"
             request.httpBody = body
@@ -249,6 +279,7 @@ final class FloatMobilePush {
             request.setValue(item.passive ? "5" : "10", forHTTPHeaderField: "apns-priority")
             request.setValue("application/json", forHTTPHeaderField: "content-type")
             transport(request) { [weak self] response in
+                tally.done(response.status == 200)
                 guard let self else { return }
                 self.record("mobile_push", ["kind": item.kind, "level": item.level.rawValue, "status": response.status])
                 if response.status == 410 || (response.status == 400 && response.reason == "BadDeviceToken") {

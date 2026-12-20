@@ -68,8 +68,9 @@ enum PeerFixture {
 
     /// A node on the fake tailnet. `checkOne` defaults to "passes"; `blockWord` makes it block texts containing that word.
     static func node(_ ip: String, net: PeerNet, clock: PeerClock, blockWord: String? = nil,
-                     checkOne: FloatPeerCheckOne.Run? = nil, denylist: [String] = [],
-                     key: Curve25519.Signing.PrivateKey = .init()) -> PeerNode {
+                     checkOne: FloatPeerCheckOne.Run? = nil, denylist: [String] = [], secrets: [String] = [],
+                     key: Curve25519.Signing.PrivateKey = .init(), hub: FloatHubLog = .shared,
+                     controllerName: @escaping () -> String = FloatHubLog.controllerName) -> PeerNode {
         let dir = tempDir()
         let events = PeerEvents()
         let todos = FloatTodoStore(file: dir.appendingPathComponent("todos.json"))
@@ -89,14 +90,16 @@ enum PeerFixture {
             whois: { net.whois[$0] },
             checkOne: check,
             denylist: { denylist },
-            secrets: { [] },
+            secrets: { secrets },
             todos: todos,
             now: { clock.now },
             record: { type, fields in events.items.append((type, fields)) },
             localAddress: { ip },
             selfName: { nil },
             background: { $0() },
-            listens: false)
+            listens: false,
+            hub: hub,
+            controllerName: controllerName)
         let service = FloatPeerService(environment: env)
         net.nodes[ip] = service
         net.whois[ip] = "nodekey:" + String(repeating: ip.last.map(String.init) ?? "0", count: 8)

@@ -116,6 +116,10 @@ struct FloatPeerEnvironment {
     /// Brings up the owner's screen (Settings ▸ 다른 플로텀) where the invite code and the 6-digit number are shown.
     /// Those two never go into a tool response, the event feed or a log: the model must not pair on its own.
     var showOwnerScreen: () -> Void = {}
+    /// Where outgoing and incoming messages are summarized (messages.jsonl).
+    var hub: FloatHubLog = .shared
+    /// The current controller role, read on the main queue.
+    var controllerName: () -> String = FloatHubLog.controllerName
 
     static var live: FloatPeerEnvironment {
         FloatPeerTailnet.selfIPCache.start()
@@ -559,7 +563,9 @@ final class FloatPeerService {
             blocked(direction: "out", rule: rule, check: 2, chars: draft.characterCount, alias: pin.alias)
             return completion(.failure(.message("검사 2에서 막혀서 안 보냈어 (\(rule))")))
         }
-        env.checkOne(draft.texts, env.secrets()) { [weak self] rule in
+        let secrets = env.secrets()
+        let hubFrom = FloatHubLog.controllerName()
+        env.checkOne(draft.texts, secrets) { [weak self] rule in
             guard let self else { return }
             if let rule {
                 self.blocked(direction: "out", rule: rule, check: 1, chars: draft.characterCount, alias: pin.alias)
@@ -567,6 +573,11 @@ final class FloatPeerService {
             }
             guard self.pins.pin(id: pin.id) != nil else { return completion(.failure(.message("그 사이 페어링이 지워졌어"))) }
             self.enqueue(draft, pin: pin, now: self.env.now())
+            let filled = secrets.filter { !$0.isEmpty }
+            let texts = draft.texts.filter { !$0.isEmpty }
+            self.env.hub.record(from: hubFrom, to: "peer:" + pin.alias,
+                                text: texts.isEmpty ? [type.rawValue, state, reason].compactMap { $0 }.joined(separator: " ") : texts.joined(separator: "\n"),
+                                via: .peer, scrub: { filled.isEmpty ? $0 : FloatSecretSource.scrub($0, secrets: filled) })
             completion(.success(["id": draft.id, "peer": pin.alias, "type": type.rawValue, "delivery": "queued",
                                  "note": "상대가 꺼져 있으면 72시간 동안 다시 보내. peer_inbox 의 sent 에서 상태를 봐"]))
             self.deliverDue()
@@ -799,13 +810,35 @@ final class FloatPeerService {
             return answer(blockedIncoming(message, pin: pin, rule: rule, check: 2))
         }
         receiving.insert(pin.id)
-        env.checkOne(message.texts, env.secrets()) { [weak self] rule in
-            guard let self else { return answer(["kind": "nack", "code": "closed"]) }
-            self.receiving.remove(pin.id)
-            guard self.pins.pin(id: pin.id) != nil else { return answer(self.nack("unknown_peer")) }
-            if let rule { return answer(self.blockedIncoming(message, pin: pin, rule: rule, check: 1)) }
-            answer(self.accept(message, pin: pin))
+        let secrets = env.secrets()
+        env.checkOne(message.texts, secrets) { [weak self] rule in
+            let finish = { [weak self] in
+                guard let self else { return answer(["kind": "nack", "code": "closed"]) }
+                self.receiving.remove(pin.id)
+                guard self.pins.pin(id: pin.id) != nil else { return answer(self.nack("unknown_peer")) }
+                if let rule { return answer(self.blockedIncoming(message, pin: pin, rule: rule, check: 1)) }
+                self.recordIncoming(message, pin: pin, secrets: secrets)
+                answer(self.accept(message, pin: pin))
+            }
+            if Thread.isMainThread {
+                finish()
+            } else {
+                DispatchQueue.main.async(execute: DispatchWorkItem(block: finish))
+            }
         }
+    }
+
+    /// A message that passed both checks gets one hub line, through the hub log's own append (same queue,
+    /// same open rules). `from` is our own alias for the peer, never a name the peer sent; title and body are masked
+    /// as for a sent line. A refused message never gets here.
+    private func recordIncoming(_ message: FloatPeerMessage, pin: FloatPeerPin, secrets: [String]) {
+        let filled = secrets.filter { !$0.isEmpty }
+        let texts = message.texts.filter { !$0.isEmpty }
+        env.hub.record(from: "peer:" + pin.alias, to: env.controllerName(),
+                       text: texts.isEmpty ? [message.type.rawValue, message.state, message.reason].compactMap { $0 }.joined(separator: " ")
+                           : texts.joined(separator: "\n"),
+                       via: .peer, incomingPeer: true,
+                       scrub: { filled.isEmpty ? $0 : FloatSecretSource.scrub($0, secrets: filled) })
     }
 
     /// The sender learns only `decline(blocked_by_check)` (requests only), never which rule. The text is dropped.

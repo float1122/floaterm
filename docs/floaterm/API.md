@@ -128,6 +128,7 @@ Limits:
 | `todo:write` | todo_add, todo_update, todo_restore (an app changes, deletes and restores only the to-dos it made; fixing a title or detail with todo_update is the controller's alone, and the old text is kept nowhere: no history value, no event text, and the memory's old rows for that to-do are deleted with their search entries. Not covered yet: a notice of an owner edit still waiting in the delivery queue keeps the old title until it is delivered, text already sent into a pane stays there, and a deleted to-do must be restored before its text can be fixed) |
 | `todo:delete` ⚠︎ | todo_delete |
 | `chat` | chat_send |
+| `alerts:write` | alert_post |
 | `pane:input` ⚠︎ | pane_send_text, pane_answer_prompt |
 | `pane:manage` ⚠︎ | preset_launch, pane_open, pane_close, pane_resume, pane_set_role, sessions_restore_all, preset_create, presets_reload |
 | `pane:wake` | pane_wake |

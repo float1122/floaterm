@@ -1024,7 +1024,22 @@ enum FloatControllerTools {
         if let callerPaneID, !FloatAPIDispatch.isAPICaller(callerPaneID) {
             MainActor.assumeIsolated { FloatMemory.shared.recordPeer(fromPaneID: callerPaneID, toPaneID: paneID, text: text) }
         }
+        recordHub(text: text, toPaneID: paneID, callerPaneID: callerPaneID)
         return .success(.init(text: verdict("sent")))
+    }
+
+    /// One hub line (messages.jsonl) for a delivered pane_send_text. Main thread (names come from pane state).
+    static func recordHub(text: String, toPaneID: String, callerPaneID: String?, hub: FloatHubLog = .shared,
+                          scrub: (String) -> String = { FloatSecretRegistry.shared.scrub($0) },
+                          name: (String) -> String = FloatHubLog.paneName) {
+        // A local-API app is named by its caller id ("api:<id>"), never as a pane.
+        let from = callerPaneID.map { paneID in
+            if FloatAPIDispatch.isAPICaller(paneID) { return paneID }
+            let sender = name(paneID)
+            // A user-assigned Claude session name can contain reserved address separators.
+            return sender.contains(":") ? FloatHubLog.shortPaneName(paneID) : sender
+        } ?? FloatHubLog.controllerName()
+        hub.record(from: from, to: name(toPaneID), text: text, via: .pane, scrub: scrub)
     }
 
     /// The viewport and active screen read right now (no cache); a test seam in DEBUG.

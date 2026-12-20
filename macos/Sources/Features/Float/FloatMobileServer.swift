@@ -136,6 +136,18 @@ struct FloatMobileEnvironment {
     var settingsGroups: () -> [FloatMobileSettingsGroup] = { [] }
     var settingsOnMain = false
     var todos: FloatMobileTodos? = nil
+    /// The alerts tab's store, apart from the chat; nil answers `unavailable`. Tests use a temp folder.
+    var alerts: FloatAlerts? = nil
+    /// The message hub read by GET /v1/hub and written by POST /v1/hub/reply. `.shared` is disabled in unit-test
+    /// hosts (it reads as empty there); tests inject a temp one.
+    var hub: FloatHubLog = .shared
+    /// The uid the hub files must belong to; tests inject another one to stand for a foreign owner.
+    var hubOwner: uid_t = getuid()
+    /// Observes hub file reads by the `hub` topic, the sessions room and the room list (tests count bytes or rotate).
+    var hubReads: ((URL, Int) -> Void)? = nil
+    /// hosts.json and the ssh runner for a hub reply to a remote role; tests inject a parsed config and a fake runner.
+    var remoteHosts: () -> FloatRemoteHostsConfig = { .init() }
+    var remoteRunner: FloatRemoteRunning = FloatMobileNoRemoteRunner()
     var push: FloatMobilePush? = nil
     /// False in unit tests: no socket is opened.
     var listens = true
@@ -202,6 +214,9 @@ struct FloatMobileEnvironment {
                                         paneID: session.paneID, busy: session.busy)
             }
         }, onMain: true, scrub: env.scrub)
+        env.alerts = .shared
+        env.remoteHosts = { FloatRemoteHosts.load() }
+        env.remoteRunner = FloatProcessRunner()
         let mobileDirectory = env.devicesFile.deletingLastPathComponent()
         env.push = FloatMobilePush(file: mobileDirectory.appendingPathComponent("mobile-push-devices.json"),
                                    config: { FloatMobilePush.loadConfig(mobileDirectory.appendingPathComponent("mobile-push.json")) },
@@ -410,6 +425,8 @@ final class FloatMobileServer {
     private var pushTimer: Timer?
     /// clientIDs of sends that went through (a retry never types twice).
     let sentBook = FloatMobileSentBook()
+    /// clientIDs of hub replies that went through, for 7 days (a retry never delivers twice).
+    let hubReplies = FloatMobileHubReplyBook()
     let dashboard = FloatMobileDashboard()
     let settings: FloatMobileSettings
     let push: FloatMobilePush
@@ -486,6 +503,7 @@ final class FloatMobileServer {
         retryRevokeSave()
         push.retryPendingRemovals()
         pollPush()
+        alertDelivery?.tick()
         ensureListener()
     }
 
@@ -1118,6 +1136,12 @@ final class FloatMobileServer {
         case ("POST", 2, "chat") where rest[1] == "messages": return ("chat_messages", .write, true)
         case ("POST", 2, "chat") where rest[1] == "files": return ("chat_files", .write, true)
         case ("POST", 2, "chat") where rest[1] == "ack": return ("chat_ack", .chat, true)
+        // Alerts are read and acked here; they are posted only through the local API (alert_post).
+        case ("GET", 1, "alerts"): return ("alerts", .read, true)
+        case ("POST", 2, "alerts") where rest[1] == "ack": return ("alerts_ack", .chat, true)
+        // Inter-session messages (masked again on read); an owner reply reaches sessions: only with the biometric key.
+        case ("GET", 1, "hub"): return ("hub", .read, true)
+        case ("POST", 2, "hub") where rest[1] == "reply": return ("hub_reply", .write, true)
         case ("GET", 1, "asks"), ("GET", 1, "decisions"): return (rest[0], .read, true)
         case ("POST", 3, "asks") where rest[2] == "answer", ("POST", 3, "decisions") where rest[2] == "answer":
             return (rest[0] + "_answer", .write, true)
@@ -1242,6 +1266,15 @@ final class FloatMobileServer {
             return sealed(answer.status, answer.body)
         case "chat", "chat_search", "chat_files", "chat_messages", "chat_ack", "decisions", "decisions_answer":
             let answer = chatAnswer(route.name, path: request.path, query: request.query, payload: payload, by: "mobile:" + device.id8)
+            return sealed(answer.status, answer.body)
+        case "alerts", "alerts_ack":
+            let answer = alertsAnswer(route.name, query: request.query, payload: payload)
+            return sealed(answer.status, answer.body)
+        case "hub":
+            let answer = hubAnswer(query: request.query)
+            return sealed(answer.status, answer.body)
+        case "hub_reply":
+            let answer = hubReplyAnswer(payload: payload, device: deviceID)
             return sealed(answer.status, answer.body)
         case "asks":
             return sealed(200, ["asks": env.asks.list(now: now)])
@@ -1415,6 +1448,61 @@ final class FloatMobileServer {
         }
     }
 
+    // MARK: Alerts
+
+    /// `GET /v1/alerts?cursor=&limit=` and `POST /v1/alerts/ack {upTo}`. Events carry no alert text, only the route.
+    func alertsAnswer(_ name: String, query: [String: String], payload: [String: Any]) -> (status: Int, body: [String: Any]) {
+        let bad = (400, FloatMobileError.badRequest.body)
+        guard let alerts = env.alerts else {
+            if name == "alerts_ack" { env.record("mobile_denied", ["route": name, "reason": "unavailable"]) }
+            return (503, FloatMobileError.unavailable.body)
+        }
+        switch name {
+        case "alerts":
+            guard let cursorValue = Self.decimal(query["cursor"], maxDigits: 19), let limitValue = Self.decimal(query["limit"], maxDigits: 3)
+            else { return bad }
+            let limit = limitValue.map { Int($0) } ?? FloatAlerts.maxPage
+            guard (1...FloatAlerts.maxPage).contains(limit) else { return bad }
+            let page = alerts.page(cursor: cursorValue, limit: limit)
+            return (200, ["alerts": page.rows.map { $0.json() }, "cursor": String(page.cursor)])
+        case "alerts_ack":
+            guard payload.count == 1, let upTo = payload["upTo"] as? String else {
+                env.record("mobile_denied", ["route": name, "reason": "bad_request"])
+                return bad
+            }
+            guard alerts.ack(upTo: upTo) else {
+                env.record("mobile_denied", ["route": name, "reason": "not_found"])
+                return (404, FloatMobileError.notFound.body)
+            }
+            alertDelivery?.dropAcked()
+            return (200, [:])
+        default:
+            return (501, FloatMobileError.notImplemented.body)
+        }
+    }
+
+    /// Paired, unexpired devices that registered a push token.
+    func alertPushDevices() -> Set<String> {
+        let now = env.now()
+        let devices = locked { Set(file.devices.filter { !$0.isExpired(now: now) }.map(\.id)) }
+        return devices.filter { push.registration(device: $0) != nil }
+    }
+
+    /// Pushes a new alert row (kind `alert`). What the phone did not get is held on the Mac and pushed on the next
+    /// tick that has a push target (FloatAlertDelivery).
+    private(set) lazy var alertDelivery: FloatAlertDelivery? = env.alerts.map { store in
+        FloatAlertDelivery(store: store, hasPushTarget: { [weak self] in !(self?.alertPushDevices().isEmpty ?? true) },
+                           push: { [weak self] item, done in
+                               guard let self else { return done(false) }
+                               self.push.enqueue(item, devices: self.alertPushDevices(), completion: done)
+                           }, record: env.record, now: env.now)
+    }
+
+    /// Main thread (the local API's alert_post).
+    func deliverAlert(_ result: FloatAlerts.PostResult) {
+        alertDelivery?.deliver(result)
+    }
+
     /// `POST /v1/asks/{id}/answer`. The code goes to the waiting question only; the record keeps its length.
     func askAnswer(id: String, payload: [String: Any], by: String) -> (status: Int, body: [String: Any]) {
         var denied: String? = "bad_request"
@@ -1494,7 +1582,7 @@ final class FloatMobileServer {
         return stamp
     }
 
-    private static func decimal(_ text: String?, maxDigits: Int) -> UInt64?? {
+    static func decimal(_ text: String?, maxDigits: Int) -> UInt64?? {
         guard let text else { return .some(nil) }
         guard !text.isEmpty, text.count <= maxDigits, text.allSatisfy({ ("0"..."9").contains($0) }), let value = UInt64(text) else { return nil }
         return .some(value)
@@ -1612,6 +1700,8 @@ final class FloatMobileServer {
                 case "pane": session.subscriptions.pane = nil
                 case "chat": session.subscriptions.chat = nil
                 case "asks": session.subscriptions.asks = nil
+                case "alerts": session.subscriptions.alerts = nil
+                case "hub": session.subscriptions.hub = nil
                 default: break
                 }
             }
@@ -1683,6 +1773,37 @@ final class FloatMobileServer {
                 session.subscriptions.asksCheckedAt = now
             }
             return wsFrame(asksMessage(), session: session)
+        case "alerts":
+            guard let alerts = env.alerts else { return wsError(.unavailable, session: session) }
+            let end = alerts.end()
+            var cursor = end
+            if let text = object["cursor"] as? String {
+                guard let value = Self.decimal(text, maxDigits: 19), let value else { return wsError(.badRequest, session: session) }
+                cursor = min(value, end)
+            }
+            locked {
+                session.subscriptions.alerts = cursor
+                session.subscriptions.alertsCheckedAt = nil
+            }
+            return .none
+        case "hub":
+            // The sessions room live. Without a cursor it starts at the hub's current end.
+            let cursor: FloatHubReader.Position
+            if let text = object["cursor"] as? String {
+                guard let value = FloatHubReader.Position(text: text) else { return wsError(.badRequest, session: session) }
+                cursor = value
+            } else {
+                guard case .success(let end) = FloatHubReader.end(env.hub, owner: env.hubOwner) else {
+                    return wsError(.internalError, session: session)
+                }
+                cursor = end
+            }
+            locked {
+                session.subscriptions.hub = cursor
+                session.subscriptions.hubStamp = nil
+                session.subscriptions.hubCheckedAt = nil
+            }
+            return .none
         default:
             return wsError(.notImplemented, session: session)
         }
@@ -1777,6 +1898,18 @@ final class FloatMobileServer {
             }
             for item in items { push(wsFrame(["t": "chat", "cursor": String(item.end), "message": item.message], session: session)) }
         }
+        if let cursor = subs.alerts, let alerts = env.alerts,
+           now.timeIntervalSince(subs.alertsCheckedAt ?? .distantPast) >= FloatMobileSubscriptions.alertsEvery {
+            let items = alerts.after(cursor: cursor, limit: FloatMobileSubscriptions.alertsPerTick)
+            locked {
+                session.subscriptions.alertsCheckedAt = now
+                if session.subscriptions.alerts == cursor, let last = items.last { session.subscriptions.alerts = last.end }
+            }
+            for item in items { push(wsFrame(["t": "alert", "cursor": String(item.end), "alert": item.row.json()], session: session)) }
+        }
+        if let cursor = subs.hub, now.timeIntervalSince(subs.hubCheckedAt ?? .distantPast) >= FloatMobileSubscriptions.hubEvery {
+            hubStep(session, cursor: cursor, stamp: subs.hubStamp, now: now).forEach(push)
+        }
         if let stamp = subs.asks, now.timeIntervalSince(subs.asksCheckedAt ?? .distantPast) >= FloatMobileSubscriptions.asksEvery {
             let current = asksStamp()
             locked {
@@ -1786,6 +1919,50 @@ final class FloatMobileServer {
             if current != stamp { push(wsFrame(asksMessage(), session: session)) }
         }
         return out
+    }
+
+    /// One `hub` topic check: an fstat of the current hub file; the files are read only when its inode or size
+    /// changed since the last read (or the last read left rows over). At most 50 rows, oldest first, each masked as
+    /// in GET /v1/rooms/sessions with the cursor just after it.
+    private func hubStep(_ session: FloatMobileSession, cursor: FloatHubReader.Position, stamp: String?, now: Date) -> [WSResult] {
+        let current = FloatHubReader.stamp(env.hub)
+        guard current != stamp else {
+            locked { session.subscriptions.hubCheckedAt = now }
+            return []
+        }
+        let result = FloatHubReader.read(env.hub, .after(cursor, limit: FloatMobileSubscriptions.hubPerTick), scrub: env.scrub,
+                                         owner: env.hubOwner, didRead: env.hubReads)
+        switch result {
+        case .success(let answer):
+            let mine = locked { () -> Bool in
+                session.subscriptions.hubCheckedAt = now
+                guard session.subscriptions.hub == cursor else { return false }
+                session.subscriptions.hub = answer.cursor
+                session.subscriptions.hubStamp = answer.more ? nil : current
+                return true
+            }
+            guard mine else { return [] }
+            return answer.items.map { wsFrame(["t": "hub", "cursor": $0.after.text, "message": $0.message], session: session) }
+        case .failure(.badRequest):
+            // The file shrank under the cursor without a rotation: carry on from its end.
+            let end = try? FloatHubReader.end(env.hub, owner: env.hubOwner).get()
+            locked {
+                session.subscriptions.hubCheckedAt = now
+                if session.subscriptions.hub == cursor, let end { session.subscriptions.hub = end }
+            }
+            return []
+        case .failure(.rotationInProgress):
+            // Cursor and stamp stay as they were (the stamp differs from the file now), so the next tick reads again.
+            locked { session.subscriptions.hubCheckedAt = now }
+            return []
+        case .failure(.file):
+            // An unsafe file sends nothing; it is looked at again when it changes.
+            locked {
+                session.subscriptions.hubCheckedAt = now
+                session.subscriptions.hubStamp = current
+            }
+            return []
+        }
     }
 
     /// Seals one Mac → phone message with the session's own WebSocket counter.

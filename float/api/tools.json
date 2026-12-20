@@ -22,6 +22,11 @@
       "label": "폰 채팅에 글 보내기"
     },
     {
+      "name": "alerts:write",
+      "danger": false,
+      "label": "폰 알림 탭에 자동 알림 올리기"
+    },
+    {
       "name": "pane:input",
       "danger": true,
       "label": "패널에 글 입력·권한 창 답하기"
@@ -203,6 +208,54 @@
         },
         "required": [
           "text"
+        ]
+      }
+    },
+    {
+      "name": "alert_post",
+      "scope": "alerts:write",
+      "mcp": false,
+      "description": "Post one automated owner alert to the phone's 알림 tab (kept apart from chat). kind: resource|server|deadman|codex|engine|app; severity: info|warn|critical (critical pushes as time-sensitive). title ≤120 chars, body ≤4000 chars; control characters are stripped and IP·email·key patterns in the body are masked. The same dedupKey within 10 minutes counts on the earlier row (count + 1, no new push). Returns ok, id and deduped.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "resource",
+              "server",
+              "deadman",
+              "codex",
+              "engine",
+              "app"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warn",
+              "critical"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "Title (1-120 chars)"
+          },
+          "body": {
+            "type": "string",
+            "description": "Body (≤4000 chars)"
+          },
+          "dedupKey": {
+            "type": "string",
+            "description": "Same key within 10 minutes counts on one row"
+          }
+        },
+        "required": [
+          "kind",
+          "severity",
+          "title"
         ]
       }
     },

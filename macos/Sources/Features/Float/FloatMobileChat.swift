@@ -66,11 +66,16 @@ final class FloatMobileChat {
     private(set) var fullReads = 0
     private(set) var tailReads = 0
 
+    /// Where each new chat message also lands as one hub line (messages.jsonl).
+    let hub: FloatHubLog
+
     init(config: FloatMobileChatConfig, now: @escaping () -> Date = { Date() },
-         random: @escaping () -> String = { String(format: "%04x", UInt16.random(in: 0...UInt16.max)) }) {
+         random: @escaping () -> String = { String(format: "%04x", UInt16.random(in: 0...UInt16.max)) },
+         hub: FloatHubLog = .shared) {
         self.config = config
         self.now = now
         self.random = random
+        self.hub = hub
     }
 
     struct Message: Equatable {
@@ -432,6 +437,7 @@ final class FloatMobileChat {
         if let replyTo { record["replyTo"] = replyTo }
         if let clientID { record["clientID"] = clientID }
         guard Self.appendLine(record, to: config.chat) else { return .failed }
+        hub.record(from: "owner", to: FloatHubLog.controllerName(), text: text, via: .chat)
         return .created(Message(id: id, from: "owner", ts: record["ts"] as! String, text: text, replyTo: replyTo, clientID: clientID,
                                 source: "app", end: 0).json(state: "delivered"))
     }
@@ -458,6 +464,7 @@ final class FloatMobileChat {
         if let replyTo { record["replyTo"] = replyTo }
         if let source { record["source"] = source }
         guard Self.appendLine(record, to: config.chat) else { return nil }
+        hub.record(from: source ?? (from == "controller" ? FloatHubLog.controllerName() : from), to: "owner", text: text, via: .chat)
         return Message(id: id, from: from, ts: record["ts"] as! String, text: text, replyTo: replyTo, clientID: nil,
                        source: source, end: 0).json(state: "sent")
     }

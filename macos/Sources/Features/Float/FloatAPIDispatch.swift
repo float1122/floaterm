@@ -24,6 +24,7 @@ enum FloatAPIDispatch {
         "chat_send", "lists_all", "list_get", "schedule_list", "practice_summary", "avatar_list", "avatar_get",
         "rpg_sheet", "rpg_quests",
         "panes_list", "events_since", "pane_answer_prompt", "hosts_list", "pane_wake", "remote_wake",
+        "alert_post",
     ]
 
     static let routes: Set<String> = controllerRoutes.union(ownRoutes)
@@ -264,6 +265,10 @@ enum FloatAPIDispatch {
             completion(FloatChatTools.reply(args: args, isController: true,
                                             chat: FloatMobileChat(config: FloatMobileChatConfig.load()),
                                             appName: app.name))
+        case "alert_post":
+            // The alerts tab's own store, then the phone push; never the chat, events or other files.
+            completion(FloatAlertTools.reply(args: args, store: .shared, appName: app.name,
+                                             delivered: { FloatMobileServer.shared.deliverAlert($0) }))
         case "panes_list":
             completion(.success(.init(text: FloatControllerTools.json(appPaneRows(FloatControllerTools.panesList())))))
         case "events_since":

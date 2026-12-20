@@ -546,11 +546,11 @@ let tools: [[String: Any]] = [
 
 // Keep the standalone helper in step with FloatAPIRegistry and the public tools.json.
 private let overlayBaseScopes: Set<String> = [
-    "app:update", "chat", "exec", "messenger:admin", "messenger:read", "messenger:reply", "pane:input",
+    "alerts:write", "app:update", "chat", "exec", "messenger:admin", "messenger:read", "messenger:reply", "pane:input",
     "pane:manage", "pane:wake", "peer", "read", "remote", "remote:wake", "todo:delete", "todo:write",
 ]
 private let overlayBaseAPIOnlyTools: Set<String> = [
-    "messenger_draft_reply", "messenger_site_create", "messenger_site_update", "messenger_sites_list",
+    "alert_post", "messenger_draft_reply", "messenger_site_create", "messenger_site_update", "messenger_sites_list",
     "messenger_thread_get", "messenger_thread_set_status", "messenger_threads_list", "messenger_visitor_delete",
     "pane_wake", "remote_wake",
 ]

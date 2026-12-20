@@ -263,6 +263,126 @@
         "summary" : "Tools this token may call, with input schemas"
       }
     },
+    "/v1/tools/alert_post" : {
+      "post" : {
+        "description" : "Post one automated owner alert to the phone's 알림 tab (kept apart from chat). kind: resource|server|deadman|codex|engine|app; severity: info|warn|critical (critical pushes as time-sensitive). title ≤120 chars, body ≤4000 chars; control characters are stripped and IP·email·key patterns in the body are masked. The same dedupKey within 10 minutes counts on the earlier row (count + 1, no new push). Returns ok, id and deduped.",
+        "operationId" : "alert_post",
+        "requestBody" : {
+          "content" : {
+            "application/json" : {
+              "schema" : {
+                "additionalProperties" : false,
+                "properties" : {
+                  "body" : {
+                    "description" : "Body (≤4000 chars)",
+                    "type" : "string"
+                  },
+                  "dedupKey" : {
+                    "description" : "Same key within 10 minutes counts on one row",
+                    "type" : "string"
+                  },
+                  "kind" : {
+                    "enum" : [
+                      "resource",
+                      "server",
+                      "deadman",
+                      "codex",
+                      "engine",
+                      "app"
+                    ],
+                    "type" : "string"
+                  },
+                  "severity" : {
+                    "enum" : [
+                      "info",
+                      "warn",
+                      "critical"
+                    ],
+                    "type" : "string"
+                  },
+                  "title" : {
+                    "description" : "Title (1-120 chars)",
+                    "type" : "string"
+                  }
+                },
+                "required" : [
+                  "kind",
+                  "severity",
+                  "title"
+                ],
+                "type" : "object"
+              }
+            }
+          },
+          "required" : false
+        },
+        "responses" : {
+          "200" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/ToolResult"
+                }
+              }
+            },
+            "description" : "Tool result (ok=false carries the tool's own error)"
+          },
+          "401" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Missing, unknown, expired or revoked token"
+          },
+          "403" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Scope not granted, owner said no, or Host/Origin refused"
+          },
+          "404" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "No such tool (or not available over the API)"
+          },
+          "429" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Rate limited or too many failed tokens"
+          },
+          "501" : {
+            "content" : {
+              "application/json" : {
+                "schema" : {
+                  "$ref" : "#/components/schemas/Error"
+                }
+              }
+            },
+            "description" : "Reserved tool, not available yet"
+          }
+        },
+        "summary" : "Post one automated owner alert to the phone's 알림 tab (kept apart from chat).",
+        "x-floaterm-danger" : false,
+        "x-floaterm-scope" : "alerts:write"
+      }
+    },
     "/v1/tools/app_apply_update" : {
       "post" : {
         "description" : "[controller only] Apply a ready new Floaterm version right away, no confirm dialog. The app restarts into the new version; panes and Claude sessions reopen. No human press needed. No ready version → status none. Other panes (excluding the caller) working (running) or waiting on a question (question) → no restart, returns status busy and paneIDs — call again after those panes finish. force=true → 강행 anyway; running work is cut off. Result status: applying(restart started, exits soon after the reply) | scheduled(inMinutes: at·noticed) | cancelled | none | busy(with paneIDs) | refused(with reason). After restart, each resumed Claude pane automatically gets one line '재시작 직전 작업을 이어서 해'.\n\nDangerous scope: granted only in Settings with a confirmation; the owner may be asked on every call.",
@@ -5777,6 +5897,10 @@
     {
       "danger" : false,
       "name" : "chat"
+    },
+    {
+      "danger" : false,
+      "name" : "alerts:write"
     },
     {
       "danger" : true,

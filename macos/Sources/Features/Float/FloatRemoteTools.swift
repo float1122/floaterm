@@ -25,8 +25,9 @@ enum FloatRemoteTools {
             }
         case "remote_send":
             let secrets = FloatSecretRegistry.shared.secrets
+            let hubFrom = FloatHubLog.controllerName()
             DispatchQueue.global(qos: .userInitiated).async {
-                let result = send(args, config: config, runner: runner, secrets: secrets, now: Date())
+                let result = send(args, config: config, runner: runner, secrets: secrets, now: Date(), hubFrom: hubFrom)
                 DispatchQueue.main.async {
                     if case .success = result, let role = args["role"] as? String, let host = config.host(forRole: role) {
                         FloatEvents.record("remote_sent", paneID: FloatController.paneID ?? "",
@@ -174,7 +175,8 @@ enum FloatRemoteTools {
     // MARK: remote_send
 
     static func send(_ args: [String: Any], config: FloatRemoteHostsConfig, runner: FloatRemoteRunning,
-                     secrets: [String], now: Date, from: String = sender) -> Result<String, FloatBrowserControl.ControlError> {
+                     secrets: [String], now: Date, from: String = sender, hub: FloatHubLog = .shared,
+                     hubFrom: String = FloatPaneRoleRules.controllerDefault) -> Result<String, FloatBrowserControl.ControlError> {
         guard let role = args["role"] as? String, FloatRemoteHosts.isValidRole(role) else {
             return refuse("role 은 글자·숫자·. _ - 40자야")
         }
@@ -207,6 +209,8 @@ enum FloatRemoteTools {
         guard result.status == 0 else {
             return refuse("\(host.name) 에 전달하지 못했어 (ssh 상태 \(result.status)\(stderrHint(result.stderr)))")
         }
+        hub.record(from: hubFrom, to: canonical, text: msg, via: .remote,
+                   scrub: { filled.isEmpty ? $0 : FloatSecretSource.scrub($0, secrets: filled) })
         return .success(json(["ok": true, "host": host.name, "role": canonical, "bytes": line.count]))
     }
 

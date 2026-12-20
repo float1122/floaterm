@@ -223,8 +223,16 @@ struct FloatMobileSubscriptions {
     /// What the asks topic last sent (a change stamp), and when it last looked.
     var asks: String?
     var asksCheckedAt: Date?
+    /// Byte cursor into the alerts store (its own file, never the chat log).
+    var alerts: UInt64?
+    var alertsCheckedAt: Date?
+    /// Position in the hub files, the current file's fstat stamp after the last full read (nil = read again), and
+    /// when it last looked.
+    var hub: FloatHubReader.Position?
+    var hubStamp: String?
+    var hubCheckedAt: Date?
 
-    var isEmpty: Bool { events == nil && panes == nil && pane == nil && chat == nil && asks == nil }
+    var isEmpty: Bool { events == nil && panes == nil && pane == nil && chat == nil && asks == nil && alerts == nil && hub == nil }
 
     /// Throttles: the open pane at most once a second (and only on change), the list every 5 s,
     /// the event feed checked once a second.
@@ -236,4 +244,10 @@ struct FloatMobileSubscriptions {
     static let chatEvery: TimeInterval = 1
     static let chatPerTick = 50
     static let asksEvery: TimeInterval = 1
+    /// The alerts store is checked once a second too.
+    static let alertsEvery: TimeInterval = 1
+    static let alertsPerTick = 50
+    /// The hub topic: an fstat once a second, a read only when the current file's inode or size changed.
+    static let hubEvery: TimeInterval = 1
+    static let hubPerTick = 50
 }
