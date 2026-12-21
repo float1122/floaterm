@@ -148,7 +148,7 @@ struct FloatMobileMiniTests {
     }
 
     @Test func entriesKeepSourceOrderOnTies() {
-        let entries = FloatMobileMini.entries(accounts: Self.accounts, panes: Self.panes)
+        let entries = FloatMobileAccountsReply.entries(accounts: Self.accounts, panes: Self.panes)
         #expect(entries.map(\.id) == ["default", "alpha", "someone@example.invalid", "work"])
     }
 

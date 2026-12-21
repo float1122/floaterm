@@ -1576,7 +1576,7 @@ struct FloatExitPlanTests {
         let probe = AliveProbe(aliveFor: aliveFor)
         let outcome = await withCheckedContinuation { continuation in
             // No targets: nothing is signalled, the probe stands in for the process check.
-            FloatExitRunner.run(targets: [], alive: probe.check) { continuation.resume(returning: $0) }
+            FloatExitRunner.run(targets: [], alive: probe.check) { outcome, _ in continuation.resume(returning: outcome) }
         }
         return (outcome, probe.count)
     }

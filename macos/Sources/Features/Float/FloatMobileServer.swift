@@ -125,6 +125,8 @@ struct FloatMobileEnvironment {
     var prompt: (_ paneID: String) -> [String: Any]? = { _ in nil }
     /// The logins a pane can switch to: `profileID` and `profileName` only.
     var profiles: () -> [[String: Any]] = { [] }
+    /// The account usage list for `/ㄱ` in the phone chat; nil = no list, the command goes to the controller.
+    var accountsText: () -> String? = { nil }
     /// Collector location and read-only local data sources, injectable in tests.
     var dashboardDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/floaterm/dashboard.d")
     var dashboardTimeout: TimeInterval = 25
@@ -206,6 +208,7 @@ struct FloatMobileEnvironment {
         env.officeDecisionLog = FloatMobileOffice.decisionLog()
         env.officeDecisionCLI = FloatMobileOffice.decisionCLI()
         env.dashboardAccounts = { FloatListBuiltIns.live("accounts") ?? [] }
+        env.accountsText = { FloatMobileAccountsReply.live() }
         env.dashboardTodos = { FloatListBuiltIns.live("todos") ?? [] }
         env.dashboardHosts = {
             FloatRemoteHosts.load().hosts.map { host in
@@ -1531,10 +1534,22 @@ final class FloatMobileServer {
             guard Set(payload.keys).isSubset(of: ["text", "replyTo", "clientID"]), let text = payload["text"] as? String,
                   payload["replyTo"] == nil || payload["replyTo"] is String, payload["clientID"] == nil || payload["clientID"] is String
             else { return bad }
-            switch chat.postOwner(text: text, replyTo: payload["replyTo"] as? String, clientID: payload["clientID"] as? String) {
+            // /ㄱ · /계정: the Mac answers with the account list itself. The list is read only for a new message;
+            // no list, or the answer cannot be written → the owner line goes to the controller after all.
+            let isAccounts = FloatMobileAccountsReply.isCommand(text)
+            switch chat.postOwner(text: text, replyTo: payload["replyTo"] as? String, clientID: payload["clientID"] as? String,
+                                  toController: !isAccounts) {
             case .created(let message):
                 accepted = true
                 env.record("mobile_chat_message", ["by": by, "length": text.count])
+                if isAccounts, let ownerID = message["id"] as? String {
+                    let posted = env.accountsText().map {
+                        chat.postApp(text: $0, replyTo: ownerID, appName: FloatMobileAccountsReply.appName) != nil
+                    } ?? false
+                    var fields: [String: Any] = ["by": by, "posted": posted]
+                    if !posted { fields["forwarded"] = chat.forwardOwnerToController(id: ownerID) }
+                    env.record("mobile_chat_accounts", fields)
+                }
                 return (201, ["message": message])
             case .existing(let message):
                 accepted = true

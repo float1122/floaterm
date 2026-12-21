@@ -397,14 +397,14 @@ final class FloatMobileChat {
     }
 
     /// An owner message from the paired phone. The inbox line is written first; if that fails nothing
-    /// is added to the chat log.
-    func postOwner(text raw: String, replyTo: String?, clientID: String?) -> PostResult {
+    /// is added to the chat log. `toController: false` keeps it out of the inbox (a command the Mac answers itself).
+    func postOwner(text raw: String, replyTo: String?, clientID: String?, toController: Bool = true) -> PostResult {
         guard let text = Self.cleanText(raw) else { return .invalid }
         if let replyTo, !Self.isValidID(replyTo) { return .invalid }
         if let clientID, !Self.isValidClientID(clientID) { return .invalid }
         lock.lock()
         defer { lock.unlock() }
-        return postOwnerLocked(text: text, replyTo: replyTo, clientID: clientID)
+        return postOwnerLocked(text: text, replyTo: replyTo, clientID: clientID, toController: toController)
     }
 
     fileprivate func withLock<T>(_ body: () -> T) -> T {
@@ -414,7 +414,8 @@ final class FloatMobileChat {
     }
 
     /// Caller holds lock; retain the public post path's validation and cleaning.
-    fileprivate func postOwnerLocked(text raw: String, replyTo: String?, clientID: String?) -> PostResult {
+    fileprivate func postOwnerLocked(text raw: String, replyTo: String?, clientID: String?,
+                                     toController: Bool = true) -> PostResult {
         guard let text = Self.cleanText(raw) else { return .invalid }
         if let replyTo, !Self.isValidID(replyTo) { return .invalid }
         if let clientID, !Self.isValidClientID(clientID) { return .invalid }
@@ -427,12 +428,8 @@ final class FloatMobileChat {
         }
         let id = "a\(nextOwnerNumber(list) + 1)"
         let stamp = now()
-        var inbox: [String: Any] = ["ts": Self.inboxTimestamp(stamp), "message_id": id, "source": "app", "text": text]
-        if let replyTo {
-            inbox["reply_to"] = replyTo
-            if let quoted = list.last(where: { $0.id == replyTo }) { inbox["reply_text"] = String(quoted.text.prefix(Self.maxReplyQuote)) }
-        }
-        guard Self.appendLine(inbox, to: config.inbox) else { return .failed }
+        let inbox = Self.inboxLine(id: id, text: text, replyTo: replyTo, stamp: stamp, list: list)
+        guard !toController || Self.appendLine(inbox, to: config.inbox) else { return .failed }
         var record: [String: Any] = ["id": id, "from": "owner", "ts": FloatMobileProtocol.timestamp(stamp), "text": text, "source": "app"]
         if let replyTo { record["replyTo"] = replyTo }
         if let clientID { record["clientID"] = clientID }
@@ -440,6 +437,25 @@ final class FloatMobileChat {
         hub.record(from: "owner", to: FloatHubLog.controllerName(), text: text, via: .chat)
         return .created(Message(id: id, from: "owner", ts: record["ts"] as! String, text: text, replyTo: replyTo, clientID: clientID,
                                 source: "app", end: 0).json(state: "delivered"))
+    }
+
+    private static func inboxLine(id: String, text: String, replyTo: String?, stamp: Date, list: [Message]) -> [String: Any] {
+        var inbox: [String: Any] = ["ts": inboxTimestamp(stamp), "message_id": id, "source": "app", "text": text]
+        if let replyTo {
+            inbox["reply_to"] = replyTo
+            if let quoted = list.last(where: { $0.id == replyTo }) { inbox["reply_text"] = String(quoted.text.prefix(maxReplyQuote)) }
+        }
+        return inbox
+    }
+
+    /// An owner line already in the chat log but kept out of the inbox (`toController: false`) goes to the
+    /// controller after all: the Mac could not answer it itself (the account list was missing or unwritable).
+    func forwardOwnerToController(id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let list = messages()
+        guard let found = list.last(where: { $0.id == id && $0.from == "owner" }) else { return false }
+        return Self.appendLine(Self.inboxLine(id: id, text: found.text, replyTo: found.replyTo, stamp: now(), list: list), to: config.inbox)
     }
 
     /// A controller message (the `chat_send` tool, or another program writing the same line shape).

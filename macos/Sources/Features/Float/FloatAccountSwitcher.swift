@@ -225,10 +225,13 @@ enum FloatAccountSwitcher {
                         sendAutomatedCtrlC(model, paneID: paneID, complete: complete)
                         return
                     }
-                    sendCtrlC(model, paneID: paneID, complete: complete)
+                    sendCtrlC(model, paneID: paneID) { exited in
+                        guard !exited else { return complete(true) }
+                        signalLateTargets(paneID: paneID) { lateExited, _ in complete(lateExited) }
+                    }
                 case .signalTargets:
                     // Known PIDs: SIGINT, then SIGTERM, judged by the process being gone.
-                    FloatExitRunner.run(targets: targets) { outcome in
+                    FloatExitRunner.run(targets: targets) { outcome, _ in
                         DispatchQueue.main.async { complete(outcome == .exited) }
                     }
                 }
@@ -288,7 +291,7 @@ enum FloatAccountSwitcher {
             initialSent: [.interrupt: Date()],
             canTerminate: false,
             alive: { claudeStillRunning(paneID: paneID) }
-        ) { outcome in
+        ) { outcome, _ in
             DispatchQueue.main.async { complete(outcome == .exited) }
         }
     }
@@ -308,8 +311,25 @@ enum FloatAccountSwitcher {
             initialSent: [.interrupt: Date()],
             canTerminate: false,
             alive: { claudeStillRunning(paneID: paneID) }
-        ) { outcome in
+        ) { outcome, _ in
             DispatchQueue.main.async { complete(outcome == .exited) }
+        }
+    }
+
+    /// The Ctrl-C fallback runs when no Claude PID was found, e.g. in a pane restored moments ago whose process tree
+    /// was not indexed yet. If Claude survived it, look again: a PID found now gets the same SIGINT then SIGTERM as
+    /// the normal path (never SIGKILL). Completion on the main thread: (exited, signalled).
+    private static func signalLateTargets(paneID: String, completion: @escaping (Bool, Bool) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let targets = FloatClaudeProcesses.targets(paneID: paneID)
+            guard !targets.isEmpty else {
+                DispatchQueue.main.async { completion(false, false) }
+                return
+            }
+            logger.notice("claude pid found after Ctrl-C fallback pane=\(paneID, privacy: .public); signalling")
+            FloatExitRunner.run(targets: targets) { outcome, signalled in
+                DispatchQueue.main.async { completion(outcome == .exited, signalled) }
+            }
         }
     }
 

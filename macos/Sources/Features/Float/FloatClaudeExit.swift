@@ -70,11 +70,12 @@ enum FloatExitRunner {
         initialSent: [FloatExitPlan.Signal: Date] = [:],
         canTerminate: Bool = true,
         alive: (() -> Bool)? = nil,
-        completion: @escaping (FloatExitOutcome) -> Void
+        completion: @escaping (FloatExitOutcome, Bool) -> Void
     ) {
         DispatchQueue.global(qos: .utility).async {
             if settle > 0 { Thread.sleep(forTimeInterval: settle) }
             var sent = initialSent
+            var signalled = !initialSent.isEmpty
             var gaveUpAt: Date?
             while true {
                 let isAlive = alive?() ?? targets.contains {
@@ -84,10 +85,10 @@ enum FloatExitRunner {
                 if let since = gaveUpAt {
                     switch FloatExitPlan.confirmation(alive: isAlive, since: since, now: now) {
                     case .exited:
-                        return completion(.exited)
+                        return completion(.exited, signalled)
                     case .giveUp:
                         logger.notice("claude still running \(Int(FloatExitPlan.confirmWindow), privacy: .public)s after SIGINT/SIGTERM; giving up")
-                        return completion(.stillRunning)
+                        return completion(.stillRunning, signalled)
                     case .wait, .send:
                         Thread.sleep(forTimeInterval: pollInterval)
                         continue
@@ -95,7 +96,7 @@ enum FloatExitRunner {
                 }
                 switch FloatExitPlan.next(sent: sent, alive: isAlive, now: now, canTerminate: canTerminate) {
                 case .exited:
-                    return completion(.exited)
+                    return completion(.exited, signalled)
                 case .giveUp:
                     gaveUpAt = now
                     logger.notice("claude ignored SIGINT/SIGTERM; watching for exit before reporting failure")
@@ -104,7 +105,7 @@ enum FloatExitRunner {
                     Thread.sleep(forTimeInterval: pollInterval)
                 case .send(let signal):
                     for target in targets where FloatProcessTable.isAlive(pid: target.pid, startTime: target.startTime) {
-                        kill(target.pid, signal.number)
+                        if kill(target.pid, signal.number) == 0 { signalled = true }
                     }
                     sent[signal] = Date()
                 }
