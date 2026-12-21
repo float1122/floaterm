@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' floaterm-mini:">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>계정 한도</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <span id="updated" class="muted">불러오는 중</span>
+  <button id="refresh" type="button">갱신</button>
+</header>
+<p id="problem" class="problem" hidden></p>
+<main id="list"></main>
+<p class="muted foot">남은 % · 막대가 길수록 많이 남았어</p>
+<script src="app.js"></script>
+</body>
+</html>

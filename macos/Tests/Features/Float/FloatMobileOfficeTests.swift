@@ -74,9 +74,9 @@ enum OfficeFixture {
         return act("decide", payload, generatedAt: generatedAt)
     }
 
-    // MARK: decision CLI log (decisions.jsonl)
+    // MARK: decision command log
 
-    static let decisionCLI = "/Users/example/.local/bin/decision"
+    static let decisionCLI = "/opt/example/bin/office-decide"
 
     static func addLine(_ id: String, options: [Any] = ["예", "아니"]) -> [String: Any] {
         ["op": "add", "id": id, "ts": "2026-12-17T00:00:00Z", "session": "release", "title": "Ship the release today?",
@@ -199,9 +199,12 @@ struct FloatMobileOfficeFileTests {
         }
     }
 
-    @Test func missingDirectoryOrNonObjectIsFailed() throws {
+    @Test func missingOfficeIsNotConnectedAndNonObjectIsFailed() throws {
         let missing = OfficeFixture.temp()
-        #expect(FloatMobileOffice.officeBytes(directory: missing) == .failure(.failed))
+        #expect(FloatMobileOffice.officeBytes(directory: missing) == .failure(.notConnected))
+        let empty = OfficeFixture.temp()
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        #expect(FloatMobileOffice.officeBytes(directory: empty) == .failure(.notConnected))
         for text in ["[1,2,3]", "\"office\"", "not json {", ""] {
             let dir = OfficeFixture.temp()
             try OfficeFixture.write(FloatMobileOffice.officeFile(in: dir), Data(text.utf8))
@@ -354,7 +357,7 @@ struct FloatMobileOfficeActParseTests {
         }
     }
 
-    // RED until phase 2: the old `{kind, payload}` shape (no label, no generatedAt) is refused for every kind.
+    // The old `{kind, payload}` shape (no label, no generatedAt) is refused for every kind.
     @Test func oldShapeBodiesAreInvalid() {
         let agent = OfficeFixture.agentID
         let bodies: [[String: Any]] = [
@@ -367,8 +370,7 @@ struct FloatMobileOfficeActParseTests {
         }
     }
 
-    // Decide must carry the label the phone's sheet showed. (Passes under the phase-1 stub only because it refuses
-    // any generatedAt key; meaningful from phase 2.)
+    // Decide must carry the label the phone's sheet showed.
     @Test func decideWithoutAUsableLabelIsInvalid() {
         let cases: [(String, Any?)] = [
             ("missing", nil),
@@ -388,7 +390,7 @@ struct FloatMobileOfficeActParseTests {
         }
     }
 
-    // Order and todo carry no label (only decide does). (Same phase-1 caveat as above.)
+    // Order and todo carry no label (only decide does).
     @Test func labelOnOrderOrTodoIsInvalid() {
         let agent = OfficeFixture.agentID
         let order = OfficeFixture.act("order", ["agentId": agent, "session": "s", "text": "ls", "label": "x"])
@@ -397,7 +399,7 @@ struct FloatMobileOfficeActParseTests {
         #expect(FloatMobileOffice.parseAct(OfficeFixture.body(todo)) == .failure(.invalid))
     }
 
-    // RED until phase 2: every kind must carry the generatedAt of the office the sheet was built from.
+    // Every kind must carry the generatedAt of the office the sheet was built from.
     @Test func everyKindNeedsAnISOGeneratedAt() {
         let cases: [(String, Any?)] = [
             ("missing", nil),
@@ -433,7 +435,6 @@ struct FloatMobileOfficeFreshnessTests {
         #expect(FloatMobileOffice.isFresh("2027-01-15T17:00:00+09:00", now: Self.now))
     }
 
-    // RED until phase 2 (the stub says fresh for everything).
     @Test func olderThanTenMinutesOrMoreThanAMinuteAheadIsNotFresh() {
         for offset in [-601.0, -3600, -86_400, 61, 3600] {
             let generatedAt = OfficeFixture.iso(Self.now.addingTimeInterval(offset))
@@ -498,13 +499,13 @@ struct FloatMobileOfficeResolveTests {
     }
 }
 
-// MARK: decide: the decision CLI log, choice matching, the resolver lock
+// MARK: decide: the decision log, choice matching, the resolver lock
 
 struct FloatMobileOfficeDecisionTests {
     typealias Logged = FloatMobileOffice.LoggedDecision
 
     static func log(_ lines: [[String: Any]], extra: String = "") throws -> URL {
-        let url = OfficeFixture.temp().appendingPathComponent("decisions.jsonl")
+        let url = OfficeFixture.temp().appendingPathComponent("office-decisions.jsonl")
         try OfficeFixture.write(url, OfficeFixture.jsonl(lines) + Data(extra.utf8))
         return url
     }
@@ -544,7 +545,7 @@ struct FloatMobileOfficeDecisionTests {
         let dir = OfficeFixture.temp()
         let real = dir.appendingPathComponent("real.jsonl")
         try OfficeFixture.write(real, OfficeFixture.jsonl([OfficeFixture.addLine("q7Hk2m")]))
-        let link = dir.appendingPathComponent("decisions.jsonl")
+        let link = dir.appendingPathComponent("office-decisions.jsonl")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
         #expect(FloatMobileOffice.readDecisionLog(link) == .failure(.failed))
 
@@ -729,7 +730,7 @@ struct FloatMobileOfficeDecisionTests {
         #expect(runner.calls().isEmpty)
     }
 
-    // RED until phase 2: the sheet showed one answer, the log names another → stale, the CLI never runs.
+    // The sheet showed one answer, the log names another → stale, the command never runs.
     @Test func labelThatDiffersFromTheLogIsStaleAndNeverRunsTheCLI() throws {
         let url = try Self.log([OfficeFixture.addLine("q7Hk2m")])
         let runner = FakeDecisionRunner()
@@ -755,18 +756,17 @@ struct FloatMobileOfficeDecisionTests {
         #expect(runner.calls().isEmpty)
     }
 
-    // MARK: Label rule (what the phone can see: collector `scrub(v.strip())[:30].strip()`)
+    // MARK: Label rule (what the phone can see: the trimmed label cut to 30 Unicode scalars, trimmed again)
 
     static let ascii45 = String(repeating: "abcdefghij", count: 4) + "klmno"
 
-    // RED until phase 2 (the stub matches nothing).
     @Test func longLabelMatchesItsFullTextOrItsThirtyCodePointCut() {
         #expect(Self.ascii45.unicodeScalars.count == 45)
         #expect(FloatMobileOffice.labelMatches(log: Self.ascii45, phone: Self.ascii45))
         #expect(FloatMobileOffice.labelMatches(log: Self.ascii45, phone: String(Self.ascii45.prefix(30))))
     }
 
-    // RED until phase 2: the 30th code point is a space, so the cut is trimmed back to 29.
+    // The 30th code point is a space, so the cut is trimmed back to 29.
     @Test func cutEndingInASpaceIsTrimmed() {
         let head = String(repeating: "x", count: 29)
         let log = head + " " + "tail that is cut away"
@@ -774,7 +774,7 @@ struct FloatMobileOfficeDecisionTests {
         #expect(FloatMobileOffice.labelMatches(log: log, phone: log))
     }
 
-    // RED until phase 2: the cut counts Unicode scalars (Python code points), not Characters.
+    // The cut counts Unicode scalars (code points), not Characters.
     @Test func cutCountsScalarsNotCharacters() {
         // 29 + 2 (flag: two regional indicators, one Character) + 2 = 33 scalars, 32 Characters.
         let flag = "\u{1F1F0}\u{1F1F7}"
@@ -797,7 +797,6 @@ struct FloatMobileOfficeDecisionTests {
         #expect(!FloatMobileOffice.labelMatches(log: "\n 지금 배포 \t", phone: "지금 배포"))
     }
 
-    // Passes under the stub too; must stay false after phase 2.
     @Test func shorterPrefixOrEmptyNeverMatches() {
         #expect(!FloatMobileOffice.labelMatches(log: Self.ascii45, phone: String(Self.ascii45.prefix(10))))
         #expect(!FloatMobileOffice.labelMatches(log: Self.ascii45, phone: String(Self.ascii45.prefix(29))))
@@ -807,8 +806,8 @@ struct FloatMobileOfficeDecisionTests {
         #expect(!FloatMobileOffice.labelMatches(log: "예", phone: "아니"))
     }
 
-    // Through the resolver: the cut label is accepted and the CLI gets the exact, untrimmed log label; a shorter
-    // prefix is stale. RED until phase 2 (the stale half).
+    // Through the resolver: the cut label is accepted and the command gets the exact, untrimmed log label; a shorter
+    // prefix is stale.
     @Test func resolverAcceptsTheCutLabelAndPassesTheExactLogLabel() throws {
         let raw = "  " + Self.ascii45 + "  "
         let url = try Self.log([OfficeFixture.addLine("l0ng01", options: [raw, "내일"])])
@@ -894,7 +893,8 @@ struct FloatMobileOfficeServerTests {
     /// A paired phone with an open session; office files in the harness's temp folder.
     static func ready(todos: Todos? = nil, decisions: Decisions = Decisions(), install: Bool = true,
                       scrub: ((String) -> String)? = nil, hosts: FloatRemoteHostsConfig = .init(),
-                      runner: FakeRemoteRunner? = nil) throws -> (MobileHarness, FakePhone, URL) {
+                      runner: FakeRemoteRunner? = nil,
+                      cli: String? = OfficeFixture.decisionCLI) throws -> (MobileHarness, FakePhone, URL) {
         var officeDir: URL?
         let h = MobileHarness.make(panes: twoPanes) { env in
             if let scrub { env.scrub = scrub }
@@ -904,10 +904,10 @@ struct FloatMobileOfficeServerTests {
             let dir = root.appendingPathComponent("office", isDirectory: true)
             env.officeDirectory = dir
             officeDir = dir
-            let log = root.appendingPathComponent("decisions.jsonl")
+            let log = root.appendingPathComponent("office-decisions.jsonl")
             decisions.log = log
             env.officeDecisionLog = log
-            env.officeDecisionCLI = OfficeFixture.decisionCLI
+            env.officeDecisionCLI = cli
             let runner = decisions.runner
             env.officeDecisionRunner = { runner.run($0) }
             if let todos {
@@ -961,10 +961,11 @@ struct FloatMobileOfficeServerTests {
 
     @Test func officeErrorsAreCodesOnly() throws {
         do {
+            // No collector has written office.json yet.
             let (h, phone, _) = try Self.ready(install: false)
             let result = FloatMobileChatTests.get(h, phone, "/v1/office")
-            #expect(result.status != 200)
-            #expect(Self.errorCode(result.body) == "failed")
+            #expect(result.status == 404)
+            #expect(Self.errorCode(result.body) == "not_connected")
         }
         do {
             let (h, phone, dir) = try Self.ready(install: false)
@@ -991,7 +992,7 @@ struct FloatMobileOfficeServerTests {
     @Test func officeReadAuditsOnlyFailuresWithTheirCode() throws {
         let (h, phone, dir) = try Self.ready(install: false)
         let file = FloatMobileOffice.officeFile(in: dir)
-        #expect(FloatMobileChatTests.get(h, phone, "/v1/office").status == 500)
+        #expect(FloatMobileChatTests.get(h, phone, "/v1/office").status == 404)
         try OfficeFixture.write(file, OfficeFixture.officeJSON())
         #expect(FloatMobileChatTests.get(h, phone, "/v1/office").status == 200)
         try OfficeFixture.write(file, Data("{".utf8))
@@ -999,7 +1000,7 @@ struct FloatMobileOfficeServerTests {
         try OfficeFixture.write(file, Data(count: FloatMobileOffice.maxOfficeBytes + 1))
         #expect(FloatMobileChatTests.get(h, phone, "/v1/office").status == 413)
         let failures = h.events.all().filter { $0.0 == "mobile_office_failed" }.map(\.1)
-        #expect(failures.compactMap { $0["code"] as? String } == ["failed", "failed", "too_large"])
+        #expect(failures.compactMap { $0["code"] as? String } == ["not_connected", "failed", "too_large"])
         #expect(failures.allSatisfy { $0.count == 1 })
     }
 
@@ -1308,7 +1309,7 @@ struct FloatMobileOfficeServerTests {
 
     // MARK: stale (the office or label the phone's sheet showed no longer holds)
 
-    // RED until phase 2: the sheet showed 「예」 but the log's option b is 「아니」 → 409 stale, CLI never runs.
+    // The sheet showed 「예」 but the log's option b is 「아니」 → 409 stale, the command never runs.
     @Test func decideWhoseLabelDiffersFromTheLogIsStaleAndNeverRuns() throws {
         let decisions = Decisions()
         let (h, phone, _) = try Self.ready(decisions: decisions)
@@ -1327,7 +1328,40 @@ struct FloatMobileOfficeServerTests {
         #expect(!String(describing: Self.officeEvents(h)).contains("예"))
     }
 
-    // RED until phase 2 (the phase-1 parse refuses the new fields).
+    // No decision command configured: decide, withdraw and note answer a fixed not_found; nothing runs.
+    @Test func decisionActsWithoutAConfiguredCommandAreNotFound() throws {
+        let decisions = Decisions()
+        let (h, phone, _) = try Self.ready(decisions: decisions, cli: nil)
+        try Self.writeLog(decisions, [OfficeFixture.addLine("q7Hk2m")])
+        let bodies: [[String: Any]] = [
+            OfficeFixture.decide("q7Hk2m", "a", label: "예"),
+            OfficeFixture.act("withdraw", ["id": "q7Hk2m"]),
+            OfficeFixture.act("note", ["id": "q7Hk2m", "text": "내일 다시 보자"]),
+        ]
+        for body in bodies {
+            let result = Self.act(h, phone, body)
+            #expect(result.status == 404, "\(body["kind"] ?? "")")
+            #expect(Self.errorCode(result.body) == "not_found", "\(body["kind"] ?? "")")
+        }
+        #expect(decisions.runner.calls().isEmpty)
+        #expect(h.commands.calls().isEmpty)
+        #expect(Self.answeredEvents(h).isEmpty)
+        #expect(Self.officeEvents(h).map { $0["result"] as? String } == ["not_found", "not_found", "not_found"])
+    }
+
+    @Test func decisionCommandSettingHasNoDefault() throws {
+        let defaults = try #require(UserDefaults(suiteName: "float-office-\(UUID().uuidString)"))
+        #expect(FloatMobileOffice.decisionCLI(defaults) == nil)
+        defaults.set("   ", forKey: FloatMobileOffice.decisionCLIKey)
+        #expect(FloatMobileOffice.decisionCLI(defaults) == nil)
+        defaults.set("bin/office-decide", forKey: FloatMobileOffice.decisionCLIKey)
+        #expect(FloatMobileOffice.decisionCLI(defaults) == nil)
+        defaults.set("/opt/example/bin/office-decide", forKey: FloatMobileOffice.decisionCLIKey)
+        #expect(FloatMobileOffice.decisionCLI(defaults) == "/opt/example/bin/office-decide")
+        #expect(FloatMobileOffice.decisionLog(defaults) == FloatMobileOffice.defaultDecisionLog)
+        #expect(FloatMobileOffice.defaultDecisionLog.lastPathComponent == "office-decisions.jsonl")
+    }
+
     @Test func decideWithTheMatchingLabelAndAFreshOfficeIsOk() throws {
         let decisions = Decisions()
         let (h, phone, _) = try Self.ready(decisions: decisions)
@@ -1340,7 +1374,7 @@ struct FloatMobileOfficeServerTests {
         #expect(Self.answeredEvents(h).count == 1)
     }
 
-    // RED until phase 2: acts without the new fields never reach the pane, the to-do store or the CLI.
+    // Acts without label or generatedAt never reach the pane, the to-do store or the decision command.
     @Test func actsWithoutLabelOrGeneratedAtAreInvalid() throws {
         let todos = Todos()
         let decisions = Decisions()
@@ -1364,7 +1398,7 @@ struct FloatMobileOfficeServerTests {
         #expect(Self.officeEvents(h).allSatisfy { $0["result"] as? String == "invalid" })
     }
 
-    // RED until phase 2: an office older than 10 minutes or more than a minute ahead is stale for every kind.
+    // An office older than 10 minutes or more than a minute ahead is stale for every kind.
     @Test func actsFromAnOldOrFutureOfficeAreStaleAndDoNothing() throws {
         let todos = Todos()
         let decisions = Decisions()
@@ -1395,7 +1429,7 @@ struct FloatMobileOfficeServerTests {
                                                             OfficeFixture.agentID, OfficeFixture.agentID, "q7Hk2m"])
     }
 
-    // RED until phase 2: freshness follows the server's clock, not office.json (rewritten every 30 s).
+    // Freshness follows the server's clock, not office.json (rewritten every 30 s).
     @Test func freshnessFollowsTheServerClock() throws {
         let (h, phone, _) = try Self.ready()
         let built = OfficeFixture.iso(h.clock.now)

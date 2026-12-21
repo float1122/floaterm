@@ -158,11 +158,12 @@ struct FloatMobileEnvironment {
     var remoteSecrets: () -> [String] = { [] }
     /// office.json and agent-map.json for the phone's office page; tests point it at a temp folder.
     var officeDirectory: URL = FloatMobileOffice.defaultDirectory
-    /// The resource watcher's status.json, attached to the office answer as `resources`; nil = none.
+    /// An optional resource monitor's status file, attached to the office answer as `resources`; nil = none.
     var officeResourceStatus: URL? = nil
-    /// The `decision` CLI's log (read only), the CLI's path and how it runs (argv → exit status, no shell).
+    /// The optional decision command's log (read only), its path and how it runs (argv → exit status, no shell).
+    /// No command path = decide, withdraw and note answer `not_found`.
     var officeDecisionLog: URL = FloatMobileOffice.defaultDecisionLog
-    var officeDecisionCLI: String = FloatMobileOffice.defaultDecisionCLI
+    var officeDecisionCLI: String? = nil
     var officeDecisionRunner: FloatMobileOffice.DecisionResolver.Runner = { FloatMobileOffice.runCLI($0) }
     var push: FloatMobilePush? = nil
     /// False in unit tests: no socket is opened.
@@ -201,7 +202,9 @@ struct FloatMobileEnvironment {
         env.asks = .shared
         env.avatars = FloatAvatarStore()
         env.practice = .shared
-        env.officeResourceStatus = FloatOfficeResources.defaultStatusFile
+        env.officeResourceStatus = FloatOfficeResources.statusFile()
+        env.officeDecisionLog = FloatMobileOffice.decisionLog()
+        env.officeDecisionCLI = FloatMobileOffice.decisionCLI()
         env.dashboardAccounts = { FloatListBuiltIns.live("accounts") ?? [] }
         env.dashboardTodos = { FloatListBuiltIns.live("todos") ?? [] }
         env.dashboardHosts = {
@@ -1441,7 +1444,12 @@ final class FloatMobileServer {
                 return .response(response)
             case .failure(let error):
                 env.record("mobile_office_failed", ["code": error.rawValue])
-                return sealed(error == .tooLarge ? 413 : 500, ["error": ["code": error.rawValue]])
+                let status = switch error {
+                case .tooLarge: 413
+                case .notConnected: 404
+                case .failed: 500
+                }
+                return sealed(status, ["error": ["code": error.rawValue]])
             }
         case "office_act":
             let answer = officeActAnswer(openedBody, device: deviceID, now: now)

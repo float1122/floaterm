@@ -19,7 +19,19 @@ targets:
       # App/AppModel+TodosPush.swift, App/MobileNotifications.swift and Views/TodoAddSheet.swift.
       # All stage 8 files are also registered in the local generated project.
       # Stage 9 includes Protocol/RemoteDevices.swift (also registered locally).
-      - FloatermRemote
+      # Office/OfficeBridge.swift: the 3D office page bridge. The page itself (Office/walk) is a folder
+      # reference so its relative paths (vendor/, *.js) survive in the bundle as walk/.
+      # Mini/mini: the dashboard mini apps' pages (one subfolder per app), a folder reference like walk/.
+      - path: FloatermRemote
+        excludes:
+          - Office/walk
+          - Mini/mini
+      - path: FloatermRemote/Office/walk
+        type: folder
+        buildPhase: resources
+      - path: FloatermRemote/Mini/mini
+        type: folder
+        buildPhase: resources
       - path: ../../macos/Sources/Features/Float/FloatAvatarShape.swift
         group: Shared
     entitlements:

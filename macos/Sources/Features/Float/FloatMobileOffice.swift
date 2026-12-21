@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 
 /// The phone's 3D office page (`GET /v1/office`, `POST /v1/office/act`, MOBILE-PROTOCOL.md §10.15). Pure checks:
-/// file safety, act parsing, agent-map resolution, the decision CLI log, choice matching and the per-device act
+/// file safety, act parsing, agent-map resolution, the decision log, choice matching and the per-device act
 /// limit. The server extension at the bottom wires them to the existing pane send and to-do paths and to the
-/// `decision` CLI.
+/// optional decision command (a setting; without it decide, withdraw and note answer `not_found`).
 enum FloatMobileOffice {
     static let maxOfficeBytes = 192 * 1024
     static let maxActBytes = 4 * 1024
@@ -52,6 +52,8 @@ enum FloatMobileOffice {
     enum ReadError: String, Error, Equatable {
         case failed
         case tooLarge = "too_large"
+        /// No office.json yet: no collector writes the office folder (`GET /v1/office` answers 404).
+        case notConnected = "not_connected"
     }
 
     enum ActError: String, Error, Equatable {
@@ -106,7 +108,7 @@ enum FloatMobileOffice {
         }
     }
 
-    /// The fixed answer a withdrawn decision is closed with (`decision resolve -- <id> 오너 취소(폰)`).
+    /// The fixed answer a withdrawn decision is closed with (`<command> resolve -- <id> 오너 취소(폰)`).
     static let withdrawAnswer = "오너 취소(폰)"
     /// The answer prefix of a decision closed by the owner's note; also the event's `choice` (never the text).
     static let noteAnswerPrefix = "오너 의견으로 답함"
@@ -120,7 +122,7 @@ enum FloatMobileOffice {
     /// What the holder's pane sees before the owner's note on a blocked to-do.
     static func blockedNoteHeader(id: String) -> String { "[오너 의견 · 막힘 \(id)]" }
 
-    /// The live pane of the session that filed a decision (`decision add --session` value): exactly one pane whose
+    /// The live pane of the session that filed a decision (the log's `session` value): exactly one pane whose
     /// role is `session`, else exactly one whose sessionName is `session`. Exact match only; two matches or none
     /// → nil (never guess: the note would land in the wrong session). Rows without a valid paneID are skipped.
     static func paneForSession(_ session: String, panes: [[String: Any]]) -> String? {
@@ -204,9 +206,13 @@ enum FloatMobileOffice {
         }
     }
 
-    /// office.json bytes, unchanged, after `readJSONObjectFile`.
+    /// office.json bytes, unchanged, after `readJSONObjectFile`. Nothing at the path (no collector yet) →
+    /// `notConnected`; anything else unusable stays `failed`.
     static func officeBytes(directory: URL) -> Result<Data, ReadError> {
-        readJSONObjectFile(officeFile(in: directory))
+        let file = officeFile(in: directory)
+        var info = stat()
+        if lstat(file.path, &info) != 0, errno == ENOENT { return .failure(.notConnected) }
+        return readJSONObjectFile(file)
     }
 
     // MARK: Text and ids
@@ -226,7 +232,7 @@ enum FloatMobileOffice {
         return bytes[4...].allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
     }
 
-    /// A `decision` CLI id: 1–8 characters of `[0-9A-Za-z-]` (6 today), never starting with `-` (it would read as
+    /// A decision id: 1–8 characters of `[0-9A-Za-z-]` (6 today), never starting with `-` (it would read as
     /// a CLI option). Matched exactly, never as a prefix.
     static func isValidDecisionID(_ id: String) -> Bool {
         let bytes = Array(id.utf8)
@@ -340,19 +346,35 @@ enum FloatMobileOffice {
         return .success(paneID)
     }
 
-    // MARK: decide (the `decision` CLI log)
+    // MARK: decide (the optional decision command and its log)
 
     static let maxDecisionLogBytes = 8 * 1024 * 1024
+    /// UserDefaults: absolute path of the decision command (a `~/` prefix is expanded). Unset = no decisions.
+    static let decisionCLIKey = "officeDecisionCommand"
+    /// UserDefaults: the decision log the command appends to (a `~/` prefix is expanded). Unset = `defaultDecisionLog`.
+    static let decisionLogKey = "officeDecisionLog"
 
-    /// Appended by the decision CLI, compacted by the office resolver.
+    /// Appended by the decision command, compacted by the office resolver.
     static var defaultDecisionLog: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/FloatTerm/decisions.jsonl")
+            .appendingPathComponent("Library/Application Support/FloatTerm/office-decisions.jsonl")
     }
 
-    /// Absolute path of the CLI; run with a fixed argv, no shell.
-    static var defaultDecisionCLI: String {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/decision").path
+    /// The configured decision command: an absolute path after `~/` expansion, run with a fixed argv, no shell.
+    /// There is no built-in default; unset, empty or relative → nil.
+    static func decisionCLI(_ defaults: UserDefaults = .standard) -> String? {
+        guard let raw = defaults.string(forKey: decisionCLIKey)?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty else { return nil }
+        let path = (raw as NSString).expandingTildeInPath
+        return path.hasPrefix("/") ? path : nil
+    }
+
+    /// The configured decision log, else `defaultDecisionLog`.
+    static func decisionLog(_ defaults: UserDefaults = .standard) -> URL {
+        guard let raw = defaults.string(forKey: decisionLogKey)?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty else { return defaultDecisionLog }
+        let path = (raw as NSString).expandingTildeInPath
+        return path.hasPrefix("/") ? URL(fileURLWithPath: path) : defaultDecisionLog
     }
 
     struct LoggedDecision: Equatable {
@@ -410,7 +432,7 @@ enum FloatMobileOffice {
     }
 
     /// Replay an oversized log in chunks and keep the current adds and message lines for open decisions.
-    /// The installed CLI has no shared lock. Keep the old inode in the archive, and check for outside writes
+    /// The decision command is not assumed to share a lock. Keep the old inode in the archive, and check for outside writes
     /// before replacement, so a racing append still has a copy even if it misses the compacted log.
     private static func rotateDecisionLog(_ url: URL) -> Result<[String: DecisionEntry], ReadError> {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
@@ -468,12 +490,12 @@ enum FloatMobileOffice {
         }
     }
 
-    /// Code points of an option the office collector shows (collect.py `_cut(v, 30)`).
+    /// Unicode scalars of an option label the office collector shows: at most the first 30.
     static let shownLabelScalars = 30
 
     /// Whether `phone` (the label the phone's sheet showed) names `log` (the decision log's label). The collector
-    /// builds the shown option as Python `scrub(v.strip())[:30].strip()`. A safe full or 30-scalar trimmed
-    /// label can match. The CLI gets the exact, untrimmed log label.
+    /// shows an option as the trimmed label cut to its first 30 Unicode scalars, trimmed again. A safe full or
+    /// 30-scalar trimmed label can match. The command gets the exact, untrimmed log label.
     static func labelMatches(log: String, phone: String) -> Bool {
         guard !phone.isEmpty, !log.unicodeScalars.contains(where: FloatNudgeGate.isUnsafe) else { return false }
         let full = log.trimmingCharacters(in: .whitespaces)
@@ -567,7 +589,7 @@ enum FloatMobileOffice {
         }
     }
 
-    /// Runs the `decision` CLI: absolute executable path, fixed arguments, no shell, inherited environment, output
+    /// Runs the decision command: absolute executable path, fixed arguments, no shell, inherited environment, output
     /// discarded (never logged). Returns the exit status, or -1 when it cannot start or runs past `timeout`.
     static func runCLI(_ argv: [String], timeout: TimeInterval = 10) -> Int32 {
         guard let path = argv.first, path.hasPrefix("/") else { return -1 }
@@ -702,7 +724,9 @@ extension FloatMobileServer {
                 }
             }
         case .decide(let id, let choice, let label):
-            let resolver = FloatMobileOffice.DecisionResolver(log: env.officeDecisionLog, cli: env.officeDecisionCLI,
+            // No decision command configured: a fixed refusal, nothing is read or run.
+            guard let cli = env.officeDecisionCLI else { return finish(.notFound) }
+            let resolver = FloatMobileOffice.DecisionResolver(log: env.officeDecisionLog, cli: cli,
                                                               runner: env.officeDecisionRunner)
             switch resolver.resolve(id: id, choice: choice, label: label) {
             case .failure(let error): return finish(error)
@@ -713,7 +737,8 @@ extension FloatMobileServer {
                 return finish(nil)
             }
         case .withdraw(let id):
-            let resolver = FloatMobileOffice.DecisionResolver(log: env.officeDecisionLog, cli: env.officeDecisionCLI,
+            guard let cli = env.officeDecisionCLI else { return finish(.notFound) }
+            let resolver = FloatMobileOffice.DecisionResolver(log: env.officeDecisionLog, cli: cli,
                                                               runner: env.officeDecisionRunner)
             switch resolver.withdraw(id: id) {
             case .failure(let error): return finish(error)
@@ -722,7 +747,8 @@ extension FloatMobileServer {
                 return finish(nil)
             }
         case .note(let id, let text):
-            let resolver = FloatMobileOffice.DecisionResolver(log: env.officeDecisionLog, cli: env.officeDecisionCLI,
+            guard let cli = env.officeDecisionCLI else { return finish(.notFound) }
+            let resolver = FloatMobileOffice.DecisionResolver(log: env.officeDecisionLog, cli: cli,
                                                               runner: env.officeDecisionRunner)
             let header = FloatMobileOffice.noteHeader(id: id)
             let result = resolver.note(id: id, text: text) { session in

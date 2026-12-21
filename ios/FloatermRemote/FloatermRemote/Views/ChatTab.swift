@@ -11,6 +11,10 @@ struct ChatTab: View {
     @State private var replyTo: RemoteChatMessage?
     /// Who 대화하기 shows: the controller chat or the sessions talking to each other.
     @State private var talkTarget: TalkTarget = .controller
+    /// Unsent text per other host's conversation.
+    @State private var hostDrafts: [String: String] = [:]
+    /// Search in another host's conversation: the field shows only after the top-right button.
+    @State private var hostSearch = ChatSearchState()
 
     enum TalkTarget: Hashable { case controller, sessions }
 
@@ -30,8 +34,18 @@ struct ChatTab: View {
 
             switch model.chatMode {
             case .talk:
+                // The computers from GET /v1/hosts, this Mac first.
+                HostChipBar(chips: model.hostChips) { chip in
+                    model.selectChatHost(chip)
+                    talkTarget = .controller
+                    model.chatMode = .talk
+                    hostSearch.close()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.bottom, 12)
                 // 「컨트롤러 | 세션끼리」; hidden when the Mac has no hub (an older Mac answers 404).
-                if model.showsHubSegment {
+                if model.selectedChatHost == nil, model.showsHubSegment {
                     Picker("대화 상대", selection: $talkTarget) {
                         Text("컨트롤러").tag(TalkTarget.controller)
                         Text("세션끼리").tag(TalkTarget.sessions)
@@ -40,7 +54,13 @@ struct ChatTab: View {
                     .padding(.horizontal)
                     .padding(.bottom, 12)
                 }
-                if talkTarget == .sessions, model.showsHubSegment {
+                if let host = model.selectedChatHost {
+                    HostConversationView(host: host, draft: Binding(
+                        get: { hostDrafts[host, default: ""] },
+                        set: { hostDrafts[host] = $0 }
+                    ), search: $hostSearch)
+                    .id(host)
+                } else if talkTarget == .sessions, model.showsHubSegment {
                     HubView()
                 } else {
                     ConversationView(draft: $draft, replyTo: $replyTo)
@@ -48,11 +68,200 @@ struct ChatTab: View {
             case .screens: ScreensView()
             }
         }
+        .toolbar {
+            if model.chatMode == .talk, model.selectedChatHost != nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        withAnimation { hostSearch.buttonTapped() }
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .accessibilityLabel(hostSearch.isPresented ? "검색 닫기" : "대화 검색")
+                }
+            }
+        }
         .navigationTitle(model.mac?.name ?? "Floaterm")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: model.mac) { _, _ in hostDrafts = [:] }
         .onChange(of: model.notificationRoute) { _, route in
-            if let route, route.destination != .screens { talkTarget = .controller }
+            if let route, route.destination != .screens {
+                talkTarget = .controller
+                hostSearch.close()
+            }
         }
+        .task(id: model.link == .connected) {
+            guard model.link == .connected else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                await model.loadHosts()
+            }
+        }
+    }
+}
+
+/// The computers in the top bar. Offline and unavailable conversations are disabled.
+struct HostChipBar: View {
+    let chips: [HostChip]
+    let select: (HostChip) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            buttons
+                .fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { buttons }
+                .scrollIndicators(.hidden)
+        }
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 6) {
+            ForEach(chips) { chip in
+                Button { select(chip) } label: {
+                    Label(chip.name, systemImage: chip.systemImage)
+                        .labelStyle(.titleAndIcon)
+                        .font(.caption.weight(chip.selected ? .semibold : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 110)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(chip.online && chip.selected ? Color.white : chip.enabled ? Color.primary : Color.gray)
+                        .background(Capsule().fill(chip.online && chip.selected ? Color.accentColor : Color.clear))
+                        .overlay(Capsule().strokeBorder(chip.selected && chip.online ? Color.clear :
+                            Color.secondary.opacity(chip.enabled ? 0.6 : 0.3)))
+                }
+                .buttonStyle(.plain)
+                .disabled(!chip.enabled)
+                .accessibilityAddTraits(chip.selected ? .isSelected : [])
+            }
+        }
+    }
+}
+
+/// Another host's conversation, reached through the paired Mac's relay (GET/POST /v1/hosts/{name}/…).
+private struct HostConversationView: View {
+    @EnvironmentObject private var model: AppModel
+    let host: String
+    @Binding var draft: String
+    @Binding var search: ChatSearchState
+
+    private var messages: [RemoteChatMessage] {
+        let rows = model.hostChatMessages[host, default: []]
+        return search.query.isEmpty ? rows : rows.filter { $0.text.localizedCaseInsensitiveContains(search.query) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if search.isPresented { ChatSearchBar(search: $search) }
+            if let problem = model.hostChatProblems[host] {
+                Text(problem).font(.caption).foregroundStyle(.secondary).padding(.horizontal)
+            }
+            if case .unreachable = model.link {
+                Button("다시 연결") { model.connect() }.buttonStyle(.bordered).controlSize(.small)
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(messages) { message in
+                            Text(verbatim: message.text)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(message.isIncoming ? Color.secondary.opacity(0.14) : Color.accentColor.opacity(0.35),
+                                            in: RoundedRectangle(cornerRadius: 16))
+                                .frame(maxWidth: .infinity, alignment: message.isIncoming ? .leading : .trailing)
+                                .id(message.id)
+                        }
+                        if let item = model.hostChatPending[host] {
+                            QueuedRow(text: item.text, note: item.state.label, failed: item.state == .failed,
+                                      canRetry: model.link == .connected,
+                                      retry: { Task { await model.retryHostChat(host) } },
+                                      delete: { model.discardHostChat(host) })
+                        }
+                        Color.clear.frame(height: 1).id("host-chat-bottom")
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: messages.last?.id, initial: true) { _, _ in
+                    guard search.query.isEmpty else { return }
+                    if !scrollHostNotification(proxy) { proxy.scrollTo("host-chat-bottom", anchor: .bottom) }
+                }
+                .onChange(of: model.notificationRoute) { _, _ in
+                    _ = scrollHostNotification(proxy)
+                }
+                .onChange(of: model.hostChatPending[host]?.clientID) { _, _ in
+                    proxy.scrollTo("host-chat-bottom", anchor: .bottom)
+                }
+            }
+            HStack {
+                TextField("메시지", text: $draft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.roundedBorder)
+                Button {
+                    let text = draft
+                    Task {
+                        await model.sendHostChat(text, to: host) { if draft == text { draft = "" } }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                }
+                .accessibilityLabel("보내기")
+                .disabled(model.link != .connected || model.hostChatPending[host] != nil ||
+                          draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding()
+            .keepsKeyboard()
+        }
+        .task(id: model.link == .connected) {
+            guard model.link == .connected else { return }
+            while !Task.isCancelled {
+                await model.loadHostChat(host)
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            }
+        }
+    }
+
+    private func scrollHostNotification(_ proxy: ScrollViewProxy) -> Bool {
+        guard let route = model.notificationRoute, route.host == host,
+              messages.contains(where: { $0.id == route.id }) else { return false }
+        proxy.scrollTo(route.id, anchor: .center)
+        model.notificationRoute = nil
+        return true
+    }
+}
+
+/// The search field of a host conversation, shown after the top-right button.
+struct ChatSearchBar: View {
+    @Binding var search: ChatSearchState
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("대화 검색", text: $search.query)
+                    .focused($focused)
+                    .submitLabel(.search)
+                    .autocorrectionDisabled()
+                if !search.query.isEmpty {
+                    Button {
+                        search.query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("검색어 지우기")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color(.secondarySystemFill)))
+            Button("취소") { withAnimation { search.close() } }
+        }
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+        .onAppear { focused = true }
     }
 }
 

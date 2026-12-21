@@ -5,11 +5,25 @@ struct DashboardTab: View {
     @EnvironmentObject private var model: AppModel
 
     @State private var addingTodo = false
+    @State private var showingOffice = false
+    @State private var openMini: MiniApp?
 
     var body: some View {
         NavigationStack {
             List {
                 LinksSection(store: model.links)
+                Section {
+                    Button { showingOffice = true } label: {
+                        Label("3D 사무실", systemImage: "cube")
+                    }
+                }
+                Section("미니앱") {
+                    ForEach(MiniApp.allCases) { app in
+                        Button { openMini = app } label: {
+                            Label(app.title, systemImage: app.systemImage)
+                        }
+                    }
+                }
                 Section("할 일") {
                     Button("할 일 추가", systemImage: "plus") { addingTodo = true }
                         .disabled(model.locked || model.mac == nil)
@@ -47,6 +61,8 @@ struct DashboardTab: View {
             .tabBarClearance()
             .navigationTitle("대시보드")
             .sheet(isPresented: $addingTodo) { TodoAddSheet() }
+            .fullScreenCover(isPresented: $showingOffice) { OfficeView().environmentObject(model) }
+            .fullScreenCover(item: $openMini) { app in MiniAppView(app: app).environmentObject(model) }
             .task { await model.loadDashboard(); await model.loadTodos() }
             .refreshable { await model.loadDashboard(); await model.loadTodos() }
         }

@@ -56,8 +56,11 @@ final class RemoteClient {
         return (response.status, json)
     }
 
+    /// `{"error":{"code":"…"}}`, or `{"error":"…"}` (the office act's shape, MOBILE-PROTOCOL §10.15); else "unknown".
     static func errorCode(_ object: [String: Any]) -> String {
-        (object["error"] as? [String: Any])?["code"] as? String ?? "unknown"
+        if let code = (object["error"] as? [String: Any])?["code"] as? String { return code }
+        if let code = object["error"] as? String { return code }
+        return "unknown"
     }
 
     /// `POST /v1/pair/start`, then checks the Mac's HMAC and fingerprint before showing any SAS.
@@ -182,19 +185,24 @@ final class RemoteClient {
     }
 
     /// Sends a signed request and opens the sealed answer. Opens a new session once if the old one is gone.
+    /// `beforeSend` runs right before signing and again right before the bytes go out; throwing stops the request.
     func request(_ method: String, _ target: String, json: [String: Any]? = nil, write: Bool = false,
-                 ifMatch: Int? = nil) async throws -> [String: Any] {
+                 ifMatch: Int? = nil, beforeSend: (@MainActor () throws -> Void)? = nil) async throws -> [String: Any] {
         if session == nil { try await openSession() }
         do {
-            return try await sendOnce(method, target, json: json, write: write, ifMatch: ifMatch)
+            return try await sendOnce(method, target, json: json, write: write, ifMatch: ifMatch, beforeSend: beforeSend)
         } catch RemoteClientError.server(401, let code) where code == "session_expired" || code == "session_unknown" {
+            try await beforeSend?()
             try await openSession()
-            return try await sendOnce(method, target, json: json, write: write, ifMatch: ifMatch)
+            return try await sendOnce(method, target, json: json, write: write, ifMatch: ifMatch, beforeSend: beforeSend)
         }
     }
 
-    private func sendOnce(_ method: String, _ target: String, json: [String: Any]?, write: Bool, ifMatch: Int?) async throws -> [String: Any] {
+    private func sendOnce(_ method: String, _ target: String, json: [String: Any]?, write: Bool, ifMatch: Int?,
+                          beforeSend: (@MainActor () throws -> Void)?) async throws -> [String: Any] {
+        try await beforeSend?()
         let built = try buildRequest(method: method, target: target, json: json, write: write, ifMatch: ifMatch)
+        try await beforeSend?()
         let response = try await transport(mac.host, mac.port, built.bytes)
         return try Self.openResponse(response, session: built.session, seq: built.seq)
     }

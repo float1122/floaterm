@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <title>FloaTerm Office</title>
+  <meta property="og:title" content="FloaTerm Office">
+  <meta property="og:description" content="Watch your sessions at work in a 3D office">
+  <meta property="og:image" content="og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <link rel="icon" type="image/png" href="favicon.png">
+  <link rel="stylesheet" href="style.css">
+  <link rel="modulepreload" href="vendor/three.module.min.js" integrity="sha384-IDC7sAMAIMB/TZ6dgKKPPAKZ2bXXXP8+FBMBC8cU319eBhKITx+PaalhfDkDNH28" crossorigin="anonymous">
+</head>
+<body>
+  <header class="hud" id="hud">
+    <div class="chip c-clock"><canvas class="ico" id="icoClock" width="32" height="32"></canvas>
+      <div class="v"><b id="clock">--:--</b><small id="fresh">불러오는 중</small></div></div>
+    <div class="chip c-people"><canvas class="ico" id="icoPeople" width="32" height="32"></canvas>
+      <div class="v"><b id="people">-/-</b><small>일하는 중</small></div></div>
+    <div class="tokens" id="tokens"></div>
+    <div class="chip c-todo"><canvas class="ico" id="icoOpen" width="32" height="32"></canvas>
+      <div class="v"><b id="tOpen">-</b><small>할 일 · 열림</small></div></div>
+    <div class="chip c-todo"><canvas class="ico" id="icoProg" width="32" height="32"></canvas>
+      <div class="v"><b id="tProg">-</b><small>할 일 · 진행</small></div></div>
+    <div class="chip c-todo"><canvas class="ico" id="icoBlock" width="32" height="32"></canvas>
+      <div class="v"><b id="tBlock">-</b><small>할 일 · 막힘</small></div></div>
+    <button type="button" class="chip c-quest" id="questBtn" aria-haspopup="dialog">
+      <canvas class="ico" id="icoQuest" width="32" height="32"></canvas>
+      <span class="v"><b id="questCount">0</b><small>결정 대기</small></span></button>
+  </header>
+  <div id="alert" class="alert" hidden></div>
+  <nav class="bar" id="bar">
+    <button type="button" class="btn ghost" id="chatBtn" aria-controls="chat" aria-expanded="false">채팅</button>
+    <button type="button" class="btn ghost" id="viewBtn">1인칭</button>
+    <div class="tabs" id="tabs" role="tablist" aria-label="사무실"></div>
+    <div class="projs" id="roomProjects" role="group" aria-label="이 방 프로젝트 진행률" hidden></div>
+  </nav>
+  <main class="stage" id="stage">
+    <canvas id="world" role="img" aria-label="사무실 지도. 사람을 누르면 정보와 명령 창이 열려"></canvas>
+    <div class="bubbles" id="bubbles" aria-hidden="true"></div>
+    <div class="joy" id="joy" aria-label="이동 패드. WASD나 화살표 키로도 움직여"><i></i></div>
+  </main>
+  <footer class="foot">
+    <div class="legend" id="legend"></div>
+    <div class="errors" id="errors"></div>
+  </footer>
+  <aside id="panel" class="panel" hidden role="dialog" aria-label="세션 정보"></aside>
+  <aside id="quests" class="panel" hidden role="dialog" aria-label="퀘스트"></aside>
+  <aside id="chat" class="chat" hidden aria-label="채팅">
+    <button type="button" class="close" id="chatClose" aria-label="닫기">×</button>
+    <div class="chips" id="chatChips"></div>
+    <div class="msgs" id="chatList" aria-live="polite"></div>
+  </aside>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

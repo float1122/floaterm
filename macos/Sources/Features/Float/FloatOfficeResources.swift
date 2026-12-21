@@ -1,17 +1,27 @@
 import Foundation
 
-/// Each office's resource status for the phone's office page, read only from a local resource monitor's
-/// status.json (`~/.resource-guard/status.json`) and attached to GET /v1/office as a `resources` field. Labels, numbers and a severe flag only:
-/// no host names, paths, volume names, account keys or process names leave this file.
+/// Each office's resource status for the phone's office page, read only from an optional local resource monitor's
+/// status file and attached to GET /v1/office as a `resources` field. Labels, numbers and a severe flag only:
+/// no host names, paths, volume names, account keys or process names leave this file. No file = no `resources`.
 enum FloatOfficeResources {
     static let maxStatusBytes = 64 * 1024
-    /// resource-guard writes every 60 s; older data is treated as absent.
+    /// A monitor is expected to rewrite the file about every minute; older data is treated as absent.
     static let maxAge: TimeInterval = 10 * 60
     static let maxFuture: TimeInterval = 60
+    /// UserDefaults: the status file (a `~/` prefix is expanded). Unset = `defaultStatusFile`.
+    static let statusFileKey = "officeResourceStatusFile"
     static let defaultStatusFile = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".resource-guard/status.json")
+        .appendingPathComponent("Library/Application Support/FloatTerm/resource-status.json")
 
-    /// Office id → the resource-guard modules that colour it. quota, codex and unknown modules are never read.
+    /// The configured status file, else `defaultStatusFile`. A missing file is simply no `resources`.
+    static func statusFile(_ defaults: UserDefaults = .standard) -> URL {
+        guard let raw = defaults.string(forKey: statusFileKey)?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty else { return defaultStatusFile }
+        let path = (raw as NSString).expandingTildeInPath
+        return path.hasPrefix("/") ? URL(fileURLWithPath: path) : defaultStatusFile
+    }
+
+    /// Office id → the monitor modules that colour it. Any other module is never read.
     private static let officeModules: [(office: String, modules: [String])] = [
         ("mac", ["disks", "memory", "load", "swap", "processes"]),
         ("mini", ["mini"]),

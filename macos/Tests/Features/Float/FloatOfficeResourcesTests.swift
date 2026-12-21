@@ -174,6 +174,16 @@ struct FloatOfficeResourcesTests {
         #expect(FloatOfficeResources.read(link, now: ResourceFixture.now) == nil)            // symlink
     }
 
+    @Test func statusFileIsAGenericSettingWithAnAppSupportDefault() throws {
+        let defaults = try #require(UserDefaults(suiteName: "float-res-\(UUID().uuidString)"))
+        #expect(FloatOfficeResources.statusFile(defaults) == FloatOfficeResources.defaultStatusFile)
+        #expect(FloatOfficeResources.defaultStatusFile.path.hasSuffix("Library/Application Support/FloatTerm/resource-status.json"))
+        defaults.set("relative/status.json", forKey: FloatOfficeResources.statusFileKey)
+        #expect(FloatOfficeResources.statusFile(defaults) == FloatOfficeResources.defaultStatusFile)
+        defaults.set("/opt/example/status.json", forKey: FloatOfficeResources.statusFileKey)
+        #expect(FloatOfficeResources.statusFile(defaults).path == "/opt/example/status.json")
+    }
+
     // MARK: attach
 
     @Test func attachKeepsTheOfficeBytesAndAddsOneKey() throws {
@@ -219,7 +229,7 @@ struct FloatOfficeResourcesServerTests {
             let root = env.devicesFile.deletingLastPathComponent()
             officeDir = root.appendingPathComponent("office", isDirectory: true)
             env.officeDirectory = officeDir!
-            statusFile = root.appendingPathComponent("resource-guard-status.json")
+            statusFile = root.appendingPathComponent("resource-status.json")
             env.officeResourceStatus = statusFile
         }
         let phone = FakePhone()

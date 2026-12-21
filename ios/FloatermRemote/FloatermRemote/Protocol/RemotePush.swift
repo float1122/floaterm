@@ -28,10 +28,13 @@ struct RemoteNotificationRoute: Equatable {
     enum Destination: String { case chat, ask, decision, screens, alerts }
     let destination: Destination
     let id: String
+    /// Another host's chat (`kind` chat only); nil = this Mac.
+    let host: String?
 
-    init(destination: Destination, id: String) {
+    init(destination: Destination, id: String, host: String? = nil) {
         self.destination = destination
         self.id = id
+        self.host = host
     }
 
     init?(_ payload: [AnyHashable: Any]) {
@@ -46,6 +49,10 @@ struct RemoteNotificationRoute: Equatable {
         case "alert": destination = .alerts
         default: return nil
         }
+        if let raw = payload["host"] {
+            guard destination == .chat, let name = raw as? String, RemoteHostChat.validHost(name) else { return nil }
+            host = name
+        } else { host = nil }
         self.id = id
     }
 }

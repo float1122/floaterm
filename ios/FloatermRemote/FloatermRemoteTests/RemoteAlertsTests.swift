@@ -123,12 +123,13 @@ final class RemoteAlertsTests: XCTestCase {
 
     func testAlertsTabSitsRightAfterChat() {
         XCTAssertEqual(AppTab.alerts.rawValue, 4)
-        XCTAssertEqual(AppTab.order, [.chat, .alerts, .dashboard, .settings])
+        XCTAssertEqual(AppTab.order, [.chat, .alerts, .dashboard, .metaverse, .settings])
         XCTAssertEqual(AppTab.alerts.title, "알림")
         // Existing numbers stay (「설정 열기」 and -Screen use them).
         XCTAssertEqual(AppTab.chat.rawValue, 0)
         XCTAssertEqual(AppTab.dashboard.rawValue, 1)
         XCTAssertEqual(AppTab.settings.rawValue, 2)
+        XCTAssertEqual(AppTab.metaverse.rawValue, 3)
     }
 
     // MARK: Push route

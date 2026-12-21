@@ -115,10 +115,23 @@ extension AppModel {
             selectedTab = AppTab.alerts.rawValue
             return
         }
-        notificationRoute = route
         // 「대화하기」 and the cards open the 컨트롤러 room directly, past the room list.
+        // The route itself is set below: a host route only once the host is checked against the hosts list.
         openControllerRoom()
         chatMode = route.destination == .screens ? .screens : .talk
-        if route.destination == .screens { open(pane: route.id) }
+        if let host = route.host {
+            showHostNotification(route, host: host)
+            // A host not in the hosts list opens only the 컨트롤러 room, even over another host's open chat.
+            if hosts != nil, selectedChatHost != host {
+                selectedChatHost = nil
+                notificationRoute = nil
+                pendingHostNotification = nil
+            }
+        } else {
+            pendingHostNotification = nil
+            selectedChatHost = nil
+            notificationRoute = route
+            if route.destination == .screens { open(pane: route.id) }
+        }
     }
 }

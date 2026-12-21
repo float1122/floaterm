@@ -4,9 +4,9 @@ import Testing
 
 // Decision cards on the phone's 3D office: `withdraw` (the owner cancels an open decision) and `note` (the owner's
 // own words go to the session that filed the decision):
-// - withdraw → `decision resolve -- <id> 오너 취소(폰)` (no CLI change, no new op)
+// - withdraw → `<command> resolve -- <id> 오너 취소(폰)` (no new op)
 // - note → find the filing session's live pane, send 「[오너 의견 · 결정 <id>] 」 + the owner's text through the same
-//   pane_send path as order, then `decision resolve -- <id> 오너 의견으로 답함: <text>`
+//   pane_send path as order, then `<command> resolve -- <id> 오너 의견으로 답함: <text>`
 // - no live pane → hold the text as a to-do for the controller, leave the decision open, answer 200 {ok, held}
 
 extension OfficeFixture {
@@ -18,7 +18,7 @@ extension OfficeFixture {
         act("note", ["id": id, "text": text], generatedAt: generatedAt)
     }
 
-    /// An add line filed by `session` (the `decision add --session` value).
+    /// An add line filed by `session` (the log's `session` value).
     static func addLine(_ id: String, session: String, options: [Any] = ["예", "아니"]) -> [String: Any] {
         addLine(id, options: options).merging(["session": session]) { $1 }
     }

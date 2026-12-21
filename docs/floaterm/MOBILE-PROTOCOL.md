@@ -384,6 +384,7 @@ Body: `{"error":{"code":"<code>","message":"<short human text>"}}`. Messages nev
 | Devices | 2, each valid 90 days (re-pair to renew) |
 | Chat text | 1–4000 characters per message (after control characters other than newline and tab are dropped) |
 | Chat pages | `GET /v1/chat` `limit` 1–200 (default 50); `GET /v1/chat/search` `limit` 1–50 (default 20), `q` 1–100 characters |
+| Hosts | `GET /v1/hosts` at most 8 entries (this Mac + 7); liveness re-checked at most once per 2 minutes |
 | Chat `clientID` | 8–64 characters `[A-Za-z0-9-]`; remembered 7 days |
 | Ask answers | code 1–200 characters, no control characters; `choice` 0–15 |
 | Ask images | JPEG, at most 120 KiB each; images in one asks list at most 160 KiB in all (the rest come as `"image": null, "imageOmitted": true`) |
@@ -429,9 +430,15 @@ with the sign key is refused at check 8 (`403 biometric_required`) before its bo
 | `GET /v1/practice` | read | S3b |
 | `GET /v1/dashboard`, `GET /v1/dashboard/{key}` | read | S5 |
 | `GET /v1/settings`, `PATCH /v1/settings` | read / write | S6 |
+| `GET /v1/hosts` → `{"hosts":[{"name","os","self","online","chat"}]}` | read | This Mac first, then up to seven configured hosts. `online` uses the cached SSH probe, started at most once every two minutes. `chat` indicates chat is configured (§10.8a). |
+| `GET /v1/hosts/{name}/chat` | read | The remote controller's recent messages, in log order (§10.8a). |
+| `POST /v1/hosts/{name}/messages` | write | Deliver text to the controller on that host (§10.8a). |
 | `GET /v1/devices` | read | S9 |
 | `DELETE /v1/devices/{id}` | write (self only) | S8 |
 | `POST /v1/push/register` | write | S8 |
+| `GET /v1/office` | read | S11 (§10.15) |
+| `POST /v1/office/act` | write | S11 (§10.15) |
+| `GET /v1/mini/accounts` | read | S12 (§10.16) |
 
 ### 10.1 `GET /v1/panes` — S1
 
@@ -685,6 +692,38 @@ with a total decoded attachment budget of 200 MiB. The queue file uses complete 
 bytes are removed from the queue after success or 24-hour expiry (at load, send and while the chat is visible);
 expired attachments cannot be resent. Other files are never deleted. PhotosPicker and the PDF/plain-text
 picker show a preview with optional caption; files over 50 MiB show 「파일은 50 MiB까지 보낼 수 있어」.
+
+### 10.8a Controller chat per computer
+
+The chat tab's computer chips switch conversations. The paired Mac uses §10.8. On the phone,
+offline hosts, Windows hosts and hosts without chat are grey and disabled. An older Mac may omit
+`chat`; the phone treats a remote host with that field missing as unavailable.
+
+A remote host's optional `controllerRole` in `hosts.json` must name a role assigned to that
+host. With the relay enabled, the host advertises `chat: true`. The paired Mac uses its existing
+relay to deliver and read remote messages. Only `name`, `os`, `self`, `online` and `chat`
+are in the host list. Addresses, SSH aliases, relay paths, role names and keys stay on the Mac.
+
+- `GET /v1/hosts/{name}/chat` returns `{"messages":[{"id","from","ts","text","clientID"?}]}` with
+  up to 50 messages, oldest first. The server masks the text again on read and caps it at 4,000
+  characters. The history response fits within 192 KiB of message data.
+- `POST /v1/hosts/{name}/messages` accepts `{"text","clientID"?}`. It uses the controller chat's
+  text cleaning and 4,000-character limit, followed by the `remote_send` secret check.
+  Secret-like text returns `400 secret_like` before relay delivery. A successful send returns
+  `201 {"message":{…}}`. A repeated client ID for the same host within seven days returns
+  `200 {"message":{…},"duplicate":true}`. The inbox sees `from:"owner-phone"` and the configured
+  `controllerRole` as `to`. The chat log stores the message with `from:"owner"`.
+- Both routes return `404` for an unknown host or one without a relay or controller role. An
+  unreachable relay on send returns `503 host_unreachable`. The phone shows 「못 보냈어」 and retries
+  with the same client ID when the owner taps 「재시도」.
+- While a phone is paired, the Mac checks the enabled outboxes on a 20-second timer. A reply is
+  accepted when its `from` matches the configured controller role and its `to` is `owner-phone`.
+  A controller using the existing relay CLI can set `FLOATERM_RELAY_TO=owner-phone` for its reply.
+  Outbox text is untrusted display text. The Mac masks and caps it before storing it as
+  `from:"controller"` and sending a `chat` push with the host name (§10.14). Both directions appear in the hub.
+- The logs are `chat-hosts/<name>.jsonl` under the Mac's FloaTerm application support directory.
+  The directory is mode 0700 and files are mode 0600. Files are opened with `O_NOFOLLOW` and
+  writes use `O_APPEND`.
 
 ### 10.9 Owner-action requests ("asks") — S3
 
@@ -1080,6 +1119,7 @@ The Mac sends pushes straight to APNs. Levels:
 The payload is only `{"aps":{"alert":{"body":"1 new message"},"interruption-level":"active",
 "sound":"default"},"kind":"chat|ask|decision|pane|alert","id":"…","level":"normal|urgent"}`.
 An `alert` (§10.18) is urgent when critical, otherwise passive.
+A remote controller chat push (§10.8a) also carries `"host":"<name>"`; tapping it opens that computer's chat.
 Normal uses `active`, urgent uses `time-sensitive`; finished-work information uses `passive` with no sound.
 Text stays "1 new message" unless that device opted into previews. Preview text is redacted before cutting
 to 120 characters; ask cards always use the fixed text because a title may contain a one-time code.
@@ -1089,7 +1129,7 @@ The Mac watches controller chat replies (normal), newly observed ask/decision ca
 `claude_exited` with `unexpected:true` (urgent), and the existing `turn_done` event (normal/passive).
 The utility-queue watcher works without WebSocket subscribers and starts at the current feed end;
 existing cards/chat at startup are not pushed again. Phone-created items (`source:app`) are excluded.
-At most one push per kind, per 10 seconds, per device is sent. APNs HTTP/2 requests time out after 10 s.
+At most one push per kind, per 10 seconds, per device is sent. Each host chat has its own limit. APNs HTTP/2 requests time out after 10 s.
 A 410 or 400 `BadDeviceToken` removes that registration. Diagnostics record only `kind`, `level`, `status`.
 
 **Local sender configuration.** Pushes are **off without** a safe owner-only local file
@@ -1114,6 +1154,195 @@ Tapping chat/ask/decision opens 대화 and the matching item; pane notifications
 notifications open the 알림 tab.
 The project includes APNs and Time Sensitive entitlements, with no background mode.
 If an urgent item stays unanswered, further behavior is local Mac configuration, outside this protocol.
+
+### 10.15 3D office page — S11
+
+The phone shows a 3D office web page built from a snapshot the Mac serves, and sends commands from it. The page
+opens from the 「메타버스」 tab and from 대시보드 ▸ 「3D 사무실」.
+
+**Data source.** An external collector writes two files into the office folder (see *Connecting a collector*
+below). The Mac never runs the collector itself.
+
+- `office.json`: a JSON object with `generatedAt`, `schema` (the iOS page also accepts `schemaVersion`), `offices`
+  and quests. At most 192 KiB. The collector must scrub all phone-visible fields before writing the file, including
+  secrets, personal data and private identifiers. The Mac validates the file and seals its payload without a further
+  scrub. Keep raw collector data and pane mappings out of `office.json`.
+- `agent-map.json`: `{"generatedAt":"<same as office.json>","agents":{"mac-xxxxxxxx":"<paneID>"}}`.
+  **Private: never sent to the phone.**
+
+Both files must be regular files (a symlink at the path is refused), mode exactly 600 and owned by the current
+user. The Mac opens them with `O_NOFOLLOW` and checks the open descriptor.
+
+#### Connecting a collector
+
+A collector is any program you run (for example from launchd) that describes your panes as offices. FloaTerm
+ships none; without one the office page stays empty.
+
+1. Write `office.json` and `agent-map.json` into `~/Library/Application Support/FloatTerm/office/`. The
+   environment variable `FLOATTERM_OFFICE_DIR` overrides the folder in debug builds only; release builds never
+   read it.
+2. Make both regular files (no symlinks), owned by your user, mode `0600` (`chmod 600`). Write each to a temporary
+   file in the same folder and rename it into place so the Mac never reads half a file.
+3. `office.json` is one JSON object: `"schema": 1`, `"generatedAt"` (ISO 8601 date-time, e.g.
+   `2026-12-17T10:00:00Z`) and `"offices"`, an array of rooms, each with an `id` and an `agents` array. Each agent
+   has an `id` of the form `mac-` plus 8 lowercase hex digits, and display fields such as `name`, `session` or
+   `role`. A room with `"id":"mini"` holds agents on a registered remote Mac (see order/todo below).
+4. `agent-map.json` maps each local agent `id` to a live pane ID, and its `generatedAt` must be exactly the same
+   string as the `office.json` it belongs to. Write both on each pass.
+5. Rewrite both files about every 30 seconds. Acts built from an office more than 10 minutes old are refused as
+   `stale`.
+
+Until `office.json` exists, `GET /v1/office` answers `404 {"error":{"code":"not_connected"}}` and the phone
+shows 「수집기를 연결하면 사무실이 보여요」 with a link to this section.
+
+**`GET /v1/office`** (read) → `200` with the bytes of `office.json` sealed as they are (not re-serialized),
+with one exception: the Mac may add a top-level **`resources`** key. It inserts
+`,"resources":{…}` just before office.json's closing `}`, so every byte before that brace stays the same and
+the answer is still one JSON object. An older phone ignores the key. Nothing is added when office.json already has a
+`resources` key, is not a JSON object, or the source below is missing or unusable.
+
+`resources` comes only from an optional local resource monitor's status file: the Mac setting
+`officeResourceStatusFile` (a `~/` prefix is expanded), default
+`~/Library/Application Support/FloatTerm/resource-status.json`. Read only: regular file, not a symlink, mode 600,
+owned by this user, at most 64 KiB, a JSON object with `generated_at` and `modules`. A `generated_at` more than
+10 minutes old or more than 1 minute ahead of the Mac's clock means nothing is added. Shape:
+
+```json
+"resources": {"generatedAt": "2026-12-18T10:17:00+00:00",
+  "offices": {"mac": {"level": "severe", "severe": true, "cpu": 100, "mem": 46, "diskFreeGB": 7},
+              "mini": {"level": "bad", "severe": false, "mem": 40, "diskFreeGB": 24},
+              "win": {"level": "ok", "severe": false, "mem": 78, "diskFreeGB": 18}}}
+```
+
+Module → office: `disks`, `memory`, `load`, `swap`, `processes` → `mac`; `mini` → `mini`; `windows` → `win`. Any
+other module is not an office's resource and is never sent. `level` is the worst check `state` of that office's
+modules (`ok` < `bad` < `severe`); `severe` is `level == "severe"`. Optional whole numbers, each left out when the
+source has no usable value: `cpu` = 1-minute load ÷ cores × 100, capped at 100 (mac only); `mem` = 100 − free
+memory %; `diskFreeGB` = the lowest free space among that office's volumes, whole GB rounded down. Never sent: host
+names, volume names or paths, process names, account keys, alert text or thresholds.
+
+Errors carry only a code, never file text: `404 {"error":{"code":"not_connected"}}` (no `office.json` yet),
+`{"error":{"code":"failed"}}` with `500` (unreadable, symlink, wrong mode or owner, not a JSON object) or
+`{"error":{"code":"too_large"}}` with `413` (over 192 KiB). Read failures record `mobile_office_failed` with only
+the response code in `code`.
+
+**`POST /v1/office/act`** (write, bio key). Body (opened plaintext, at most 4 KiB):
+
+```json
+{"kind":"order","payload":{"agentId":"mac-0a1b2c3d","session":"build","text":"run the tests"},"generatedAt":"2026-12-17T10:00:00Z","clientId":"2c97f08a-3bc3-4012-86ba-b801ac393713"}
+{"kind":"todo","payload":{"agentId":"mac-0a1b2c3d","session":"build","title":"Fix login"},"generatedAt":"2026-12-17T10:00:00Z","clientId":"4c97f08a-3bc3-4012-86ba-b801ac393713"}
+{"kind":"decide","payload":{"id":"q7Hk2m","choice":"a","label":"지금 배포"},"generatedAt":"2026-12-17T10:00:00Z"}
+{"kind":"withdraw","payload":{"id":"q7Hk2m"},"generatedAt":"2026-12-17T10:00:00Z"}
+{"kind":"note","payload":{"id":"q7Hk2m","text":"내일 다시 보자"},"generatedAt":"2026-12-17T10:00:00Z"}
+{"kind":"blocked_note","payload":{"id":"<to-do id>","text":"로그 먼저 봐줘"},"generatedAt":"2026-12-17T10:00:00Z"}
+```
+
+`generatedAt` (every kind) is the `generatedAt` of the `office.json` the phone's confirm sheet was built from, and
+`label` (decide only) is the option label that sheet showed. The phone app adds both from the office it fetched
+itself; the 3D page never supplies them (its own `act(kind, payload)` fields are unchanged, and extra keys from the
+page are refused by the app). `generatedAt`: 1–40 characters, no control characters or outer spaces, ISO 8601
+date-time (with or without fractional seconds). `label`: no control characters, then trimmed, 1–200 characters.
+Missing or malformed → `invalid`. For `order` and `todo`, the app creates a `clientId` per confirmed action
+and reuses it on retry. The Mac accepts 8–64 ASCII letters, digits or hyphens and remembers successful requests
+by device, kind and ID for 10 minutes, subject to the sent-book capacity. An already delivered request returns
+`200 {"ok":true,"duplicate":true}`. A concurrent retry while the original is in flight returns `409 denied`.
+Older phones can omit `clientId`.
+
+Answer: `200 {"ok":true}` (a note kept as a to-do adds `"held":true`) or `{"ok":false,"error":"<code>"}` with
+`400 invalid`, `404 not_found`, `429 rate_limited`, `409 denied` (the pane gate refused), `409 stale` (see below) or
+`500 failed`. Errors never echo request text. Remote office acts can also return `400 secret_like`,
+`404 remote_host_unknown`, or `503 remote_unreachable`.
+
+**`stale`.** Every kind: `generatedAt` more than 10 minutes before or more than 1 minute after the Mac's clock →
+`stale`, and nothing runs (equality with the current `office.json` is not required; the collector rewrites it about
+every 30 s). decide: see below. The phone shows the page `invalid` (the page's error list is unchanged) and tells the
+owner natively 「사무실을 새로고침한 뒤 다시 해줘.」 with a reload action. For loads, the phone checks the snapshot
+time and shape before rendering and offers a retry for connection, data and page failures.
+
+| Kind | Checks | Then |
+|---|---|---|
+| `order` | `agentId` matches `^mac-[0-9a-f]{8}$`; `text` excludes controls and invisible formatting (including zero-width, bidi and tag scalars), then trimmed, 1–500 characters. `session` is display only, never used for routing. | `agentId` → paneID through `agent-map.json` (its `generatedAt` must equal `office.json`'s, else `not_found`; an unsafe map is `failed`); the pane must be in the live pane list, else `not_found`. Then the same path as `POST /v1/panes/{id}/send` (same gate and `mobile_send` event). |
+| `todo` | As `order`, with `title` 1–200 characters (the to-do store's limit). | Same resolution, then the same to-do store path as `POST /v1/todos`, held by the pane's role, or its session when it has none. Records `mobile_todo_added`. |
+| `decide` | `id` 1–8 of `[0-9A-Za-z-]`, not starting with `-`, matched exactly (never as a prefix); `choice` 1–30 characters, no control characters; `label` as above. | See below. |
+| `withdraw` | `id` as decide. | The decision is closed with the fixed answer 「오너 취소(폰)」. |
+| `note` | `id` as decide; `text` as order. | The text goes to the live pane of the session that filed the decision (the log's `session`: exactly one pane with that role, else exactly one with that session name), prefixed 「[오너 의견 · 결정 <id>]」, and the decision is closed with 「오너 의견으로 답함: <text>」. No such pane → the text is kept as a to-do for the controller, the decision stays open, and the answer carries `"held":true`. |
+| `blocked_note` | `id` is a blocked to-do's id (36-character uppercase UUID, matched exactly); `text` as order. | The text goes to the live pane of the to-do's holder, prefixed 「[오너 의견 · 막힘 <id>]」. No live pane → kept as a to-do (for the controller when the holder is a session or nobody, else for the holder) with `"held":true`. The blocked to-do itself never changes. |
+
+For acts on an agent in the collector's `mini` room, the Mac looks up the exact unique agent ID there. Its role
+comes from the agent's `role`, `session` or `name`. The role must be registered to a remote macOS host in
+`hosts.json` with its relay enabled (else `remote_host_unknown`; a room marked `"online":false` →
+`remote_unreachable`). The Mac uses the same relay sender as an owner hub reply. A remote `todo` delivers an owner
+message marked as a to-do for the remote role; a local `todo` creates a local store entry. Secret-shaped or
+registry-scrubbed text is refused before relay delivery.
+
+Unknown kinds, extra keys (including `label` on order/todo), non-string fields and bodies over 4 KiB are `invalid`.
+`generatedAt` freshness is checked after parsing and before any pane, to-do or command step. At most **20 acts per
+minute per device**; every attempt counts, refused ones too (`rate_limited`).
+
+**decide, withdraw and note via an optional decision command.** These kinds need the Mac setting
+`officeDecisionCommand`: the absolute path of a command (a `~/` prefix is expanded) that keeps decisions in a log.
+Unset, empty or relative → decide, withdraw and note answer `not_found` and nothing is read or run. Open decisions
+come from the log named by `officeDecisionLog`, default
+`~/Library/Application Support/FloatTerm/office-decisions.jsonl` (regular file owned by this user with mode 0600,
+opened with `O_NOFOLLOW`). Lines are replayed in order: `{"op":"add","id":…,"options":[…],"session":…}` sets or
+replaces the decision (a later `add` reopens it and drops an earlier answer; `session` is optional);
+`{"op":"resolve","id":…}` answers it only if it was already added; `{"op":"msg","id":…}` lines are kept for open
+decisions. Malformed lines are skipped. Above 8 MiB, the app compacts the active log to the open decisions and
+their `msg` lines and keeps one full archive named `<log>.1`. Unknown or answered id → `not_found`.
+
+Options keep their original positions. Non-string, empty or control/format-character labels keep their slot
+and cannot be chosen. `choice` is
+read as a position letter first when it is one lowercase letter `a`–`z` (`a` = index 0 of the original array; it must
+land on a kept option), otherwise as the exact label of exactly one kept option. An empty slot, an out-of-range
+letter, a label shared by two kept options, no match, or a decision without options (free text) → `invalid`.
+A matched label that is exactly `--` is also `invalid` (older argparse would drop it).
+
+The matched log label must then match the act's `label` as the phone could see it: `full` = the log label trimmed
+of surrounding spaces, `shown` = the first 30 Unicode code points of `full`, trimmed again (how the office page
+shows an option); a non-empty `label` equal to `full` or `shown` matches. Anything else → `stale` (`409`), the
+command does not run and no `decision_answered` is recorded. A label the collector masked (e.g. an email or path)
+never matches and is always `stale`. The command gets the exact, untrimmed safe label.
+
+The Mac then runs `<command> resolve -- <id> <answer>` directly (absolute path, fixed argv, no shell, inherited
+environment, output discarded). After 10 seconds the app sends SIGTERM, then SIGKILL if the process is still
+running two seconds later. The `--` ends the command's options so values such as `-h` stay positional. A non-zero
+exit or timeout → `failed`. The app holds one in-process lock while it replays the log once, checks the answer and
+runs the command. The command is not assumed to share that lock, so its own writes can race with the app's resolve
+or compaction; compaction checks for outside writes before replacement and the archive retains the old inode. On
+success the Mac records `decision_answered` with `id`, `source` = `phone-3d` and `choice` (the scrubbed label,
+capped at 200 Unicode scalars, or the fixed withdraw or note answer, never the note text).
+
+Every act, accepted or refused, records one `mobile_office_act` event (§11).
+
+### 10.16 Mini apps — S12
+
+The phone's 대시보드 「미니앱」 section opens bundled pages full screen (like §10.15): `floaterm-mini://<app>/index.html`
+served from the app bundle by a custom scheme handler, never from the web or file://. Every page carries the CSP
+`default-src 'self' floaterm-mini:`. The web view uses a non-persistent store, refuses subframes, new windows and any
+navigation outside its own `floaterm-mini://<app>/`. A page asks for data with `window.__floatHost.get(name, args)`;
+the app accepts only `accounts` (no args) on the accounts page, and then sends the signed read itself with the sign
+key. There is no other bridge name and no write.
+
+The route is **read** grade, counts against the per-device per-minute limit (§9) like every signed request, and
+answers from data the Mac already holds: no collector runs and no network call at request time.
+
+**`GET /v1/mini/accounts`** — no query (any query → `400 bad_request`). Source: the Mac's live accounts list (the
+same rows as the dashboard accounts card) and `panes_list`, most remaining first (5-hour %, else weekly %; ties keep
+the source order).
+
+```json
+{"accounts":[{"name":"기본","remaining5h":90,"remaining7d":55,"reset5h":"12/18(금) 19시","reset7d":"12/24(목) 9시",
+              "panes":["build"]}],
+ "updatedAt":"2026-12-19T10:00:00Z"}
+```
+
+`name` is the login's nickname (the default login → 「기본」) through the secret scrub; a nickname with `@` or `/`
+becomes 「계정 N」. `reset5h` / `reset7d` are KST display text (`null` when unknown; `reset5h` is `null` when the
+5-hour % is). `panes` are the role, session name or title of the panes on that login, at most 20 (scrubbed; a name
+with `@` or `/`, or a pane with none of the three, is 「이름 없음」). Never sent: email, token, key or config path,
+profile or pane id, cwd. Errors are the fixed §8 bodies; they never echo the query.
+
+Every successful read records `mobile_mini_read` (§11).
 
 ### 10.17 Rooms
 
@@ -1230,6 +1459,10 @@ keys or terminal text): `mobile_invite`, `mobile_pair_pending`, `mobile_pair_loc
 | `mobile_todo_added` | `by`, `titleLength`, only for a newly created item. No title or note. | S8 |
 | `mobile_push` | `kind`, `level`, numeric APNs `status` only. | S8 |
 | `mobile_settings_patch` | `by`, HTTP `result`; successful PATCHes also carry sorted changed `keys`. One event per PATCH reaching the settings handler, no values (including string values). | S6 |
+| `mobile_office_failed` | `code` (the error code of the answer). One per failed office read after authentication. | S11 |
+| `mobile_office_act` | `by`, `kind` (`order`, `todo`, `decide`, `withdraw`, `note`, `blocked_note` or `unknown`), `result` (`ok`, `held`, `duplicate` or the error code), and `target` (the checked `agentId`, decision id or to-do id) once the body parsed. One per act, accepted or refused. Never the text, title or choice. | S11 |
+| `decision_answered` | `id`, `source` (`phone-3d`), `choice` (the scrubbed, capped option label or a fixed outcome for withdraw and note). Only after the decision command succeeded. | S11 |
+| `mobile_mini_read` | `route` (`accounts`). Never values or numbers. A refused query records nothing. | S12 |
 
 Phone ask-card and prompt refusals record exactly one `mobile_denied` event containing only route,
 a fixed reason code and optional paneID, never labels, answer text or values. Other refused mobile

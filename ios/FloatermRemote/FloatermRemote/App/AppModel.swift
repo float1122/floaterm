@@ -44,6 +44,16 @@ final class AppModel: ObservableObject {
     @Published var alertsUnsupported = false
     /// The rooms pushed in the 「대화」 tab; a chat push opens 컨트롤러 here.
     @Published var roomPath: [RoomID] = []
+    /// GET /v1/hosts for the chat's top bar; nil = not loaded or failed (only this Mac shows).
+    @Published var hosts: [RemoteHost]?
+    @Published var selectedChatHost: String?
+    @Published var hostChatMessages: [String: [RemoteChatMessage]] = [:]
+    @Published var hostChatPending: [String: HostChatPending] = [:]
+    @Published var hostChatProblems: [String: String] = [:]
+    /// Sends one host chat message (host, text, clientID); replaced in tests. Nil: the client's `sendHostChat`.
+    var sendHostChatItem: ((String, String, String) async throws -> RemoteChatMessage)?
+    /// A host chat push that came before the hosts list; settled by `applyHosts`.
+    var pendingHostNotification: RemoteNotificationRoute?
     /// 「세션끼리」: hub rows, newest first. Read only; replies go through `sendHubReply`.
     @Published var hubMessages: [RemoteHubMessage] = []
     @Published var hubMore = false
@@ -328,7 +338,10 @@ final class AppModel: ObservableObject {
                     Task { await self.loadDashboard() }
                     Task { await self.loadTodos() }
                     Task { await self.loadAlerts() }
-                    Task { await self.loadHub() }
+                    Task {
+                        await self.loadHosts()
+                        await self.loadHub()
+                    }
                     Task { await self.restoreNotifications(); await self.registerPushIfNeeded() }
                     await self.loadChat()
                 } catch {
@@ -381,6 +394,7 @@ final class AppModel: ObservableObject {
         settingsProblem = nil
         devices = []
         devicesProblem = nil
+        resetHostChats()
         link = .unpaired
     }
 
@@ -395,6 +409,7 @@ final class AppModel: ObservableObject {
             settingsProblem = nil
             devices = []
             devicesProblem = nil
+            resetHostChats()
         }
         self.mac = mac
         locked = false

@@ -25,18 +25,19 @@ struct FloatermRemoteApp: App {
 }
 
 /// The bottom menu. Raw values are the `selectedTab` numbers (「설정 열기」 and `-Screen` use them), so a new tab
-/// gets a new number and its place comes from `order`. 3 is kept free.
+/// gets a new number and its place comes from `order`.
 enum AppTab: Int, CaseIterable {
-    case chat = 0, dashboard = 1, settings = 2, alerts = 4
+    case chat = 0, dashboard = 1, settings = 2, metaverse = 3, alerts = 4
 
-    /// 「알림」 right after the chat.
-    static let order: [AppTab] = [.chat, .alerts, .dashboard, .settings]
+    /// 「알림」 right after the chat; 「메타버스」 shows the 3D office.
+    static let order: [AppTab] = [.chat, .alerts, .dashboard, .metaverse, .settings]
 
     var title: String {
         switch self {
         case .chat: "대화"
         case .alerts: "알림"
         case .dashboard: "대시보드"
+        case .metaverse: "메타버스"
         case .settings: "설정"
         }
     }
@@ -46,6 +47,7 @@ enum AppTab: Int, CaseIterable {
         case .chat: "bubble.left.and.bubble.right"
         case .alerts: "bell"
         case .dashboard: "chart.bar"
+        case .metaverse: "cube"
         case .settings: "gearshape"
         }
     }
@@ -77,6 +79,7 @@ struct RootView: View {
         case .chat: RoomListView()
         case .alerts: AlertsTab()
         case .dashboard: DashboardTab()
+        case .metaverse: OfficeView(placement: .tab)
         case .settings: SettingsTab()
         }
     }
