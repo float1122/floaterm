@@ -152,6 +152,36 @@ struct FloatMobileMiniTests {
         #expect(entries.map(\.id) == ["default", "alpha", "someone@example.invalid", "work"])
     }
 
+    @Test func accountsTextReplyKeepsSharedRowOrderAndUsesSafeNames() throws {
+        let panes = Array(Self.panes.prefix(4))
+        let text = FloatMobileAccountsReply.format(accounts: Self.accounts, panes: panes, scrub: { $0 })
+        #expect(text == """
+        기본 5시간 90% · 주간 55% · control-room
+        5시간 초기화 12/18(금) 19시
+        주간 초기화 12/24(목) 9시
+
+        alpha 5시간 40% · 주간 70% · site mail work 이름 없음
+        5시간 초기화 12/18(금) 21시
+        주간 초기화 12/22(화) 0시 30분
+
+        계정 3 5시간 10% · 주간 20%
+        5시간 초기화 12/18(금) 20시
+        주간 초기화 12/23(수) 9시
+
+        work 주간 ?%
+        """)
+        #expect(!text.contains("@"))
+        #expect(!text.contains("DDDDDDDD"))
+        // The text reply and the mini JSON name the same rows the same way.
+        let mini = FloatMobileMini.accountsBody(accounts: Self.accounts, panes: panes, scrub: { $0 }, now: Date())
+        let names = try #require(mini["accounts"] as? [[String: Any]]).compactMap { $0["name"] as? String }
+        let blocks = text.components(separatedBy: "\n\n")
+        try #require(names.count == blocks.count)
+        for (name, block) in zip(names, blocks) {
+            #expect(block.hasPrefix("\(name) "))
+        }
+    }
+
     @Test func eachReadRecordsOnlyTheRouteName() {
         let h = Self.accountsHarness()
         _ = FloatMobileMini.answer("mini_accounts", target: "/v1/mini/accounts", env: h.server.env)

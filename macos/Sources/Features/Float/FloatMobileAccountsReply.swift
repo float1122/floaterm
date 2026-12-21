@@ -1,7 +1,7 @@
 import Foundation
 
 /// `/ㄱ` or `/계정` typed in the phone chat: the Mac answers with the account usage list itself (one block per login,
-/// most remaining first), and the message does not go to the controller. Only the bare command; anything with
+/// most remaining first, with scrubbed names), and the message does not go to the controller. Only the bare command; anything with
 /// arguments stays a controller request.
 enum FloatMobileAccountsReply {
     /// Where the answer comes from in the chat log (`"from":"app"`, `"source":"app:accounts"`).
@@ -51,16 +51,26 @@ enum FloatMobileAccountsReply {
         }
     }
 
-    /// The list from account rows and pane rows (only the fields named below are read).
-    static func format(accounts: [[String: Any]], panes: [[String: Any]]) -> String {
+    /// The list from account rows and pane rows (only the fields named below are read). Names are cleaned like the
+    /// mini accounts route (`FloatMobileMini.cleanName`): scrubbed, and an email or path becomes a fallback.
+    static func format(accounts: [[String: Any]], panes: [[String: Any]], scrub: (String) -> String) -> String {
         guard !accounts.isEmpty else { return "계정 정보가 아직 없어" }
-        let blocks = entries(accounts: accounts, panes: panes).map { entry -> String in
+        let blocks = entries(accounts: accounts, panes: panes).enumerated().map { index, entry -> String in
+            let name = entry.id == FloatProfile.defaultID
+                ? "기본" : FloatMobileMini.cleanName(entry.id, fallback: "계정 \(index + 1)", scrub: scrub)
             var parts: [String] = []
             if let remaining5h = entry.remaining5h { parts.append("5시간 \(remaining5h)%") }
             parts.append("주간 \(entry.remaining7d.map(String.init) ?? "?")%")
-            let names = entry.panes.map(paneName)
-            if !names.isEmpty { parts.append(names.count > maxListedPanes ? "\(names.count)개" : names.joined(separator: " ")) }
-            var lines = ["\(entry.id == FloatProfile.defaultID ? "기본" : entry.id) \(parts.joined(separator: " · "))"]
+            if entry.panes.count > maxListedPanes {
+                parts.append("\(entry.panes.count)개")
+            } else if !entry.panes.isEmpty {
+                let names = entry.panes.map { pane -> String in
+                    guard let raw = displayName(pane) else { return FloatMobileMini.unnamedPane }
+                    return FloatMobileMini.cleanName(raw, fallback: FloatMobileMini.unnamedPane, scrub: scrub)
+                }
+                parts.append(names.joined(separator: " "))
+            }
+            var lines = ["\(name) \(parts.joined(separator: " · "))"]
             if let reset = entry.reset5h { lines.append("5시간 초기화 \(reset)") }
             if let reset = entry.reset7d { lines.append("주간 초기화 \(reset)") }
             return lines.joined(separator: "\n")
@@ -68,9 +78,11 @@ enum FloatMobileAccountsReply {
         return blocks.isEmpty ? "계정 정보가 아직 없어" : blocks.joined(separator: "\n\n")
     }
 
-    /// The live list, from the same built-in lists the phone's mini accounts app reads.
-    static func live() -> String {
-        format(accounts: FloatListBuiltIns.live("accounts") ?? [], panes: FloatListBuiltIns.live("panes") ?? [])
+    /// Reads the account and pane rows together on the main thread.
+    static func live(scrub: @escaping (String) -> String, accounts: @escaping () -> [[String: Any]],
+                     panes: @escaping () -> [[String: Any]]) -> String {
+        let read = { format(accounts: accounts(), panes: panes(), scrub: scrub) }
+        return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
     }
 
     // MARK: Helpers
@@ -88,11 +100,6 @@ enum FloatMobileAccountsReply {
             if !stripped.isEmpty { return String(stripped) }
         }
         return nil
-    }
-
-    /// The text reply's pane name: `displayName`, else the first 8 characters of the pane id.
-    static func paneName(_ pane: [String: Any]) -> String {
-        displayName(pane) ?? String((pane["paneID"] as? String ?? "").prefix(8))
     }
 
     private static func effectiveRemaining(_ account: [String: Any]) -> Int {

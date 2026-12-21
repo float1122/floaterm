@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import Ghostty
 
-// /ㄱ (or /계정) typed in the phone chat answers with the account usage list right away, without going through
-// the controller.
+// /ㄱ (or /계정) typed in the phone chat answers with the scrubbed account usage list right away, without going
+// through the controller.
 
 struct FloatMobileAccountsReplyTests {
     @Test func recognisesOnlyTheBareCommand() {
@@ -29,13 +29,13 @@ struct FloatMobileAccountsReplyTests {
             ["paneID": "CCCCCCCC-3", "profileID": "alpha", "role": NSNull(), "sessionName": NSNull(), "title": "✳ mail work"],
             ["paneID": "DDDDDDDD-4", "profileID": "alpha", "role": NSNull(), "sessionName": NSNull(), "title": ""],
         ]
-        let text = FloatMobileAccountsReply.format(accounts: accounts, panes: panes)
+        let text = FloatMobileAccountsReply.format(accounts: accounts, panes: panes, scrub: { $0 })
         #expect(text == """
         기본 5시간 90% · 주간 55% · control-room
         5시간 초기화 12/18(금) 19시
         주간 초기화 12/24(목) 9시
 
-        alpha 5시간 40% · 주간 70% · site mail work DDDDDDDD
+        alpha 5시간 40% · 주간 70% · site mail work 이름 없음
         5시간 초기화 12/18(금) 21시
         주간 초기화 12/22(화) 0시 30분
 
@@ -43,20 +43,76 @@ struct FloatMobileAccountsReplyTests {
         """)
     }
 
+    @Test func replacesEmailAndPathAccountIDsWithTheirSortedRowNumbers() {
+        let emailID = "someone" + "@" + "example.invalid"
+        let pathID = "profiles/private-login"
+        let accounts: [[String: Any]] = [
+            ["profileID": pathID, "remaining5h": 10, "remaining7d": 20],
+            ["profileID": emailID, "remaining5h": 40, "remaining7d": 70],
+        ]
+
+        let text = FloatMobileAccountsReply.format(accounts: accounts, panes: [], scrub: { $0 })
+
+        #expect(text == "계정 1 5시간 40% · 주간 70%\n\n계정 2 5시간 10% · 주간 20%")
+        #expect(!text.contains(emailID))
+        #expect(!text.contains(pathID))
+        #expect(!text.contains("@"))
+    }
+
+    @Test func replacesAPathTitleAndAnAtSignRoleWithUnnamedPanes() {
+        let path = "~/Users/someone/secret-project"
+        let role = "worker" + "@" + "desk"
+        let accounts: [[String: Any]] = [["profileID": "p1", "remaining7d": 20]]
+        let panes: [[String: Any]] = [
+            ["profileID": "p1", "title": "✳ \(path)"],
+            ["profileID": "p1", "role": role],
+        ]
+
+        let text = FloatMobileAccountsReply.format(accounts: accounts, panes: panes, scrub: { $0 })
+
+        #expect(text == "p1 주간 20% · 이름 없음 이름 없음")
+        #expect(!text.contains(path))
+        #expect(!text.contains(role))
+    }
+
+    @Test func scrubsBothTheAccountAndPaneName() {
+        let privateLabel = "private-label"
+        let accounts: [[String: Any]] = [["profileID": privateLabel, "remaining7d": 20]]
+        let panes: [[String: Any]] = [["profileID": privateLabel, "role": "pane \(privateLabel)"]]
+
+        let text = FloatMobileAccountsReply.format(accounts: accounts, panes: panes, scrub: {
+            $0.replacingOccurrences(of: privateLabel, with: "[REDACTED]")
+        })
+
+        let mask = FloatMobileText.mask
+        #expect(text == "\(mask) 주간 20% · pane \(mask)")
+        #expect(!text.contains(privateLabel))
+    }
+
+    @Test func anUnnamedPaneDoesNotExposeItsIDPrefix() {
+        let accounts: [[String: Any]] = [["profileID": "p1", "remaining7d": 20]]
+        let panes: [[String: Any]] = [["profileID": "p1", "paneID": "DDDDDDDD-4"]]
+
+        let text = FloatMobileAccountsReply.format(accounts: accounts, panes: panes, scrub: { $0 })
+
+        #expect(text == "p1 주간 20% · 이름 없음")
+        #expect(!text.contains("DDDDDDDD"))
+    }
+
     @Test func manyPanesShowACount() {
         let accounts: [[String: Any]] = [["profileID": "p1", "remaining5h": 10, "remaining7d": 20]]
         let panes: [[String: Any]] = (1...4).map { ["paneID": "PANE000\($0)", "profileID": "p1", "role": "r\($0)"] }
-        #expect(FloatMobileAccountsReply.format(accounts: accounts, panes: panes) == "p1 5시간 10% · 주간 20% · 4개")
+        #expect(FloatMobileAccountsReply.format(accounts: accounts, panes: panes, scrub: { $0 }) == "p1 5시간 10% · 주간 20% · 4개")
     }
 
     @Test func noAccountsSaysSo() {
-        #expect(FloatMobileAccountsReply.format(accounts: [], panes: []) == "계정 정보가 아직 없어")
+        #expect(FloatMobileAccountsReply.format(accounts: [], panes: [], scrub: { $0 }) == "계정 정보가 아직 없어")
     }
 
     // MARK: Through the phone chat
 
     @Test func commandIsAnsweredOnTheMacAndSkipsTheController() throws {
-        let h = MobileHarness.make { env in env.accountsText = { "기본 5시간 90% · 주간 55%" } }
+        let h = MobileHarness.make { env in env.accountsText = { _ in "기본 5시간 90% · 주간 55%" } }
         let phone = FakePhone()
         #expect(mobilePair(h, phone))
         #expect(mobileOpenSession(h, phone))
@@ -78,8 +134,35 @@ struct FloatMobileAccountsReplyTests {
         #expect(h.events.all().contains { $0.0 == "mobile_chat_accounts" })
     }
 
+    @Test func accountsCommandScrubsNamesBeforeWritingTheChatLog() throws {
+        let privateLabel = "private-label"
+        let accountReads = MobileCounter()
+        let h = MobileHarness.make { env in
+            env.chatAccounts = {
+                accountReads.bump()
+                return [["profileID": privateLabel, "remaining7d": 20]]
+            }
+            env.panes = { [["profileID": privateLabel, "role": "pane \(privateLabel)"]] }
+        }
+        let phone = FakePhone()
+        #expect(mobilePair(h, phone))
+        #expect(mobileOpenSession(h, phone))
+        #expect(accountReads.value == 0)
+        h.registry.record(origin: "https://example.invalid", value: privateLabel)
+        #expect(FloatMobileChatTests.post(h, phone, "/v1/chat/messages", ["text": "/ㄱ"]).status == 201)
+        #expect(accountReads.value == 1)
+
+        let log = String(decoding: try #require(h.chatBytes), as: UTF8.self)
+        #expect(!log.contains(privateLabel))
+        let lastLine = try #require(log.split(separator: "\n").last)
+        let reply = try #require(JSONSerialization.jsonObject(with: Data(lastLine.utf8)) as? [String: Any])
+        let mask = FloatMobileText.mask
+        #expect(reply["source"] as? String == "app:accounts")
+        #expect(reply["text"] as? String == "\(mask) 주간 20% · pane \(mask)")
+    }
+
     @Test func withoutAListTheCommandGoesToTheControllerAsBefore() throws {
-        let h = MobileHarness.make { env in env.accountsText = { nil } }
+        let h = MobileHarness.make()
         let phone = FakePhone()
         #expect(mobilePair(h, phone))
         #expect(mobileOpenSession(h, phone))
@@ -89,7 +172,7 @@ struct FloatMobileAccountsReplyTests {
 
     @Test func aRepeatedClientIDDoesNotComputeTheListAgain() throws {
         let asked = MobileCounter()
-        let h = MobileHarness.make { env in env.accountsText = { asked.bump(); return "LIST" } }
+        let h = MobileHarness.make { env in env.accountsText = { _ in asked.bump(); return "LIST" } }
         let phone = FakePhone()
         #expect(mobilePair(h, phone))
         #expect(mobileOpenSession(h, phone))
@@ -102,7 +185,7 @@ struct FloatMobileAccountsReplyTests {
 
     @Test func aListThatCannotBePostedSendsTheCommandToTheController() throws {
         // An empty list is refused by the chat log (postApp fails): the owner's /ㄱ must still reach someone.
-        let h = MobileHarness.make { env in env.accountsText = { "   " } }
+        let h = MobileHarness.make { env in env.accountsText = { _ in "   " } }
         let phone = FakePhone()
         #expect(mobilePair(h, phone))
         #expect(mobileOpenSession(h, phone))
@@ -115,7 +198,7 @@ struct FloatMobileAccountsReplyTests {
 
     @Test func ordinaryTextNeverAsksForTheList() throws {
         let asked = MobileCounter()
-        let h = MobileHarness.make { env in env.accountsText = { asked.bump(); return "LIST" } }
+        let h = MobileHarness.make { env in env.accountsText = { _ in asked.bump(); return "LIST" } }
         let phone = FakePhone()
         #expect(mobilePair(h, phone))
         #expect(mobileOpenSession(h, phone))

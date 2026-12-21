@@ -125,8 +125,13 @@ struct FloatMobileEnvironment {
     var prompt: (_ paneID: String) -> [String: Any]? = { _ in nil }
     /// The logins a pane can switch to: `profileID` and `profileName` only.
     var profiles: () -> [[String: Any]] = { [] }
-    /// The account usage list for `/ㄱ` in the phone chat; nil = no list, the command goes to the controller.
-    var accountsText: () -> String? = { nil }
+    /// The account rows for `/ㄱ` in the phone chat; nil = no list, the command goes to the controller.
+    var chatAccounts: (() -> [[String: Any]])? = nil
+    /// Builds each `/ㄱ` reply from the requesting server's sources and scrub.
+    var accountsText: (FloatMobileEnvironment) -> String? = { env in
+        guard let accounts = env.chatAccounts else { return nil }
+        return FloatMobileAccountsReply.live(scrub: env.scrub, accounts: accounts, panes: env.panes)
+    }
     /// Collector location and read-only local data sources, injectable in tests.
     var dashboardDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/floaterm/dashboard.d")
     var dashboardTimeout: TimeInterval = 25
@@ -208,7 +213,7 @@ struct FloatMobileEnvironment {
         env.officeDecisionLog = FloatMobileOffice.decisionLog()
         env.officeDecisionCLI = FloatMobileOffice.decisionCLI()
         env.dashboardAccounts = { FloatListBuiltIns.live("accounts") ?? [] }
-        env.accountsText = { FloatMobileAccountsReply.live() }
+        env.chatAccounts = { FloatListBuiltIns.live("accounts") ?? [] }
         env.dashboardTodos = { FloatListBuiltIns.live("todos") ?? [] }
         env.dashboardHosts = {
             FloatRemoteHosts.load().hosts.map { host in
@@ -1543,7 +1548,7 @@ final class FloatMobileServer {
                 accepted = true
                 env.record("mobile_chat_message", ["by": by, "length": text.count])
                 if isAccounts, let ownerID = message["id"] as? String {
-                    let posted = env.accountsText().map {
+                    let posted = env.accountsText(env).map {
                         chat.postApp(text: $0, replyTo: ownerID, appName: FloatMobileAccountsReply.appName) != nil
                     } ?? false
                     var fields: [String: Any] = ["by": by, "posted": posted]
